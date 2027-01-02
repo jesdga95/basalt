@@ -83,9 +83,13 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
         // 262,144 per slot a ~15k-row chunk faults in the NVFP4 moe-down launch (8k there).
         // STQ/EXL3 layers do not use the NVFP4 moe-down launch, so keep the 16k/32k ladder even when
         // --max-context exceeds 262,144 (bounded partial-lend below falls back cleanly when VRAM is tight).
-        const int cap = (!all_stq && m_.context() > 262144) ? 8192 : (total > 131072 ? 16384 : kMaxChunk);
-        while (want < total && want < cap) want *= 2;
-        want = std::min(want, cap);
+        const int cap = (!all_stq && m_.context() > 262144) ? 8192 : (total > 131072 && !all_stq ? 16384 : kMaxChunk);
+        if (all_stq) {
+            want = std::min(total, cap);
+        } else {
+            while (want < total && want < cap) want *= 2;
+            want = std::min(want, cap);
+        }
     }
     if (floor_R) want = floor_R;   // with a split: the chunk runs on both cards whole, so this card takes the other's size
     else if (max_rows > 0) want = std::min(want, max_rows);
@@ -148,7 +152,14 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
     }
     // Nothing is left to lend: the narrowest chunk is tried whatever the card has free. A split's second card refuses the first's
     // rows instead, and open_prompt_both halves them for both.
-    for (int R = want; R >= (floor_R ? floor_R : kMaxWindow); R /= 2) {
+    auto next_R = [&](int R) -> int {
+        if (all_stq && !floor_R && R > 16384) {
+            const int down = ((R - 1) / 4096) * 4096;
+            return std::max(16384, down);
+        }
+        return R / 2;
+    };
+    for (int R = want; R >= (floor_R ? floor_R : kMaxWindow); R = next_R(R)) {
         if (!fits(R, /*with_ring=*/false, ctxp::last_chunk(R, kMaxWindow, floor_R > 0))) {
             err = "no free device memory for " + std::to_string(R) + " rows";
             continue;
@@ -254,6 +265,8 @@ void Session::open_stq_peers(int rows) {
         dims.max_blob_bytes = max_blob;
         dims.peer_reserve_bytes = tier_->peer_reserve_bytes(c);
         dims.tune = !m_.flags().reproducible;
+        dims.reduce_on_peer = (stq_out_ != nullptr);
+        dims.n_used = g_.n_used;
         dims.pair1_only = m_.all_stq_pair1();
         auto sp = std::make_unique<StqPeerPrefill>();
         std::string pe;

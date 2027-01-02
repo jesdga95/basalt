@@ -351,7 +351,8 @@ if(BUILD_TESTING)
   add_executable(hy4flash_kernels_parity src/models/hy4flash/kernels/kernels_parity.cpp
                  src/models/hy4flash/kernels/kernels_parity_mla.cpp
                  src/models/hy4flash/kernels/kernels_parity_indexer.cpp
-                 src/models/hy4flash/kernels/kernels_parity_experts.cpp)
+                 src/models/hy4flash/kernels/kernels_parity_experts.cpp
+                 src/models/hy4flash/kernels/kernels_parity_sum.cpp)
   target_include_directories(hy4flash_kernels_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(hy4flash_kernels_parity PRIVATE hy4flash_kernels window_gemm mmq prefill_fp4 prefill_q8 kernels ggml_quants ${_gpu_runtime_target})
   basalt_gpu_test(NAME hy4flash_kernels_parity COMMAND hy4flash_kernels_parity)

@@ -662,8 +662,12 @@ private:
     cudaStream_t stq_dq_stream_ = nullptr;
     cudaEvent_t stq_dq_done_[kStqDqSlots] = {}, stq_dq_free_[kStqDqSlots] = {};
     uint16_t* stq_x_f16_ = nullptr;   // the chunk's latent rows in FP16 (the prompt's buffers, adopt)
+    float* stq_out_ = nullptr;        // direct-accum STQ scratch [kStqChunkRows, L] (replaces pair_rows_)
+    float* stq_peer_acc_ = nullptr;   // peer-reduced [R, L] return buffer on main card
     uint8_t* stq_batch_blobs_[2] = {nullptr, nullptr};
     int32_t* stq_tok_h_[2] = {nullptr, nullptr};   // the prompt's pinned staging of the launches' token rows (adopt)
+    int32_t* stq_pair_h_[2] = {nullptr, nullptr};  // the prompt's pinned staging of the launches' pair indices (adopt)
+    int32_t* stq_pair_d_[2] = {nullptr, nullptr};  // device staging for pair indices per launch slot (adopt)
     uint32_t* stq_v8_h_[2] = {nullptr, nullptr};   // the prompt's pinned staging of the v8 plans (adopt)
     int64_t stq_v8_max_rows_ = 0;   // the largest grouped batch whose scratch fits gu
     float *h_x_ = nullptr, *d_x_ = nullptr, *h_rows_ = nullptr, *d_rows_ = nullptr, *h_e_ = nullptr, *h_evalid_ = nullptr;

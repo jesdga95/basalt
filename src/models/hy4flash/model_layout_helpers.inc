@@ -242,9 +242,10 @@ core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
         s.fetch_scratch = 24;                 // reserved prefill buffers beside its decode tier (the tier caps them at 10% of its free VRAM)
         s.fetch_spill_hits = gpus_.cards.size() <= 1;   // stage ready pinned RAM hits through non-evicting scratch while spilling
         // StqPeerPrefill's exact footprint on the peer at its largest chunk (2048 rows, 1536x1536): 99,237,440 B
-        // beside the chunk's token rows and activations (6208 B per prompt row) -- 288.6 MiB at the 32768-row cap,
-        // plus the 64 MiB its open() keeps back for streams and driver overhead: 384 MiB covers the worst chunk.
-        s.peer_prefill_reserve_bytes = 384ull << 20;
+        // beside the chunk's token rows and activations (6208 B per prompt row) plus the local [R, L] reduction
+        // accumulator, routing weights, and pair index buffer when reduce_on_peer is active (~480 MiB at 32768 rows),
+        // plus the 64 MiB its open() keeps back for streams and driver overhead: 576 MiB covers the worst chunk.
+        s.peer_prefill_reserve_bytes = 576ull << 20;
     }
     if (card == 0) s.host.bytes = [this] { return (engram_ ? engram_->ram_bytes() : 0) + kv_host_bytes_for(-1); };
     return s;

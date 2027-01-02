@@ -72,7 +72,7 @@ inline StqPeerSplit plan_stq_peer_split(double link0, double link1, double rows0
                                         int n_embd, int fused_rows, bool peer_f16_ok, double main_work,
                                         double main_bytes, const std::vector<StqPeerItem>& peer_items,
                                         const std::vector<StqPeerItem>& ram_items, bool has_p2p = true,
-                                        double peer_scale = 1.0) {
+                                        double peer_scale = 1.0, bool reduce_on_peer = false) {
     StqPeerSplit out;
     out.peer_f16_ok = peer_f16_ok;
     if (link0 <= 0.0 || link1 <= 0.0 || rows0 <= 0.0 || rows1 <= 0.0) return out;
@@ -106,7 +106,7 @@ inline StqPeerSplit plan_stq_peer_split(double link0, double link1, double rows0
     }
     auto eval_times = [&](double mw, double mb, double pw, double prb, int64_t pr, bool has_peer,
                           double& tm, double& tp) {
-        const double p_out = (double) pr * out_row;
+        const double p_out = reduce_on_peer ? (double) n_tokens * out_row : (double) pr * out_row;
         tm = std::max(mw * inv_r0, (mb + p_out) * inv_l0);
         if (!has_peer) {
             tp = 0.0;
@@ -166,6 +166,7 @@ inline StqPeerSplit plan_stq_peer_split(double link0, double link1, double rows0
 
 class StqPeerPrefill {
 public:
+    static bool direct_link(int main, int peer);
     struct Dims {
         int main_device = 0;
         int peer_device = 1;
@@ -176,6 +177,8 @@ public:
         size_t max_blob_bytes = 0;        // largest expert blob across layers
         uint64_t peer_reserve_bytes = 0;  // keep at least this free on peer after open()
         bool tune = true;                 // online main-vs-peer balancing (false under --reproducible)
+        bool reduce_on_peer = false;      // accumulate weighted outputs locally into [R, n_embd] on peer
+        int n_used = 16;                  // top-k experts per token (for d_rw_ size when reduce_on_peer)
         bool pair1_only = false;          // pure STQ-PAIR1 pack: skip FP16 weight dequant ring, allocate full PAIR1 scratch + FP16 x buffer
     };
 
@@ -185,6 +188,7 @@ public:
         kernels::NativeExpertLayout L{};
         uint64_t ebytes = 0;
         const int32_t* tok = nullptr;     // [n] token indices in [0, n_tokens)
+        const int32_t* pair = nullptr;    // [n] pair indices in [0, n_tokens * n_used) when reduce_on_peer
         int n = 0;                        // row count (> 0)
         int64_t out_off = 0;              // row offset into dst_main (relative to dst_main)
     };
@@ -202,6 +206,7 @@ public:
     void close();
     bool is_open() const;
     bool has_p2p() const;
+    bool reduces_on_peer() const;
     int64_t chunk_rows() const;
     int peer_device() const;
     /// Current online peer speed scale from StqPeerTuner (1.0 when tuning is disabled or before first completed layer).
@@ -215,7 +220,8 @@ public:
     /// uses the large FP16 GEMM path (> fused_rows rows), transfers pre-converted FP16 activations and gathers
     /// directly in FP16.
     bool run(const float* x_main, int n_tokens, float swiglu_limit, const std::vector<Expert>& experts,
-             float* dst_main, void* main_stream, std::string& err, const uint16_t* x_f16_main = nullptr);
+             float* dst_main, void* main_stream, std::string& err, const uint16_t* x_f16_main = nullptr,
+             const float* rw_main = nullptr);
 
     /// Waits on host only until the worker thread finishes queuing peer work & D2Main copies, then orders
     /// `main_stream` (on main_device) behind `layer_done_ev_` via `cudaStreamWaitEvent`.

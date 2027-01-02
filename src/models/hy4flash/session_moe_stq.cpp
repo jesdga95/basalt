@@ -1,4 +1,6 @@
 // src/models/hy4flash/session_moe_stq.cpp - Session STQ/EXL3 prompt MoE: Phase 1 grouped v8, Phase 2 staged fused/dequant, and parallel StqPeerPrefill.
+#include "basalt/kernels/elementwise.hpp"
+#include "models/hy4flash/stq_accum.hpp"
 #include "models/hy4flash/session_internal.hpp"
 
 #include <algorithm>
@@ -62,11 +64,14 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
     };
     // --gpu-mode peer: a chunk of 64 rows or more hands the second card its own resident experts plus a rate-balanced
     // share of the RAM ones; under that, the per-layer activation copy and the row returns cost more than they save
+    const bool direct = (stq_out_ != nullptr);
+    StqPeerPrefill* sp = R >= 64 ? stq_peer_for(tl) : nullptr;
+    if (direct && sp && !sp->reduces_on_peer()) sp = nullptr;
+    const bool peer_red = (sp && sp->reduces_on_peer());
     const auto is_pair1 = [&](const kernels::NativeExpertLayout& Lb) {
         return stq_pair1_scr_ != nullptr && stq_pair1_cap_rows_ > 0 && (L % 128 == 0) && (F % 128 == 0) &&
                kernels::cpu::stq_pair_supported(Lb.gu_type) && kernels::cpu::stq_pair_supported(Lb.d_type);
     };
-    StqPeerPrefill* const sp = R >= 64 ? stq_peer_for(tl) : nullptr;
     std::vector<ActiveExp> res_pair1, res_small, other, peer_list, ram_list;
     double main_bytes = 0.0;
     for (int e = 0; e < NE; ++e) {
@@ -163,7 +168,7 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
             const StqPeerSplit split = plan_stq_peer_split(rates->link0, rates->link1, rates->rows0, rates->rows1, R,
                                                            L, kStqFusedRows, peer_f16_ok, main_work, main_bytes,
                                                            p_items, r_items, sp->has_p2p(),
-                                                           sp->peer_scale());
+                                                           sp->peer_scale(), peer_red);
             if (split.pull_from_peer > 0) {
                 other.insert(other.end(), peer_list.begin(),
                              peer_list.begin() + (std::ptrdiff_t) split.pull_from_peer);
@@ -247,12 +252,14 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
     // Wait for the parity layer's map, token and v8-plan staging to have been read, before overwriting it. An event
     // this parity never recorded returns at once.
     cudaEventSynchronize(h_done_[buf]);
-    int32_t* const map_h = h_map_[buf] ? h_map_[buf] : (map_h_.resize(n_pairs), map_h_.data());
+    int32_t* const map_h = direct ? nullptr : (h_map_[buf] ? h_map_[buf] : (map_h_.resize(n_pairs), map_h_.data()));
     int32_t* const tok_h = stq_tok_h_[buf];
-    if (tok_h == nullptr) {
+    int32_t* const pair_h = direct ? stq_pair_h_[buf] : nullptr;
+    if (tok_h == nullptr || (direct && pair_h == nullptr)) {
         err = "the STQ prompt's token staging is not open";
         return false;
     }
+    if (direct) cudaMemsetAsync(lat_out_, 0, (size_t) R * (size_t) L * sizeof(float), st);
     int64_t pos = 0;
     auto assign_rows = [&](std::vector<ActiveExp>& list) {
         for (ActiveExp& ae : list) {
@@ -260,8 +267,9 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
             const int32_t i0 = by_off_[(size_t) ae.e], i1 = by_off_[(size_t) ae.e + 1];
             for (int32_t idx = i0; idx < i1; ++idx) {
                 const int32_t p = by_pairs_[(size_t) idx];
-                map_h[(size_t) p] = (int32_t) (pos + (idx - i0));
+                if (map_h) map_h[(size_t) p] = (int32_t) (pos + (idx - i0));
                 tok_h[pos + (idx - i0)] = p / K;
+                if (pair_h) pair_h[pos + (idx - i0)] = p;
             }
             pos += i1 - i0;
         }
@@ -308,12 +316,16 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
             pe.L = ae.Lb;
             pe.ebytes = ae.ebytes;
             pe.tok = tok_h + ae.pos;
+            pe.pair = pair_h ? (pair_h + ae.pos) : nullptr;
             pe.n = (int) ae.ne;
             pe.out_off = ae.pos;   // absolute: the rows land at their assigned place in pair_rows_
             peer_ex.push_back(pe);
             prows += ae.ne;
         }
-        if (!sp->run(xlat_, R, limit, peer_ex, pair_rows_, st, err, peer_f16_ok ? stq_x_f16_ : nullptr)) return false;
+        float* const peer_dst = peer_red ? stq_peer_acc_ : pair_rows_;
+        if (!sp->run(xlat_, R, limit, peer_ex, peer_dst, st, err, peer_f16_ok ? stq_x_f16_ : nullptr,
+                     peer_red ? rw_ : nullptr))
+            return false;
         pj.sp = sp;
         pj.st = st;
         pj.armed = true;
@@ -325,7 +337,8 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
     static_assert(kStageExperts <= kV8Groups, "staged batches fit the grouped plan");
     const size_t vec_bytes = kernels::cpu::exl3_vec_bytes(L, F);
     const size_t v8_host_cap = (size_t) stq_v8_host_words(NE);
-    const int64_t v8_max_rows = std::min<int64_t>(stq_v8_max_rows_, kLaunchRows);
+    // The grouped scratch can hold more rows than the direct output and its identity map.
+    const int64_t v8_max_rows = std::min<int64_t>(stq_v8_max_rows_, direct ? kStqChunkRows : kLaunchRows);
     size_t plan_off = 0;
     auto stage_ok = [&](cudaError_t status) {
         if (status == cudaSuccess) return true;
@@ -337,7 +350,7 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
         return total_words <= (size_t) kMaxV8Words && plan_off + total_words <= v8_host_cap;
     };
     auto dispatch_v8_batch = [&](const std::vector<ActiveExp>& list, size_t b0, const StqLaunch& batch,
-                                 const uint8_t* blobs, const int32_t* tok_dev) -> bool {
+                                 const uint8_t* blobs, const int32_t* tok_dev, const int32_t* pair_dev) -> bool {
         const ActiveExp* const ex = list.data() + b0;
         const int ng = (int) (batch.end - b0);
         // [ptr(2*ng) | start(ng+1) | ng(1) | vec(ng) | dn(ng) | gui(ng) | di(ng)]
@@ -393,10 +406,19 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
         auto* const dp = (uint32_t*) ex_plan_;
         kernels::exl3_expert_grouped_v8(L, F, (const unsigned long long*) dp,
                                         (const int32_t*) (dp + off_start), (const int32_t*) (dp + off_ng),
-                                        pair_ident_ + ex[0].pos, tok_dev, dp + off_vec, dp + off_dn,
+                                        direct ? pair_ident_ : (pair_ident_ + ex[0].pos), tok_dev, dp + off_vec, dp + off_dn,
                                         (const int32_t*) (dp + off_gui), gu_b, n_gu,
                                         (const int32_t*) (dp + off_di), d_b, n_d, batch.rows, xlat_, gu_,
-                                        pair_rows_, st, limit);
+                                        direct ? stq_out_ : pair_rows_, st, limit);
+        if (direct) {
+            int64_t rcur = 0;
+            for (int g = 0; g < ng; ++g) {
+                const int64_t neg = ex[g].ne;
+                kernels::accum_weighted_rows(lat_out_, stq_out_ + (size_t) rcur * (size_t) L,
+                                             tok_dev + rcur, rw_, pair_dev + rcur, neg, L, st);
+                rcur += neg;
+            }
+        }
         plan_off = (plan_off + total_words + 1) & ~(size_t) 1;
         return true;
     };
@@ -418,13 +440,19 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
         int64_t batch_pos0 = 0, b_rows = 0;
         auto flush_res_pair1 = [&]() -> bool {
             if (b.n <= 0) return true;
-            Stage& BT = stage_[launch_++ & 1];
+            const int lslot = launch_++ & 1;
+            Stage& BT = stage_[lslot];
+            int32_t* const bt_pair = direct ? stq_pair_d_[lslot] : nullptr;
             if (!stage_ok(cudaMemcpyAsync(BT.tok, tok_h + batch_pos0, (size_t) b_rows * sizeof(int32_t),
                                           cudaMemcpyHostToDevice, st)))
                 return false;
+            if (direct && !stage_ok(cudaMemcpyAsync(bt_pair, pair_h + batch_pos0, (size_t) b_rows * sizeof(int32_t),
+                                                    cudaMemcpyHostToDevice, st)))
+                return false;
             pair1_args.src_ids = BT.tok;
-            pair1_args.dm = pair_rows_ + (size_t) batch_pos0 * (size_t) L;
+            pair1_args.dm = direct ? stq_out_ : pair_rows_ + (size_t) batch_pos0 * (size_t) L;
             basalt::prefill::stq::run(b, pair1_args, st);
+            if (direct) accum_pair1_batch(b, pair1_args, lat_out_, rw_, bt_pair, st);
             b.n = 0;
             b_rows = 0;
             return true;
@@ -457,10 +485,14 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
             err = "the STQ prompt's v8 plan staging is too small";
             return false;
         }
-        Stage& BT = stage_[launch_++ & 1];
+        const int lslot = launch_++ & 1;
+        Stage& BT = stage_[lslot];
+        int32_t* const bt_pair = direct ? stq_pair_d_[lslot] : nullptr;
         if (!stage_ok(cudaMemcpyAsync(BT.tok, tok_h + res_small[b0].pos, (size_t) batch.rows * sizeof(int32_t),
                                       cudaMemcpyHostToDevice, st))) return false;
-        if (!dispatch_v8_batch(res_small, b0, batch, nullptr, BT.tok)) return false;
+        if (direct && !stage_ok(cudaMemcpyAsync(bt_pair, pair_h + res_small[b0].pos, (size_t) batch.rows * sizeof(int32_t),
+                                                cudaMemcpyHostToDevice, st))) return false;
+        if (!dispatch_v8_batch(res_small, b0, batch, nullptr, BT.tok, bt_pair)) return false;
         b0 = batch.end;
     }
 
@@ -491,9 +523,13 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
     auto launch = [&](const std::vector<ActiveExp>& list, size_t& u0, size_t end) -> bool {
         const int64_t batch_off = list[u0].pos;
         const StqLaunch ln = next_stq_launch(list, u0, end, kLaunchRows);
-        Stage& BT = stage_[launch_++ & 1];
+        const int lslot = launch_++ & 1;
+        Stage& BT = stage_[lslot];
+        int32_t* const bt_pair = direct ? stq_pair_d_[lslot] : nullptr;
         if (!ln.solo && !stage_ok(cudaMemcpyAsync(BT.tok, tok_h + batch_off, (size_t) ln.rows * sizeof(int32_t),
                                                  cudaMemcpyHostToDevice, st))) return false;
+        if (direct && !ln.solo && !stage_ok(cudaMemcpyAsync(bt_pair, pair_h + batch_off, (size_t) ln.rows * sizeof(int32_t),
+                                                            cudaMemcpyHostToDevice, st))) return false;
         for (size_t i = u0; i < ln.end;) {
             const ActiveExp& ae = list[i];
             const int e = ae.e;
@@ -535,8 +571,9 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
                         b.n_rows[j - i] = (int32_t) ej.ne;
                     }
                     pair1_args.src_ids = BT.tok + local_off;
-                    pair1_args.dm = pair_rows_ + (size_t) epos * (size_t) L;
+                    pair1_args.dm = direct ? stq_out_ : pair_rows_ + (size_t) epos * (size_t) L;
                     basalt::prefill::stq::run(b, pair1_args, st);
+                    if (direct) accum_pair1_batch(b, pair1_args, lat_out_, rw_, bt_pair + local_off, st);
                     if (!stage_ok(cudaEventRecord(B.done, st))) return false;
                     i = b1;
                     continue;
@@ -560,11 +597,18 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
                 for (int64_t r0 = 0; r0 < ne; r0 += pair1_cap) {
                     const int nc = (int) std::min<int64_t>(pair1_cap, ne - r0);
                     const int32_t* chunk_tok = BT.tok + local_off + r0;
+                    const int32_t* chunk_pair = bt_pair ? (bt_pair + local_off + r0) : nullptr;
                     if (ln.solo) {
                         if (!stage_ok(cudaMemcpyAsync(BT.tok, tok_h + epos + r0, (size_t) nc * sizeof(int32_t),
                                                       cudaMemcpyHostToDevice, st)))
                             return false;
                         chunk_tok = BT.tok;
+                        if (direct) {
+                            if (!stage_ok(cudaMemcpyAsync(bt_pair, pair_h + epos + r0, (size_t) nc * sizeof(int32_t),
+                                                          cudaMemcpyHostToDevice, st)))
+                                return false;
+                            chunk_pair = bt_pair;
+                        }
                     }
                     basalt::prefill::stq::Batch b;
                     b.n = 1;
@@ -572,8 +616,9 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
                     b.row0[0] = 0;
                     b.n_rows[0] = nc;
                     pair1_args.src_ids = chunk_tok;
-                    pair1_args.dm = pair_rows_ + (size_t) (epos + r0) * (size_t) L;
+                    pair1_args.dm = direct ? stq_out_ : pair_rows_ + (size_t) (epos + r0) * (size_t) L;
                     basalt::prefill::stq::run(b, pair1_args, st);
+                    if (direct) accum_pair1_batch(b, pair1_args, lat_out_, rw_, chunk_pair, st);
                 }
                 if (staged && !stage_ok(cudaEventRecord(staged->done, st))) return false;
                 continue;
@@ -597,7 +642,8 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
                 if (grouped) {
                     // BT.tok holds the entire launch, including this batch's rows starting at local_off.
                     if (!stage_ok(cudaStreamWaitEvent(st, B.copied, 0))) return false;
-                    if (!dispatch_v8_batch(list, i, batch, blobs, BT.tok + local_off)) return false;
+                    if (!dispatch_v8_batch(list, i, batch, blobs, BT.tok + local_off,
+                                           bt_pair ? (bt_pair + local_off) : nullptr)) return false;
                     if (!stage_ok(cudaEventRecord(B.done, st))) return false;
                     i = b1;
                     continue;
@@ -616,9 +662,13 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
                 hp.ng = 1;
                 StqFusedPlan* dp = stq_fused_plan_ + pslot;
                 cudaMemcpyAsync(dp, &hp, sizeof(StqFusedPlan), cudaMemcpyHostToDevice, st);
-                kernels::exl3_expert_grouped(ae.Lb, &dp->ptr, dp->start, &dp->ng, pair_ident_ + epos,
-                                             BT.tok + local_off, 1, ne, xlat_, stq_fused_scr_, pair_rows_, st, 1,
-                                             limit);
+                kernels::exl3_expert_grouped(ae.Lb, &dp->ptr, dp->start, &dp->ng,
+                                             direct ? pair_ident_ : (pair_ident_ + epos),
+                                             BT.tok + local_off, 1, ne, xlat_, stq_fused_scr_,
+                                             direct ? stq_out_ : pair_rows_, st, 1, limit);
+                if (direct)
+                    kernels::accum_weighted_rows(lat_out_, stq_out_, BT.tok + local_off, rw_,
+                                                 bt_pair + local_off, ne, L, st);
                 if (staged) cudaEventRecord(staged->done, st);
                 continue;
             }
@@ -633,10 +683,16 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
             for (int64_t r0 = 0; r0 < ne;) {
                 const int nc = stq_gemm_slice_rows(ne - r0, slice_cap);
                 const int32_t* chunk_tok = BT.tok + local_off + r0;
+                const int32_t* chunk_pair = bt_pair ? (bt_pair + local_off + r0) : nullptr;
                 if (ln.solo) {
                     cudaMemcpyAsync(BT.tok, tok_h + epos + r0, (size_t) nc * sizeof(int32_t),
                                     cudaMemcpyHostToDevice, st);
                     chunk_tok = BT.tok;
+                    if (direct) {
+                        cudaMemcpyAsync(bt_pair, pair_h + epos + r0, (size_t) nc * sizeof(int32_t),
+                                        cudaMemcpyHostToDevice, st);
+                        chunk_pair = bt_pair;
+                    }
                 }
                 if (stq_x_f16_) gather_f16_to_f16(stq_x_f16_, chunk_tok, x_f16, nc, L, st);
                 else gather_f32_to_f16(xlat_, chunk_tok, x_f16, nc, L, st);
@@ -648,10 +704,12 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
                 swiglu_interleaved_clamped_f16((const float*) stq_gu_, h_f16, nc, F, limit, st);
                 if (!stq_lt_gemm_f16(stq_lt_, cur_dev, ref_dev, peer_dev, L, nc, F,
                                      (const uint16_t*) stq_dq_dn_[d], h_f16,
-                                     pair_rows_ + (size_t) (epos + r0) * (size_t) L, st)) {
+                                     direct ? stq_out_ : (pair_rows_ + (size_t) (epos + r0) * (size_t) L), st)) {
                     err = "the down GEMM failed in the STQ prompt";
                     return false;
                 }
+                if (direct)
+                    kernels::accum_weighted_rows(lat_out_, stq_out_, chunk_tok, rw_, chunk_pair, nc, L, st);
                 r0 += nc;
             }
             cudaEventRecord(stq_dq_free_[d], st);
@@ -696,12 +754,18 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
     }
     const double tw1 = now_ms();
     t_peer_wait_ms_ += tw1 - tw0;
-    if (h_map_[buf])
-        cudaMemcpyAsync(pair_map_, map_h, n_pairs * 4, cudaMemcpyHostToDevice, st);
-    else
-        put_i32(pair_map_, map_h, n_pairs);
-    cudaEventRecord(h_done_[buf], st);   // fences this parity's staging for the next layer of it
-    weighted_sum_tokens(pair_rows_, pair_map_, rw_, R, K, L, lat_out_, st);
+    if (direct) {
+        if (peer_red && !peer_list.empty())
+            add_vectors(lat_out_, stq_peer_acc_, lat_out_, (int64_t) R * L, st);
+        cudaEventRecord(h_done_[buf], st);   // fences this parity's staging for the next layer of it
+    } else {
+        if (h_map_[buf])
+            cudaMemcpyAsync(pair_map_, map_h, n_pairs * 4, cudaMemcpyHostToDevice, st);
+        else
+            put_i32(pair_map_, map_h, n_pairs);
+        cudaEventRecord(h_done_[buf], st);   // fences this parity's staging for the next layer of it
+        weighted_sum_tokens(pair_rows_, pair_map_, rw_, R, K, L, lat_out_, st);
+    }
     t_moe_ms_ += now_ms() - t1;
     return true;
 }

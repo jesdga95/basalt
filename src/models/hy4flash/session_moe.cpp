@@ -213,10 +213,58 @@ void Session::moe_head(int l, int R, bool prompt) {
         cudaMemcpyAsync(hid_pin_, ids_, (size_t) R * K * 4, cudaMemcpyDeviceToHost, ids_st_);
         cudaEventRecord(ids_done_, ids_st_);
     }
-    float *sg = gu_, *su = gu_ + (size_t) R * g_.n_ff_exp;
     const DevTensor* wrd = T(l, "ffn_routed_down.weight");
     const DevTensor* wsg = T(l, "ffn_gate_shexp.weight");
     const DevTensor* wsu = T(l, "ffn_up_shexp.weight");
+    const DevTensor* wsdn = T(l, "ffn_down_shexp.weight");
+    if (prompt && stq_out_ != nullptr) {
+        if (q8_ok(wrd, E, L, R) && q8_ok(wsg, E, g_.n_ff_exp, R) && q8_ok(wsu, E, g_.n_ff_exp, R) &&
+            q8_ok(wsdn, g_.n_ff_exp, E, R)) {
+            namespace q8 = basalt::prefill::q8;
+            uint16_t* sc_rd = q8_sc_get(wrd, E, L);
+            uint16_t* sc_sg = q8_sc_get(wsg, E, g_.n_ff_exp);
+            uint16_t* sc_su = q8_sc_get(wsu, E, g_.n_ff_exp);
+            uint16_t* sc_dn = q8_sc_get(wsdn, g_.n_ff_exp, E);
+            const int step = std::min({arows_, q8_max_rows(E), q8_max_rows(g_.n_ff_exp)});
+            for (int r0 = 0; r0 < R; r0 += step) {
+                const int nb = std::min(step, R - r0);
+                float *sg = gu_, *su = gu_ + (size_t) nb * g_.n_ff_exp;
+                q8::quantize(xn_ + (size_t) r0 * E, nb, E, E, mmq_xq_, stream_);
+                const q8::Segment segs[3] = {
+                    {static_cast<const int8_t*>(wrd->ptr), L, sc_rd, xlat_ + (size_t) r0 * L, L},
+                    {static_cast<const int8_t*>(wsg->ptr), g_.n_ff_exp, sc_sg, sg, g_.n_ff_exp},
+                    {static_cast<const int8_t*>(wsu->ptr), g_.n_ff_exp, sc_su, su, g_.n_ff_exp},
+                };
+                q8::gemm_segmented(segs, 3, E, mmq_xq_, nb, q8::Epilogue::Store, stream_);
+                adapt(l, {{At::LatDown, xlat_ + (size_t) r0 * L}}, xn_ + (size_t) r0 * E, nb);
+                adapt(l, {{At::MlpGate, sg}, {At::MlpUp, su}}, xn_ + (size_t) r0 * E, nb);
+                swiglu_q8_planes(sg, su, nb, g_.n_ff_exp, mmq_xq_, stream_);
+                q8::gemm(static_cast<const int8_t*>(wsdn->ptr), sc_dn, E, g_.n_ff_exp, mmq_xq_, nb,
+                         sh_ + (size_t) r0 * E, E, q8::Epilogue::Store, stream_);
+                if (adapts(l, At::MlpDown)) {
+                    bk::swiglu_scaled(sg, su, nullptr, nullptr, h_, nb, g_.n_ff_exp, g_.n_ff_exp, stream_);
+                    adapt(l, {{At::MlpDown, sh_ + (size_t) r0 * E}}, h_, nb);
+                }
+                adapt(l, {{At::DownAfter, sh_ + (size_t) r0 * E}}, sh_ + (size_t) r0 * E, nb);
+            }
+        } else {
+            for (int r0 = 0; r0 < R; r0 += arows_) {
+                const int nb = std::min(arows_, R - r0);
+                float *sg = gu_, *su = gu_ + (size_t) nb * g_.n_ff_exp;
+                gemm(wrd, xn_ + (size_t) r0 * E, xlat_ + (size_t) r0 * L, E, L, nb);
+                adapt(l, {{At::LatDown, xlat_ + (size_t) r0 * L}}, xn_ + (size_t) r0 * E, nb);
+                gemm(wsg, xn_ + (size_t) r0 * E, sg, E, g_.n_ff_exp, nb);
+                gemm(wsu, xn_ + (size_t) r0 * E, su, E, g_.n_ff_exp, nb);
+                adapt(l, {{At::MlpGate, sg}, {At::MlpUp, su}}, xn_ + (size_t) r0 * E, nb);
+                bk::swiglu_scaled(sg, su, nullptr, nullptr, h_, nb, g_.n_ff_exp, g_.n_ff_exp, stream_);
+                gemm(wsdn, h_, sh_ + (size_t) r0 * E, g_.n_ff_exp, E, nb);
+                adapt(l, {{At::MlpDown, sh_ + (size_t) r0 * E}}, h_, nb);
+                adapt(l, {{At::DownAfter, sh_ + (size_t) r0 * E}}, sh_ + (size_t) r0 * E, nb);
+            }
+        }
+        return;
+    }
+    float *sg = gu_, *su = gu_ + (size_t) R * g_.n_ff_exp;
     if (prompt && q8_ok(wrd, E, L, R) && q8_ok(wsg, E, g_.n_ff_exp, R) && q8_ok(wsu, E, g_.n_ff_exp, R)) {
         namespace q8 = basalt::prefill::q8;
         uint16_t* sc_rd = q8_sc_get(wrd, E, L);
@@ -264,7 +312,6 @@ void Session::moe_head(int l, int R, bool prompt) {
         const ExpertLayer& el = m_.pack().experts[(size_t) l];
         mmq::quantize(xlat_, nullptr, xq_lat_, el.gu_type, L, L, R, stream_);
     }
-    const DevTensor* wsdn = T(l, "ffn_down_shexp.weight");
     if (prompt && q8_ok(wsdn, g_.n_ff_exp, E, R)) {
         namespace q8 = basalt::prefill::q8;
         uint16_t* sc_dn = q8_sc_get(wsdn, g_.n_ff_exp, E);

@@ -112,8 +112,12 @@ struct Bufs {
     // the STQ prompt (has_stq_layers() and R > kMaxWindow): the chunk's latent rows in FP16, the per-parity pinned
     // staging of the launches' token rows and v8 plans, and the prompt's two slots for staged small experts
     uint16_t* stq_x_f16 = nullptr;
+    float* stq_out = nullptr;
+    float* stq_peer_acc = nullptr;
     uint8_t* stq_batch_blobs[2] = {nullptr, nullptr};
     int32_t* stq_tok_h[2] = {nullptr, nullptr};
+    int32_t* stq_pair_h[2] = {nullptr, nullptr};
+    int32_t* stq_pair_d[2] = {nullptr, nullptr};
     uint32_t* stq_v8_h[2] = {nullptr, nullptr};
     int64_t stq_v8_max_rows = 0;
     int32_t *fp4_bounds = nullptr, *fp4_tile_off = nullptr, *fp4_blk_off = nullptr;

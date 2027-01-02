@@ -243,13 +243,32 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
     // The prompt's Engram, attention and expert rows take turns in one allocation (ctxp::prompt_scratch). Every other set
     // keeps each of them apart: a batch window's graphs also run the olat rows past the window's, zeros since make_wide.
     // So does a prompt with a second card: a peer writes its share of pair_rows from its own streams.
+    const bool all_stq = m_.all_stq_layers() || all_card_layers_exl3();
+    // Keep per-expert rows for short prompts with a host-staged peer. For long chunks
+    // returning every row costs more than staging the weights and summing on the main card.
+    bool stq_direct = all_stq && R > kMaxWindow;
+    if (stq_direct && R >= 64 && R <= kShortChunk && !split_ && tier_)
+        for (const auto& peer : tier_->peers())
+            if (!StqPeerPrefill::direct_link(m_.card_device(0), peer->device())) {
+                stq_direct = false;
+                break;
+            }
     ctxp::PromptScratchDims sd;
     sd.rows = R; sd.step_rows = A; sd.heads = max_heads_;
     sd.qk_dim = g_.qk_dim; sd.v_dim = g_.v_dim; sd.rank = g_.kv_lora;
     sd.n_embd = E; sd.n_used = g_.n_used; sd.n_latent = g_.n_latent;
     const ctxp::PromptScratch ps = ctxp::prompt_scratch(sd);
     const bool share = (count || &b == &big_) && !split_ && (!tier_ || !tier_->peer());
-    uint8_t* const shared = share ? (uint8_t*) f((int64_t) (ps.bytes / 4)) : nullptr;   // b.dev frees it, once
+    // On the direct STQ path pair_rows is never used, so the shared allocation stops at the
+    // Engram/attention ends instead of reserving the full pair buffer.
+    uint64_t shared_bytes = ps.bytes;
+    if (stq_direct) {
+        const auto end_of = [](const ctxp::PromptSlice& s) {
+            return (s.at + s.bytes + ctxp::kPromptSliceAlign - 1) / ctxp::kPromptSliceAlign * ctxp::kPromptSliceAlign;
+        };
+        shared_bytes = std::max(end_of(ps.ekv), end_of(ps.gate));
+    }
+    uint8_t* const shared = share ? (uint8_t*) f((int64_t) (shared_bytes / 4)) : nullptr;   // b.dev frees it, once
     const auto rows_at = [&](const ctxp::PromptSlice& s) -> float* {
         if (!share) return f((int64_t) (s.bytes / 4));
         return shared && !count ? (float*) (shared + s.at) : nullptr;
@@ -268,10 +287,10 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
     // gate/up products of the dense layer (A rows of n_ff), of the shared expert (R rows of the expert width) and of a prompt
     // launch (up to kLaunchRows, never more than R * n_used pairs in this chunk); the SwiGLU outputs likewise.
     // All-STQ cards use stq_gu_/xq2_ for routed experts and never enter MMQ or NVFP4 prompt paths, saving ~214 MiB.
-    const bool all_stq = m_.all_stq_layers() || all_card_layers_exl3();
     const int64_t launch_rows = all_stq ? 0 : std::min<int64_t>(kLaunchRows, (int64_t) R * g_.n_used);
-    int64_t gu_n = std::max<int64_t>({2 * (int64_t) A * g_.n_ff, 2 * (int64_t) R * g_.n_ff_exp, 2 * launch_rows * g_.n_ff_exp});
-    const int64_t h_n = std::max<int64_t>({(int64_t) A * g_.n_ff, (int64_t) R * g_.n_ff_exp, launch_rows * g_.n_ff_exp});
+    const int64_t shexp_r = stq_direct ? (int64_t) A : (int64_t) R;
+    int64_t gu_n = std::max<int64_t>({2 * (int64_t) A * g_.n_ff, 2 * shexp_r * g_.n_ff_exp, 2 * launch_rows * g_.n_ff_exp});
+    const int64_t h_n = std::max<int64_t>({(int64_t) A * g_.n_ff, shexp_r * g_.n_ff_exp, launch_rows * g_.n_ff_exp});
     const bool fp4_geom = !all_stq && R >= kFp4MinRows && g_.n_expert <= 512 &&
                           (g_.n_latent == 1536 || g_.n_latent == 2048 || g_.n_latent == 2304 || g_.n_latent == 2816) &&
                           (g_.n_ff_exp == 512 || g_.n_ff_exp == 1152 || g_.n_ff_exp == 1536) &&
@@ -286,7 +305,7 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
     b.gu = f(gu_n); b.h = f(h_n);
     b.gu_bytes = (size_t) gu_n * 4;
     b.h_bytes = (size_t) h_n * 4;
-    b.pair_rows_bytes = pair_rows_b;
+    b.pair_rows_bytes = stq_direct ? 0 : pair_rows_b;
     if (fp4_geom) {
         const int64_t np = (int64_t) R * g_.n_used;
         b.fp4_bounds = (int32_t*) f(g_.n_expert + 1);
@@ -303,14 +322,24 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
             b.h_fp4_blobs[i] = (unsigned long long*) pin((int64_t) g_.n_expert * (int64_t) (sizeof(unsigned long long) / 4));
         }
     }
-    b.rlog = f((int64_t) R * g_.n_expert); b.rw = f((int64_t) R * 16); b.ids = (int32_t*) f((int64_t) R * 16);
     b.xlat = f((int64_t) R * g_.n_latent); b.lat_out = f((int64_t) R * g_.n_latent); b.moe_out = b.xn; b.sh = b.cur;
+    b.rlog = (g_.n_expert <= g_.n_latent) ? b.lat_out : f((int64_t) R * g_.n_expert);
+    b.rw = f((int64_t) R * 16); b.ids = (int32_t*) f((int64_t) R * 16);
     const int64_t eraw_row = m_.pack().engram.present ? (int64_t) m_.pack().engram.n_cols() * m_.pack().engram.row_values : 0;
     b.erows = rows_at(ps.erows); b.ekv = rows_at(ps.ekv); b.evalid = f(A);
     b.eraw = eraw_row > 0 ? (uint8_t*) f(((int64_t) A * eraw_row + 3) / 4) : nullptr;
-    b.pair_rows = rows_at(ps.pair_rows);
-    b.pair_map = (int32_t*) f((int64_t) R * g_.n_used); // the identity maps are the ids of MMQ products: a tile reads the ids of its 128 columns, past the last row of the product
-    b.pair_ident = (int32_t*) f((int64_t) R * g_.n_used + kMmqTile);
+    if (stq_direct) {
+        b.pair_rows = nullptr;
+        b.pair_map = nullptr;
+        b.pair_ident = (int32_t*) f((int64_t) kStqChunkRows + kMmqTile);
+        b.stq_out = f((int64_t) kStqChunkRows * g_.n_latent);
+        b.stq_peer_acc = !split_ ? ((g_.n_latent <= g_.n_embd) ? b.xn : f((int64_t) R * g_.n_latent)) : nullptr;
+        for (int i = 0; i < 2; ++i) b.stq_pair_d[i] = (int32_t*) f((int64_t) kLaunchRows);
+    } else {
+        b.pair_rows = rows_at(ps.pair_rows);
+        b.pair_map = (int32_t*) f((int64_t) R * g_.n_used); // the identity maps are the ids of MMQ products: a tile reads the ids of its 128 columns, past the last row of the product
+        b.pair_ident = (int32_t*) f((int64_t) R * g_.n_used + kMmqTile);
+    }
     b.mmq_ident = (int32_t*) f(A + kMmqTile);
     if (eraw_row > 0) {
         float* d_eraw_f = nullptr;
@@ -440,8 +469,10 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
         }
         const int64_t n_pairs = (int64_t) R * g_.n_used;
         const int64_t v8_words = stq_v8_host_words(g_.n_expert);
+        if (stq_direct && !b.hid_pin) b.hid_pin = (int32_t*) pin(n_pairs);
         for (int i = 0; ok && i < 2; ++i) {
             b.stq_tok_h[i] = (int32_t*) pin(n_pairs);
+            if (stq_direct) b.stq_pair_h[i] = (int32_t*) pin(n_pairs);
             if (need_exl3_dq) b.stq_v8_h[i] = (uint32_t*) pin(v8_words);
         }
         b.stq_v8_max_rows = stq_v8_max;
@@ -454,7 +485,7 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
     }
     if (basalt::prefill::mmq::built() || m_.has_stq_layers()) {
         if (basalt::prefill::mmq::built()) basalt::prefill::mmq::iota(b.mmq_ident, A + kMmqTile, nullptr);
-        basalt::prefill::mmq::iota(b.pair_ident, (int64_t) R * g_.n_used + kMmqTile, nullptr);
+        basalt::prefill::mmq::iota(b.pair_ident, (stq_direct ? (int64_t) kStqChunkRows : (int64_t) R * g_.n_used) + kMmqTile, nullptr);
     }
     cudaDeviceSynchronize();
     return true;
@@ -493,10 +524,12 @@ void Session::use(const Bufs& b) {
         h_w_gu_[i] = b.h_w_gu[i]; h_w_dn_[i] = b.h_w_dn[i];
     }
     gu_bytes_ = b.gu_bytes; h_bytes_ = b.h_bytes; pair_rows_bytes_ = b.pair_rows_bytes;
-    stq_x_f16_ = b.stq_x_f16; stq_v8_max_rows_ = b.stq_v8_max_rows;
+    stq_x_f16_ = b.stq_x_f16; stq_out_ = b.stq_out; stq_peer_acc_ = b.stq_peer_acc; stq_v8_max_rows_ = b.stq_v8_max_rows;
     for (int i = 0; i < 2; ++i) {
         stq_batch_blobs_[i] = b.stq_batch_blobs[i];
         stq_tok_h_[i] = b.stq_tok_h[i];
+        stq_pair_h_[i] = b.stq_pair_h[i];
+        stq_pair_d_[i] = b.stq_pair_d[i];
         stq_v8_h_[i] = b.stq_v8_h[i];
     }
     fp4_bounds_ = b.fp4_bounds; fp4_tile_off_ = b.fp4_tile_off; fp4_blk_off_ = b.fp4_blk_off;

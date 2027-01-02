@@ -684,6 +684,7 @@ int main() {
     test_fp4_batch_nvfp4();
     test_fused_q8_planes();
     test_stq_prompt_helpers();
+    test_weighted_sum_order();
     test_read_ahead();
     bench_hc_plain();
     bench_mla();

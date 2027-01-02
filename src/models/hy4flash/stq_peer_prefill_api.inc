@@ -5,11 +5,17 @@ bool StqPeerPrefill::is_open() const { return m_ && m_->open_; }
 
 bool StqPeerPrefill::has_p2p() const { return m_ && m_->open_ && m_->has_p2p_; }
 
+bool StqPeerPrefill::reduces_on_peer() const { return m_ && m_->open_ && m_->reduce_on_peer_; }
+
 int64_t StqPeerPrefill::chunk_rows() const { return m_ && m_->open_ ? m_->chunk_rows_ : 0; }
 
 int StqPeerPrefill::peer_device() const { return m_ && m_->open_ ? m_->peer_device : -1; }
 
 double StqPeerPrefill::peer_scale() const { return m_ ? m_->tuner_.scale() : 1.0; }
+
+bool StqPeerPrefill::direct_link(int main, int peer) {
+    return core::can_access_peer(peer, main) && core::can_access_peer(main, peer);
+}
 
 bool StqPeerPrefill::open(const Dims& d, std::string& err) { return m_->open(d, err); }
 
@@ -17,7 +23,7 @@ void StqPeerPrefill::close() { m_->close(); }
 
 bool StqPeerPrefill::run(const float* x_main, int n_tokens, float swiglu_limit,
                          const std::vector<Expert>& experts, float* dst_main, void* main_stream, std::string& err,
-                         const uint16_t* x_f16_main) {
+                         const uint16_t* x_f16_main, const float* rw_main) {
     Impl* const m = m_;
     if (!m->open_) {
         err = "hy4flash: stq peer prefill: not open";
@@ -72,8 +78,13 @@ bool StqPeerPrefill::run(const float* x_main, int n_tokens, float swiglu_limit,
     }
     m->tok_used_[slot] = true;
     int32_t* const ht = m->h_tok_[slot];
+    int32_t* const hp = m->reduce_on_peer_ ? m->h_pair_[slot] : nullptr;
     int64_t off = 0;
     for (const Expert& e : experts) {
+        if (m->reduce_on_peer_ && e.pair == nullptr) {
+            err = "hy4flash: stq peer prefill: missing pair indices for peer reduction";
+            return false;
+        }
         for (int i = 0; i < e.n; ++i) {
             const int32_t t = e.tok[i];
             if (t < 0 || t >= n_tokens) {
@@ -81,6 +92,7 @@ bool StqPeerPrefill::run(const float* x_main, int n_tokens, float swiglu_limit,
                 return false;
             }
             ht[off + (size_t) i] = t;
+            if (hp) hp[off + (size_t) i] = e.pair[i];
         }
         off += e.n;
     }
@@ -98,6 +110,7 @@ bool StqPeerPrefill::run(const float* x_main, int n_tokens, float swiglu_limit,
     }
     m->job_.x_main = x_main;
     m->job_.x_f16_main = x_f16_main;
+    m->job_.rw_main = rw_main;
     m->job_.use_f16_x = (x_f16_main != nullptr && !any_fused);
     m->job_.dst_main = dst_main;
     m->job_.main_stream = main_stream;
