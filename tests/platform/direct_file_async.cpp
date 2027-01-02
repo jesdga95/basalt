@@ -230,6 +230,52 @@ static void test_mapped_elsewhere() {
     check(view->data()[file_bytes - 1] == 'z', "the view changed under the reads");
 }
 
+/// Reads of many pages beside a touched view, with every open: one whole, one short at an end of the file inside a page.
+/// Only Windows asks for such reads, and only around the cache.
+static void test_long_reads_beside_a_view() {
+    using namespace basalt::platform;
+    const uint32_t page = DirectFile::alignment();
+    constexpr uint32_t span = 4u << 20;
+    const uint64_t file_bytes = (uint64_t) span + 3 * page + 1234;
+    Fixture fx(2 * span / page, 0);
+    std::string bytes((size_t) file_bytes, 0);
+    for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = (char) (i * 31 + i / page);
+    {
+        std::ofstream output(fx.name, std::ios::binary | std::ios::trunc);
+        output.write(bytes.data(), (std::streamsize) bytes.size());
+        check((bool) output, "cannot write the test contents");
+    }
+    std::string why;
+    std::optional<MappedFile> view = MappedFile::open_ro(fx.name, &why);
+    check(view.has_value() && view->size() == file_bytes, "cannot map the test file");
+    check(std::memcmp(view->data(), bytes.data(), bytes.size()) == 0, "the view differs from the file");
+    for (const FileCache cache : {FileCache::Bypass, FileCache::BypassOnLinux, FileCache::Use}) {
+        DirectFile f;
+        std::string error;
+        call_ok(f.open(fx.name, error, 2, cache), error, "open for long reads");
+#if defined(_WIN32)
+        check(f.prefers_large_reads() == f.bypasses_cache(), "an unbuffered open must prefer large reads");
+        if (cache != FileCache::Bypass) check(!f.prefers_large_reads(), "a buffered open prefers large reads");
+#else
+        check(!f.prefers_large_reads(), "large reads preferred where small ones run side by side");
+#endif
+        std::memset(fx.memory, 0, 2 * (size_t) span);
+        for (unsigned i = 0; i < 2; ++i)
+            call_ok(f.submit((uint64_t) i * span, fx.at((size_t) i * (span / page)), span, i, error), error, "submit a long read");
+        bool seen[2]{};
+        for (unsigned got = 0; got < 2; ++got) {
+            Completion c;
+            check(f.wait(&c, 1, 5000) == 1 && c.ok, "a long read failed");
+            check(c.tag < 2 && !seen[c.tag], "a long read repeated or wrong");
+            seen[c.tag] = true;
+            check(c.bytes == (c.tag == 0 ? span : (uint32_t) (file_bytes - span)), "a long read has the wrong length");
+        }
+        check(std::memcmp(fx.memory, bytes.data(), bytes.size()) == 0, "a long read's data mismatch");
+        f.close();
+        check(!f.prefers_large_reads(), "a closed file prefers large reads");
+    }
+}
+
 #if defined(_WIN32)
 // ----------------------------------------------------------------------------------- Windows stress tests
 

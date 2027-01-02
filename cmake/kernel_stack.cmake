@@ -47,8 +47,11 @@ function(basalt_measure_kernel_stack)
     DEPENDS ${inputs} "${script}" "${_stack_cuobjdump}"
     COMMENT "Measuring engine kernel stack sizes" VERBATIM)
   # Only this translation unit waits for the kernel archives.
-  add_library(kernel_stack STATIC src/program/cli/kernel_stack.cpp "${header}")
-  target_include_directories(kernel_stack PRIVATE "${dir}")
+  if(POLICY CMP0154)
+    cmake_policy(SET CMP0154 NEW)
+  endif()
+  add_library(kernel_stack STATIC src/program/cli/kernel_stack.cpp)
+  target_sources(kernel_stack PRIVATE FILE_SET measured TYPE HEADERS BASE_DIRS "${dir}" FILES "${header}")
   target_link_libraries(kernel_stack PRIVATE warnings)
   target_link_libraries(basalt PRIVATE kernel_stack)
   target_compile_definitions(kernel_stack PUBLIC BASALT_HAS_KERNEL_STACK)

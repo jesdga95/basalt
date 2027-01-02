@@ -64,7 +64,7 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
             c.device = (int) d;
             c.info = (size_t) i < visible.size() ? visible[(size_t) i] : bp::GpuCard{};
             c.index = i;
-            if (choice.mode == bp::GpuMode::Tensor && !o.gpu_plan) {
+            if (!o.gpu_plan && (choice.mode == bp::GpuMode::Tensor || !c.info.cc_major)) {
                 int major = 0, minor = 0;
                 if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, c.device) != cudaSuccess ||
                     cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, c.device) != cudaSuccess) {

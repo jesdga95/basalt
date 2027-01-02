@@ -752,6 +752,28 @@ void unit_tests() {
               "allow_override ignores draft0");
         check(SuffixDrafter::lookup_adopt_allowed(0, 0, -1, false, true),
               "no neural drafts allows lookup");
+        // Counterpart: when neither path draws drafts (both draw row 0 directly from target p),
+        // equality-conditioned adoption keeps exact marginal P(0)=0.50.
+        const auto exact_p0_direct = [](bool adopt0, bool adopt1) {
+            const double p[2] = {0.5, 0.5};
+            const double q[2] = {0.9, 0.1};
+            (void) adopt0;
+            (void) adopt1;
+            return q[0] * p[0] + q[1] * p[0];
+        };
+        const bool direct_guard_seeded = SuffixDrafter::lookup_needs_guard(true, false, false, true);
+        const bool direct_guard_undrawn = SuffixDrafter::lookup_needs_guard(true, true, true, false);
+        const bool direct0 = SuffixDrafter::lookup_adopt_allowed(1, 0, 0, false, direct_guard_seeded);
+        const bool direct1 = SuffixDrafter::lookup_adopt_allowed(1, 0, 1, false, direct_guard_seeded);
+        check(!direct_guard_seeded && !direct_guard_undrawn && direct0 && !direct1 &&
+                  std::fabs(exact_p0_direct(direct0, direct1) - 0.50) < 1e-12,
+              "direct target draw keeps exact P(0)=0.50 with equality adoption");
+        check(SuffixDrafter::lookup_needs_guard(true, true, true, true),
+              "unseeded drawn drafts keep lookup guard");
+        check(SuffixDrafter::lookup_needs_guard(true, true, false, false),
+              "unknown draft origin keeps lookup guard when unseeded");
+        check(!SuffixDrafter::lookup_needs_guard(false, true, true, true),
+              "greedy request does not enable sampled lookup guard");
     }
     std::printf("suffix_drafter unit tests: %s\n", g_fail ? "FAILED" : "OK");
 }

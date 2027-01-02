@@ -29,7 +29,7 @@ constexpr uint64_t kStage = 8ull << 20;    // one write
 constexpr uint64_t kPiece = 4ull << 20;    // one read
 constexpr int kReaders = 8;                // reads in flight
 constexpr uint64_t kSpaceFloor = 4ull << 30;   // a write leaves this much of the volume free
-constexpr int64_t kBlockCells = 4096;      // K/V cells per block file
+constexpr int64_t kBlockCells = ConversationStore::kBlockCells;   // K/V cells per block file
 constexpr int64_t kOrphanAge = 60;         // seconds: a younger unreferenced file may be another process's write
 constexpr int64_t kRefreshEvery = 1;       // seconds between looks at what other processes stored (best())
 // The locks the processes on one directory share, in a folder of their own beside the conversations (a listing of the
@@ -282,6 +282,17 @@ std::string temp_path(const std::string& path);
 
 // `tmp`, written whole, becomes `path`
 bool place(const std::string& tmp, const std::string& path, std::string& error);
+
+// Exact byte length write_container() writes for `srcs` (deterministic from section sizes alone).
+inline uint64_t container_bytes(const Srcs& srcs) {
+    const uint64_t table_bytes = (uint64_t) srcs.size() * sizeof(Section);
+    const uint64_t hash_offset = align_up(kAlign + table_bytes, kAlign);
+    uint64_t hash_count = 0;
+    for (const auto& s : srcs) hash_count += blocks_of(s.s.bytes);
+    uint64_t at = align_up(hash_offset + hash_count * 8, kAlign);
+    for (const auto& s : srcs) at = align_up(at + s.s.bytes, kAlign);
+    return at;
+}
 
 // Writes `srcs` (numbered) under `h` (kind, identity, keys and counts set) to the temporary file `tmp`, which the
 // caller puts in place.  `hashes`: the block hashes when known, else computed on the way.  The file's size in

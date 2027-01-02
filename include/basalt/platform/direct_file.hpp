@@ -36,7 +36,7 @@ std::string os_error_text(uint32_t code);
 /// How `DirectFile::open` treats the OS file cache.
 enum class FileCache : uint8_t {
     Bypass,          ///< around it, where the file system supports that
-    BypassOnLinux,   ///< for a file also mapped or read cached, whose unbuffered reads NTFS runs one at a time
+    BypassOnLinux,   ///< for small reads of a file also mapped or read cached, which NTFS runs one at a time unbuffered
     Use,             ///< through it on every platform
 };
 
@@ -53,7 +53,8 @@ public:
 
     /// `workers` is 0 for the platform default, or 1..256 issuing threads. On Linux, if the file system rejects
     /// `O_DIRECT` with `EINVAL` (such as `tmpfs`, `FUSE`, or some `ZFS`/`overlayfs` mounts), `open` falls back to
-    /// buffered reads and `bypasses_cache()` returns false.
+    /// buffered reads and `bypasses_cache()` returns false. Windows does the same where the file system refuses
+    /// `FILE_FLAG_NO_BUFFERING`.
     /// `needs_alignment()` says whether the alignment contract still holds for the async reads. With a `backing_fd`,
     /// open the file it already refers to and use `path` for diagnostics.
     bool open(const std::string& path, std::string& err, int workers = 0, FileCache cache = FileCache::Bypass,
@@ -69,9 +70,12 @@ public:
     bool create_rw_exclusive(const std::string& path, std::string& err, int workers = 0);
     void close();
     bool is_open() const;
-    /// Whether the open file is read around the file cache: what `cache` asked for, unless Linux fell back to buffered
-    /// reads after `O_DIRECT` returned `EINVAL`.
+    /// Whether the open file is read around the file cache: what `cache` asked for, unless the file system refused it and
+    /// `open` fell back to buffered reads.
     bool bypasses_cache() const;
+    /// Whether a few reads of many pages each outrun many small ones: true on Windows for a file read around the cache,
+    /// whose reads NTFS runs one at a time while the file is also mapped or read cached.
+    bool prefers_large_reads() const;
     /// Whether `submit` and `submit_batch` hold requests to the alignment contract. False only on Windows, for a file
     /// read through the file cache with synchronous reads: such a read may start, end and land anywhere. `read_all` and
     /// `write_all` keep the contract either way.
