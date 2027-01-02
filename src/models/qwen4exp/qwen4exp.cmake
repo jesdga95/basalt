@@ -224,7 +224,15 @@ if(BASALT_TP2)
     ${CMAKE_SOURCE_DIR}/src/program/grammar/schema_convert.cpp
     ${CMAKE_SOURCE_DIR}/src/program/grammar/schema_convert_pattern.cpp
     ${CMAKE_SOURCE_DIR}/src/program/grammar/schema_convert_rules.cpp
-    ${CMAKE_SOURCE_DIR}/src/program/grammar/schema_convert_visit.cpp)
+    ${CMAKE_SOURCE_DIR}/src/program/grammar/schema_convert_visit.cpp
+    ${CMAKE_SOURCE_DIR}/src/program/grammar/json_key_guard.cpp
+    ${CMAKE_SOURCE_DIR}/src/program/grammar/json_value.cpp
+    ${CMAKE_SOURCE_DIR}/src/program/grammar/schema_convert_charset.cpp
+    ${CMAKE_SOURCE_DIR}/src/program/grammar/schema_free_text.cpp
+    ${CMAKE_SOURCE_DIR}/src/program/grammar/schema_tool_params.cpp
+    ${CMAKE_SOURCE_DIR}/src/program/grammar/schema_tools.cpp
+    ${CMAKE_SOURCE_DIR}/src/platform/log.cpp
+    ${CMAKE_SOURCE_DIR}/src/program/json_scan.cpp)
   target_include_directories(tp2_grammar PUBLIC ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src/program/grammar)
   set_target_properties(tp2_grammar PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
   add_executable(basalt-tp2 ${_tp2_engine} ${_tp2_parts})
