@@ -29,7 +29,7 @@ add_library(serve_shared STATIC src/program/serve/commands.cpp
             src/program/serve/session_park.cpp
             src/program/serve/session_pool.cpp
             src/program/serve/session_request.cpp
-            src/program/serve/session_request_read.cpp
+            src/program/serve/session_request_read.cpp src/program/serve/session_request_admit.cpp
             src/program/serve/session_swap.cpp
             src/program/serve/session_write.cpp
             src/program/cli/tokens.cpp
@@ -169,6 +169,11 @@ if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE)
   target_link_libraries(dense PUBLIC vision_cuda)
 endif()
 if(BUILD_TESTING)
+  # Concurrent benchmark statistics use only recorded host-side timings.
+  add_executable(bench_concurrent_test tests/program/bench_concurrent_test.cpp)
+  target_include_directories(bench_concurrent_test PRIVATE include src/program)
+  target_link_libraries(bench_concurrent_test PRIVATE warnings)
+  basalt_cpu_test(NAME bench_concurrent_test COMMAND bench_concurrent_test)
   # the host half of the vision library needs no GPU: the decode guard is checked here
   add_executable(vision_preprocess_test tests/vision/preprocess_limit_test.cpp)
   target_link_libraries(vision_preprocess_test PRIVATE vision_core)

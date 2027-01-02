@@ -11,9 +11,10 @@ from __future__ import annotations
 import json
 import math
 import os
-import tempfile
 import time
 from pathlib import Path
+
+from serve.util.atomic_file import create_temp_file
 
 TOTALS_KEYS = ("requests", "prompt", "reused", "written", "prompt_ms", "decode_ms")
 
@@ -89,7 +90,7 @@ def totals_write_file(path: str | Path, totals: dict) -> None:
         if key in totals:
             data[key] = totals[key]
     directory = os.path.dirname(os.path.abspath(path))
-    fd, tmp = tempfile.mkstemp(dir=directory, suffix=".tmp")
+    fd, tmp = create_temp_file(directory, prefix=".basalt-totals-", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
@@ -123,8 +124,12 @@ def totals_cost(totals: dict, in_per_million=0, out_per_million=0,
     plain = float(in_per_million or 0)
     write = plain if cache_write_per_million is None else float(cache_write_per_million or 0)
     read = plain if cache_hit_per_million is None else float(cache_hit_per_million or 0)
-    return ((given - held) * write + held * read
-            + (totals.get("written", 0) or 0) * float(out_per_million or 0)) / 1e6
+    written, output = totals.get("written", 0) or 0, float(out_per_million or 0)
+    cost = ((given - held) * write + held * read + written * output) / 1e6
+    # Keep normal rounding, scaling first only when the intermediate sum overflows.
+    if not math.isfinite(cost):
+        cost = (given - held) / 1e6 * write + held / 1e6 * read + written / 1e6 * output
+    return cost
 
 
 def totals_with_cost(totals: dict, in_per_million=0, out_per_million=0,
@@ -135,6 +140,6 @@ def totals_with_cost(totals: dict, in_per_million=0, out_per_million=0,
     totals["cost_output_per_million"] = out_per_million or 0
     totals["cost_cache_write_per_million"] = plain if cache_write_per_million is None else cache_write_per_million
     totals["cost_cache_hit_per_million"] = plain if cache_hit_per_million is None else cache_hit_per_million
-    totals["cost_usd"] = round(totals_cost(totals, in_per_million, out_per_million,
-                                           cache_write_per_million, cache_hit_per_million), 4)
+    cost = totals_cost(totals, in_per_million, out_per_million, cache_write_per_million, cache_hit_per_million)
+    totals["cost_usd"] = round(cost, 4) if math.isfinite(cost) else None
     return totals

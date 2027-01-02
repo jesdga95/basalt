@@ -7,6 +7,7 @@
 #include "models/museglimmer/model.hpp"
 #include "models/museglimmer/pack.hpp"
 #include "models/museglimmer/prompt.hpp"
+#include "models/museglimmer/split.hpp"
 
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
@@ -107,6 +108,20 @@ int main(int argc, char** argv) {
                                                         : "four sessions share full-batch drafter scratch with the head");
         }
         check(lat_off < lat_on, "later_card_bytes skips drafter prompt buffers when drafting is off");
+        {
+            mg::Pack stq_draft = synthetic;
+            stq_draft.has_stq = stq_draft.has_stq_drafter = true;
+            stq_draft.has_stq_trunk = false;
+            stq_draft.drafter_blas = false;
+            check(mg::attach_bytes(stq_draft, 16384, mg::KvType::I8, 1, false) ==
+                      mg::attach_bytes(synthetic, 16384, mg::KvType::I8, 1, false),
+                  "STQ drafter costs zero extra attach_bytes when drafting is off");
+            check(mg::split_pipe_bytes(g, 2, true, false, true) > mg::split_pipe_bytes(g, 2, true, false, false),
+                  "split_pipe_bytes accounts for head_stq when drafter uses STQ");
+            check(mg::later_card_bytes(g, 1, true, false, false, mg::kRows, 0, 0, 2, true, false) ==
+                      mg::later_card_bytes(g, 1, true, false, false, mg::kRows, 0, 0, 2, false, false),
+                  "later_card_bytes skips drafter STQ prompt scratch on later split cards");
+        }
         g.draft.layers = 0;
         check(mg::PromptPath::bytes(g, false) == mg::PromptPath::bytes(g, true) &&
                   mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, false) ==

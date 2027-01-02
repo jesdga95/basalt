@@ -233,6 +233,13 @@ out of pinned memory during startup, Basalt tries to move the full tables to the
 NVFP4 pack) and retries the failed allocation once. The table values stay the same. It is
 much faster than the MTP on structured output (nearly every draft kept, over 7 tokens a window) and a little slower on prose.
 
+On one card with all experts resident and an INT8 or NVFP4 cache, a short DFlash 2 window can use a spare row to
+verify a second choice. The selector ranks alternatives by joint probability along the proposed prefix,
+with a discount for each extra step. The target evaluates both continuations at the same logical position
+and samples with the usual counter.
+If the alternate wins, its state replaces the corresponding primary row before commit. This applies only while
+attention reads the full prefix. Sparse attention, penalty histories and rejection sampling keep the linear window.
+
 A DMTP drafter joins the same way, as the `dmtp` section (`convert.py --dmtp DIR --into PACK --undo-dir UNDO`), and is then
 the default on one card and beside a peer: the MTP drafts the first token and the DMTP block the rest behind it. `--drafter dflash2` or
 `--drafter mtp` picks another; `--drafter dmtp` is refused with a layer split or `gpu-mode tensor`.
@@ -289,3 +296,9 @@ Concurrent structured-output requests of 4096 tokens each (DFlash 2, `--max-cont
 The cells a little below int8 (prose, C=64 steady, 500K) differ in acceptance, not speed: the time per window is equal or lower.
 
 `--kv-resident N` streams the cache from pinned RAM. With `nvfp4` the streamed cache takes the fused decode prelude and its slots share batch windows (the resolve runs on parallel blocks, PDL-linked), and its output is bitwise the resident cache's. Streamed `nvfp4` on the same card at 32K: structured output 1,152 tok/s against 1,178 resident, and 16 concurrent requests 4,359 against 4,488. At 128K and 500K it is 7 to 9% below resident (the PCIe page copies) and frees 2.7 GiB at 500K. Streamed `fp16` and `k8v4` still take turns.
+
+To check long-context extraction on a running server, run
+`python3 tools/long_extraction.py --base http://127.0.0.1:PORT --tokens 4096 32768`.
+The synthetic bulletins ask for article numbers and approved amounts in English and Brazilian Portuguese.
+Leave room for chat formatting and 240 generated tokens above each target. To compare KV formats, keep the pack,
+expert placement and `--seed` fixed. Match prompt hashes and lengths, then check JSON format errors separately from wrong values.

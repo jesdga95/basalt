@@ -26,11 +26,14 @@ def mask(names: list[str], models: list[str]) -> str:
     return f"0x{sum(1 << models.index(m) for m in names):x}"
 
 
-def flag_rows(table: dict, models: list[str], stamp: str) -> str:
+def flag_rows(table: dict, models: list[str], sections: dict[str, bytes]) -> str:
     """include/basalt/model/flag_table.inc: one BASALT_FLAG row per engine flag, by name."""
-    out = [
-        "// Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.",
-        f"// table sha256 {stamp}",
+    out = ["// Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again."]
+    # Leave a line between stamps so edits to adjacent sections merge independently.
+    for name, data in sections.items():
+        digest = hashlib.sha256(data.hex().encode()).hexdigest()
+        out.extend([f"// table {name} {len(data)} sha256 {digest}", "//"])
+    out += [
         f"// models sha256 {hashlib.sha256(','.join(models).encode()).hexdigest()}",
         "//",
         "// BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)",

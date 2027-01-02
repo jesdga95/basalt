@@ -109,6 +109,7 @@ inline void prep_tokens(const block_q8_0* const* y, int npairs, TokBuf* tb) {
 // Single-token (NT == 1): single sequential sweep over both blocks per pair, keeping all 2*R accumulators live.
 template <int R>
 inline void rows_dot_1tok(const block_mxfp4* const* w, int npairs, const TokBuf* tb, float (*res)[kMaxT]) {
+    static_assert(R == 1 || R == 2);
     const __m256i values = _mm256_load_si256((const __m256i*) kValuesU8);
     const __m256i m4b = _mm256_set1_epi8(0x0f);
     const __m256i nibble = _mm256_load_si256((const __m256i*) kNibbleShift);
@@ -130,7 +131,9 @@ inline void rows_dot_1tok(const block_mxfp4* const* w, int npairs, const TokBuf*
         const __m256i y0 = tke[ip].y;
         const __m256i seed0 = tke[ip].seed;
         const __m256 dv0 = _mm256_broadcast_ss(tde + ip);
-        for (int k = 0; k < R; ++k) row_ahead(wp[k]);
+        // A loop over R can lose the second prefetch during optimization.
+        row_ahead(wp[0]);
+        if constexpr (R == 2) row_ahead(wp[1]);
         for (int k = 0; k < R; ++k) {
             const __m256i wu = decode_blk(wp[k], values, m4b, nibble);
             const __m256 sv = _mm256_broadcast_ss(&kE8m0Lut.v[wp[k]->e]);

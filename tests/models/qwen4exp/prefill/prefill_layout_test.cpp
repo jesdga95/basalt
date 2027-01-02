@@ -10,6 +10,7 @@
 // CUDA device for the MMQ plan (exit 77 without).
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
+#include "basalt/core/weights.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
@@ -23,6 +24,18 @@
 #include <sstream>
 #include <string>
 #include <vector>
+
+namespace basalt::core {
+struct WeightTableFixture {
+    static void put(WeightTable& t, const std::string& name, int64_t ne0, int64_t ne1) {
+        WeightRef r;
+        r.ne0 = ne0;
+        r.ne1 = ne1;
+        r.elements = ne0 * ne1;
+        t.table_[name] = r;
+    }
+};
+}  // namespace basalt::core
 
 namespace {
 namespace cpu = basalt::kernels::cpu;
@@ -144,6 +157,55 @@ int main(int argc, char** argv) {
             }
         }
         Prefill::set_adapted_experts(false);
+        ss.qsa_states = nullptr;
+    }
+    {   // dense STQ-Trellis (meta.dense_stq) with native_dense == false and no adapter: yn, stq_out, stq_x, and
+        // stq_scr must be counted in bytes_needed and fit inside layout_fits, with per-card WeightTable isolation.
+        basalt::core::ModelGeometry gd;
+        gd.native_dense = false;
+        gd.adapter_rank = 0;
+        gd.dense_stq = true;
+        gd.dense_stq_max_in = 6144;
+        gd.dense_stq_max_out = 10240;
+        gd.dense_stq_max_ff = 640;
+        basalt::core::ModelGeometry gplain;
+        gplain.native_dense = false;
+        gplain.adapter_rank = 0;
+        basalt::core::SessionState ss;
+        basalt::core::QsaState qs;
+        qs.max_cells = 300000;
+        qs.kv_int8 = true;
+        ss.qsa_states = &qs;
+        basalt::core::WeightTable wt;
+        basalt::core::WeightTableFixture::put(wt, "blk.0.ssm_out.weight", 6144, 2560);
+        basalt::core::WeightTableFixture::put(wt, "blk.0.attn_qkv.weight", 2560, 10240);
+        basalt::core::WeightTableFixture::put(wt, "blk.0.ffn_gate_shexp.weight", 2560, 640);
+        wt.set_stq("blk.0.ssm_out.weight", (const uint8_t*) 1, (const uint16_t*) 1, (const uint16_t*) 1, 32, 16, nullptr);
+        wt.set_stq("blk.0.attn_qkv.weight", (const uint8_t*) 1, (const uint16_t*) 1, (const uint16_t*) 1, 32, 16, nullptr);
+        wt.set_stq("blk.0.ffn_gate_shexp.weight", (const uint8_t*) 1, (const uint16_t*) 1, (const uint16_t*) 1, 32, 16, nullptr);
+        Prefill::set_ring_depth(256);
+        Prefill::set_stream_all_min(2048);
+        uint64_t prev_stq = 0;
+        for (int64_t T : {256, 1024, 4096, 16384, 65536}) {
+            const uint64_t b_plain = Prefill::bytes_needed(gplain, ss, T);
+            const uint64_t b_geo = Prefill::bytes_needed(gd, ss, T);
+            const uint64_t b_card0 = Prefill::bytes_needed(gd, ss, T, false, &wt, 0, 24);
+            const uint64_t b_card1 = Prefill::bytes_needed(gd, ss, T, false, &wt, 24, 48);
+            uint64_t used = 0, cap = 0;
+            const bool fit_geo = Prefill::layout_fits(gd, ss, T, true, &used, &cap, false);
+            const bool fit_c0 = Prefill::layout_fits(gd, ss, T, true, &used, &cap, false, &wt, 0, 24);
+            const bool fit_c1 = Prefill::layout_fits(gd, ss, T, true, &used, &cap, false, &wt, 24, 48);
+            ++cases;
+            if (b_geo < prev_stq || b_geo <= b_plain || b_card0 != b_geo || b_card1 != b_plain ||
+                !fit_geo || !fit_c0 || !fit_c1) {
+                ++fails;
+                std::printf("  FAIL dense_stq layout=%s T=%lld plain=%llu geo=%llu c0=%llu c1=%llu fit=%d/%d/%d\n",
+                            mode.c_str(), (long long) T, (unsigned long long) b_plain, (unsigned long long) b_geo,
+                            (unsigned long long) b_card0, (unsigned long long) b_card1, (int) fit_geo, (int) fit_c0,
+                            (int) fit_c1);
+            }
+            prev_stq = b_geo;
+        }
         ss.qsa_states = nullptr;
     }
     std::printf("layout %s: %d cases, %d failed, least headroom %llu B\n", mode.c_str(), cases, fails,

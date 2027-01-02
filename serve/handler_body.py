@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import re
 import select
 import selectors
@@ -119,12 +120,56 @@ def _checked_max_tokens(req: dict, *keys: str) -> int:
     return picked
 
 
+JSON_MAX_DEPTH = 100      # the nesting a request's JSON may hold: the walkers that read it recurse
+
+
+def _json_depth(value) -> int:
+    """The nesting depth of a parsed JSON value, walked with a stack of iterators (a recursive walk would
+    itself overflow on the bodies this bounds)."""
+    if not isinstance(value, (dict, list)):
+        return 0
+    deepest = depth = 1
+    stack = [iter(value.values() if isinstance(value, dict) else value)]
+    while stack:
+        for child in stack[-1]:
+            if isinstance(child, (dict, list)):
+                depth += 1
+                deepest = max(deepest, depth)
+                stack.append(iter(child.values() if isinstance(child, dict) else child))
+                break
+        else:
+            stack.pop()
+            depth -= 1
+    return deepest
+
+
+def _finite_float(text: str) -> float:
+    """Reject JSON numbers outside the finite range the server can echo."""
+    value = float(text)
+    if not math.isfinite(value):
+        if len(text) > 64:
+            text = text[:64] + "..."
+        raise ValueError(f"{text} is not a finite JSON number")
+    return value
+
+
+def _reject_constant(text: str) -> float:
+    """JSON's parse_constant hook: NaN and Infinity are not JSON."""
+    raise ValueError(f"not valid JSON: {text}")
+
+
 def _json_object(body: bytes) -> dict:
-    """A request body as a JSON object: the body's own JSON error (a ValueError, its message as it was) or
-    "send a JSON object" for JSON that is not an object."""
-    req = json.loads(body)
+    """A request body as a JSON object: the body's own JSON error (a ValueError, its message as it was),
+    "send a JSON object" for JSON that is not an object, or a ValueError for JSON the walkers that read a
+    request could not survive."""
+    try:
+        req = json.loads(body, parse_float=_finite_float, parse_constant=_reject_constant)
+    except RecursionError:
+        raise ValueError("the request body nests too deeply") from None
     if not isinstance(req, dict):
         raise ValueError("send a JSON object")
+    if _json_depth(req) > JSON_MAX_DEPTH:
+        raise ValueError(f"the request body nests more than {JSON_MAX_DEPTH} levels deep")
     return req
 
 
@@ -480,9 +525,27 @@ def body_reading(shared):
                 self.close_connection = True
                 raise BadBody(408, "the request body stopped arriving") from e
 
+        def _awaits_continue(self) -> bool:
+            """Whether the client keeps its body back until it is asked for it (Expect: 100-continue: curl above 1 MiB, .NET
+            Framework). A body that has begun to arrive needs no asking, and .NET, once asked, waits on every later request."""
+            if (self.headers.get("Expect") or "").strip().lower() != "100-continue" or self.request_version < "HTTP/1.1":
+                return False
+            timeout = self.connection.gettimeout()
+            self.connection.settimeout(0)
+            try:
+                return not self.rfile.peek(1)
+            finally:
+                self.connection.settimeout(timeout)
+
+        def _send_continue(self) -> None:
+            """Ask such a client for its body. Unasked it waits, a second in curl's case, and then sends it anyway."""
+            if self._awaits_continue():
+                self.wfile.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+
         def _read_chunked(self, limit: int, keep: bool = True) -> bytes:
             """Decode a chunked body: at most `limit` bytes (413 beyond it; the size is checked before a chunk is
             read, so a huge announced chunk is never allocated), 400 for a malformed one. keep=False drops it."""
+            self._send_continue()
             parts, total = [], 0
             while True:
                 line = self._readline(1025)
@@ -533,6 +596,7 @@ def body_reading(shared):
             if length > limit:
                 self.close_connection = True
                 raise BadBody(413, f"the request body is larger than {_size_text(limit)}")
+            self._send_continue()
             body = self._read(length)
             if len(body) != length:
                 raise BadBody(400, "the request body ended before Content-Length bytes arrived")
@@ -553,6 +617,7 @@ def body_reading(shared):
             def pieces():
                 nonlocal seen
                 if self._chunked():
+                    self._send_continue()
                     while True:
                         line = self._readline(1025)
                         if not line.endswith(b"\n"):
@@ -594,6 +659,7 @@ def body_reading(shared):
                     if length > limit:
                         self.close_connection = True
                         raise BadBody(413, f"the request body is larger than {_size_text(limit)}")
+                    self._send_continue()
                     left = length
                     while left > 0:
                         piece = self._read(min(left, 1 << 20), available=True)

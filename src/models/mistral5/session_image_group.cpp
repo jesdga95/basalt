@@ -37,12 +37,14 @@ model::Result Session::read_image_group(const model::PrefillImageSpan* images, i
     std::string err;
     stale_ = true;
     cells_valid_ = std::min(cells_valid_, images[0].pos);
+    keep_restored(images[0].pos);
     if (!settle(images[0].pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(images[0].pos, (int64_t) hist_.size()));
     prompt_->ride(0);
     prompt_->expect(0);
     bool windows = false;
-    if (!prompt_->begin(stream_, plan.rows_each, windows, err, plan.streams))
+    const int64_t kv_end = std::min<int64_t>(m_.context(), images[0].pos + std::max<int64_t>(plan.rows_total, callbacks.total_tokens));
+    if (!prompt_->begin(stream_, plan.rows_each, windows, err, plan.streams, kv_end))
         return {model::Status::Error, "mistral5: " + err};
     if (windows || prompt_->routed() || prompt_->chunk_rows() < plan.rows_each || prompt_->pass_cap() < plan.streams) {
         if (text) {
@@ -57,6 +59,7 @@ model::Result Session::read_image_group(const model::PrefillImageSpan* images, i
         for (int i = 0; i < n_images; ++i) {
             if (callbacks.stop && callbacks.stop()) return {};
             model::PrefillCallbacks cb = callbacks;
+            cb.total_tokens = std::max(0, callbacks.total_tokens - done);
             if (callbacks.progress) cb.progress = [&, done](int rows) { callbacks.progress(done + rows); };
             if (callbacks.live) cb.live = [&, done](int rows) { callbacks.live(done + rows); };
             if (model::Result r = prefill_embeddings(images[i].rows, images[i].n_rows, images[i].pos, images[i].grid, cb); !r.ok())

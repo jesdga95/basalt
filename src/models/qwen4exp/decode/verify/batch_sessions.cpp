@@ -193,6 +193,7 @@ bool Verifier::bind_session(SessionState* s, std::string& err, bool fresh) {
     std::copy(std::begin(exec_nr_), std::end(exec_nr_), std::begin(cur.exec_nr));
     for (int f = 0; f < 2; ++f)
         for (int k = 0; k < kCommitBuckets; ++k) cur.commit[f][k] = commit_exec_[f][k];
+    std::copy(std::begin(fork_ready_), std::end(fork_ready_), std::begin(cur.fork_ready));
     std::copy(std::begin(stale_), std::end(stale_), std::begin(cur.stale));
     std::copy(std::begin(stale_nr_), std::end(stale_nr_), std::begin(cur.stale_nr));
     for (int f = 0; f < 2; ++f)
@@ -222,6 +223,7 @@ bool Verifier::bind_session(SessionState* s, std::string& err, bool fresh) {
     for (int t = 0; t < basalt::kernels::kVerifySegMaxT + 1; ++t) {
         stale_[t] = (other || nx.stale[t]) && exec_[t] != nullptr;
         stale_nr_[t] = (other || nx.stale_nr[t]) && exec_nr_[t] != nullptr;
+        if (t <= kForkMaxT) fork_ready_[t] = exec_[t] && !stale_[t] && nx.fork_ready[t];
     }
     for (int f = 0; f < 2; ++f)
         for (int k = 0; k < kCommitBuckets; ++k)
@@ -243,6 +245,15 @@ bool Verifier::warm_session(SessionState* s, std::string& err, bool fresh) {
     if (!bind_session(s, err, fresh)) return false;
     bool ok = refresh_ar(err) && capture_commit(solo_max_t(*s), err);   // every bucket up to the widest
     for (int T = 1; ok && T <= solo_max_t(*s); ++T) ok = capture(T, err);
+    // The DFlash slot budgets one additional full series graph at startup. If it
+    // cannot be captured, ordinary windows are already ready and remain usable.
+    if (ok && df_taps_ && series_rows_) {
+        std::string why;
+        if (!capture_commit(series_rows_, why) || !capture(series_rows_, why)) {
+            basalt::log::warn("basalt verify", "series disabled: %s", why.c_str());
+            series_rows_ = 0;
+        }
+    }
     std::string e2;
     if (!bind_session(home, e2) && ok) { err = e2; return false; }
     return ok;

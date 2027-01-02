@@ -13,22 +13,30 @@
 namespace basalt::models::museglimmer {
 namespace {
 
-// A tap's rows (bf16 in `act`) through its block of the feature projection, added into `dacc` (tap 0 writes it).
+// A tap's rows through its block of the feature projection, added into `dacc` (tap 0 writes it).
+// STQ_PAIR1 takes FP32 `x` directly without packing to BF16; NVFP4 packs into `act` first.
 void tap_into(const DraftWeights& w, int j, const float* x, int rows, int E, void* act, float* dacc, float* tmp,
-              const wg::Workspace& ws, cudaStream_t s) {
-    wg::pack(x, E, E, rows, act, s);
-    wg::Call c;
-    c.fmt = wg::Format::Nvfp4;
-    c.K = E;
-    c.m[0] = {w.fc[j].w, w.fc[j].rows, w.fc[j].scale, j == 0 ? dacc : tmp, E};
-    wg::gemm(c, act, rows, ws, s);
+              const wg::Workspace& ws, const StqDecodeScratch* stq, cudaStream_t s) {
+    float* out = j == 0 ? dacc : tmp;
+    if (w.stq_fc[j].blob) {
+        stq_dense_gemm(dense_of(w.stq_fc[j]), x, false, out, E, rows, *stq, s);
+    } else {
+        wg::pack(x, E, E, rows, act, s);
+        wg::Call c;
+        c.fmt = wg::Format::Nvfp4;
+        c.K = E;
+        c.m[0] = {w.fc[j].w, w.fc[j].rows, w.fc[j].scale, out, E};
+        wg::gemm(c, act, rows, ws, s);
+    }
     if (j > 0) bk::add_scaled(dacc, tmp, nullptr, (int64_t) rows * E, s);
 }
 
 // The context of n rows (dacc: their projected taps) into the session's rings at pos .. (pos_dev: pos on the card, for a graph)
 void commit_rows(const DraftWeights& w, const Geometry& g, const DraftState& ds, const float* dacc, int n, int64_t pos, void* act,
-                 float* k, float* v, const int32_t* cpos, const wg::Workspace& ws, cudaStream_t s, const int32_t* pos_dev) {
-    DraftOps ops{w, g, act, nullptr, ws, s};
+                 float* k, float* v, const int32_t* cpos, const wg::Workspace& ws, const StqDecodeScratch* stq, cudaStream_t s,
+                 const int32_t* pos_dev) {
+    bk::PdlScope pdl(w.has_stq, true);
+    DraftOps ops{w, g, act, nullptr, ws, s, nullptr, stq};
     wg::norm_pack(dacc, w.hidden_norm, w.g.eps, g.n_embd, n, act, nullptr, s);
     spec::dflash2::context_layers(ops, w.g.layers, draft_shape(g), act, k, v, cpos, n, ds.dk.data(), ds.dv.data(), pos, ds.cells, s,
                                   pos_dev);
@@ -39,18 +47,18 @@ void commit_rows(const DraftWeights& w, const Geometry& g, const DraftState& ds,
 void Session::drafter_tap(int j, const float* x, int rows) {
     if (!m_.has_drafter() || (view_ && no_context(*view_))) return;
     DraftScratch& d = x_->draft;
-    tap_into(m_.drafter(), j, x, rows, g_.n_embd, d.dact, d.dacc, d.dtmp, x_->ws, stream_);
+    tap_into(m_.drafter(), j, x, rows, g_.n_embd, d.dact, d.dacc, d.dtmp, x_->ws, &x_->stq, stream_);
 }
 
 void Session::drafter_tap_into(int j, const float* x, int rows, void* act, float* dacc, float* tmp, const wg::Workspace& ws,
-                               cudaStream_t st) {
+                               cudaStream_t st, const StqDecodeScratch* stq) {
     if (!m_.has_drafter()) return;
-    tap_into(m_.drafter(), j, x, rows, g_.n_embd, act, dacc, tmp, ws, st);
+    tap_into(m_.drafter(), j, x, rows, g_.n_embd, act, dacc, tmp, ws, stq ? stq : &x_->stq, st);
 }
 
 // The later card runs no projection in the split. Its activation holds the last tap and its matrix holds the rest.
 void* PromptPath::saved_tap(int j) const {
-    return j == kTaps - 1 ? dact_ : wb_ + (size_t) (kTaps - 2 - j) * kChunk * m_->geo().n_embd;
+    return j == kTaps - 1 ? dact_ : wb_ + (size_t) (kTaps - 2 - j) * kCheckpointGrid * m_->geo().n_embd;
 }
 
 void PromptPath::finish_taps(const PromptPath& other, int dev, int rows, cudaStream_t st) {
@@ -72,6 +80,10 @@ void PromptPath::drafter_tap(int j, const float* x, int rows, cudaStream_t st) {
         wg::pack(x, E, E, rows, saved_tap(j), st);
         return;
     }
+    if (!main_ && m_->drafter().stq_fc[j].blob) {
+        project_tap(j, rows, dacc_, st, x);
+        return;
+    }
     wg::pack(x, E, E, rows, dact_, st);
     if (main_) {
         int dev = 0;
@@ -90,10 +102,13 @@ void PromptPath::drafter_tap(int j, const float* x, int rows, cudaStream_t st) {
     project_tap(j, rows, dacc_, st);
 }
 
-void PromptPath::project_tap(int j, int rows, float* sum, cudaStream_t st) {
+void PromptPath::project_tap(int j, int rows, float* sum, cudaStream_t st, const float* x_f32) {
     const int E = m_->geo().n_embd;
     // the chunk's MLP output is spent once its layer has ended
-    product(m_->drafter().fc[j], j == 0 ? sum : mlp_, E, dact_, rows, st);
+    float* out = j == 0 ? sum : mlp_;
+    if (m_->drafter().stq_fc[j].blob)
+        stq_product(m_->drafter().stq_fc[j], out, E, x_f32 ? static_cast<const void*>(x_f32) : dact_, rows, st, x_f32 == nullptr);
+    else product(m_->drafter().fc[j], out, E, dact_, rows, st);
     if (j > 0) bk::add_scaled(sum, mlp_, nullptr, (int64_t) rows * E, st);
 }
 
@@ -111,8 +126,11 @@ void PromptPath::draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream
             return {L.attn_norm, L.ffn_norm, L.q_norm, L.k_norm, L.base_a, L.base_f};
         }
         void kv(int l, const void* a, float* k, float* v, int n) {
-            p.product(w.layers[(size_t) l].k, k, kd, a, n, s);
-            p.product(w.layers[(size_t) l].v, v, kd, a, n, s);
+            const DraftLayer& L = w.layers[(size_t) l];
+            if (L.stq_k.blob) p.stq_product(L.stq_k, k, kd, a, n, s);
+            else p.product(L.k, k, kd, a, n, s);
+            if (L.stq_v.blob) p.stq_product(L.stq_v, v, kd, a, n, s);
+            else p.product(L.v, v, kd, a, n, s);
         }
     };
     const int64_t kd = (int64_t) w.g.n_kv * w.g.hd;
@@ -134,7 +152,7 @@ void Session::draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s
     DraftScratch& d = x_->draft;
     upload_positions(ds_->cpos_h, d.cpos, n, pos, s);
     const auto commit = [&](const int32_t* pos_dev) {
-        commit_rows(m_.drafter(), g_, *ds_, dacc, n, pos, d.dact, d.dk, d.dv, d.cpos, x_->ws, s, pos_dev);
+        commit_rows(m_.drafter(), g_, *ds_, dacc, n, pos, d.dact, d.dk, d.dv, d.cpos, x_->ws, &x_->stq, s, pos_dev);
     };
     // a graph keeps the sum it was captured on: the scratch's own
     if (graphs_drafts() && !view_ && s == stream_ && dacc == d.dacc) run_solo(commit_graphs_[n], d, n, 0, [&] { commit(d.cpos); });

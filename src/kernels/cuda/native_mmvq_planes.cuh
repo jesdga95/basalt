@@ -59,6 +59,8 @@ struct Q8Planes {
 struct Q8PlanesSegs {
     Q8Planes w[3];
 };
+// The narrow int8 tiles take the same segment layout with one scale for each weight row.
+struct I8RowTiles : Q8PlanesSegs {};
 __device__ __forceinline__ Q8Planes seg_planes(const Q8PlanesSegs& m, const SegArgs& a, int b) {
     return b < a.end[0] ? m.w[0] : b < a.end[1] ? m.w[1] : m.w[2];
 }
@@ -115,6 +117,8 @@ __global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(W w
     const int c0 = int(blockIdx.x) * COLS, nc = min(COLS, ncols - c0);
     const int row0 = p.bx * ROWS;
     const uint8_t* xb = reinterpret_cast<const uint8_t*>(p.x + (size_t) c0 * nb);
+    constexpr bool RowScale = std::is_same_v<W, I8RowTiles>;
+    static_assert(!RowScale || (CT == 1 && CG == 1), "direct scales for the narrow int8 tiles");
     // a step: each column's 4 blocks (9 pieces of 16 bytes), each row's 4 blocks of codes (8 pieces) and scales (8 bytes);
     // piece i of a step is thread i % NT's; the rows' sources sit in shared memory and the columns' piece offsets in
     // registers, so a step's requests do no index arithmetic
@@ -143,7 +147,7 @@ __global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(W w
                 if (8 * ROWS % NT == 0 || i < 8 * ROWS)
                     qc_copy16(sm + COLS * kQcStride + (i >> 3) * kQcStride + (i & 7) * 16, s_wrow[i >> 3] + 128 * st + (i & 7) * 16);
             }
-            if (tid < ROWS && w.row_scales == nullptr) qc_copy8(sm + (COLS + ROWS) * kQcStride + tid * 8, ssrc + 4 * st);
+            if (!RowScale && tid < ROWS && w.row_scales == nullptr) qc_copy8(sm + (COLS + ROWS) * kQcStride + tid * 8, ssrc + 4 * st);
         }
     };
     for (int j = 0; j < NS && j < steps; ++j) request(j, j, false);
@@ -164,22 +168,27 @@ __global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(W w
         const uint8_t* xs = sm;
         const uint8_t* wsm = sm + COLS * kQcStride;
         const half* scs = reinterpret_cast<const half*>(sm + (COLS + ROWS) * kQcStride);
-        for (int i = tid; i < 4 * COLS; i += NT) {
-            const int c = i >> 2, kb = i & 3;
-            dxf[kb * COLS + c] = __low2float(*reinterpret_cast<const half2*>(xs + c * kQcStride + kb * 36));
-        }
-        if (w.row_scales != nullptr)
-            for (int i = tid; i < 4 * ROWS; i += NT) dwf[i] = 1.0f;
-        else
-            for (int i = tid; i < 4 * ROWS; i += NT) dwf[i] = __half2float(scs[i]);
-        __syncthreads();
-        // the rows' 4 scales of the step in one 16-byte read each; the codes by ldmatrix (matrices: rows 0-7 and 8-15 of
-        // the tile, bytes 0-15 then 16-31 of the block: a0, a1, a2, a3)
         float4 sga[MT], sgb[MT];
+        // With one scale per weight row the product applies that scale after the K reduction.
+        // Read the two activation scales straight from the staged rows, without publishing a
+        // table of ones or waiting for a second block barrier on every step.
+        if constexpr (!RowScale) {
+            for (int i = tid; i < 4 * COLS; i += NT) {
+                const int c = i >> 2, kb = i & 3;
+                dxf[kb * COLS + c] = __low2float(*reinterpret_cast<const half2*>(xs + c * kQcStride + kb * 36));
+            }
+            if (w.row_scales != nullptr)
+                for (int i = tid; i < 4 * ROWS; i += NT) dwf[i] = 1.0f;
+            else
+                for (int i = tid; i < 4 * ROWS; i += NT) dwf[i] = __half2float(scs[i]);
+            __syncthreads();
+            // the rows' 4 scales of the step in one 16-byte read each; the codes by ldmatrix (matrices: rows 0-7 and 8-15 of
+            // the tile, bytes 0-15 then 16-31 of the block: a0, a1, a2, a3)
 #pragma unroll
-        for (int mi = 0; mi < MT; ++mi) {
-            sga[mi] = *reinterpret_cast<const float4*>(dwf + (16 * (MT * rt + mi) + g) * 4);
-            sgb[mi] = *reinterpret_cast<const float4*>(dwf + (16 * (MT * rt + mi) + g + 8) * 4);
+            for (int mi = 0; mi < MT; ++mi) {
+                sga[mi] = *reinterpret_cast<const float4*>(dwf + (16 * (MT * rt + mi) + g) * 4);
+                sgb[mi] = *reinterpret_cast<const float4*>(dwf + (16 * (MT * rt + mi) + g + 8) * 4);
+            }
         }
         const uint8_t* wl = wsm + (16 * MT * rt + (lane & 7) + ((lane >> 3) & 1) * 8) * kQcStride + (lane >> 4) * 16;
 #pragma unroll
@@ -189,15 +198,18 @@ __global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(W w
 #pragma unroll
             for (int mi = 0; mi < MT; ++mi) {
                 qc_ldsm_x4(a0[mi], a1[mi], a2[mi], a3[mi], wl + mi * 16 * kQcStride + kb * 32);
-                da[mi] = reinterpret_cast<const float*>(&sga[mi])[kb];
-                db[mi] = reinterpret_cast<const float*>(&sgb[mi])[kb];
+                da[mi] = RowScale ? 1.0f : reinterpret_cast<const float*>(&sga[mi])[kb];
+                db[mi] = RowScale ? 1.0f : reinterpret_cast<const float*>(&sgb[mi])[kb];
             }
 #pragma unroll
             for (int ct = 0; ct < CT; ++ct) {
                 const int cb = 8 * CT * ch + 8 * ct;
                 const uint8_t* xg = xs + (cb + g) * kQcStride + kb * 36 + 4 + 4 * t;   // a Q81Block: half2 ds, then 32 values
                 const uint32_t b0 = *reinterpret_cast<const uint32_t*>(xg), b1 = *reinterpret_cast<const uint32_t*>(xg + 16);
-                const float2 dx = *reinterpret_cast<const float2*>(dxf + kb * COLS + cb + 2 * t);
+                const float2 dx = RowScale ? make_float2(
+                    __low2float(*reinterpret_cast<const half2*>(xs + (cb + 2 * t) * kQcStride + kb * 36)),
+                    __low2float(*reinterpret_cast<const half2*>(xs + (cb + 2 * t + 1) * kQcStride + kb * 36))) :
+                    *reinterpret_cast<const float2*>(dxf + kb * COLS + cb + 2 * t);
                 const float dx0 = dx.x, dx1 = dx.y;
 #pragma unroll
                 for (int mi = 0; mi < MT; ++mi) {
@@ -453,6 +465,8 @@ void launch_q8p_chain(const Q8Planes* w, const int* row0, const int* n_out, cons
         case 2: launch_pdl(native_q8p_chain_gemv_kernel<2>, dim3(unsigned(end)), dim3(128), 0, s, w[0], a, n_in, softcap); break;
         default: launch_pdl(native_q8p_chain_gemv_kernel<3>, dim3(unsigned(end)), dim3(128), 0, s, w[0], a, n_in, softcap); break;
         }
+    } else if (tiles && ncols <= 8) {   // native_i8row_mmvq_tiles_multi supplies one scale per row in every segment
+        launch_q8p_chain_as<1, 1, 2, 1>(I8RowTiles{ws}, a, end, n_in, ncols, s, softcap);
     } else if (ncols <= 8) {
         launch_q8p_chain_as<1, 1, 2, 1>(ws, a, end, n_in, ncols, s, softcap);
     } else if (one) {

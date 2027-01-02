@@ -40,7 +40,8 @@ public:
     /// The process also maps the pack, so `Bypass` runs one read at a time on NTFS: it is for a tier whose RAM is sized
     /// to what the machine has left.
     bool open(const std::string& path, int fd, std::string& err,
-              platform::FileCache cache = platform::FileCache::BypassOnLinux);
+              platform::FileCache cache = platform::FileCache::BypassOnLinux,
+              platform::ReadScheduling scheduling = platform::ReadScheduling::Automatic);
     bool is_open() const { return thread_.joinable(); }
     /// Whether the reads go around the file cache: as `open` asked (the reads are asynchronous either way);
     /// a file that refused the direct open reads through `fd`.
@@ -57,7 +58,8 @@ public:
     /// Waits until more of the entries marked in `reading` have landed, and moves their marks to `landed`, which holds no
     /// others. Entry i of `n` is the blob of `states[index[i]]`; entries may share one. Returns how many landed, 0 when none
     /// was left, -1 when a blob could not be read (the marks mean nothing then). Still call `wait` to drain the batch.
-    int next_landed(const ReadState* states, const int* index, bool* reading, bool* landed, int n);
+    /// With `wait` false it returns at once: 0 also while every entry left is still out, which keep their marks.
+    int next_landed(const ReadState* states, const int* index, bool* reading, bool* landed, int n, bool wait = true);
 
 private:
     struct Piece {
