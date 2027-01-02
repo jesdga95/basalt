@@ -390,6 +390,122 @@ int main() {
         e.trim(0);
         check(e.reclaimable(0) == 0, "empty array has 0 reclaimable");
     }
+    {   // PooledKv VMM COW prefix sharing: SharedKvPool exact physical accounting, KvReservoir refcount,
+        // rewind COW privatization, sole-owner flip, shorter re-share over stale RO, fits_after, and unique_backing.
+        basalt::core::SharedKvPool shared;
+        shared.pool.set_budget(12 * gran);
+        check(shared.hold_floor(6 * gran, err), "PooledKv COW: hold 6-granule floor");
+        basalt::core::PooledKv a, b;
+        uint8_t* a_cells = static_cast<uint8_t*>(a.add(gran / 4, 32, err, false, /*shareable=*/true));
+        uint8_t* a_fixed = static_cast<uint8_t*>(a.add_fixed(gran, err));
+        uint8_t* b_cells = static_cast<uint8_t*>(b.add(gran / 4, 32, err, false, /*shareable=*/true));
+        uint8_t* b_fixed = static_cast<uint8_t*>(b.add_fixed(gran, err));
+        check(a_cells && a_fixed && b_cells && b_fixed, "PooledKv COW: open two sessions");
+        a.set_unmapped(gran);
+        b.set_unmapped(gran);
+
+        bool refused = false;
+        // a backs 14 positions (3.5 granules -> 4 cell granules + 1 fixed + 1 unmapped = 6 granules).
+        check(a.back(14, shared, nullptr, refused, err) && shared.pool.taken() == 6 * gran,
+              "PooledKv COW: a backs 6 granules");
+        std::vector<uint8_t> init(4 * gran);
+        for (uint64_t i = 0; i < init.size(); ++i) init[i] = pattern(i + 53);
+        check(cudaMemcpy(a_cells, init.data(), init.size(), cudaMemcpyHostToDevice) == cudaSuccess,
+              "PooledKv COW: seed a cells");
+        check(cudaDeviceSynchronize() == cudaSuccess, "PooledKv COW: sync seed copy");
+
+        // b shares 14 positions -> 3 complete granules shared read-only, 0 new VRAM.
+        const uint64_t sh = b.share_prefix_from(a, 14, shared, err);
+        check(sh == 3 * gran && err.empty() && shared.pool.taken() == 6 * gran,
+              "PooledKv COW: share_prefix_from shares 3 complete granules with 0 pool charge");
+        check(b.growth(14) == 3 * gran, "PooledKv COW: b growth counts only 1 tail + 1 fixed + 1 unmapped");
+        check(b.back(14, shared, nullptr, refused, err) && shared.pool.taken() == 9 * gran,
+              "PooledKv COW: b backs tail + fixed using 3 granules instead of 6");
+        uint64_t off = 0;
+        check(b.shared_prefix_for_ptr(a, b_cells, a_cells, off) == 3 * gran && off == 0,
+              "PooledKv COW: shared_prefix_for_ptr reports 3 shared granules");
+        check(a.pool_held() == 3 * gran && b.pool_held() == 3 * gran,
+              "PooledKv COW: pool_held excludes the 3 shared granules");
+        {
+            std::unordered_set<unsigned long long> seen;
+            const uint64_t ua = a.unique_backing(seen);
+            const uint64_t ub = b.unique_backing(seen);
+            check(ua == 5 * gran && ub == 2 * gran, "PooledKv COW: unique_backing deduplicates shared pages");
+        }
+        auto read_dev = [](const uint8_t* ptr, uint64_t n) {
+            std::vector<uint8_t> h((size_t) n);
+            if (cudaMemcpy(h.data(), ptr, (size_t) n, cudaMemcpyDeviceToHost) != cudaSuccess) h.clear();
+            return h;
+        };
+        // D2D copy only unshared tail [3*gran, 14*(gran/4)).
+        const uint64_t tail_b = 14 * (gran / 4) - 3 * gran;
+        check(cudaMemcpy(b_cells + 3 * gran, a_cells + 3 * gran, tail_b, cudaMemcpyDeviceToDevice) == cudaSuccess,
+              "PooledKv COW: copy partial tail granule");
+        check(read_dev(b_cells, 14 * (gran / 4)) ==
+                  std::vector<uint8_t>(init.begin(), init.begin() + (ptrdiff_t) (14 * (gran / 4))),
+              "PooledKv COW: shared prefix + copied tail are bit-identical");
+
+        // A refused rewind must preserve the complete old suffix, including the private tail.
+        shared.pool.set_budget(shared.pool.taken());
+        check(!b.privatize_from(5, shared, nullptr, refused, err, 0, 6) && refused && b.backed() == 14 &&
+              b.shared_bytes() == 3 * gran && read_dev(b_cells, 14 * (gran / 4)) == read_dev(a_cells, 14 * (gran / 4)),
+              "PooledKv COW: refused rewind preserves both conversations");
+        shared.pool.set_budget(10 * gran);
+        check(b.privatize_bytes(5, 6) == gran && b.privatize_from(5, shared, nullptr, refused, err, 0, 6) &&
+              b.shared_bytes() == 2 * gran && b.backed() == 14,
+              "PooledKv COW: one free granule suffices for a mid-prefix rewind");
+        check(b.trim_read_only(6, shared) && shared.pool.taken() == 9 * gran,
+              "PooledKv COW: discard old tail only after privatization succeeds");
+        std::vector<uint8_t> mut(gran / 4, 0x6b);
+        check(cudaMemcpy(b_cells + 5 * (gran / 4), mut.data(), mut.size(), cudaMemcpyHostToDevice) == cudaSuccess,
+              "PooledKv COW: write rewound position 5 on b");
+        check(read_dev(a_cells, 4 * gran) == init, "PooledKv COW: a stays untouched after b rewind write");
+
+        // Stage an extension over a different live prefix, then refuse its unshared tail and roll back.
+        const auto old_b = read_dev(b_cells, 2 * gran);
+        const auto old_positions = b.backed();
+        shared.pool.set_budget(shared.pool.taken());
+        check(b.share_prefix_from(a, 14, shared, err, true) == 3 * gran &&
+              !b.back(14, shared, nullptr, refused, err) && refused, "PooledKv COW: replacement tail refused");
+        b.trim(old_positions, shared);
+        check(b.backed() == old_positions && read_dev(b_cells, 2 * gran) == old_b && read_dev(a_cells, 4 * gran) == init,
+              "PooledKv COW: failed replacement preserves the destination and source");
+        shared.pool.set_budget(12 * gran);
+
+        // Trim a to 0 while b still holds granule 0 -> only a's private pages (3 cells + 1 fixed + 1 unmapped = 5g) return!
+        a.trim(0, shared);
+        check(shared.pool.taken() == 4 * gran && b.privatize_bytes(0) == 0,
+              "PooledKv COW: trimming a returns only a's private bytes while b keeps granule 0 (now sole owner)");
+        check(b.privatize_from(0, shared, nullptr, refused, err) && shared.pool.taken() == 4 * gran && !b.has_read_only(),
+              "PooledKv COW: sole-owner flip on b allocates zero pool bytes");
+        b.trim(0, shared);
+        check(shared.pool.taken() == 0 && shared.reservoir.free_pages() == 6 && shared.reservoir.owned_pages() == 6,
+              "PooledKv COW: all pool budget and reservoir floor pages return cleanly");
+    }
+    {   // A replacement that needed one tail page succeeds without ever paying for a second prefix.
+        basalt::core::SharedKvPool shared;
+        shared.pool.set_budget(6 * gran);
+        basalt::core::PooledKv a, b;
+        auto* src = static_cast<uint8_t*>(a.add(gran / 4, 16, err, false, true));
+        auto* dst = static_cast<uint8_t*>(b.add(gran / 4, 16, err, false, true));
+        bool refused = false;
+        check(src && dst && a.back(14, shared, nullptr, refused, err) && b.back(4, shared, nullptr, refused, err),
+              "prepare four source pages and one private destination page");
+        check(cudaMemset(src, 17, 4 * gran) == cudaSuccess && cudaMemset(dst, 42, gran) == cudaSuccess,
+              "seed distinct prefixes");
+        check(b.share_prefix_from(a, 14, shared, err, true) == 3 * gran &&
+              b.back(14, shared, nullptr, refused, err) && shared.pool.free() == 0,
+              "stage two new aliases and reserve the private tail");
+        uint8_t first = 0;
+        check(cudaMemcpy(&first, dst, 1, cudaMemcpyDeviceToHost) == cudaSuccess && first == 42,
+              "staging preserves the old prefix");
+        check(b.share_prefix_from(a, 14, shared, err) == 3 * gran && shared.pool.free() == gran &&
+              cudaMemcpy(&first, dst, 1, cudaMemcpyDeviceToHost) == cudaSuccess && first == 17,
+              "commit replaces the old prefix and returns the private page");
+        b.trim(0, shared);
+        a.trim(0, shared);
+        check(shared.pool.taken() == 0, "replacement leaves the pool balanced");
+    }
     check(cudaGetLastError() == cudaSuccess, "no sticky error");
     std::printf(fails == 0 ? "elastic_array_test: ok\n" : "elastic_array_test: %d failures\n", fails);
     return fails == 0 ? 0 : 1;
