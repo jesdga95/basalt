@@ -183,6 +183,35 @@ class StoredPngs(unittest.TestCase):
         rows = zlib.compress(bytes((1 + 3 * size[0]) * size[1]), 1)
         self.check(pdf(picture(RGB, 8, rows, "/DeviceRGB", size=size)), png(RGB, 8, rows, size=size))
 
+    def test_a_large_colour_png_is_read_without_apply_configuration(self):
+        """An already-decoded PNG needs no pypdf setting, and a missing one keeps only large JPEGs out."""
+        import pypdf
+        size = 4400, 4300
+        rows = zlib.compress(bytes((1 + 3 * size[0]) * size[1]), 1)
+        colour = picture(RGB, 8, rows, "/DeviceRGB", size=size)
+        want = png(RGB, 8, rows, size=size)
+        with mock.patch("pypdf.apply_configuration", wraps=pypdf.apply_configuration) as more:
+            self.check(pdf(colour), want)
+        self.assertEqual(more.call_count, 0)
+        mixed = make_scans([FULL_PAGE % b"Im0" + b"q 200 0 0 200 20 580 cm /Photo Do Q"],
+                           {"Im0": colour, "Photo": jpeg_xobject(jpeg(4000, 6000))})
+        with mock.patch("pypdf.apply_configuration", wraps=pypdf.apply_configuration) as more:
+            self.assertEqual([shape(p) for p in read(mixed)[1]], [("JPEG", 4000, 6000)])
+        self.assertEqual(more.call_count, 1)
+        tie = {"Im0": colour, "Photo": jpeg_xobject(jpeg(*size))}
+        jpeg_first = make_scans([FULL_PAGE % b"Photo" + b"q 200 0 0 200 20 580 cm /Im0 Do Q"], tie)
+        png_first = make_scans([FULL_PAGE % b"Im0" + b"q 200 0 0 200 20 580 cm /Photo Do Q"], tie)
+        with mock.patch("pypdf.apply_configuration", wraps=pypdf.apply_configuration) as more:
+            self.assertEqual([shape(p) for p in read(jpeg_first)[1]], [("JPEG", *size)])
+            self.assertEqual([shape(p) for p in read(png_first)[1]], [("PNG", *size)])
+        self.assertEqual(more.call_count, 2)
+        with mock.patch("pypdf.apply_configuration"):
+            del pypdf.apply_configuration             # an older pypdf has none, and keeps only its JPEG limit
+            self.check(pdf(colour), want)
+            self.check(mixed, want)
+            self.check(jpeg_first, want)
+            self.check(png_first, want)
+
 
 class OtherPictures(unittest.TestCase):
     def test_a_png_that_pypdf_wrote_is_not_written_again(self):

@@ -55,8 +55,10 @@ public:
     /// Layer l's running count of each expert's pairs on the card, for its plan to add to; null for a drafter's layer and
     /// while an expert is off the card (the host's lookups count those windows).
     uint32_t* tally(int l) const;
-    /// Between windows: the pairs the card counted since the last call go to the tier's expert map.
-    void note_routes();
+    /// Between windows: send the card's route deltas to the tier's expert map and learned profile.
+    bool note_routes();
+    /// Finish the last window's lookups before a save, keeping warm decode copies between requests.
+    bool finish_profile(cudaStream_t stream, std::string& err);
 
     /// The off-card tier's choice log doubles as the window router's output, rows * k IDs per layer.
     int32_t* choices(int l, int rows) const;
@@ -108,6 +110,7 @@ public:
     bool failed(std::string& err) const;
 
 private:
+    bool finish_window(cudaStream_t stream, std::string& err, bool drain_restore, bool release_copies);
     struct Impl;
     TierExperts();
     std::unique_ptr<Impl> impl_;

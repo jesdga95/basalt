@@ -206,6 +206,9 @@ public:
     bool await_reads(std::string& err) { return visit_reads_ || finish_reads(err); }
     /// Whether `visit`, not `lookup`, reads the file experts: ExpertTierSpec::visit_reads, where it applies.
     bool visit_reads() const { return visit_reads_; }
+    /// How a model's prompt path opens its own reads of file experts: as the tier's refills (policy::refill_cache), but
+    /// BypassOnLinux where those use the file cache or there are none.
+    platform::FileCache prompt_cache() const { return prompt_cache_; }
     /// The CPU worker owns the layer's RAM places from launch to merge, then lookup owns them until launch.
     /// For distinct off-card ids, reuse the least recently visited places and mark reading. host_blob gives each
     /// destination. The visit ends when next_landed returns zero or less.
@@ -372,8 +375,8 @@ public:
     void report(const char* tag) const;
     /// Fully resident windows can bypass lookup. Count their routes in request and shutdown statistics.
     void record_resident_routes(int64_t routes) { hits_ += routes; }
-    /// The same windows' lookups per pair (layer-major), as the card counted them: the expert map's share of them.
-    void note_resident_routes(const std::vector<uint32_t>& pairs) { map_.add(pairs); }
+    /// The card's per-pair deltas feed both the expert map and the optional learned profile.
+    void note_resident_routes(const std::vector<uint32_t>& pairs);
     /// The routed experts so far: hits of the main card's slots, those plus the CPU's, a bus copy's or the second card's.
     int64_t hits() const { return hits_; }
     int64_t lookups() const { return hits_ + cpu_; }
@@ -391,8 +394,6 @@ public:
     void expert_pairs(std::vector<uint8_t>& pair_home, std::vector<uint32_t>& lookups);
     /// Append the learned order of this tier's slice of the model, with global layer numbers.
     void append_profile(std::vector<std::pair<int32_t, int32_t>>& pairs) const;
-    /// Append any trailing layers from the startup profile past this tier's slice (e.g. an unused drafter layer).
-    void append_profile_tail(std::vector<std::pair<int32_t, int32_t>>& pairs) const;
 
 #include "expert_tier_fields.inc"
 

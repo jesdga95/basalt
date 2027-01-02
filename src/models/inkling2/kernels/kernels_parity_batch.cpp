@@ -316,8 +316,10 @@ void test_router_select_plan() {
 // a range in which every thread's fold is the constant, so all of them store.
 void test_l2_fill() {
     std::printf("l2_fill\n");
+    constexpr int kL2OutRows = 2304, kL2OutCols = 3072;   // the output projection: rows x cols
     bool ok = true;
-    for (const size_t bytes : {(size_t) 16, (size_t) 4112, (size_t) 1 << 20, (size_t) kProj * (E / 32 * 34)}) {
+    for (const size_t bytes : {(size_t) 16, (size_t) 4112, (size_t) 1 << 20, (size_t) kProj * (E / 32 * 34),
+                               (size_t) kL2OutRows * (kL2OutCols / 32 * 34)}) {
         std::vector<uint32_t> h(bytes / 4);
         for (auto& v : h) v = (uint32_t) rng();
         uint32_t* d = dev(h);
@@ -363,21 +365,23 @@ void test_l2_fill() {
     failures += !refused;
 }
 
-// --bench-l2: the input projection a visit starts with (native_q8_planes_mmvq over the [kProj x E] planes) read from DRAM
-// against read from L2. The calls rotate over kMatrices distinct matrices, as a window's visits do, so a call's matrix was
-// last read kMatrices - 1 matrices earlier (cold). Warm: the same matrix's call just before. Filled: l2_fill of the matrix
-// at two blocks a multiprocessor, an idle gap a wait on the CPU pool would give, then the call. Medians of per-call times.
-void bench_projection_l2() {
+// --bench-l2: the input projection a visit starts with (native_q8_planes_mmvq over the [kProj x E] planes) and the output
+// projection (the [2304 x 3072] planes) read from DRAM against read from L2. The calls rotate over kMatrices distinct
+// matrices, as a window's visits do, so a call's matrix was last read kMatrices - 1 matrices earlier (cold). Warm: the
+// same matrix's call just before. Filled: l2_fill of the matrix on the grid decode uses (two blocks a multiprocessor for
+// the input projection, one for the output), an idle gap a wait on the CPU pool would give, then the call. Medians of
+// per-call times.
+void bench_projection_shape(const char* what, int out_rows, int cols, int sm_blocks, std::initializer_list<int> rows_list) {
     constexpr int kMatrices = 48, kRounds = 3, kMaxRows = 8;
-    const size_t plane_bytes = (size_t) kProj * E + (size_t) kProj * (E / 32) * 2;
-    const size_t x_bytes = (size_t) kMaxRows * (E / 32) * 36;
+    const size_t plane_bytes = (size_t) out_rows * cols + (size_t) out_rows * (cols / 32) * 2;
+    const size_t x_bytes = (size_t) kMaxRows * (cols / 32) * 36;
     char* planes = nullptr;
     void* xq = nullptr;
     float* y = nullptr;
     uint32_t* sink = nullptr;
     cudaMalloc(&planes, plane_bytes * kMatrices);
     cudaMalloc(&xq, x_bytes);
-    cudaMalloc(&y, (size_t) kMaxRows * kProj * sizeof(float));
+    cudaMalloc(&y, (size_t) kMaxRows * out_rows * sizeof(float));
     cudaMalloc(&sink, sizeof(uint32_t));
     cudaMemset(planes, 0x11, plane_bytes * kMatrices);   // codes 17, fp16 scales 0x1111: finite
     cudaMemset(xq, 0x11, x_bytes);
@@ -403,13 +407,13 @@ void bench_projection_l2() {
         cudaStreamSynchronize(s);
         std::this_thread::sleep_for(std::chrono::microseconds(200));
     };
-    std::printf("projection L2 bench: [%d x %d] planes, %.2f MB, rotating over %d matrices (%.0f MB); %d calls a point\n",
-                kProj, E, plane_bytes / 1e6, kMatrices, plane_bytes * kMatrices / 1e6, kMatrices * kRounds);
+    std::printf("projection L2 bench%s: [%d x %d] planes, %.2f MB, rotating over %d matrices (%.0f MB); %d calls a point\n",
+                what, out_rows, cols, plane_bytes / 1e6, kMatrices, plane_bytes * kMatrices / 1e6, kMatrices * kRounds);
     int sms = 0;
     cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0);
-    const int blocks = 2 * sms;
-    for (const int rows : {1, 2, 3, 4, 5, 6, 8}) {
-        const auto gemv = [&](int m) { bk::native_q8_planes_mmvq(planes + (size_t) m * plane_bytes, xq, y, E, kProj, rows, s); };
+    const int blocks = sm_blocks * sms;
+    for (const int rows : rows_list) {
+        const auto gemv = [&](int m) { bk::native_q8_planes_mmvq(planes + (size_t) m * plane_bytes, xq, y, cols, out_rows, rows, s); };
         std::vector<double> cold, warm, fill, fill_k;
         for (int m = 0; m < kMatrices; ++m) gemv(m);   // every matrix touched once before the first timed round
         for (int r = 0; r < kRounds; ++r)
@@ -426,14 +430,19 @@ void bench_projection_l2() {
                 fill.push_back(timed([&] { gemv(m); }));
             }
         const double c = median(cold), w = median(warm), f = median(fill), k = median(fill_k);
-        std::printf("projection L2 bench: T=%d cold %.1f us (%.0f GB/s), warm %.1f us, after l2_fill %.1f us (saving %.1f); "
-                    "l2_fill %dx256 %.1f us (%.0f GB/s)\n", rows, c, plane_bytes / c / 1e3, w, f, c - f, blocks, k,
+        std::printf("projection L2 bench%s: T=%d cold %.1f us (%.0f GB/s), warm %.1f us, after l2_fill %.1f us (saving %.1f); "
+                    "l2_fill %dx256 %.1f us (%.0f GB/s)\n", what, rows, c, plane_bytes / c / 1e3, w, f, c - f, blocks, k,
                     plane_bytes / k / 1e3);
     }
     cudaStreamDestroy(s);
     cudaEventDestroy(e0);
     cudaEventDestroy(e1);
     for (void* p : {(void*) planes, xq, (void*) y, (void*) sink}) cudaFree(p);
+}
+
+void bench_projection_l2() {
+    bench_projection_shape("", kProj, E, 2, {1, 2, 3, 4, 5, 6, 8});
+    bench_projection_shape(" output [2304 x 3072]", 2304, 3072, 1, {1, 2, 3});
 }
 
 }  // namespace inkling2_kernels_parity_detail

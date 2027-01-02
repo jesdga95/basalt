@@ -1,0 +1,38 @@
+{
+  "submitter": "puiul",
+  "date": "2026-12-26",
+  "commit": "14a54d7236",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Qwen3.6-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 575,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 28.3,
+      "sm_mhz": 2895,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 504,
+  "cpu": "AMD EPYC 7663, 48 cores",
+  "ram_gbps": 156.2,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 26220.1,
+  "prefill_64k_tps": 22782.8,
+  "decode_tps": 999.9,
+  "decode_conv_tps": 639.6,
+  "decode_struct_tps": 1260.6,
+  "decode_prose_tps": 594.3,
+  "accept_conv_pct": 56.5,
+  "accept_struct_pct": 97.5,
+  "accept_prose_pct": 58.4,
+  "draft_len_conv": 3.1,
+  "draft_len_struct": 6.6,
+  "draft_len_prose": 2.3,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

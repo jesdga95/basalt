@@ -93,6 +93,10 @@ public:
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt mistral5")) return code;
+        if (!o.expert_profile_save.empty() && o.gpu_mode == "tensor") {
+            basalt::log::error("basalt mistral5", "%s", kNoTensorProfileSave);
+            return 2;
+        }
         if (o.mmap_experts && o.gpu_mode == "tensor") {
             basalt::log::error("basalt mistral5", "--mmap-experts is not supported with --gpu-mode tensor");
             return 2;

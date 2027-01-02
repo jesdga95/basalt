@@ -201,7 +201,7 @@ int main() {
         const int64_t ML = 29, ME = 8;
         std::vector<Pair> m_pairs;
         for (int l = 0; l < ML; ++l) {
-            std::vector<int32_t> ord = {0, 1, 2, 3, 4, 5, 6, 7};
+            std::vector<int32_t> ord = {3, 1, 2, 0, 4, 5, 6, 7};
             uint64_t cnt[8] = {1, 2, 3, 4, 5, 6, 7, 8};
             if (l == 28) std::memset(cnt, 0, sizeof(cnt));   // untouched tail drafter layer keeps startup order
             basalt::core::rank_by_lookups(ord, cnt, [](int) { return 64ull; });
@@ -217,7 +217,7 @@ int main() {
               "29-layer learned profile reloads identically on restart");
         std::vector<int32_t> rank_full, rank_trunk;
         check(basalt::core::build_expert_rank(m_back, ML, 0, ML, ME, rank_full, merr) &&
-                  rank_full[0] == 7 && rank_full[28 * ME + 0] == 0,
+                  rank_full[0] == 7 && rank_full[28 * ME] == 3 && rank_full[28 * ME + 3] == 0,
               "full-model reload puts hottest trunk expert first and preserves untouched tail layer");
         check(basalt::core::build_expert_rank(m_back, ML, 0, 28, ME, rank_trunk, merr) &&
                   rank_trunk[0] == 7 && rank_trunk[27 * ME + 0] == 7,

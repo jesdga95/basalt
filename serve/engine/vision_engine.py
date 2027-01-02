@@ -88,7 +88,8 @@ class EngineVision(Vision):
         """Shutdown: the work folder goes with the embeddings cached in it."""
         self._close_workdir()
 
-    def _encode_pinned(self, images: list[bytes], pins: list[str], need: set = frozenset()) -> list[Media]:
+    def _encode_pinned(self, images: list[bytes], pins: list[str], need: set = frozenset(),
+                       stats: dict | None = None) -> list[Media]:
         """Every image whose rows the request has to carry and that is not cached goes to the engine in one call, so it
         borrows its slots once for a few of them."""
         keys, datas = [], {}                              # each key is pinned where it is known; datas[k] hashes to k
@@ -146,7 +147,15 @@ class EngineVision(Vision):
                     todo.append(k)
                 else:
                     results[k] = self._carried(k, blob)
+            def tally() -> None:
+                # todo is deduplicated and excludes the named and verified rows: each of its keys is one encode,
+                # every other row is a resend of a cached or named one.
+                if stats is not None:
+                    stats["encoded"] += len(todo)
+                    stats["cached"] += len(keys) - len(todo)
+
             if not todo:
+                tally()
                 debug.record_batch(keys, named, results, parsed)
                 return answer()
             # per attempt, as on the sidecar path: the engine holds an image while it reads it
@@ -182,6 +191,7 @@ class EngineVision(Vision):
                         self._media_handles[k] = handle
                 if error is not None:                     # what was encoded stays in the cache
                     raise error
+                tally()
             finally:
                 for img, part in jobs:
                     _unlink_quietly(img)

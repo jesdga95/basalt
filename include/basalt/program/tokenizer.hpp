@@ -106,6 +106,13 @@ private:
         uint8_t ids_len = 0;
         uint16_t pad = 0;
     };
+    struct LeadingRun {
+        uint64_t tag = 0;
+        PreTokenize split = nullptr;
+        bool ignore_merges = false, spm = false;
+        std::string text;
+        std::vector<int32_t> ids;
+    };
     struct HeapItem {
         uint32_t rank;
         uint32_t pos;
@@ -118,6 +125,7 @@ private:
     void merge_scan(int32_t* sym, size_t count, std::vector<int32_t>& out) const;
     bool merge_piece(const uint8_t* p, size_t n, std::vector<int32_t>& out, std::string& err);
     bool encode_plain(std::string_view text, std::vector<int32_t>& out, std::string& err);
+    bool encode_leading(std::string_view part, std::vector<int32_t>& out, std::string& err);
     void memo_grow();
     static void build_literals(LiteralSet& set, const std::vector<Literal>& all);
 
@@ -148,6 +156,8 @@ private:
     std::vector<uint8_t> dead_;
     std::vector<HeapItem> heap_;
     std::vector<Span> plain_spans_;
+    LeadingRun leading_;
+    uint64_t previous_tag_ = 0;
 };
 
 }  // namespace basalt::program

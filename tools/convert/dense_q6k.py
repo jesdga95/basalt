@@ -109,7 +109,7 @@ class DenseQ6K:
                    src[0] if src else None, src[1] if src else 0, self.layout.get(name))
 
     def chunks(self, name, info, pack, gguf_off, pool):
-        for blob, worst in pool.imap(_q6k_job, self.jobs(name, info, pack, gguf_off), chunksize=1):
+        for blob, worst in pool.map(_q6k_job, self.jobs(name, info, pack, gguf_off), chunksize=1):
             if not (worst <= 1.05):
                 raise ConvertError(f"{name}: the BF16 source is {worst:.2f} Q8_0 steps from the pack's copy")
             self.worst = max(self.worst, worst)

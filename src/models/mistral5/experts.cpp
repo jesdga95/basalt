@@ -577,15 +577,16 @@ uint32_t* TierExperts::tally(int l) const {
     return p.off || l >= p.learn_layers ? nullptr : p.d_tally + (size_t) l * p.n_expert;
 }
 
-void TierExperts::note_routes() {
+bool TierExperts::note_routes() {
     Impl& p = *impl_;
     if (!p.routes.sample([&](uint32_t* dst, size_t n) {
             return core::device_copy(dst, p.d_tally, n * sizeof(uint32_t), cudaMemcpyDeviceToHost) == cudaSuccess;
         })) {
         cudaGetLastError();   // the map goes without this second's counts; the next read has them
-        return;
+        return false;
     }
     p.tier->note_resident_routes(p.routes.delta);
+    return true;
 }
 
 int32_t* TierExperts::choices(int l, int rows) const {
@@ -720,6 +721,15 @@ void TierExperts::settle_rows(int row0, int kept) {
 }
 
 bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err, bool drain_restore) {
+    return finish_window(stream, err, drain_restore, /*release_copies=*/true);
+}
+
+bool TierExperts::finish_profile(cudaStream_t stream, std::string& err) {
+    if (!impl_->log_rows) return !failed(err);
+    return finish_window(stream, err, /*drain_restore=*/false, /*release_copies=*/false);
+}
+
+bool TierExperts::finish_window(cudaStream_t stream, std::string& err, bool drain_restore, bool release_copies) {
     Impl& p = *impl_;
     if (failed(err)) return false;
     if (p.tier->reads_open()) {
@@ -729,8 +739,10 @@ bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err, bool drain
         }
         return p.ready(stream, err, /*window=*/false, drain_restore);
     }
-    if (p.copies.active()) p.tables = false;
-    if (!p.copies.release(stream, err)) return false;
+    if (release_copies) {
+        if (p.copies.active()) p.tables = false;
+        if (!p.copies.release(stream, err)) return false;
+    }
     if (!p.ready(stream, err, /*window=*/false, drain_restore)) return false;
     if (!p.learn(err, /*wait_merge=*/false)) {
         p.fail(err);

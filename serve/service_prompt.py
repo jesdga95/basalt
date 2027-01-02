@@ -58,7 +58,10 @@ class ServicePrompt:
     def chat_tools(self, choice, tools, raw_tools=None):
         """Resolve tool choice once for prompt rendering, reply parsing and the forced opening."""
         def opening(name):
-            if name and not (self.grammar_engine and tool_grammar_enabled(self.grammar, raw_tools, tools)):
+            guarded = self.grammar_engine and tool_grammar_enabled(self.grammar, raw_tools, tools)
+            if name is None and guarded:
+                return self.dialect.required_opening(tools, lambda text: self.tok.encode(text, parse_special=False))
+            if name and not guarded:
                 return self.dialect.unguarded_opening(name, tools)
             return self.dialect.forced_opening(name)
 

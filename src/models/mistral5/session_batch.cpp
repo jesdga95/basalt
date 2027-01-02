@@ -33,6 +33,8 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
     bool refused = false;
     if (!ensure(r.pos + r.n_tokens, refused, err)) return false;   // a refusal leaves the state as it was
     if (!prompt_end(err)) return false;
+    window_cold_ = false;
+    capture_ms_ = 0.0;
     stale_ = true;   // until the window is in (batch_end)
     cells_valid_ = std::min(cells_valid_, r.pos);
     keep_restored(r.pos);
@@ -92,20 +94,42 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
 // MTP block's.
 void Session::stage_row_kv(int slot, bool mtp) {
     BatchScratch& b = m_.batch();
-    const int layers = g_.sdsa_layers(), L = 2 * layers + 1;
+    const int layers = g_.sdsa_layers(), L = 2 * layers + 1, TL = layers + 1;
+    const bool tail = m_.kv_host_vmm();
     uint8_t** h = b.row_kv_h + (size_t) slot * L * kBatchCap;
+    const size_t tslot_off = (size_t) slot * TL * kBatchCap;
+    const uint8_t** td_h = tail ? b.row_tail_data_h + tslot_off : nullptr;
+    int32_t** tt_h = tail ? b.row_tail_tags_h + tslot_off : nullptr;
     for (const Seg& sg : segs_)
         for (int r = sg.row0; r < sg.row0 + sg.rows; ++r) {
-            if (mtp) h[(size_t) (L - 1) * kBatchCap + r] = sg.s->mtp_cache_.kv;
-            else
+            if (mtp) {
+                const SdsaCache& sc = sg.s->mtp_cache_;
+                h[(size_t) (L - 1) * kBatchCap + r] = sc.kv;
+                if (tail) {
+                    const size_t tidx = (size_t) layers * kBatchCap + r;
+                    td_h[tidx] = sc.tail_data;
+                    tt_h[tidx] = sc.tail_tags;
+                }
+            } else {
                 for (int l = 0; l < layers; ++l) {
                     const SdsaCache& c = sg.s->caches_[(size_t) l];
                     h[(size_t) (2 * l) * kBatchCap + r] = c.kv;
                     h[(size_t) (2 * l + 1) * kBatchCap + r] = c.idx;
+                    if (tail) {
+                        const size_t tidx = (size_t) l * kBatchCap + r;
+                        td_h[tidx] = c.tail_data;
+                        tt_h[tidx] = c.tail_tags;
+                    }
                 }
+            }
         }
     const size_t first = mtp ? (size_t) (L - 1) * kBatchCap : 0, n = mtp ? kBatchCap : (size_t) (L - 1) * kBatchCap;
     cudaMemcpyAsync(b.row_kv + first, h + first, n * sizeof(void*), cudaMemcpyHostToDevice, stream_);
+    if (tail) {
+        const size_t tfirst = mtp ? (size_t) layers * kBatchCap : 0, tn = mtp ? kBatchCap : (size_t) layers * kBatchCap;
+        cudaMemcpyAsync(b.row_tail_data + tfirst, td_h + tfirst, tn * sizeof(void*), cudaMemcpyHostToDevice, stream_);
+        cudaMemcpyAsync(b.row_tail_tags + tfirst, tt_h + tfirst, tn * sizeof(void*), cudaMemcpyHostToDevice, stream_);
+    }
     if (mtp) return;
     GdpSeg* gs = b.gseg_h + (size_t) slot * basalt::kernels::kWindowSegsMax;
     uint8_t* seg_of = b.seg_of_h + (size_t) slot * kBatchCap;
