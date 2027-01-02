@@ -31,6 +31,7 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
         return false;
     }
     bool refused = false;
+    if (!privatize(r.pos, r.pos + r.n_tokens, refused, err)) return false;
     if (!ensure(r.pos + r.n_tokens, refused, err)) return false;   // a refusal leaves the state as it was
     if (!prompt_end(err)) return false;
     window_cold_ = false;
