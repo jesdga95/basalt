@@ -15,6 +15,7 @@ import time
 import weakref
 
 HISTORY = 60
+_STOP_WAIT_S = 2.0  # an unresponsive driver must not keep the server alive
 
 
 # ------------------------------------------------------------------------------------------------ NVML
@@ -91,7 +92,9 @@ class _Nvml:
         if self.lib is None:
             return
         # Short-lived readers in vram.py share this initialization with the sampler.
-        weakref.finalize(self, _release_nvml, self.lib)
+        # At interpreter exit weakref would run even a live reader's finalizer,
+        # possibly while another thread is inside an NVML call with the GIL released.
+        weakref.finalize(self, _release_nvml, self.lib).atexit = False
         try:
             h = ctypes.c_void_p()
             get = getattr(self.lib, "nvmlDeviceGetHandleByIndex_v2", None) or self.lib.nvmlDeviceGetHandleByIndex
@@ -342,7 +345,8 @@ class Telemetry:
         self._set_cards([] if active_cards else (gpu_indices if gpu_indices is not None else [0]))
         self._disk_prev = None
         self._stopped = threading.Event()
-        threading.Thread(target=self._loop, daemon=True).start()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
 
     def _set_cards(self, indices):
         """Only the sampler owns readers. Publish card changes together with their history."""
@@ -365,9 +369,11 @@ class Telemetry:
             self.gpu_hist = {i: self.gpu_hist.get(i) or {k: collections.deque(maxlen=HISTORY) for k in GPU_SERIES}
                              for i, _ in self.gpus}
 
-    def stop(self) -> None:
-        """End the sampling thread; the readings taken so far stay readable."""
+    def stop(self, *, wait: bool = False) -> None:
+        """Signal the sampler. On close allow a native read to finish, without forcing a reader release."""
         self._stopped.set()
+        if wait and threading.current_thread() is not self._thread:
+            self._thread.join(timeout=_STOP_WAIT_S)
 
     def stopped(self) -> bool:
         return self._stopped.is_set()
@@ -445,7 +451,7 @@ class Telemetry:
                 except Exception:  # noqa: BLE001 - keep CPU, RAM and disk available if discovery fails
                     self._set_cards([])
             self.record(self.sample())
-            if self.tick:
+            if self.tick and not self._stopped.is_set():
                 try:
                     self.tick()
                 except Exception:  # noqa: BLE001 - telemetry must never take the server down
