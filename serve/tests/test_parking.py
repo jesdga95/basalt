@@ -261,10 +261,15 @@ class Parking(Base):
         self.assertEqual(self.events.count(("start", "A")), 2)
         self.assertIs(self.router.current, self.svcs["A"])
 
-    def test_partial_pool_departure_does_not_cache_active_siblings(self):
+    def load_pool(self):
         a, b = self.svcs["A"], self.svcs["B"]
         self.router.pools[a] = (a, b)
+        self.router.primary.update({a: a, b: a})
         self.assertEqual(self.chat("A")[0], 200)
+        return a, b
+
+    def test_partial_pool_departure_does_not_cache_active_siblings(self):
+        a, b = self.load_pool()
         self.REFUSE = {"B": "RAM short"}
         with mock.patch.object(b.engine, "unload", side_effect=EngineStuck("still releasing")):
             self.assertEqual(self.chat("C")[0], 503)
@@ -272,6 +277,31 @@ class Parking(Base):
         self.assertEqual(self.parked(), [])
         self.assertIn(("evict", "A"), self.events)
         self.assertTrue(b.engine.alive())
+        self.assertEqual(self.chat("A")[0], 200)
+
+    def test_stuck_woken_replica_keeps_pool_active_and_evicts_sleeper(self):
+        a, b = self.load_pool()
+        self.assertEqual(self.chat("C")[0], 200)
+        self.assertEqual(self.parked(), ["A", "B"])
+        with mock.patch.object(b.engine, "wake", side_effect=WakeBlocked("card busy")), \
+                mock.patch.object(a.engine, "unload", side_effect=EngineStuck("still releasing")):
+            self.assertEqual(self.chat("A")[0], 503)
+        self.assertIs(self.router.current, a)
+        self.assertIn(("wake", "A"), self.events)
+        self.assertTrue(a.engine.alive())
+        self.assertEqual(self.parked(), ["C"])
+        self.assertIn(("evict", "B"), self.events)
+        self.assertFalse(b.engine.alive())
+
+    def test_blocked_wake_evicts_oversized_target_without_displacing_victim(self):
+        self.assertEqual(self.chat("A")[0], 200)
+        self.assertEqual(self.chat("B")[0], 200)
+        self.HELD = dict(self.HELD, A=self.BUDGET + 1)
+        with mock.patch.object(self.engines["A"], "wake", side_effect=WakeBlocked("card busy")):
+            self.assertEqual(self.chat("A")[0], 503)
+        self.assertEqual(self.parked(), ["B"])
+        self.assertIn(("evict", "A"), self.events)
+        self.assertFalse(self.engines["A"].alive())
 
     def test_blocked_wake_restores_target_within_budget(self):
         self.router.cache.budget_mib = 3000
