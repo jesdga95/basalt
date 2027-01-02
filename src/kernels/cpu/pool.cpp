@@ -783,6 +783,15 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
         }
         for (int e = 0; e < n; ++e) fused_[(size_t) e].gu_left.store(G * group_gu_parts_, std::memory_order_relaxed);
         const int per = n * (group_gu_parts_ + group_d_parts_);
+        // Each group's head packs this per-group task count into 16 bits (pack_head), so it must fit.  The
+        // non-grouped path clamps its parts to the cap (split_multi_batch) and begin_batch rejects an over-range
+        // total, but this path publishes directly - surface an over-range shape clearly rather than truncate it.
+        if (per > 0xffff) {
+            basalt::log::error("basalt", "grouped expert batch: %d jobs over %d groups is %d tasks per group, past "
+                                         "the pool's 16-bit per-group indexing",
+                               n, G, per);
+            std::abort();
+        }
         tasks = G * per;
         mode_.store(9, std::memory_order_release);
         njobs_ = tasks;
