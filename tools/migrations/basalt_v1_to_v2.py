@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -50,6 +51,8 @@ def new_meta(meta: dict) -> dict:
 
 
 def migrate(src: Path, out: Path, *, force: bool = False) -> None:
+    if not force and os.path.lexists(out):
+        die(f"{out} exists (use --force to overwrite)")
     if out.resolve() == src.resolve():
         die("NEW must be another file than OLD")
     try:
@@ -97,7 +100,10 @@ def migrate(src: Path, out: Path, *, force: bool = False) -> None:
         ok = True
     finally:
         if not ok:
-            w.f.close()
+            try:
+                w.f.close()
+            except OSError:
+                pass  # Preserve the original failure even if close retries a failed flush.
             partial.unlink(missing_ok=True)
     publish_pack(partial, out, force)
     print(f"done: {len(w.entries)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - t0:.1f} s -> {out}")
@@ -112,8 +118,6 @@ def main():
     src, out = Path(a.old), Path(a.new)
     if not src.is_file():
         die(f"missing input: {src}")
-    if out.exists() and not a.force:
-        die(f"{out} exists (use --force to overwrite)")
     migrate(src, out, force=a.force)
 
 
