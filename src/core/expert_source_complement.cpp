@@ -685,10 +685,10 @@ bool FileExpertSource::finish_complement(bool unbuffered, std::string& err) {
     if (complement_bytes_ > 0 && !complement_pinned_) {
         if (pc.pin_requested) {
             basalt::log::warn("basalt",
-                              "FileExpertSource: PCIe expert fetch disabled: cache complement is not page-locked");
+                              "FileExpertSource: PCIe expert fetch disabled for the cache complement (page-lock failed)");
         } else {
             basalt::log::info("basalt",
-                              "FileExpertSource: PCIe expert fetch disabled: cache complement is unpinned RAM");
+                              "FileExpertSource: PCIe expert fetch disabled for the cache complement (unpinned RAM)");
         }
     }
     if (lend) {

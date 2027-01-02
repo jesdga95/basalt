@@ -202,7 +202,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                                                                                  : (size_t) slot * (size_t) d.cache_blob));
                 } else if (d.peer != nullptr && d.peer->has(d.layers, e)) {
                     kd = 2;                        // multi-GPU: the second GPU computes it
-                } else if (to_bus[q]) {
+                } else if (to_bus[q] && d.src->blob(d.layers, e) != nullptr) {
+                    // Count one RAM read per selected expert. CPU misses call blob() when their jobs are built.
                     int cnt = 0;
                     for (int64_t i = i0; i < n; ++i) cnt += first_of[i] == i0;
                     kd = 1;
