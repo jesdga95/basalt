@@ -34,10 +34,18 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (model::Result b = ensured(r.pos + r.n_tokens); !b.ok()) return b;   // a refusal leaves the state as it was
     std::string err;
     if (!prompt_end(err, /*defer_peer=*/true)) return {model::Status::Error, "mistral5: " + err};
+    // Drawn MTP drafts (TP=2): eligibility from this request alone (the engine marks windows whose drafts are the
+    // drafter's own; a seeded request never draws — draw_drafts is already false for it).
+    drawn_active_ = m_.tp2() && r.drawn_drafts && r.sampling && r.sampling->draw_drafts && !r.sampling->greedy &&
+                    r.sampling->temperature > 0.0f && draws_.bias() == nullptr && r.sampling->logit_bias == nullptr &&
+                    r.sampling->allow_mask == nullptr;
+    drawn_seed_ = r.sampling ? r.sampling->seed : 0;
+    drawn_temp_ = r.sampling ? r.sampling->temperature : 0.0f;
     window_cold_ = false;
     capture_ms_ = 0.0;
     stale_ = true;   // until the window is in
     cells_valid_ = std::min(cells_valid_, r.pos);
+    keep_restored(r.pos);
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     bool tp2_synced = false;

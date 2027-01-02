@@ -224,8 +224,15 @@ void guard_calls_cases() {
     CHECK(goes_on(kSelf) == 0 && goes_on(cat({kSelf, kNext})) == 0 && goes_on(cat({kUser, {"plan"}, kEnd, {"<|start|>", "assistant"}})) == 0);
     CHECK(goes_on(cat({kSelf, kNext, {" to=", "user"}})) == 0);
     CHECK(goes_on(cat({kUser, {"plan"}})) == -1 && goes_on(cat({kUser, {"plan"}, kNext, kSelf})) == -1);
-    // a header with no control token before it counts there as it does while the reply is written
-    for (const Text& bare : {cat({kSelf, {"<|eom|>"}, kUser}), cat({kSelf, kUser})}) {
+    // A recap is still thinking, both live and when the prompt resumes the reply.
+    for (const Text& recap : {cat({kSelf, kUser}), cat({kSelf, {"\n", "assistant"}, kUser, {"plan"}, kUser}),
+                              cat({kSelf, {"<|start|>", "assistant"}, kUser}), cat({kSelf, {"<|start|>", "user"}, kMsg})}) {
+        CHECK(goes_on(recap) == 0 && refused(cat({recap, kEnd})) == (int) recap.size());
+        CHECK(refused(cat({recap, kNext, kUser, kEnd})) == -1);
+        CHECK(refused(cat({recap, kFact, call, kEnd})) == -1);
+    }
+    {
+        const Text bare = cat({kSelf, {"<|eom|>"}, kUser});
         CHECK(goes_on(cat({bare, {"plan"}})) == -1 && refused(cat({bare, {"plan"}, kEnd})) == -1);
         CHECK(goes_on(cat({bare, {"plan"}, kNext, kSelf})) == -1);
     }
@@ -236,6 +243,56 @@ void guard_calls_cases() {
     // A call inside the thinking stays text. After its close another tag can repeat until the thinking budget ends.
     form.trigger_pattern = "<\\|message\\|>\\n?(<atem:function_calls>)";
     set_tool_form(form);
+    CHECK(refused(cat({kSelf, kUser, {"<", "atem", " ", "q"}, kNext, kUser, kEnd})) == -1);
+    CHECK(refused(cat({kSelf, kUser, call, kNext, kUser, kEnd})) == -1);
+    {
+        const ReplyForm saved_reply = reply_form();
+        ReplyForm reply;
+        reply.answer_header = " to=user<|message|>";
+        set_reply_form(reply);
+        for (const char* json : {R"({"kind":"json_object"})", R"({"kind":"json_object","tools":[{"name":"fact","parameters":{"type":"object"}}]})"}) {
+            Guard g(pv);
+            CHECK(g.begin(json, prompt, 2, err) && g.on());
+            const auto v = ids(cat({kSelf, kUser, {"plan"}, kNext, kUser, {"plan"}}));
+            CHECK(g.scan(v.data(), (int) v.size(), 0) == (int) v.size() - 1);
+        }
+        // A roleless header can open a thought. A different role quoting the same recipient cannot.
+        for (bool roleless : {false, true}) {
+            const Text header = cat({{"<|start|>"}, roleless ? Text{} : Text{"user"}, kSelf});
+            for (bool resume : {false, true}) {
+                const auto before = ids(cat({{"<|start|>", "assistant"}, resume ? header : Text{}}));
+                const std::vector<int64_t> prefix(before.begin(), before.end());
+                Guard g(pv);
+                CHECK(g.begin(R"({"kind":"json_object"})", prefix.data(), prefix.size(), err));
+                const auto v = ids(cat({resume ? Text{} : header, kUser, {"plan"}}));
+                CHECK(g.scan(v.data(), (int) v.size(), 0) == (roleless ? -1 : (int) v.size() - 1));
+            }
+        }
+        set_reply_form(saved_reply);
+    }
+    // Resuming at an offered tool's header must still guard the opening tag.
+    for (const Text& separator : {Text{}, Text{"<|eom|>"}}) {
+        const auto before = ids(cat({{"<|start|>", "assistant"}, kSelf, separator, kFact}));
+        const std::vector<int64_t> prefix(before.begin(), before.end());
+        Guard g(pv);
+        CHECK(g.begin(req, prefix.data(), prefix.size(), err));
+        const auto v = ids({"<", "atempo"});
+        CHECK(g.scan(v.data(), (int) v.size(), 0) == 1);
+    }
+    {
+        Guard g(pv);
+        const auto before = ids(cat({{"<|start|>", "assistant"}, kUser, kNext, kSelf, {"<|start|>", "user"}}));
+        const std::vector<int64_t> resumed(before.begin(), before.end());
+        CHECK(g.begin(req, resumed.data(), resumed.size(), err));
+        const auto v = ids(cat({kMsg, {"plan"}, kUser, call, {"</"}}));
+        CHECK(g.scan(v.data(), (int) v.size(), 0) == (int) v.size() - 1);
+    }
+    {
+        Guard g(pv);
+        CHECK(g.begin(R"({"kind":"tools","tools":[{"name":"user","parameters":{"type":"object"}}]})", prompt, 2, err));
+        const auto v = ids(cat({kSelf, kUser, {"plan"}, kNext, kUser, {"plan"}, kEnd}));
+        CHECK(g.scan(v.data(), (int) v.size(), 0) == -1);
+    }
     const Text thought = {" to=", "self", "<|message|>", "plan"}, draft = cat({thought, call});
     const int drafted = (int) draft.size();
     CHECK(refused(cat({draft, {"</", "atem", ":", "invoke", ">"}})) == drafted);

@@ -408,6 +408,56 @@ int main() {
     CHECK(plan_chunk(d, 24 * GiB, kMargin, 554).chunk == 1024);
     CHECK(plan_chunk(d, 24 * GiB, kMargin, kMaxChunk / 2).chunk == kMaxChunk / 2);
     CHECK(plan_chunk(d, 24 * GiB, kMargin, kMaxChunk / 2 + 1).chunk == kMaxChunk);
+    // dual-chunk eligibility geometry shared by tier lending and run_rows
+    {
+        Dims flash = d;
+        flash.n_expert = 384;
+        CHECK(dual_extra_bytes(flash, 0) == 0);
+        CHECK(dual_extra_bytes(flash, -16) == 0);
+        Dims stq = flash;
+        stq.stq_dq_bytes = 256ull << 20;
+        CHECK(dual_extra_bytes(stq, kMaxChunk) == 0);
+        Dims no_nat = flash;
+        no_nat.native_experts = false;
+        CHECK(dual_extra_bytes(no_nat, kMaxChunk) == 0);
+        const uint64_t d8 = dual_extra_bytes(flash, 8192);
+        const uint64_t d16 = dual_extra_bytes(flash, kMaxChunk);
+        CHECK(d8 > 0 && d8 < d16);
+        CHECK(d16 < workspace_bytes(flash, kMaxChunk));
+
+        std::vector<int> ratios(40, 4);
+        for (int il = 20; il < 40; ++il) ratios[(size_t) il] = 1;
+        const std::vector<int> eng{1, 14};
+        CHECK(prompt_skip_layer(true, 40, ratios, eng) == 20);
+        CHECK(prompt_skip_layer(false, 40, ratios, eng) == -1);
+        CHECK(prompt_skip_layer(true, 40, ratios, {1, 20}) == -1);
+        std::vector<int> r_bad = ratios;
+        r_bad[25] = 4;
+        CHECK(prompt_skip_layer(true, 40, r_bad, eng) == -1);
+        CHECK(prompt_skip_layer(true, 40, std::vector<int>(40, 1), eng) == -1);
+
+        const int yl = 20;
+        const int cap = kMaxChunk;   // 16384 * 6 >= kAheadPairs
+        const int64_t cut_margin = 20 * 127 + 128;   // far_below margin for (40-20) compressed layers at window 128
+        // At rows_after = 0 cut_rel = total - cut_margin, so cut_rel >= cap iff total >= cap + cut_margin.
+        const int64_t first_pair_min_tokens = cap + cut_margin;
+        CHECK(first_pair_min_tokens >= cap + kDualMinChunkTokens);
+        CHECK(dual_pair_shape_ok(flash, cap, cap, kDualMinChunkTokens, cap, yl));
+        CHECK(!dual_pair_shape_ok(flash, cap, cap, kDualMinChunkTokens - 1, cap, yl));
+        CHECK(!dual_pair_shape_ok(flash, cap, cap, kDualMinChunkTokens, cap - 1, yl));
+        CHECK(!dual_pair_shape_ok(flash, cap, cap - 1, kDualMinChunkTokens, cap, yl));
+        CHECK(!dual_pair_shape_ok(flash, 8192, 8192, 8192, 20000, yl));   // 8192*6 < kAheadPairs: no read-ahead budget
+        CHECK(!dual_pair_shape_ok(flash, cap, cap, 4096, cap, -1));
+        CHECK(!dual_pair_shape_ok(stq, cap, cap, 4096, cap, yl));
+        const uint64_t d16_after = chunk_bytes(flash, cap, 511000) - workspace_bytes(flash, cap) + kMargin;
+        CHECK(dual_enable_free_bytes(flash, cap, d16_after, kMargin) == d16 + ahead_bytes(flash) + kMargin);
+        CHECK(dual_enable_free_bytes(flash, cap, d16_after + (512ull << 20), kMargin) ==
+              d16 + d16_after + (512ull << 20));
+        CHECK(dual_enable_free_bytes(stq, cap, d16_after, kMargin) == 0);
+        // Session's conservative cut_rel at rows_after = 0 uses first_pair_min_tokens
+        CHECK(first_pair_min_tokens - cut_margin >= cap);
+        CHECK(first_pair_min_tokens - 1 - cut_margin < cap);
+    }
     // the staged groups count from the pairs a chunk of this prompt holds
     CHECK(chunk_bytes(d, 1024, 554) == workspace_bytes(d, 1024));
     CHECK(chunk_bytes(d, 1024, 5000) == workspace_bytes(d, 1024));
@@ -730,6 +780,43 @@ int main() {
         // 8. Invalid rates return 0 cleanly.
         CpuPrefillRates bad{};
         CHECK(cpu_prefill_take(bad, ram_short, 4000, 0.0, blob, row_b, row_b, 12288) == 0);
+    }
+
+    {   // the copy-ahead choice of a layer and the bytes of its buffer
+        const std::vector<uint32_t> rows = {0, 5, 9, 5, 0, 0, 7, 0};          // experts 1..3 and 6 had rows last chunk
+        const std::vector<int> tier_order = {7, 6, 5, 4, 3, 2, 1, 0};         // the tier's order of use
+        const std::vector<uint8_t> ram = {1, 1, 0, 1, 1, 0, 1, 1};            // 2 is on a card, 5 on the file
+        const auto ram_only = [&](int e) { return ram[(size_t) e] != 0; };
+        const auto ranked = [&](int r) { return tier_order[(size_t) r]; };
+        // seen first, most rows first (2 is skipped: a card holds it), a tie to the lower id; then the tier's order
+        CHECK((stq_ahead_pick(rows, 8, ram_only, ranked) == std::vector<int>{6, 1, 3, 7, 4, 0}));
+        CHECK((stq_ahead_pick(rows, 2, ram_only, ranked) == std::vector<int>{6, 1}));      // the cap cuts the seen ones
+        CHECK((stq_ahead_pick(rows, 4, ram_only, ranked) == std::vector<int>{6, 1, 3, 7}));
+        CHECK(stq_ahead_pick(rows, 0, ram_only, ranked).empty());
+        CHECK(stq_ahead_pick(rows, 8, [](int) { return false; }, ranked).empty());       // nothing in RAM only
+        const std::vector<uint32_t> none(8, 0);                                            // a first chunk: the tier's order alone
+        CHECK((stq_ahead_pick(none, 3, ram_only, ranked) == std::vector<int>{7, 6, 4}));
+        CHECK((stq_ahead_pick(rows, 8, ram_only, [](int) { return 99; }) == std::vector<int>{6, 1, 3}));   // an id out of range is left
+        // the count: half the buffer on a prompt's first chunk, all of it after, an expert for every 32 rows at most
+        CHECK(stq_ahead_count(4096, false) == kStqAhead / 2 && stq_ahead_count(16384, false) == kStqAhead / 2);
+        CHECK(stq_ahead_count(16384, true) == kStqAhead && stq_ahead_count(4096, true) == kStqAhead);
+        CHECK(stq_ahead_count(2048, false) == 64 && stq_ahead_count(2048, true) == 64 && stq_ahead_count(3072, true) == 96);
+        CHECK(stq_ahead_count(kStqAheadFrom, true) == kStqAheadFrom / 32);
+        // of those, what the link brings in the time measured: 0.8 of 0.004 ms a row at half a millisecond a copy
+        CHECK(stq_ahead_fit(64, 2048, 0.004, 0.5) == 13 && stq_ahead_fit(64, 8192, 0.004, 0.5) == 52);
+        CHECK(stq_ahead_fit(64, 16384, 0.004, 0.5) == 64);                                     // never over the cap
+        CHECK(stq_ahead_fit(64, 2048, 0, 0) == 8 && stq_ahead_fit(64, 2048, 0, 0.5) == 1);     // nothing measured; no time at all
+        CHECK(stq_ahead_fit(0, 2048, 0.004, 0.5) == 0);
+        Dims sd;
+        sd.native_experts = false;
+        sd.stq_dq_bytes = 1;
+        sd.expert_blob_bytes = 7ull << 20;
+        CHECK(stq_ahead_bytes(sd, kStqAheadFrom) == (uint64_t) kStqAhead * sd.expert_blob_bytes);
+        CHECK(stq_ahead_bytes(sd, kStqAheadFrom - 1) == 0);   // a short workspace has none
+        Dims nd = sd;
+        nd.native_experts = true;                              // some layer runs the MMQ products: none
+        CHECK(stq_ahead_bytes(nd, kMaxChunk) == 0);
+        CHECK(workspace_bytes(sd, kMaxChunk) == fixed_bytes(sd, kMaxChunk) + per_token_bytes(sd) * (uint64_t) kMaxChunk);   // no plan counts the buffer
     }
 
     if (g_fail) return 1;

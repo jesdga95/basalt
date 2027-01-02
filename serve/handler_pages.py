@@ -139,6 +139,7 @@ def page_routes(router, shared):
             timeout = self.connection.gettimeout()
             try:
                 self.connection.settimeout(2.0)
+                self.rfile.raw.deadline = time.monotonic() + 2.0
                 if chunked:
                     self._read_chunked(CONTROL_BODY_MAX, keep=False)
                     complete = True
@@ -152,6 +153,7 @@ def page_routes(router, shared):
             except OSError:
                 complete = False
             finally:
+                self.rfile.raw.deadline = None
                 self.connection.settimeout(timeout)
             if not complete:
                 self.close_connection = True

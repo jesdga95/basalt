@@ -112,6 +112,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
             for (const PromptPath::PictureRows& p : pics) std::fill_n(hist_.end() - n + p.at, p.n, g_.image_token);
             head_rows_ = 0;     // no logits for these rows
+            batch_logits_ = nullptr;
         } else if (r.beside) {   // the side scratch, launched direct (a graph holds the scratch it was captured on)
             if (!sh_->side) return {model::Status::Error, "museglimmer: a chunk beside the windows of a start without them"};
             x_ = sh_->side.get();
@@ -466,6 +467,8 @@ model::Result Session::encode_video(const std::string& path, double fps, int max
     const int most = std::min(max_frames, vg.video_max_frames);
     const double rate = vision::sample_rate(fps, vg);
     const int cell = vg.video_cell();
+    vo.fps = rate;
+    vo.max_frames = most;
     vo.sample = [&vg, rate, most](int64_t total, double src_fps) { return vision::sample_frames(total, src_fps, rate, most); };
     vo.canvas = [&vg, cell](int w, int h) {
         const vision::ImagePlan p = vision::plan_video(w, h, vg);
@@ -562,6 +565,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         cells_valid_ = pos + t0;
     }
     head_rows_ = 0;   // no logits for these rows
+    batch_logits_ = nullptr;
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the picture failed"};
     stale_ = false;
     return {};

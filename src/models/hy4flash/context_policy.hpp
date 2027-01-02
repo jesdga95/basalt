@@ -41,15 +41,22 @@ constexpr uint64_t stq_split_room_bytes(int64_t n_latent, int64_t n_ff_exp) {
            (64ull << 20);
 }
 
-/// Device bytes of the sparse layers' caches for `positions` positions.
-inline uint64_t cache_bytes(int64_t positions, int sparse_layers, KvRow row = KvRow::Fp16) {
-    return (uint64_t) sparse_layers * ((uint64_t) positions * kv_row_bytes(row) + ((uint64_t) positions / kPoolSize + 1) * kPoolRowBytes);
+/// Host-VMM bytes of the sparse layers' latent KV rows for `positions` positions when `--kv-resident host` is active.
+inline uint64_t host_cache_bytes(int64_t positions, int sparse_layers, KvRow row = KvRow::Fp16) {
+    return (uint64_t) sparse_layers * (uint64_t) positions * kv_row_bytes(row);
+}
+/// Device bytes of the sparse layers' caches for `positions` positions (only pooled indexer keys stay in VRAM under `kv_host_vmm`).
+inline uint64_t cache_bytes(int64_t positions, int sparse_layers, KvRow row = KvRow::Fp16, bool kv_host_vmm = false) {
+    const uint64_t latent = kv_host_vmm ? 0 : (uint64_t) positions * kv_row_bytes(row);
+    return (uint64_t) sparse_layers * (latent + ((uint64_t) positions / kPoolSize + 1) * kPoolRowBytes);
 }
 /// What does not grow: the window layers' rings.
 inline uint64_t ring_bytes(int window, int swa_layers) { return (uint64_t) swa_layers * (uint64_t) window * kRowBytes; }
 /// The decode indexer's score row.
 inline uint64_t workspace_bytes(int64_t positions) { return ((uint64_t) positions / kPoolSize + 1) * 4; }
-inline uint64_t context_bytes(int64_t positions, int sparse_layers, KvRow row = KvRow::Fp16) { return cache_bytes(positions, sparse_layers, row) + workspace_bytes(positions); }
+inline uint64_t context_bytes(int64_t positions, int sparse_layers, KvRow row = KvRow::Fp16, bool kv_host_vmm = false) {
+    return cache_bytes(positions, sparse_layers, row, kv_host_vmm) + workspace_bytes(positions);
+}
 
 struct Plan {
     int64_t context = 0;   ///< the context the engine runs with; 0 when refused
@@ -60,7 +67,8 @@ struct Plan {
 /// are resident: below kMinContext or past the native maximum is refused. The caches are elastic (core/elastic_kv.hpp): a session
 /// backs its first kElasticKvBase positions at start, refused when they need more than half the free memory; the rest comes from
 /// the expert tier when a prompt needs it.
-inline Plan plan_context(int64_t requested, int64_t native, uint64_t free_bytes, int sparse_layers, KvRow row = KvRow::Fp16) {
+inline Plan plan_context(int64_t requested, int64_t native, uint64_t free_bytes, int sparse_layers, KvRow row = KvRow::Fp16,
+                         bool kv_host_vmm = false) {
     Plan p;
     if (native <= 0) native = kLegacyContext;
     if (requested < kMinContext) {
@@ -72,7 +80,7 @@ inline Plan plan_context(int64_t requested, int64_t native, uint64_t free_bytes,
         return p;
     }
     const int64_t base = std::min<int64_t>(requested, core::kElasticKvBase);
-    const uint64_t need = context_bytes(base, sparse_layers, row);
+    const uint64_t need = context_bytes(base, sparse_layers, row, kv_host_vmm);
     if (need > free_bytes / 2) {
         p.error = "--max-context " + std::to_string(requested) + ": the first " + std::to_string(base) + " positions need " +
                   std::to_string(need >> 20) + " MiB of latent caches, more than half of the " + std::to_string(free_bytes >> 20) +

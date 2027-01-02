@@ -553,6 +553,47 @@ class TestPdlPlainPath(unittest.TestCase):
         self.assertEqual(pdl.pre_wait_loads(ins), [(0, True), (4, False)])
 
 
+class TestPdlScanFile(unittest.TestCase):
+    def test_scan_file_raises_on_nonzero_cuobjdump(self):
+        for rc, stderr_text, expected in (
+            (1, "cuobjdump error: invalid cubin\n", "cuobjdump error: invalid cubin"),
+            (2, "", "exit status 2"),
+        ):
+            with self.subTest(rc=rc, stderr=stderr_text):
+                fake_proc = mock.MagicMock()
+                fake_proc.stdout = io.StringIO("")
+                fake_proc.stderr = io.StringIO(stderr_text)
+                fake_proc.returncode = rc
+                fake_proc.wait.return_value = rc
+                with mock.patch.object(pdl.subprocess, "Popen", return_value=fake_proc) as popen:
+                    with self.assertRaises(RuntimeError) as ctx:
+                        pdl.scan_file("broken.cu.o", "fake-cuobjdump")
+                self.assertIn("fake-cuobjdump", str(ctx.exception))
+                self.assertIn("broken.cu.o", str(ctx.exception))
+                self.assertIn(expected, str(ctx.exception))
+                _, kwargs = popen.call_args
+                self.assertEqual(kwargs.get("stderr"), subprocess.PIPE)
+                self.assertEqual(kwargs.get("encoding"), "utf-8")
+                self.assertEqual(kwargs.get("errors"), "replace")
+
+    def test_scan_file_succeeds_on_zero_exit(self):
+        sass = (
+            "Function : _Z3foov\n"
+            "/*0000*/ LDG.E.CONSTANT R0, desc[UR4][R2.64];\n"
+            "/*0010*/ ACQBULK;\n"
+            "/*0020*/ EXIT;\n"
+        )
+        fake_proc = mock.MagicMock()
+        fake_proc.stdout = io.StringIO(sass)
+        fake_proc.stderr = io.StringIO("warning: ignored\n")
+        fake_proc.returncode = 0
+        fake_proc.wait.return_value = 0
+        with mock.patch.object(pdl.subprocess, "Popen", return_value=fake_proc):
+            res = pdl.scan_file("ok.cu.o", "fake-cuobjdump")
+        self.assertEqual(len(res), 1)
+        self.assertEqual(res[0][0], "_Z3foov")
+
+
 class TestCheckIsaIsolation(unittest.TestCase):
     def test_dedicated_avx512_matches_msvc_and_ninja_paths(self):
         for ok in (

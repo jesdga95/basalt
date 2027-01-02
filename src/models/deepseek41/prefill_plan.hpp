@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace basalt::models::deepseek41::prefillp {
@@ -30,6 +31,9 @@ constexpr int64_t kKeepPositions = 32768;          // a new sequence keeps the c
 constexpr uint64_t kTrimBytes = 256ull << 20;      // ... and gives back the rest only when it is at least this much
 constexpr int64_t kStageRows = 16384;              // (token, slot) rows one expert launch handles
 constexpr int kStageExperts = 32;                  // experts staged per launch, two launches in flight
+constexpr int kStqAhead = 128;                     // experts of the next layer an STQ read on one card copies ahead of it, at most
+constexpr int kStqAheadFrom = 1536;                // ... in chunks of at least this many tokens: shorter ones leave the link too little idle time
+constexpr double kStqAheadFit = 0.8;               // ... and the part of the time before a layer reads them that the copies may take
 constexpr int kRing = 5;                           // layers of file experts read ahead
 constexpr int kRingPieces = kRing * 48;            // most experts the pinned ring of those reads holds
 constexpr size_t kFileBatch = 8;                   // active STQ experts per read submission
@@ -238,10 +242,108 @@ inline uint64_t fixed_bytes(const Dims& d, int chunk) {
 
 inline uint64_t workspace_bytes(const Dims& d, int chunk) { return fixed_bytes(d, chunk) + per_token_bytes(d) * (uint64_t) chunk; }
 
+/// Extra device bytes for dual-chunk layer-major prefill on layers 0..skip_layer()-1 (exact FP32 parity):
+/// second chunk's residual stream x1 (4n), shared-expert output sh1 (1n), HC/router scratch (3*hc_coef + 16 floats),
+/// AttnBatch second slot (positions + top-k ids/counts; cand_ is only used on compressed-index layers), and PrefillFfn
+/// second chunk's quantized inputs (xq_tok1), routed outputs (rows1), and map/tok/bnd arrays.
+inline uint64_t dual_extra_bytes(const Dims& d, int chunk) {
+    if (!d.native_experts || d.stq_dq_bytes > 0 || chunk <= 0) return 0;
+    const uint64_t c = (uint64_t) chunk;
+    const uint64_t n = (uint64_t) d.n_embd;
+    const uint64_t K = (uint64_t) d.n_used;
+    const uint64_t xq_tok = std::max<uint64_t>(n * 36 / 32, (n / 64) * 80);
+    const uint64_t attn_slot = 4ull * (5 + 512 + 1);  // d_pos_buf (5) + ids (kTopK) + idn (1)
+    const uint64_t per_tok = 4ull * (5 * n + (uint64_t) d.hc_coef * 3 + 16 + K * (n + 2)) + xq_tok + attn_slot;
+    const uint64_t fixed = 4ull * (2 * (uint64_t) d.n_expert + 16);  // bnd_all1
+    return per_tok * c + fixed;
+}
+
+/// Device bytes of the buffer an all-STQ/EXL3 read on one card copies the next layer's experts ahead into. It is no part
+/// of workspace_bytes: no plan counts on it, a long prompt asks the tier to lend it too, and a workspace takes it only
+/// when it fits beside the margin (prefill_ffn.cpp), so it never costs a chunk its size.
+inline uint64_t stq_ahead_bytes(const Dims& d, int chunk) {
+    return d.native_experts || d.stq_dq_bytes == 0 || chunk < kStqAheadFrom ? 0 : (uint64_t) kStqAhead * d.expert_blob_bytes;
+}
+
+/// The most experts of a layer of `rows` tokens to copy ahead; stq_ahead_fit says how many of them there is time for. The
+/// layer waits for all of them, so this is what the pick is worth: kStqAhead where the prompt's last chunk ran the layer
+/// (`history`: the pick goes by its rows), half of that on a prompt's first chunk, where the pick is the tier's order of use
+/// alone and fewer of the copies are used; never more than an expert for every 32 rows, which a short chunk's time holds.
+inline int stq_ahead_count(int rows, bool history) {
+    return std::min(history ? kStqAhead : kStqAhead / 2, rows / 32);
+}
+
+/// How many of those the link brings before the next layer reads them: what fits kStqAheadFit of the time it had for the last
+/// ones, `window_row_ms` a row of the layer, at `copy_ms` an expert. Before both are measured (0) a small first guess; never
+/// none, as a layer without copies measures nothing.
+inline int stq_ahead_fit(int cap, int rows, double window_row_ms, double copy_ms) {
+    if (cap <= 0) return 0;
+    const double fit = copy_ms > 0 ? kStqAheadFit * window_row_ms * rows / copy_ms : rows / 256.0;
+    return fit < cap ? std::max(1, (int) fit) : cap;
+}
+
+/// The experts of a layer to copy ahead, at most `cap`, in the order they are copied: those the last chunk had rows for
+/// there (`rows_seen[e]`), most rows first and a tie to the lower id, then the rest in the tier's order of use
+/// (`ranked(r)`, r < n_expert). Only experts `ram_only(e)` holds are taken: one a card holds needs no copy and one on
+/// the file is read by the layer itself.
+template <class RamOnly, class Ranked>
+inline std::vector<int> stq_ahead_pick(const std::vector<uint32_t>& rows_seen, int cap, RamOnly&& ram_only, Ranked&& ranked) {
+    const int n_expert = (int) rows_seen.size();
+    std::vector<int> want;
+    std::vector<uint8_t> taken((size_t) n_expert, 0);
+    auto take = [&](int e) {
+        if ((int) want.size() >= cap || e < 0 || e >= n_expert || taken[(size_t) e]) return;
+        taken[(size_t) e] = 1;
+        if (ram_only(e)) want.push_back(e);
+    };
+    std::vector<std::pair<uint32_t, int>> seen;
+    for (int e = 0; e < n_expert; ++e)
+        if (rows_seen[(size_t) e]) seen.emplace_back(rows_seen[(size_t) e], e);
+    std::stable_sort(seen.begin(), seen.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (const auto& s : seen) take(s.second);
+    for (int r = 0; r < n_expert; ++r) take(ranked(r));
+    return want;
+}
+
 /// Device bytes of the long chunks' staged groups of experts, ahead of their products. A pack with STQ/EXL3 layers does
 /// not run the MMQ read-ahead ring, so it takes none.
 inline uint64_t ahead_bytes(const Dims& d) {
     return d.stq_dq_bytes > 0 ? 0 : kAheadSlots * d.expert_blob_bytes * kStageExperts;
+}
+
+/// Free device bytes required before allocating dual-chunk buffers (dual buffers plus read-ahead pool and margin).
+inline uint64_t dual_enable_free_bytes(const Dims& d, int cap, uint64_t after_bytes, uint64_t min_free_bytes) {
+    const uint64_t need = dual_extra_bytes(d, cap);
+    if (need == 0) return 0;
+    const uint64_t reserve = std::max<uint64_t>(after_bytes, ahead_bytes(d) + min_free_bytes);
+    return need + reserve;
+}
+
+/// Prompt-skip layer: the first ratio-1 layer when prompt-skip is on, every layer from it on is ratio 1, and no Engram
+/// layer sits at or past it; otherwise -1.
+inline int prompt_skip_layer(bool prompt_skip, int n_layers, const std::vector<int>& ratios,
+                             const std::vector<int>& engram_layers) {
+    if (!prompt_skip) return -1;
+    int yl = -1;
+    for (int il = 0; il < n_layers && yl < 0; ++il)
+        if (ratios[(size_t) il] == 1) yl = il;
+    if (yl <= 0) return -1;
+    for (int il = yl; il < n_layers; ++il)
+        if (ratios[(size_t) il] != 1) return -1;
+    for (int l : engram_layers)
+        if (l >= yl) return -1;
+    return yl;
+}
+
+/// Minimum second-chunk tokens to pair: must cover kDsparkWindow so chunk 1 holds the whole post-pair draft window.
+constexpr int kDualMinChunkTokens = 128;
+
+/// Whether two chunks (T0 == cap, T1 following) may run dual-chunk layer-major on layers 0..skip_layer-1, given cut
+/// relative to T0's start (cut_ - off_pos; cut_rel < T0 means T0 does not stop whole at skip_layer's compressor).
+/// Shared by PrefillImpl::run_rows and Session's lending/fit gates so lending never borrows for pairs that cannot run.
+inline bool dual_pair_shape_ok(const Dims& d, int cap, int T0, int T1, int64_t cut_rel, int skip_layer) {
+    return skip_layer > 0 && cap > 0 && T0 == cap && T1 >= kDualMinChunkTokens && cut_rel >= T0 &&
+           dual_extra_bytes(d, cap) > 0 && (int64_t) T0 * d.n_used >= kAheadPairs;
 }
 
 struct Fit {

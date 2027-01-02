@@ -40,7 +40,8 @@ public:
     /// The process also maps the pack, so `Bypass` runs one read at a time on NTFS: it is for a tier whose RAM is sized
     /// to what the machine has left.
     bool open(const std::string& path, int fd, std::string& err,
-              platform::FileCache cache = platform::FileCache::BypassOnLinux);
+              platform::FileCache cache = platform::FileCache::BypassOnLinux,
+              platform::ReadScheduling scheduling = platform::ReadScheduling::Automatic);
     bool is_open() const { return thread_.joinable(); }
     /// Whether the reads go around the file cache: as `open` asked (the reads are asynchronous either way);
     /// a file that refused the direct open reads through `fd`.

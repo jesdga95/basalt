@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
 namespace serving_session_test {
 using namespace basalt::program::serve;
@@ -31,6 +32,10 @@ struct Session final : basalt::model::ModelSession {
     bool copying, eligible = true, sharing_prefixes = true;
     Status copy_status = Status::Ok, restore_status = Status::Ok;
     int refuse_backs = 0;
+    bool refuse_host_pressure = false;
+    size_t reuse_peak_extra = 0;
+    int reuse_saves = 0;
+    std::function<bool()> host_pressure_pred;
     int window_rows_ = 0;
     int64_t fold_turn_limit = 0;
     int64_t prompt_fold_turn_limit() const override { return fold_turn_limit; }
@@ -41,6 +46,13 @@ struct Session final : basalt::model::ModelSession {
     int max_seen_window = 0;
     int64_t step_tokens_ = basalt::model::kStepTokens;
     std::atomic<int> beside_calls{0};
+    std::atomic<int> beside_begin_calls{0};
+    std::atomic<int64_t> beside_begin_pos{-1};
+    std::atomic<bool> beside_begin_done{false};
+    std::atomic<bool> beside_settled_before_chunk{true};
+    std::thread::id beside_begin_tid{};
+    std::thread::id beside_worker_tid{};
+    std::function<Result(int64_t)> on_beside_begin;
     int64_t max_restore_positions = -1;
     std::function<void()> on_restore, on_read, on_save;
     std::function<int32_t(int64_t)> next_token;
@@ -70,6 +82,16 @@ struct Session final : basalt::model::ModelSession {
     int64_t prefill_between_min_rows() const override { return between_min_rows_; }
     int64_t prefill_burst_rows() const override { return burst_rows_; }
     int64_t beside_step_tokens() const override { return step_tokens_; }
+    Result beside_begin(int64_t pos) override {
+        beside_begin_tid = std::this_thread::get_id();
+        beside_begin_pos.store(pos, std::memory_order_release);
+        beside_begin_calls.fetch_add(1, std::memory_order_relaxed);
+        if (on_beside_begin) {
+            if (Result r = on_beside_begin(pos); !r.ok()) return r;
+        }
+        beside_begin_done.store(true, std::memory_order_release);
+        return {};
+    }
     int max_window() const override { return max_win; }
     int max_lookup_window() const override { return max_lookup; }
     int max_greedy_lookup_window() const override { return max_greedy_lookup; }
@@ -82,6 +104,10 @@ struct Session final : basalt::model::ModelSession {
         if (!can_resume(r.pos, stop)) return {Status::Error, "the read needs rows left short"};
         if (leaves_rows) whole_from = std::max<int64_t>(stop - kWindow, 0);
         if (r.beside) {
+            beside_worker_tid = std::this_thread::get_id();
+            if (!beside_begin_done.load(std::memory_order_acquire) ||
+                beside_begin_pos.load(std::memory_order_acquire) != r.pos)
+                beside_settled_before_chunk.store(false, std::memory_order_release);
             beside_calls.fetch_add(1, std::memory_order_relaxed);
             for (int l = 0; l < 8; l += 2) {
                 basalt::model::beside_take(basalt::model::beside_slice_cost(r.n_tokens, 2, 8, r.pos));
@@ -133,6 +159,11 @@ struct Session final : basalt::model::ModelSession {
         basalt::core::ConversationBuffer bytes;
         return sizeof(basalt::core::ConversationKv) + bytes.allocation_peak((size_t) positions * sizeof(int32_t));
     }
+    size_t cells_capture_bytes(int64_t positions, const basalt::core::ConversationKvReuse* reuse) const override {
+        const size_t base = cells_bytes(positions);
+        if (!reuse || !reuse_cells) return base;
+        return base + reuse_peak_extra;
+    }
     Result save_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions) override {
         if (on_save) on_save();
         if (positions < 0 || (size_t) positions > cells.size()) return {Status::Error, "missing source cells"};
@@ -165,12 +196,15 @@ struct Session final : basalt::model::ModelSession {
     bool reuses_restored_cells() const override { return reuse_cells; }
     Result save_reusing_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions,
                               basalt::core::ConversationKvReuse& reuse, size_t* reused_bytes) override {
+        if (!reuse.kv.empty() && reuse.unchanged_tokens > positions)
+            return {Status::Error, "retained unchanged_tokens exceeds saved positions"};
         const int64_t kept = reuse.kv.empty() ? 0 : std::min(reuse.unchanged_tokens, positions);
         std::vector<int32_t> old((size_t) kept);
         if (kept && !reuse.kv[0].k.read(old.data(), 0, old.size() * sizeof(int32_t)))
             return {Status::Error, "the retained cells are short"};
         if (!std::equal(old.begin(), old.end(), cells.begin())) return {Status::Error, "the retained cells are stale"};
         counts.reused_cells = kept;
+        if (kept > 0) ++reuse_saves;
         if (reused_bytes) *reused_bytes = old.size() * sizeof(int32_t);
         return save_cells(kv, positions);
     }
@@ -218,7 +252,12 @@ struct Session final : basalt::model::ModelSession {
         return {};
     }
     Result kv_back(int64_t) override {
-        if (refuse_backs > 0) { --refuse_backs; return {Status::Refused, "injected pool pressure"}; }
+        if (host_pressure_pred && host_pressure_pred())
+            return {Status::Refused, "injected host RAM pressure", /*host_pressure=*/true};
+        if (refuse_backs > 0) {
+            --refuse_backs;
+            return {Status::Refused, "injected pool pressure", refuse_host_pressure};
+        }
         return {};
     }
 };
@@ -283,7 +322,7 @@ struct Fixture {
         basalt::core::SavedConversation saved;
         saved.live.ids = ids;
         saved.live.state_a.resize(sizeof(Session::Head));
-        std::memcpy(saved.live.state_a.data(), &source.state, sizeof source.state);
+        std::memcpy(saved.live.state_a.edit(), &source.state, sizeof source.state);
         saved.checkpoints.push_back(saved.live);
         check(source.save_cells(saved.kv, (int64_t) ids.size()).ok(), "the fixture image has all positional cells");
         return saved;

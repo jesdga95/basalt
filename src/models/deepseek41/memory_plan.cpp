@@ -2,6 +2,7 @@
 // the pack's table, the context check against what they leave, the session's staging and the expert tier's placement
 // (model::plan_tier) from the tier's own spec and reserve.
 #include "models/deepseek41/model.hpp"
+#include "models/deepseek41/dspark_validation.hpp"
 
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/peer_experts.hpp"
@@ -28,12 +29,18 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
     struct Read {
         Pack pack;
+        DsparkExperts draft_experts;
         std::string err;
         bool ok = false;
     };
     const Read& read = ask.reads->get<Read>([&](Read& r) {
         r.ok = !req.paths.empty() && open_pack(req.paths.front(), r.pack, r.err);
         if (req.paths.empty()) r.err = "no model path";
+        if (r.ok && req.draft && !r.pack.dspark.empty()) {
+            r.err = dspark_detail::dspark_target_problem(r.pack);
+            r.ok = r.err.empty();
+            if (r.ok) r.draft_experts = dspark_resolve_experts(dspark_ranking_path(req.profile_dir), req.draft_experts);
+        }
     });
     if (!read.ok) {
         p.reason = "deepseek41: " + read.err;
@@ -88,7 +95,7 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         c.weights += core::cuda_malloc_bytes(tensor_dev_bytes(name, t, exact_bf16));
     }
     if (rfd >= 0) platform::close_fd(rfd);
-    c.weights += adapters.dense;
+    c.weights += adapters.dense + adapters.experts;
     p.host.ple_mode = m.pack_.engram.present ? (req.ple_io.empty() ? "direct" : req.ple_io) : "";
     if (m.pack_.engram.present)
         p.host.ple = req.ple_io == "ram" ? m.pack_.engram.rows * (uint64_t) m.pack_.engram.row_bytes
@@ -118,10 +125,12 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.workspace = m.session_bytes();
     if (req.draft && !m.pack_.dspark.empty()) {
         uint64_t dsp = 0, dsp_host = 0;
-        if (dspark_weight_bytes(m.pack_, req.draft_experts, req.profile_dir, dsp, err, &dsp_host)) {
-            c.weights += dsp;
-            p.host.pinned += dsp_host;
+        if (!dspark_weight_bytes(m.pack_, read.draft_experts, dsp, err, &dsp_host)) {
+            p.reason = "deepseek41: " + err;
+            return;
         }
+        c.weights += dsp;
+        p.host.pinned += dsp_host;
     }
     // ExpertTier::open on what is left, with the tier's spec and reserve
     const core::ExpertTierSpec spec = m.tier_spec(0);
@@ -176,7 +185,7 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     model::TierPeers peers;   // gpu-mode peer: the second cards' blocks, each card holding the peer kernels' buffers first
     peers.cards = &req.gpus;
     peers.rooms = ask.cards;
-    peers.keep = core::PeerExperts::device_overhead_bytes(spec.n_embd, spec.n_ff);
+    peers.keep = core::PeerExperts::device_overhead_bytes(spec.n_embd, spec.n_ff) + adapters.experts;
     peers.reserve = (uint64_t) spec.peer_reserve_mib << 20;
     for (size_t i = 0; i < spec.peer_reserves_mib.size(); ++i) peers.reserves.push_back((uint64_t) spec.peer_reserve_for(i) << 20);
     model::plan_tier_card(c, t, g.n_layers, "deepseek41: not enough device memory for the expert tier", p, req.gpus.mode == program::GpuMode::Peer ? &peers : nullptr);

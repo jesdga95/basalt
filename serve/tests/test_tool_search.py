@@ -242,6 +242,27 @@ class RedeclareFoundTools(unittest.TestCase):
         self.assertIn("Write a note.", tool_msg["content"])
         self.assertIn("lark grammar", tool_msg["content"])
 
+    def test_live_deferred_function_wins_over_inline_search_parameters(self):
+        live = {**fn("write", "Current", {"type": "object", "properties": {"text": {"type": "string"}}}),
+                "defer_loading": True}
+        old = {"type": "object", "properties": {"body": {"type": "string"}}}
+        for ns in (None, "notes"):
+            for key in ("parameters", "inputSchema"):
+                with self.subTest(ns=ns, key=key):
+                    decl = live
+                    found = {"type": "function", "name": "write", "description": "Old", key: old}
+                    if ns:
+                        decl = {"type": "namespace", "name": ns, "tools": [decl]}
+                        found = {"type": "namespace", "name": ns, "tools": [found]}
+                    req = {"tools": [TS_DECL, decl], "input": [tso("s", [found])]}
+                    tools, _, _ = request_tools(req)
+                    expanded, = json.loads(input_messages(req)[-1]["content"])
+                    self.assertEqual(expanded["parameters"], live["parameters"])
+                    self.assertIn(expanded, tools)
+                    req["tools"] = [TS_DECL]
+                    replay, = json.loads(input_messages(req)[-1]["content"])
+                    self.assertEqual(replay["parameters"], old)
+
     def test_live_deferred_custom_tool_wins_over_replayed_definition_in_prompt(self):
         from serve.api.responses import input_messages
         for ns in (None, "notes"):

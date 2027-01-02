@@ -44,7 +44,8 @@ WHY_REMOTE = {"peer": "this client is not on the server's machine",
 _SCHEME = re.compile(r"[a-z][a-z0-9+.-]+://")     # two letters at least: `c://x` is a drive
 _ENTRY = re.compile(r"(\[[0-9a-f:.]+\]|[a-z0-9._-]+)(?::([0-9]{1,5}))?")
 _UNSAFE_URL = re.compile(r"[^\x21-\x7e]|\\")
-_WS = {ord(c): None for c in " \t\r\n\f\v"}
+_WHITESPACE = "\n \t\r\f\v"
+_WS = str.maketrans("", "", _WHITESPACE)
 # not `ipaddress`'s is_global and friends: their answers differ between Python releases
 _V4_NOT_PUBLIC = tuple(ipaddress.ip_network(n) for n in (
     "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24",
@@ -175,7 +176,9 @@ def _read_data(source: str, kind: Kind = IMAGE) -> bytes:
         raise ValueError("a data: URL needs a comma before its payload")
     if ";base64" not in head.lower():
         raise ValueError("a data: URL must be base64")
-    payload = payload.translate(_WS)                    # line-wrapped base64 is common
+    # Avoid copying a compact base64 payload just to remove whitespace it doesn't contain.
+    if any(c in payload for c in _WHITESPACE):
+        payload = payload.translate(_WS)
     if not payload:
         raise ValueError("a data: URL's payload is empty")
     if len(payload) > (kind.max_bytes + 2) // 3 * 4:   # checked before anything is decoded
