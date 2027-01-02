@@ -26,6 +26,7 @@ from serve.session_dates import session_date_kw
 from serve.startup import RETRY_AFTER_S
 from serve.service_core import QUEUE_BEAT_S
 from serve.service import Service
+from serve.token_json import detokenize_body
 from serve.util.console import tagged
 from serve.util.ui_state import stream_state
 from serve.handler_body import HTTP_HEAD_S, BadBody, _json_object, body_reading
@@ -335,11 +336,11 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             self._drain_body()
             self._json(503, {"error": {"type": "server_error", "message": str(e)}}, {"Retry-After": str(RETRY_AFTER_S)})
 
-        def _json(self, code, obj, headers=None):
+        def _json(self, code, obj, headers=None, *, encoded=None):
             raw = body = None
             if not self.sse_open:
                 try:
-                    raw = json.dumps(obj, ensure_ascii=False, allow_nan=False)
+                    raw = encoded if encoded is not None else json.dumps(obj, ensure_ascii=False, allow_nan=False)
                 except (TypeError, ValueError):
                     if getattr(self, "svc", None) is not None:
                         self.svc.monitor.json(code, obj)
@@ -570,6 +571,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 body_limit = CONTROL_BODY_MAX if own_what is not None else None
                 if path == "/v1/completions/stream":
                     req, stream_lines = stream_request(self)     # the first NDJSON line; the rest streams in
+                elif path == "/detokenize":
+                    req, stream_lines = detokenize_body(self._body(body_limit) or b"{}"), None
                 else:
                     req, stream_lines = _json_object(self._body(body_limit) or b"{}"), None
                 if path in ("/api/salty/propose", "/api/salty/save"):

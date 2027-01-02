@@ -17,6 +17,7 @@ from serve.api.structured import anthropic_format, check_format
 from serve.prompt import CTX_SLACK, PromptText, primed, replace_surrogates
 from serve.protocol import StreamingInput, validate_multi_modal_data
 from serve.util.text import stop_strings
+from serve.token_json import PackedIds, encode_reply
 from serve.handler_body import (BodyInputStream, JSON_MAX_DEPTH, _checked_max_tokens, _finite_float,
                                 _json_depth, _reject_constant)
 
@@ -460,15 +461,19 @@ class RawRoutes:
             raise ValueError("content: a string")
         if not isinstance(parse, bool):
             raise ValueError("parse_special: true or false")
-        self._json(200, {"tokens": self.svc.tok.encode(replace_surrogates(content), parse_special=parse)})
+        tok = self.svc.tok
+        ids = tok.encode(replace_surrogates(content), parse_special=parse)
+        encoded = encode_reply(ids) if hasattr(tok, "vocabulary") else None
+        self._json(200, {"tokens": ids}, encoded=encoded)
 
     def _detokenize(self, req):
         """llama.cpp's /detokenize: the text of `tokens`, a list of the model's token ids."""
         ids = req.get("tokens")
-        if not isinstance(ids, list) or not all(isinstance(t, int) and not isinstance(t, bool) and t >= 0 for t in ids):
+        packed = isinstance(ids, PackedIds)
+        if not packed and (not isinstance(ids, list) or not all(type(t) is int and t >= 0 for t in ids)):
             raise ValueError("tokens: a list of token ids")
         try:
-            text = self.svc.tok.decode(ids)
+            text = ids.decode(self.svc.tok) if packed else self.svc.tok.decode(ids)
         except (IndexError, KeyError):
             raise ValueError("tokens: an id outside the model's vocabulary") from None
         self._json(200, {"content": text})

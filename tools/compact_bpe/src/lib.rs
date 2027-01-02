@@ -2,6 +2,7 @@
 //! retained, so long pieces can be merged without holding the interpreter lock.
 #![forbid(unsafe_code)]
 mod metadata;
+mod token_json;
 mod vocabulary;
 use vocabulary::Vocabulary;
 mod runs;
@@ -482,6 +483,9 @@ fn _basalt_compact_bpe(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(metadata::serving_meta, m)?)?;
     m.add_function(wrap_pyfunction!(split::unicode_plane, m)?)?;
     m.add_class::<split::QwenSplitter>()?;
+    m.add_function(wrap_pyfunction!(token_json::parse_token_body, m)?)?;
+    m.add_function(wrap_pyfunction!(token_json::token_reply, m)?)?;
+    m.add_class::<token_json::TokenBatch>()?;
     m.add_class::<Vocabulary>()?;
     m.add_class::<Table>()
 }

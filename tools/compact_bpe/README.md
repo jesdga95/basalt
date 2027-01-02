@@ -37,3 +37,11 @@ The optional `serving_meta` function projects large Qwen4 metadata onto the sett
 For a complete Qwen4 byte alphabet the server reads the vocabulary JSON directly into a byte pool. Each ID selects a range. A separate index resolves the full byte string to the original ID. The same bytes back the merge loader, whole-piece lookup and detokenizer. An ordinary piece cannot select a control or user-defined token by direct lookup. The server exposes spellings and IDs through read-only sequence and mapping views in ID order. The converter keeps the original Python data structures.
 
 The pool accepts reversible byte-alphabet spellings up to 256 bytes with unique contiguous IDs and a matching type array. Other inputs take the existing loading path. Batch decoding joins raw bytes before applying the Python UTF-8 error policy, so a character can span multiple tokens. Cached pieces refer to shared integer objects created on demand, with one slot per vocabulary entry. The native vocabulary contains no prompt text.
+
+## Token arrays over HTTP
+
+The optional extension accepts a flat `/detokenize` request containing a sequence of unsigned 32-bit IDs and optionally a model name. The request keeps the numeric array while the normal router selects the model. The selected packed vocabulary concatenates the raw bytes before UTF-8 decoding. Other tokenizers can request the IDs as a list.
+
+The server uses the ordinary reader for small bodies, duplicate keys, additional fields, unusual number forms and invalid input. Authorization, request limits, model selection and error handling stay in the HTTP server. The `/tokenize` reply can format large arrays directly with the same spelling and spacing as the Python encoder. The Python-only installation needs no new packages.
+
+Run `PYTHONPATH=tools:. python3 -m unittest serve.tests.test_token_json serve.tests.test_tokenize` to check both routes.

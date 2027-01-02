@@ -11,7 +11,8 @@ crate-type = ["cdylib"]
 
 [dependencies]
 pyo3 = { version = "=0.30.1", features = ["abi3-py312"] }
-serde = "1.0.230"
+serde = { version = "1.0.230", features = ["derive"] }
+itoa = "1.0.19"
 serde_json = { version = "1.0.158", features = ["raw_value"] }
 
 [profile.release]

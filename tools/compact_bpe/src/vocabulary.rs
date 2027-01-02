@@ -38,6 +38,16 @@ impl Vocabulary {
         let (start, end) = self.ranges[id as usize];
         &self.data[start as usize..(end & !SPECIAL) as usize]
     }
+    pub(super) fn concatenate(&self, ids: impl ExactSizeIterator<Item = i64>) -> PyResult<Vec<u8>> {
+        let mut out = Vec::new();
+        out.try_reserve(ids.len()).map_err(|_| memory_error())?;
+        for id in ids {
+            let s = self.checked(id)?;
+            out.try_reserve(s.len()).map_err(|_| memory_error())?;
+            out.extend_from_slice(s);
+        }
+        Ok(out)
+    }
     fn checked(&self, id: i64) -> PyResult<&[u8]> {
         if id < 0 || id as usize >= self.ranges.len() {
             return Err(PyIndexError::new_err("token id outside vocabulary"));
@@ -198,13 +208,7 @@ impl Vocabulary {
     }
     fn join<'py>(&self, py: Python<'py>, ids: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyBytes>> {
         let ids = ids.extract::<Vec<i64>>().map_err(|e| id_error(py, e))?;
-        let mut out = Vec::new();
-        out.try_reserve(ids.len()).map_err(|_| memory_error())?;
-        for id in ids {
-            let s = self.checked(id)?;
-            out.try_reserve(s.len()).map_err(|_| memory_error())?;
-            out.extend_from_slice(s);
-        }
+        let out = self.concatenate(ids.into_iter())?;
         Ok(PyBytes::new(py, &out))
     }
 }
