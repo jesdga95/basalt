@@ -342,6 +342,16 @@ int main() {
     CHECK(stage_rows(6, 256) == kShortChunk * 6 && stage_rows(6, 1024) == kShortChunk * 6);
     CHECK(stage_rows(6, 2048) == 2048 * 6 && stage_rows(6, 16384) == kStageRows);
     CHECK(fixed_bytes(d, 1024) < fixed_bytes(d, 4096));
+    // dense EXL3 prompt Q8 scratch: counted once in fixed_bytes, 0 for non-dense packs
+    {
+        Dims dq;
+        dq.n_embd = 5120; dq.n_used = 6; dq.n_expert = 384; dq.n_ff_exp = 2304; dq.native_experts = true;
+        dq.expert_blob_bytes = 1ull << 20;
+        CHECK(Dims{}.dense_q8_bytes == 0);
+        Dims q = dq;
+        q.dense_q8_bytes = 145833984ull;
+        CHECK(fixed_bytes(q, 1024) - fixed_bytes(dq, 1024) == 145833984ull);
+    }
 
     {
         Dims flash = d;

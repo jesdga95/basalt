@@ -391,7 +391,10 @@ bool Session::run_batch_head(const model::BatchView& v, int R, void* st) {
         kernels::q6k_vhead(m_.vhead_proxy(), head->ptr, q8_, blogits_, n, g_.n_vocab, R, m_.vhead_ws(), st);
         batch_head_approx_ = true;
     } else {
-        dense_f32(*head, normed_, q8_, blogits_, n, g_.n_vocab, R, st);
+        if (is_dense_exl3(head) && R > kAttnMaxRows)
+            return fail("deepseek41: dense EXL3 batch head of " + std::to_string(R) + " rows exceeds kAttnMaxRows");
+        dense_f32(*head, normed_, q8_, blogits_, n, g_.n_vocab, R, st,
+                  op_[(size_t) head_]->dense_exl3_scratch(), op_[(size_t) head_]->dense_exl3_scratch_bytes());
         batch_head_approx_ = false;
     }
     return true;

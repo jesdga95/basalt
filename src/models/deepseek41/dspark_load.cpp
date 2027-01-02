@@ -490,6 +490,22 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, std::string& err)
         it.count = 0;
         reads->add(it);
     }
+    if (kernels::dense_exl3_k2(head.type)) {
+        // dense EXL3 head: mul1 tensor-core scratch for the widest head call (a batched window's rows); freed with
+        // allocs in ~Impl
+        const int rows = batch_cap * kT;
+        if (rows > kAttnMaxRows) {
+            err = "dspark: dense EXL3 head scratch rows " + std::to_string(rows) + " exceed kAttnMaxRows";
+            return false;
+        }
+        const size_t bytes = kernels::dense_mul1_scratch_bytes(std::min(rows, kernels::kDenseMul1Rows), kN,
+                                                               (int64_t) main.geo().n_vocab);
+        if (!alloc(&head.exl3, bytes)) {
+            err = "dspark: out of device memory (dense EXL3 head scratch)";
+            return false;
+        }
+        head.exl3_bytes = bytes;
+    }
     mask_emb.resize(kN);
     if (!main.embedding_row(mask_id, mask_emb.data(), err)) return false;
 

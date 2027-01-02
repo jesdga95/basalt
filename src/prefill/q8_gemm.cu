@@ -23,7 +23,7 @@ namespace basalt::prefill::q8 {
 namespace {
 
 constexpr int BK = 128, ST = 2;
-constexpr int MAX_SEG = 3;
+constexpr int MAX_SEG = 8;
 
 template <int BT, int BR>
 constexpr int smem_bytes() {
@@ -51,6 +51,8 @@ struct Seg {
     int rows;
     int w_sc_ld;
     int tile0;
+    int act_col0;   // first activation column of the plane this segment reads (host-validated multiple of 32)
+    int act_blk0;   // its first activation scale block (act_col0 >> 5)
 };
 
 struct Args {
@@ -188,21 +190,25 @@ void gemm_64x64_ws_kernel(const __grid_constant__ Args p) {
             mb_wait(empty + st, 1u ^ ((kt >> 1) & 1u));
             if (lane == 0) {
                 mb_expect(full + st, (BT + BR) * BK);
-                tma2d(act + st * BT * BK, &p.tm[0], kt * BK, tok0, full + st);
+                tma2d(act + st * BT * BK, &p.tm[0], seg.act_col0 + kt * BK, tok0, full + st);
                 tma2d(wt + st * BR * BK, &p.tm[1 + si], kt * BK, row0, full + st);
             }
             const int kb = kt * 4;
             float* ad = asc + st * 4 * BT;
             __half* wd = wsc + st * 4 * BR;
             if (kt < full_kt) {
-                cp16(ad + ks_a0 * BT + off_a0, p.a_scale + (int64_t) (kb + ks_a0) * p.a_sc_ld + tok0 + off_a0);
-                cp16(ad + (ks_a0 + 2) * BT + off_a0, p.a_scale + (int64_t) (kb + ks_a0 + 2) * p.a_sc_ld + tok0 + off_a0);
+                cp16(ad + ks_a0 * BT + off_a0,
+                     p.a_scale + (int64_t) (seg.act_blk0 + kb + ks_a0) * p.a_sc_ld + tok0 + off_a0);
+                cp16(ad + (ks_a0 + 2) * BT + off_a0,
+                     p.a_scale + (int64_t) (seg.act_blk0 + kb + ks_a0 + 2) * p.a_sc_ld + tok0 + off_a0);
                 cp16(wd + ks_w * BR + off_w, seg.w_scale + (int64_t) (kb + ks_w) * seg.w_sc_ld + row0 + off_w);
             } else {
                 if (kb + ks_a0 < p.k_blocks)
-                    cp16(ad + ks_a0 * BT + off_a0, p.a_scale + (int64_t) (kb + ks_a0) * p.a_sc_ld + tok0 + off_a0);
+                    cp16(ad + ks_a0 * BT + off_a0,
+                         p.a_scale + (int64_t) (seg.act_blk0 + kb + ks_a0) * p.a_sc_ld + tok0 + off_a0);
                 if (kb + ks_a0 + 2 < p.k_blocks)
-                    cp16(ad + (ks_a0 + 2) * BT + off_a0, p.a_scale + (int64_t) (kb + ks_a0 + 2) * p.a_sc_ld + tok0 + off_a0);
+                    cp16(ad + (ks_a0 + 2) * BT + off_a0,
+                         p.a_scale + (int64_t) (seg.act_blk0 + kb + ks_a0 + 2) * p.a_sc_ld + tok0 + off_a0);
                 if (kb + ks_w < p.k_blocks)
                     cp16(wd + ks_w * BR + off_w, seg.w_scale + (int64_t) (kb + ks_w) * seg.w_sc_ld + row0 + off_w);
             }
@@ -364,7 +370,8 @@ __device__ __forceinline__ void persist_stage(const Args& p, int cta, int ncta, 
 #pragma unroll
             for (int kb = 0; kb < 2; ++kb) {
                 const int64_t k = 2 * s + kb;
-                ra[kb] = *reinterpret_cast<const float4*>(p.a_scale + k * p.a_sc_ld + t.tok0 + 4 * lane);
+                ra[kb] = *reinterpret_cast<const float4*>(
+                    p.a_scale + (int64_t) (k + p.seg[t.si].act_blk0) * p.a_sc_ld + t.tok0 + 4 * lane);
                 rw[kb] = *reinterpret_cast<const uint2*>(p.seg[t.si].w_scale + k * p.seg[t.si].w_sc_ld + t.row0 +
                                                          4 * lane);
             }
@@ -381,7 +388,7 @@ __device__ __forceinline__ void persist_stage(const Args& p, int cta, int ncta, 
             mb_wait(empty + st, 1u ^ ((unsigned) (n / PST) & 1u));
             if (lane == 0) {
                 mb_expect(full + st, P_ACT + P_WGT);
-                tma2d(stage, &p.tm[0], s * PBK, t.tok0, full + st);
+                tma2d(stage, &p.tm[0], p.seg[t.si].act_col0 + s * PBK, t.tok0, full + st);
                 tma2d(stage + P_ACT, &p.tm[1 + t.si], s * PBK, t.row0, full + st);
             }
             // token tk of block kb at float ((((kb * PWT + tk / WTOK) * NJ + tk % WTOK / 32) * 8 + tk % 8) * 4 +
@@ -761,16 +768,18 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         configured[dev].store(true, std::memory_order_release);
     }
     int tiles_128 = 0;
+    int64_t act_cols = 0;
     for (int i = 0; i < nseg; ++i) {
         const Segment& s = seg[i];
         if (s.rows <= 0 || s.rows % 2 != 0 || !s.w_scales_t || ((uintptr_t) s.w & 15) != 0 ||
             ((uintptr_t) s.w_scales_t & 15) != 0 || ((uintptr_t) s.dst & (epi == Epilogue::StoreBF16 ? 3 : 7)) != 0 || s.ld_dst % 2 != 0 ||
-            s.ld_dst < s.rows) {
-            basalt::log::error("basalt", "prefill q8: segment %d: [%lld x %lld] matrix, ld %lld", i, (long long) s.rows,
-                               (long long) w_cols, (long long) s.ld_dst);
+            s.ld_dst < s.rows || s.act_col0 < 0 || (s.act_col0 % 32) != 0) {
+            basalt::log::error("basalt", "prefill q8: segment %d: [%lld x %lld] matrix, ld %lld, act_col0 %lld", i,
+                               (long long) s.rows, (long long) w_cols, (long long) s.ld_dst, (long long) s.act_col0);
             std::exit(1);
         }
         tiles_128 += (int) ((s.rows + 127) / 128);
+        act_cols = std::max(act_cols, s.act_col0 + w_cols);
     }
     const int tok_128 = (int) ((rows + 127) / 128);
     const int sms = sm_count(dev);
@@ -784,16 +793,16 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
 
     const int box_k = use_128 ? PBK : BK;
     Args p{};
-    tmap(&p.tm[0], act, rows, w_cols, bt, box_k);
+    tmap(&p.tm[0], act, rows, act_cols, bt, box_k);
     int tiles = 0;
     for (int i = 0; i < nseg; ++i) {
         const Segment& s = seg[i];
         tmap(&p.tm[1 + i], s.w, s.rows, w_cols, br, box_k);
         p.seg[i] = {reinterpret_cast<const __half*>(s.w_scales_t), s.dst, s.ld_dst, (int) s.rows,
-                    (int) scale_plane_ld(s.rows), tiles};
+                    (int) scale_plane_ld(s.rows), tiles, (int) s.act_col0, (int) (s.act_col0 >> 5)};
         tiles += (int) ((s.rows + br - 1) / br);
     }
-    p.a_scale = reinterpret_cast<const float*>(static_cast<const uint8_t*>(act) + scale_off(rows, w_cols));
+    p.a_scale = reinterpret_cast<const float*>(static_cast<const uint8_t*>(act) + scale_off(rows, act_cols));
     p.nseg = nseg;
     p.ntok = (int) rows;
     p.tok_tiles = (int) ((rows + bt - 1) / bt);

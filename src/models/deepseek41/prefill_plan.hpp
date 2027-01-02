@@ -197,6 +197,7 @@ struct Dims {
     uint64_t engram_row_bytes = 0;    // one token's raw Engram rows, staged for the card to expand
     uint64_t attn_fixed_bytes = 0, attn_token_bytes = 0;   // the batched attention's workspaces
     uint64_t stq_dq_bytes = 0;        // double-buffered FP16 dequant weights + cuBLAS room for STQ/EXL3 packs (0 otherwise)
+    uint64_t dense_q8_bytes = 0;      // dense EXL3 prompt Q8 scratch (AttnBatch + PrefillFfn shared experts); 0 otherwise
     bool native_experts = true;       // some layer's experts run the MMQ products; false: every layer's are STQ/EXL3
     bool peer_group = false;
     uint64_t attn_scratch = 0;
@@ -237,7 +238,7 @@ inline uint64_t fixed_bytes(const Dims& d, int chunk) {
     const uint64_t stage_exp = d.native_experts ? (uint64_t) kStageExperts : 1ull;
     const int extra = engram_scratch_rows(chunk) - chunk;
     return (uint64_t) extra * d.n_embd * sizeof(float) + q8 + R * (uint64_t) d.n_ff_exp * 8 + 2 * (d.expert_blob_bytes * stage_exp + R * 4) + d.attn_fixed_bytes +
-           d.stq_dq_bytes;
+           d.stq_dq_bytes + d.dense_q8_bytes;
 }
 
 inline uint64_t workspace_bytes(const Dims& d, int chunk) { return fixed_bytes(d, chunk) + per_token_bytes(d) * (uint64_t) chunk; }

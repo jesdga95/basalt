@@ -818,6 +818,30 @@ bool KernelOps::shared_impl(int il, int T, const float* x, float* out, void* str
         return false;
     }
     const int nf = g_.n_ff_exp * std::max(g_.n_shared, 1);
+    const bool gt_dense = is_dense_exl3(gt), up_dense = is_dense_exl3(up), dn_dense = is_dense_exl3(dn);
+    if (gt_dense || up_dense || dn_dense) {
+        if (!(gt_dense && up_dense && dn_dense)) {
+            err = "deepseek41: layer " + std::to_string(il) + " mixes dense EXL3 shared experts: " +
+                  (gt_dense ? "" : "ffn_gate_shexp ") + (up_dense ? "" : "ffn_up_shexp ") + (dn_dense ? "" : "ffn_down_shexp ") +
+                  "not dense EXL3";
+            return false;
+        }
+        if (T > kAttnMaxRows) {
+            err = "deepseek41: dense EXL3 shared experts of " + std::to_string(T) + " rows exceeds kAttnMaxRows";
+            return false;
+        }
+        kernels::dense_mul1_gemm(gt->ptr, x, sh_g_, kAttnEmbd, nf, T, kernels::dense_exl3_k2(gt->type), exl3_, exl3_bytes_,
+                                 stream);
+        kernels::dense_mul1_gemm(up->ptr, x, sh_u_, kAttnEmbd, nf, T, kernels::dense_exl3_k2(up->type), exl3_, exl3_bytes_,
+                                 stream);
+        adapt(il, {{At::Gate, sh_g_}, {At::Up, sh_u_}}, x, T, 0, stream);
+        kernels::swiglu_clamped(sh_g_, sh_u_, g_.clamp_shexp[(size_t) il], sh_h_, T, nf, nf, stream);
+        kernels::dense_mul1_gemm(dn->ptr, sh_h_, out, nf, kAttnEmbd, T, kernels::dense_exl3_k2(dn->type), exl3_, exl3_bytes_,
+                                 stream);
+        if (touched(il, At::Down)) adapt(il, {{At::Down, out}}, sh_h_, T, 0, stream);
+        adapt(il, {{At::DownAfter, out}}, out, T, 0, stream);
+        return true;
+    }
     kernels::native_quantize_q8_1(x, sh_q1_, kAttnEmbd, T, stream);
     if (gt->type == 46 && up->type == 46) {
         kernels::native_mxfp8_mmvq_pair(gt->ptr, up->ptr, sh_q1_, sh_g_, sh_u_, kAttnEmbd, nf, T, stream);

@@ -516,7 +516,10 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
                                st);
             head_vstate_.record(true, T);
         } else {
-            dense_f32(*head, normed_, q8_, logits_, (int) n, g_.n_vocab, T, st);
+            if (is_dense_exl3(head) && T > kAttnMaxRows)
+                return fail("deepseek41: dense EXL3 head of " + std::to_string(T) + " rows exceeds kAttnMaxRows");
+            dense_f32(*head, normed_, q8_, logits_, (int) n, g_.n_vocab, T, st,
+                      op_[(size_t) head_]->dense_exl3_scratch(), op_[(size_t) head_]->dense_exl3_scratch_bytes());
             head_vstate_.record(false, T);
         }
     }

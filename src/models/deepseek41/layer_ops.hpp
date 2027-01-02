@@ -167,6 +167,9 @@ public:
     virtual void set_routed_overlap(bool (*fn)(void*), void* ctx) { (void) fn; (void) ctx; }
     /// True when attention, the staging and shared_expert only enqueue work on the stream (graph capturable).
     virtual bool graph_capable() const { return false; }
+    /// The dense EXL3 (mul1) gemm scratch of this card's ops: allocated only when the pack carries dense EXL3 tensors.
+    virtual void* dense_exl3_scratch() const { return nullptr; }
+    virtual size_t dense_exl3_scratch_bytes() const { return 0; }
 
     // ---- adapters: low-rank steps beside the projections (places.hpp), y [rows][out] behind what read x [rows][in]
     /// The adapter of the conversation (an index into the model's bank, -1: none): what its prompt chunks run with.

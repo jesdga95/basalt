@@ -45,6 +45,24 @@ BF16 embedding and head, and the release's drafter and vision tower ([how](../mo
 python3 tools/convert/convert.py --checkpoint DeepSeek-V4.1-Flash-1214 --stream-shards --out DeepSeek-V4.1-Flash-1214.basalt
 ```
 
+### Dense EXL3 (mul1) packs
+
+A dense EXL3 (mul1) pack stores the attention projections (`attn_kv`, `attn_q_a`, `attn_q_b`, `attn_output_b` and the
+eight `attn_output_a.slice.0..7.weight` tensors), the three shared-expert matrices (`ffn_gate_shexp.weight`,
+`ffn_up_shexp.weight`, `ffn_down_shexp.weight`) and `output.weight` as EXL3 mul1 tensors (type 224+k2, k2 12 or 16).
+Each tensor is one blob: output-major trellis tiles followed by fp16 `suh` (inputs) and `svh` (outputs). The pack's
+`meta.exl3` must carry `format` `exl3 dense mul1 v1`, `codebook` `mul1`, `tile_order` `output_major`, `mult`
+`83dcd12d` and `hadamard` 128; the geometry's `embedding_length` must be 5120, every layer must carry the seven
+common projections and the eight output-a slices (a single dense EXL3 `attn_output_a.weight` is refused), and
+`output.weight` must be dense EXL3. Decode and windows decode each blob on the mul1 tensor cores (`dense_mul1_gemm`,
+with `ld_x` and `ld_y` row strides for the grouped attention output), prompt chunks dequantize it once to Q8 planes
+(`dense_mul1_to_q8`) and run the `prefill::q8` INT8 gemm, and the output head and the DSpark drafter's head run
+`dense_mul1_gemm` over fp32 rows. The prompt output projection is one segmented Q8 gemm over the eight
+`attn_output_a` slices: the slice planes are dequantized once per layer per chunk and each segment reads its
+activation columns through `act_col0`. The dense `attn_kv` decode product on the priority branch stream uses its
+own scratch (a spec-decode scratch race fix, no numeric change on the serial path), and the prompt scratch is
+counted in `Dims::dense_q8_bytes`.
+
 ### Community STQ packs
 
 STQ-Trellis (`PAIR1`, `experts.layout` v8) packs use Hadamard-rotated trellis coding and per-expert mixed-bitrate allocation (1.50 to 4.00 bpw) to reduce loaded RAM + VRAM footprint while keeping KLD low (see measured WikiText-2 KLD and sizes in [precision](../precision/deepseek41.md#1214-stq-packs)). PAIR1 experts may use a 16-bit codeword window (`192..212`, plus appended sub-24 rates `213..216`), an 18-bit window at rates 44..64 (`217..227`), or both per expert in a `16+18` pack; all three forms decode bit-exactly on GPU and CPU.

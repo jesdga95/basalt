@@ -107,6 +107,16 @@ bool KernelOps::shared_scratch() {
             !c->alloc((void**) &c->sh_h, (size_t) nf * R * 4) || !c->alloc(&c->sh_q1, kernels::native_q8_1_bytes(kAttnEmbd, R)) ||
             !c->alloc(&c->sh_q2, kernels::native_q8_1_bytes(nf, R)))
             return false;
+        if (model_has_dense_exl3(m_)) {
+            // sized for a batch window's rows against the widest dense matrix (the head: n_embd x n_vocab)
+            const size_t exl3 = kernels::dense_mul1_scratch_bytes(kAttnMaxRows, kAttnEmbd, (int64_t) g_.n_vocab);
+            if (!c->alloc(&c->exl3, exl3)) return false;
+            c->exl3_bytes = exl3;
+            // the priority branch stream's wkv decode product must not share exl3 with the main stream's qa/qb products
+            const size_t exl3_br = kernels::dense_mul1_scratch_bytes(kAttnMaxRows, kAttnEmbd, kLatent);
+            if (!c->alloc(&c->exl3_br, exl3_br)) return false;
+            c->exl3_br_bytes = exl3_br;
+        }
         if (const int rank = g_.adapter_rank; rank > 0) {
             namespace ka = kernels::adapter;
             if (!c->alloc((void**) &c->ad_rows, (size_t) R * 4) || !c->alloc((void**) &c->ad_z[0], ka::scratch_floats(2, R * kHcMult, rank) * 4) ||
@@ -135,6 +145,10 @@ bool KernelOps::shared_scratch() {
     sh_h_ = sc_->sh_h;
     sh_q1_ = sc_->sh_q1;
     sh_q2_ = sc_->sh_q2;
+    exl3_ = sc_->exl3;
+    exl3_bytes_ = sc_->exl3_bytes;
+    exl3_br_ = sc_->exl3_br;
+    exl3_br_bytes_ = sc_->exl3_br_bytes;
     return true;
 }
 
