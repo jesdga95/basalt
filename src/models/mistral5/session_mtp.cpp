@@ -11,6 +11,7 @@
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "models/mistral5/draft_batch_collect.hpp"
+#include "basalt/platform/clock.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/residency.hpp"
@@ -337,7 +338,9 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
         auto it = ds_.graphs.find(key);
         if (it != ds_.graphs.end()) {
             if (!it->second.launch(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-        } else if (ds_.direct.insert(key).second || ds_nocapture_.count(key) != 0) {
+        } else if (const bool first = ds_.direct.insert(key).second; first || ds_nocapture_.count(key) != 0) {
+            // After capture runs out of memory, direct execution is the steady cost of this shape.
+            if (first) window_cold_ = true;
             draft_chain(n, keys);
         } else {
             bool stale_bucket = false;
@@ -347,12 +350,19 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
                 if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the drafter failed"};
                 evict_graphs(keys);
             }
+            const auto cap0 = std::chrono::steady_clock::now();
+            std::chrono::steady_clock::time_point cap1;
             core::CapturedGraph gr;
             const core::CaptureRun ran = core::capture_or_direct(gr, stream_, [&] { draft_chain(n, keys); },
-                                                                 [&](std::string& e) { return core::capture_dropped(stream_, e); }, err);
+                                                                 [&](std::string& e) { return core::capture_dropped(stream_, e); }, err, &cap1);
             if (ran == core::CaptureRun::Failed) return {model::Status::Error, "mistral5: the drafter: " + err};
-            if (ran == core::CaptureRun::Captured) ds_.graphs.emplace(key, std::move(gr));
-            else ds_nocapture_.insert(key);
+            if (ran == core::CaptureRun::Captured) {
+                capture_ms_ += std::chrono::duration<double, std::milli>(cap1 - cap0).count();
+                ds_.graphs.emplace(key, std::move(gr));
+            } else {
+                window_cold_ = true;
+                ds_nocapture_.insert(key);
+            }
         }
     } catch (const std::exception& e) {
         return {model::Status::Error, std::string("mistral5: the drafter: ") + e.what()};
