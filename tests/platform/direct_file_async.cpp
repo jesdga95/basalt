@@ -24,6 +24,7 @@
 using basalt::platform::DirectFile;
 using basalt::platform::Completion;
 using basalt::platform::FileCache;
+using basalt::platform::ReadScheduling;
 
 static void check(bool ok, const char* why) { if (!ok) throw std::runtime_error(why); }
 struct FileCloser { void operator()(std::FILE* f) const { std::fclose(f); } };
@@ -383,13 +384,13 @@ static void test_unbuffered_descriptor() {
 /// `close` must not return while a read can still write: a caller that abandons a prefill releases its buffers as
 /// soon as close returns. No read here is ever waited on, so all of them are still queued or in flight when close
 /// runs.
-static void test_close_with_reads_in_flight() {
+static void test_close_with_reads_in_flight(ReadScheduling scheduling) {
     const uint32_t page = DirectFile::alignment();
     const unsigned pages = 128;   // more than the issuers can have finished by the time close runs
     Fixture fx(pages, 'x');
     DirectFile f;
     std::string error;
-    call_ok(f.open(fx.name, error), error, "open");
+    call_ok(f.open(fx.name, error, 0, FileCache::Bypass, -1, scheduling), error, "open");
     for (unsigned i = 0; i < pages; ++i)
         call_ok(f.submit((uint64_t) i * page, fx.at(i), page, i, error), error, "submit");
     f.close();
@@ -631,7 +632,7 @@ static void test_submit_batch_and_overflow() {
 }
 
 /// Large reads are handed out although small ones submitted after them keep completing.
-static void test_large_reads_beside_small_ones() {
+static void test_large_reads_beside_small_ones(ReadScheduling scheduling) {
     using basalt::platform::ReadRequest;
     const uint32_t page = DirectFile::alignment();
     constexpr unsigned batch = 4, singles = 4;
@@ -645,7 +646,7 @@ static void test_large_reads_beside_small_ones() {
     }
     DirectFile f;
     std::string error;
-    call_ok(f.open(fx.name, error), error, "open for mixed reads");
+    call_ok(f.open(fx.name, error, 0, FileCache::Bypass, -1, scheduling), error, "open for mixed reads");
     std::vector<ReadRequest> reqs(batch);
     for (unsigned i = 0; i < batch; ++i)
         reqs[i] = ReadRequest{(uint64_t) i * span * page, fx.at(i * span), span * page, i};
@@ -658,13 +659,22 @@ static void test_large_reads_beside_small_ones() {
     for (unsigned i = 0; i < singles; ++i) single(batch + i);
     std::this_thread::sleep_for(std::chrono::milliseconds(20));   // and so do these
     unsigned landed = 0, open = singles;
+    bool seen_large[batch] = {};
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
     while (landed < batch || open > 0) {
         check(std::chrono::steady_clock::now() < deadline, "a landed read was held back by later ones");
         Completion c;
         check(f.wait(&c, 1, 5000) == 1 && c.ok, "mixed read failed");
+        check(c.tag < batch + singles, "mixed read has the wrong tag");
         check(c.bytes == (c.tag < batch ? span * page : page), "mixed read has the wrong length");
-        if (c.tag < batch) { ++landed; continue; }
+        if (c.tag < batch) {
+            check(!seen_large[c.tag], "large read completed twice");
+            seen_large[c.tag] = true;
+            const char* data = fx.at(c.tag * span);
+            check(data[0] == 'x' && data[c.bytes - 1] == 'x', "large read data mismatch");
+            ++landed;
+            continue;
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));   // the other single reads land meanwhile
         if (landed < batch) single(c.tag);
         else --open;

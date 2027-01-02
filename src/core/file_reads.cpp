@@ -35,10 +35,11 @@ FileReads::~FileReads() {
     platform::free_aligned(stage_);
 }
 
-bool FileReads::open(const std::string& path, int fd, std::string& err, platform::FileCache cache) {
+bool FileReads::open(const std::string& path, int fd, std::string& err, platform::FileCache cache,
+                     platform::ReadScheduling scheduling) {
     fd_ = fd;
     std::string why;
-    if (direct_.open(path, why, kReaders, cache, fd)) {
+    if (direct_.open(path, why, kReaders, cache, fd, scheduling)) {
         if (direct_.needs_alignment()) {   // otherwise every piece lands in its place
             stage_ = (uint8_t*) platform::alloc_aligned(kStage * kDepth, kAlign);
             if (stage_ == nullptr) {
