@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -163,6 +164,13 @@ class WorkerPoolTest(unittest.TestCase):
         with S.worker_pool(1) as pool:
             with self.assertRaises(BrokenProcessPool):
                 list(S.bounded_imap(pool, _die_on_second_job, range(4), 2))
+
+    def test_workers_are_clamped_to_the_windows_limit(self):
+        # ProcessPoolExecutor waits on its workers with WaitForMultipleObjects on Windows (63 objects at
+        # most, two of them its queues), so worker_pool clamps instead of failing there.
+        with mock.patch.object(sys, "platform", "win32"):
+            with S.worker_pool(64) as pool:
+                self.assertEqual(pool._max_workers, 61)
 
 
 class Q6KRequantTest(unittest.TestCase):
