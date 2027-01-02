@@ -584,8 +584,10 @@ bool ExpertTier::await_direct_ssd(cudaStream_t main, std::string& err) {
 
 bool ExpertTier::lend_ext_only(uint64_t beside) {
     settle();
+    if (tier_failed_) return false;
     const int64_t had = slots();
     shrink();
+    if (tier_failed_ || ext_per_layer_) return false;
     basalt::log::info(s_.area.c_str(), "VRAM expert tier lends %.2f GiB: %lld of its %lld slots stay (permanent homes)",
                       (double) beside / 1073741824.0, (long long) slots(), (long long) had);
     return true;
@@ -607,7 +609,7 @@ bool ExpertTier::grow_async(bool live_fit) {
     grow_start(live_fit);
     if (!bulk_pending_.empty() || !d2d_pending_.empty() || ext_zero_pending_ || ext_loan_zero_pending_) {
         ext_grow_async_ = true;
-        (void) cudaStreamQuery(copy_stream_);   // nudge the driver to begin DMA right away
+        (void) poll_bulk();   // Also handle an immediately failed submission.
     }
     return !tier_failed_ && !bulk_submit_failed_;
 }
@@ -617,8 +619,13 @@ bool ExpertTier::poll_bulk() {
         ext_grow_async_ = false;
         return true;
     }
-    if (cudaStreamQuery(copy_stream_) == cudaErrorNotReady) return false;
-    (void) finish_bulk();
+    const cudaError_t status = cudaStreamQuery(copy_stream_);
+    if (status == cudaErrorNotReady) return false;
+    if (status != cudaSuccess) {
+        basalt::log::error(s_.area.c_str(), "tier refill query: %s", cudaGetErrorString(status));
+        bulk_submit_failed_ = true;   // Drain and roll back reservations instead of publishing the copies.
+    }
+    if (!finish_bulk()) tier_failed_ = true;
     return true;
 }
 

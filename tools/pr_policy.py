@@ -57,7 +57,7 @@ def gh_api(path, method="GET", fields=None, paginate=False):
         cmd += ["--paginate", "--jq", ".[]"]   # one compact object per line, page after page
     for k, v in (fields or {}).items():
         cmd += ["-f", f"{k}={v}"]
-    proc = subprocess.run(cmd, text=True, capture_output=True)
+    proc = subprocess.run(cmd, text=True, encoding="utf-8", errors="replace", capture_output=True)
     if proc.returncode != 0:
         err = proc.stderr.strip()
         m = re.search(r"\(HTTP (\d{3})\)", err)

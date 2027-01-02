@@ -58,6 +58,7 @@ void Request::restore_decode_only_neutral() {
         runtime_.live_ok = false;
         runtime_.adapter_cached = 0;
         if (runtime_.conversations) runtime_.conversations->limit_reuse(0, &runtime_.slot_session(std::max(slot_b, 0)));
+        runtime_.limit_disk_prefix(std::max(slot_b, 0), 0);
     };
     if (runtime_.o.prompt_cache > 0 && neutral_snap.has_value()) {
         if (checkpoint_mount(*neutral_snap)) {
@@ -121,6 +122,8 @@ Flow Request::complete() {
                 runtime_.live_imgs.clear();
                 runtime_.live_ok = false;
                 runtime_.checks.clear();
+                if (runtime_.conversations) runtime_.conversations->limit_reuse(0, &runtime_.slot_session(std::max(slot_b, 0)));
+                runtime_.limit_disk_prefix(std::max(own_slot, 0), 0);
             } else {
                 runtime_.live = c->ids;
                 runtime_.live_imgs = c->imgs;
@@ -239,11 +242,9 @@ Flow Request::complete() {
                 sl.first_token_timing->mark(FirstTokenTiming::Setup, sl.t0);
             sl.sum_prompt = prompt_txt;
             sl.sum_ms = decode_ms;
+            sl.admission_windows = windows;
             sl.sum_drafts_accepted = draft_accepted;
             sl.sum_drafts_offered = draft_offered;
-            sl.sum_hits = dc.hits;
-            sl.sum_lookups = dc.lookups;
-            sl.sum_offloaded = dc.offloaded;
             in_batch = true;
             sl.ids = runtime_.live;
             sl.adapter = runtime_.adapter_cached;

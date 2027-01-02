@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -42,6 +43,32 @@ VIDEO_MAX_TOKENS = 8192                         # one video's merged tokens over
 # work that stall the server).
 PILLOW_FORMATS = ("JPEG", "PNG", "BMP", "GIF", "WEBP", "TIFF", "AVIF", "HEIF", "TGA", "PPM", "QOI")
 _decodes = threading.Semaphore(4)               # reads run outside the request turn: this bounds Pillow's memory
+# A probe can hang past its timeout on a loaded machine without the engine ever having answered: it is retried
+# before its failure is taken at face value, which would refuse a model or keep a flag the model lacks.
+PROBE_TIMEOUT_S = 60.0
+PROBE_ATTEMPTS = 3
+PROBE_RETRY_DELAY_S = 2.0
+
+
+def _run_probe(cmd: list[str]) -> subprocess.CompletedProcess:
+    """`subprocess.run` of one engine probe, retrying a transient spawn failure or timeout (`run` kills and waits
+    for the child itself); raises the last error once the attempts are used."""
+    last: Exception | None = None
+    for attempt in range(PROBE_ATTEMPTS):
+        try:
+            return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                  timeout=PROBE_TIMEOUT_S, creationflags=lifeline.console_flags())
+        except (FileNotFoundError, NotADirectoryError, PermissionError, IsADirectoryError):
+            # Waiting on each flag cannot fix a bad engine path or missing execute permission.
+            raise
+        except (OSError, subprocess.SubprocessError) as e:
+            if isinstance(e, OSError) and e.errno == errno.ENOEXEC:
+                raise  # Retrying the same binary cannot fix its executable format.
+            last = e
+            if attempt + 1 < PROBE_ATTEMPTS:
+                time.sleep(PROBE_RETRY_DELAY_S * (attempt + 1))
+    assert last is not None
+    raise last
 
 
 def model_plan(engine_bin: str, path: str, value, words: list[str], mode=None, share=None) -> dict:
@@ -53,7 +80,7 @@ def model_plan(engine_bin: str, path: str, value, words: list[str], mode=None, s
     cmd = [engine_bin, "--model", path, *words, "--gpu-plan"] + (["--gpu", text] if text else []) + \
         (["--gpu-mode", mode_text] if mode_text else []) + (["--gpu-share", share_text] if share_text else [])
     try:
-        run = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+        run = _run_probe(cmd)
     except (OSError, subprocess.SubprocessError):
         raise ValueError(f"{engine_bin} could not check this model's flags") from None
     errors = [ln.split("error: ", 1)[1].strip() for ln in run.stderr.splitlines() if "error: " in ln]
@@ -72,8 +99,7 @@ def flag_refused(engine_bin: str, path: str, group: list[str]) -> bool:
     """Whether the model refuses the flag. Trailing help exits after parsing the group, before GPU planning."""
     # Keep dry-run mode even if an incomplete group consumes the help argument as its value.
     try:
-        run = subprocess.run([engine_bin, "--model", path, "--gpu-plan", *group, "--help"], capture_output=True, text=True,
-                             encoding="utf-8", errors="replace", timeout=60)
+        run = _run_probe([engine_bin, "--model", path, "--gpu-plan", *group, "--help"])
     except (OSError, subprocess.SubprocessError):
         return False
     return f"unknown argument: {group[0]}" in run.stderr
@@ -191,6 +217,12 @@ def _remove_leftovers() -> None:
                 lock.unlink()
         except OSError:                                 # its server runs, or it is another user's
             pass
+
+
+def _note_stats(stats, cached: bool) -> None:
+    """One gathered row served from the feature cache (`cached`) or sent to the encoder, in the caller's tally."""
+    if stats is not None:
+        stats["cached" if cached else "encoded"] += 1
 
 
 def _normalized_key(raw_keys, raw, remembered=None):
@@ -489,13 +521,14 @@ class Vision:
         finally:
             self._unpin(pins)
 
-    def _gather(self, jobs: list, pins: list[str], need: set | None = None) -> list[Media]:
+    def _gather(self, jobs: list, pins: list[str], need: set | None = None, stats: dict | None = None) -> list[Media]:
         """The request's pictures and videos; without bytes those the engine has read before, unless `need` has their
-        place."""
+        place. `stats`, when given, counts each row served from the feature cache against each sent to the encoder."""
         places = [i for i, (kind, _, _) in enumerate(jobs) if kind == "image"]
         images = dict(zip(places, self._encode_pinned([jobs[i][1] for i in places], pins,
-                                                      {k for k, i in enumerate(places) if need and i in need})))
-        return [images[i] if kind == "image" else self._encode_video(data, opts or {}, pins, bool(need) and i in need)
+                                                      {k for k, i in enumerate(places) if need and i in need}, stats=stats)))
+        return [images[i] if kind == "image" else self._encode_video(data, opts or {}, pins, bool(need) and i in need,
+                                                                      stats=stats)
                 for i, (kind, data, opts) in enumerate(jobs)]
 
     def _unpin(self, pins: list[str]) -> None:
@@ -560,7 +593,8 @@ class Vision:
             return MediaManifest(combined, blobs, invalidate)
         return combined
 
-    def _encode_video(self, data: bytes, opts: dict, pins: list[str], needed: bool = False) -> Media:
+    def _encode_video(self, data: bytes, opts: dict, pins: list[str], needed: bool = False,
+                      stats: dict | None = None) -> Media:
         """One video through ENCV, cached by its bytes and the sampling asked for."""
         words = " ".join(f"{k}={opts[k]!r}" if isinstance(opts[k], float) else f"{k}={opts[k]}" for k in sorted(opts))
         # Hash separately to avoid copying the entire clip on each follow-up turn.
@@ -569,11 +603,13 @@ class Vision:
         key = "v-" + digest.hexdigest()[:32]
         with self.lock:
             if (named := self._named(key, needed)) is not None:
+                _note_stats(stats, True)
                 return named
             self._pin(key, pins)
             self._encoded_by_now({key})
             blob = self._read_verified(key)
             if blob is not None and key in self.videos:
+                _note_stats(stats, True)
                 return self._carried(key, blob)
             tag = uuid.uuid4().hex[:8]                                 # per attempt, as for an image
             directory = self._ensure_workdir()
@@ -590,8 +626,9 @@ class Vision:
             finally:
                 _unlink_quietly(vid)
                 _unlink_quietly(part)                                  # a failed resume may have written earlier groups
-            self.videos[key] = rows
             blob, _ = self._remember(key, out, rows.groups * rows.rows)
+            self.videos[key] = rows
+            _note_stats(stats, False)
             return self._carried(key, blob)
 
     def _refusal(self):
@@ -634,30 +671,33 @@ class Vision:
         if key in self.cache:
             self.cache[key] = self.cache.pop(key)
 
-    def _encode_pinned(self, images: list[bytes], pins: list[str], need: set = frozenset()) -> list[Media]:
+    def _encode_pinned(self, images: list[bytes], pins: list[str], need: set = frozenset(),
+                       stats: dict | None = None) -> list[Media]:
         media: list[Media] = []
         refusal, rows = self._refusal(), {}
         try:
             for i, data in enumerate(images):
                 if refusal and (error := refusal(rows, images)):
                     raise error
-                media.append(self._encode_one(data, pins, i in need))
+                media.append(self._encode_one(data, pins, i in need, stats=stats))
                 rows[i] = media[i].rows
             return media
         except ValueError:
             debug.note(None)
             raise
 
-    def _encode_one(self, data: bytes, pins: list[str], needed: bool = False) -> Media:
+    def _encode_one(self, data: bytes, pins: list[str], needed: bool = False, stats: dict | None = None) -> Media:
         rkey, remembered = image_keys(self, data)
         with self.lock:
             nkey = _normalized_key(getattr(self, "raw_keys", {}), rkey, remembered)
             if (named := self._named(nkey or rkey, needed)) is not None:
+                _note_stats(stats, True)
                 return debug.hit(named)
             if nkey is not None:
                 blob = self._read_verified(nkey)
                 if blob is not None:
                     self._pin(nkey, pins)
+                    _note_stats(stats, True)
                     return debug.hit(self._carried(nkey, blob))
         if nkey is not None:
             data = self.normalize(data)
@@ -668,25 +708,27 @@ class Vision:
             self._pin(key, pins)
             blob = self._read_verified(key)
             if blob is not None:
+                _note_stats(stats, True)
                 return debug.hit(self._carried(key, blob))
             # the image and the encoder's answer are written under names of this attempt: the encoder holds the image
             # while it reads it, so a second attempt at the same image must not write under that open handle
             tag = uuid.uuid4().hex[:8]
             directory = self._ensure_workdir()
             img, part, out = directory / f"{key}-{tag}.img", directory / f"{key}-{tag}.part", directory / f"{key}.sve"
-            img.write_bytes(data)
             try:
+                img.write_bytes(data)
                 line = self._enc(img, part)
-            finally:                                                   # also when the pipe is gone
+                if not line.startswith("OK"):
+                    reason = line[4:] if line.startswith("ERR") else "the vision encoder stopped"
+                    raise ValueError("the image could not be read: " + reason)
+                info = debug.encoded(line)
+                os.replace(part, out)
+            finally:
                 _unlink_quietly(img)
-            if not line.startswith("OK"):
                 _unlink_quietly(part)
-                raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
-                                                                     "the vision encoder stopped"))
-            os.replace(part, out)                                      # published whole: a reader never sees half of it
-            info = debug.encoded(line)
             blob, _ = self._remember(key, out, info.tokens, info.fit)
             debug.note(info)
+            _note_stats(stats, False)
             return self._carried(key, blob)
 
     def _enc(self, img: Path, out: Path) -> str:
@@ -715,8 +757,12 @@ class Vision:
     def _remember(self, key: str, out: Path, n: int, fit: tuple[int, int] | None = None) -> tuple[bytes, int]:
         """Publish an encoder's answer: read and digest its bytes ONCE, and hand them back, so the request that
         published them sends the very bytes it verified rather than trusting a later read of a Low-writable file."""
-        blob = out.read_bytes()
-        self.cache[key] = (out, n, len(blob), hashlib.sha256(blob).hexdigest())
+        try:
+            blob = out.read_bytes()
+            self.cache[key] = (out, n, len(blob), hashlib.sha256(blob).hexdigest())
+        except BaseException:
+            _unlink_quietly(out)   # no cache entry owns the renamed file yet
+            raise
         if fit is not None:
             self.__dict__.setdefault("_fits", {})[key] = fit
         self.cache_bytes += len(blob)

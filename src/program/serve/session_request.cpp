@@ -14,6 +14,7 @@ void SessionRequest::decode_state_begin() {
     forced_ = 0;
     n_draft_ = 0;
     n_draft_neural_ = 0;
+    drafts_drawn_ = std::nullopt;
     hybrid_drafts_ = false;
     drafter_before_ = drafter_after_ = false;
     // the first window takes a draft for each row after its first (fill_drafts), also for the prompt rows of a tail it reads
@@ -92,8 +93,10 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     sfx_match = rt_.sfx->last_match();
     const bool is_tree = n_draft_ > 0 && conf_[0] > 1.5f;
     const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || n_draft_ == 0 || conf_[0] < 0.85f);
+    const bool guard_lookup = basalt::spec::SuffixDrafter::lookup_needs_guard(
+        sampled_req, req_sp.draw_drafts, drafts_drawn_.has_value(), drafts_drawn_.value_or(true));
     if (k <= 0 || !basalt::spec::SuffixDrafter::lookup_adopt_allowed(
-                      n_draft_, sbuf_[0], n_draft_ > 0 ? drafts_[0] : -1, allow_override, sampled_req)) return;
+                      n_draft_, sbuf_[0], n_draft_ > 0 ? drafts_[0] : -1, allow_override, guard_lookup)) return;
     const bool sampled = sampled_copies();
     const bool parts = !sampled_req && is_tree && !std::equal(sbuf_.begin(), sbuf_.begin() + std::min(k, n_draft_), drafts_.begin());
     const int neural_n = sampled_req ? std::min(n_draft_neural_, n_draft_) : n_draft_;
@@ -272,7 +275,7 @@ Flow SessionRequest::load_disk(const basalt::core::ConversationStore::Match& m, 
         // the future's end waits for the worker, so it never outlives what it reads and writes
         const uint64_t start = runtime_.disk.landed();   // before the worker: bytes it lands at once are counted too
         std::future<bool> read = std::async(std::launch::async, [&] {
-            return runtime_.disk.load(m, out, error, in_files ? &incoming_kv : nullptr);
+            return runtime_.disk.load(m, out, error, in_files ? &incoming_kv : nullptr, &incoming_disk_blocks);
         });
         uint64_t seen = start;
         do {
@@ -307,7 +310,9 @@ bool SessionRequest::release_room() {
     if (rt_.session().trim_kv(n + 4096) > 0) rt_.kv_ceiling_note();
     // a pooled session's cells past this request's prompt and first window go back to the pool, and the experts
     // take the room they leave
-    rt_.session().kv_trim(std::min<int64_t>(n + max_window(), runtime_.o.max_context));
+    const int64_t keep = std::min<int64_t>(n + max_window(), runtime_.o.max_context);
+    rt_.limit_disk_prefix(rt_.active_slot(), keep);
+    rt_.session().kv_trim(keep);
     rt_.session().kv_room_take();
     return true;
 }
@@ -348,6 +353,7 @@ void SessionRequest::slot_init(BSlot& sl) {
     if (!batch_first && n_draft_ > 0) {
         sl.n_dr = std::min(n_draft_, (int) std::size(sl.dr));
         sl.n_dr_neural = std::min(n_draft_neural_, sl.n_dr);
+        sl.dr_drawn = drafts_drawn_;
         std::copy_n(drafts_.data(), sl.n_dr, sl.dr);
         std::copy_n(conf_.data(), sl.n_dr, sl.dprob);
     }
@@ -419,6 +425,11 @@ Flow SessionRequest::restore_image() {
     if (r.ok()) r = rt_.restore_running_from(incoming->live.state_a, positions);
     if (r.ok()) r = rt_.session().set_history(incoming->live.ids.data(), positions);
     rt_.conversations->limit_reuse(0, &rt_.session());   // a restore replaced this session's former positional state
+    rt_.limit_disk_prefix(rt_.active_slot(), 0);
+    if (r.ok() && !incoming_disk_blocks.keys.empty())
+        rt_.set_disk_prefix(rt_.active_slot(), runtime_.disk.identity(), incoming->adapter, incoming->geometry,
+                            incoming->layer_lo, incoming->layer_hi, incoming->live.ids, incoming->live.imgs,
+                            incoming_disk_blocks, rt_.session().disk_immutable_cells(positions));
     if (!r.ok()) {
         if (wait)
             basalt::log::info("basalt serve", "KV pool: slot %d's request of %lld tokens waits for room to mount its %lld parked tokens (%s)",
@@ -460,7 +471,10 @@ void SessionRequest::lend_image() {
 }
 
 void SessionRequest::retain_image() {
-    if (rt_.session().reuses_restored_cells()) {
+    // Only physically restored buffers may become reuse material. A read that left the K/V in its files
+    // (incoming_kv) restored the cells straight from those files: incoming->kv carries shapes only, and
+    // retaining it would hand the RAM tier an image whose buffers are empty.
+    if (rt_.session().reuses_restored_cells() && !incoming_kv) {
         // Physically restored buffers take priority over the optional fresh-allocation reserve.
         if (rt_.o.conversation_cache_prefault_mib > 0) rt_.shed_park_pool();
         rt_.conversations->retain(std::move(incoming->kv), (int64_t) runtime_.live.size(), {}, &rt_.session());

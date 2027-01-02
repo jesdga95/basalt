@@ -24,6 +24,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #if defined(__linux__) && defined(__has_include)
+#include <cstdio>
+#include <dirent.h>
 #include <sys/sysmacros.h>
 #if __has_include(<linux/io_uring.h>)
 #include <linux/io_uring.h>
@@ -40,6 +42,79 @@
 
 namespace basalt::platform {
 using direct_file_detail::Pending;
+
+#if defined(__linux__)
+namespace detail {
+namespace {
+bool is_direct_physical_block_impl(unsigned maj, unsigned mn, const char* sysfs_root, int depth, bool allow_md) {
+    if (depth > 4 || !sysfs_root) return false;
+    char base[320];
+    if (std::snprintf(base, sizeof base, "%s/%u:%u", sysfs_root, maj, mn) >= (int) sizeof base) return false;
+    struct stat st{};
+    if (::stat(base, &st) != 0) return false;
+    char sub[384];
+    if (std::snprintf(sub, sizeof sub, "%s/dm", base) >= (int) sizeof sub) return false;
+    if (::stat(sub, &st) == 0) return false;
+    if (std::snprintf(sub, sizeof sub, "%s/md", base) >= (int) sizeof sub) return false;
+    if (::stat(sub, &st) == 0) {
+        if (!allow_md) return false;
+        char lvl_path[384], lvl[32] = {};
+        if (std::snprintf(lvl_path, sizeof lvl_path, "%s/md/level", base) >= (int) sizeof lvl_path) return false;
+        FILE* f = std::fopen(lvl_path, "r");
+        const bool got = f && std::fgets(lvl, sizeof lvl, f) != nullptr;
+        if (f) std::fclose(f);
+        if (!got) return false;
+        size_t len = std::strlen(lvl);
+        while (len > 0 && (lvl[len - 1] == '\n' || lvl[len - 1] == '\r' || lvl[len - 1] == ' ')) lvl[--len] = '\0';
+        if (std::strcmp(lvl, "raid0") != 0 && std::strcmp(lvl, "raid1") != 0 && std::strcmp(lvl, "linear") != 0)
+            return false;
+        if (std::snprintf(sub, sizeof sub, "%s/slaves", base) >= (int) sizeof sub) return false;
+        DIR* dir = ::opendir(sub);
+        if (!dir) return false;
+        int n_slaves = 0;
+        bool complete = false;
+        for (;;) {
+            errno = 0;   // readdir returns null for both end of directory and errors
+            struct dirent* e = ::readdir(dir);
+            if (!e) { complete = errno == 0; break; }
+            if (!std::strcmp(e->d_name, ".") || !std::strcmp(e->d_name, "..")) continue;
+            char dp[768];
+            if (std::snprintf(dp, sizeof dp, "%s/%s/dev", sub, e->d_name) >= (int) sizeof dp) break;
+            FILE* df = std::fopen(dp, "r");
+            unsigned smaj = 0, smn = 0;
+            const bool parsed = df && std::fscanf(df, "%u:%u", &smaj, &smn) == 2;
+            if (df) std::fclose(df);
+            if (!parsed || !is_direct_physical_block_impl(smaj, smn, sysfs_root, depth + 1, allow_md)) break;
+            ++n_slaves;
+        }
+        ::closedir(dir);
+        return n_slaves > 0 && complete;
+    }
+    if (std::snprintf(sub, sizeof sub, "%s/partition", base) >= (int) sizeof sub) return false;
+    if (::stat(sub, &st) == 0) {
+        char dp[384];
+        if (std::snprintf(dp, sizeof dp, "%s/../dev", base) >= (int) sizeof dp) return false;
+        FILE* df = std::fopen(dp, "r");
+        unsigned pmaj = 0, pmn = 0;
+        const bool parsed = df && std::fscanf(df, "%u:%u", &pmaj, &pmn) == 2;
+        if (df) std::fclose(df);
+        return parsed && (pmaj != maj || pmn != mn) &&
+               is_direct_physical_block_impl(pmaj, pmn, sysfs_root, depth + 1, allow_md);
+    }
+    char link[256];
+    const ssize_t n = ::readlink(base, link, sizeof link - 1);
+    if (n <= 0) return false;
+    link[n] = '\0';
+    return std::strstr(link, "/devices/virtual/") == nullptr;
+}
+}  // namespace
+
+bool is_direct_physical_block_in(unsigned major, unsigned minor, const char* sysfs_root, ReadScheduling scheduling) {
+    // InlineOnPhysical bypasses shards even for large reads and sustained streams. Keep that policy physical-only.
+    return is_direct_physical_block_impl(major, minor, sysfs_root, 0, scheduling == ReadScheduling::Automatic);
+}
+}  // namespace detail
+#endif
 using direct_file_detail::update_size;
 using direct_file_detail::valid_aligned_io;
 using direct_file_detail::valid_request;
@@ -60,26 +135,6 @@ struct DirectFile::Impl {
     std::vector<std::thread> pool;
 
 #if defined(BASALT_HAS_IO_URING)
-    // True when `dev` resolves in sysfs to a direct physical block device (not dm-crypt/LUKS/LVM, md, or virtual).
-    // Direct physical NVMe drives keep small 4 KiB bursts up to kPhysicalOwnDepth on the caller's own ring, avoiding
-    // shard-thread wakeup latency; device-mapper/encrypted or unknown mounts keep the lower kOwnDepth shard gate.
-    static bool is_direct_physical_block(dev_t dev) {
-        char base[96];
-        std::snprintf(base, sizeof base, "/sys/dev/block/%u:%u", major(dev), minor(dev));
-        struct stat st{};
-        if (::stat(base, &st) != 0) return false;
-        char sub[112];
-        std::snprintf(sub, sizeof sub, "%s/dm", base);
-        if (::stat(sub, &st) == 0) return false;
-        std::snprintf(sub, sizeof sub, "%s/md", base);
-        if (::stat(sub, &st) == 0) return false;
-        char link[256];
-        const ssize_t n = ::readlink(base, link, sizeof link - 1);
-        if (n <= 0) return false;
-        link[n] = '\0';
-        return std::strstr(link, "/devices/virtual/") == nullptr;
-    }
-
     struct Uring {
         struct Req {
             uint64_t offset = 0;
@@ -438,7 +493,8 @@ struct DirectFile::Impl {
     static constexpr size_t kPhysicalOwnDepth = 256;     // shard gate on direct physical block devices
     static constexpr size_t kShardBatch = 8;             // fewer small reads than this are not worth another shard
     static constexpr uint32_t kLargeRead = 256u << 10;   // a read this long is worth a shard by itself
-    size_t own_depth = kOwnDepth;
+    bool physical_block = false;
+    ReadScheduling scheduling = ReadScheduling::Automatic;
     std::vector<std::unique_ptr<Shard>> shards;          // started by the first load that wants them
     bool shards_tried = false;
     size_t next_shard = 0;
@@ -533,7 +589,8 @@ struct DirectFile::Impl {
         next_shard = 0;
         outstanding = 0;
         burst_reads = 0;
-        own_depth = kOwnDepth;
+        physical_block = false;
+        scheduling = ReadScheduling::Automatic;
         uring.close_ring(no_buffering);
     }
 
@@ -547,7 +604,9 @@ struct DirectFile::Impl {
 
     /// Hands the reads to the shards when that is the faster way. False: they are the caller's ring's.
     bool submit_to_shards(const ReadRequest* reqs, size_t count) {
+        if (scheduling == ReadScheduling::InlineOnPhysical && no_buffering && physical_block) return false;
         const bool large = std::any_of(reqs, reqs + count, [](const ReadRequest& r) { return r.length >= kLargeRead; });
+        const size_t own_depth = physical_block ? kPhysicalOwnDepth : kOwnDepth;
         if (!large && burst_reads + count <= own_depth) return false;
         start_shards();
         Shard* s = live_shard();
@@ -623,7 +682,8 @@ struct DirectFile::Impl {
 DirectFile::DirectFile() : impl_(new Impl) {}
 DirectFile::~DirectFile() { close(); delete impl_; }
 
-bool DirectFile::open(const std::string& path, std::string& err, int workers, FileCache cache, int backing_fd) {
+bool DirectFile::open(const std::string& path, std::string& err, int workers, FileCache cache, int backing_fd,
+                      ReadScheduling scheduling) {
     close();
     if (!valid_workers(workers, err)) return false;
     impl_->no_buffering = cache != FileCache::Use;
@@ -640,6 +700,11 @@ bool DirectFile::open(const std::string& path, std::string& err, int workers, Fi
         err = "DirectFile: cannot open " + path + " (" + os_error_text((uint32_t) errno) + ")";
         return false;
     }
+#if defined(BASALT_HAS_IO_URING)
+    impl_->scheduling = scheduling;
+#else
+    (void) scheduling;
+#endif
     return finish_open(path, err, workers);
 }
 
@@ -685,7 +750,8 @@ bool DirectFile::finish_open(const std::string& path, std::string& err, int work
     if (fstat(impl_->fd, &st) != 0) { err = "DirectFile: cannot size " + path; close(); return false; }
     impl_->size.store((uint64_t) st.st_size, std::memory_order_release);
 #if defined(BASALT_HAS_IO_URING)
-    impl_->own_depth = Impl::is_direct_physical_block(st.st_dev) ? Impl::kPhysicalOwnDepth : Impl::kOwnDepth;
+    impl_->physical_block = detail::is_direct_physical_block_in(major(st.st_dev), minor(st.st_dev), "/sys/dev/block",
+                                                                impl_->scheduling);
     if (impl_->uring.init(512, impl_->fd)) return true;
 #endif
     // one blocking read per thread: a drive serves random pages at its full rate only with a deep queue
@@ -718,6 +784,7 @@ void DirectFile::close() {
 bool DirectFile::is_open() const { return impl_->fd >= 0; }
 bool DirectFile::bypasses_cache() const { return is_open() && impl_->no_buffering; }
 bool DirectFile::needs_alignment() const { return true; }   // the buffered fallback keeps the contract of O_DIRECT
+bool DirectFile::prefers_large_reads() const { return false; }
 uint64_t DirectFile::size() const { return impl_->size.load(std::memory_order_acquire); }
 
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {

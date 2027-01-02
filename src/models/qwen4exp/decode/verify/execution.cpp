@@ -268,10 +268,11 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
     if (ss.kv_disk != nullptr) {
         bool rewound = false;
-        if (!ss.kv_disk->prepare_decode_pos(pos0, shapes_of(g).page_size, rewound, err)) return false;
+        if (!ss.kv_disk->prepare_slot_decode_pos(ss.kv_disk_slot, pos0, shapes_of(g).page_size, rewound, err))
+            return false;
         if (rewound) {
             for (int64_t j = 0; j < ss.qsa_alloc; ++j)
-                kv_stream_reset(ss.qsa_states[ss.qsa_ord0 + j].map, cs_);
+                qsa_state_evict(ss.qsa_states[ss.qsa_ord0 + j], cs_);
         }
     }
     // Make room before refresh_ar selects the variant. The loan can move experts out of VRAM.
@@ -548,15 +549,19 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
         if (tail_on() && T <= dm_rows_ && dm_->warm != nullptr && l + 1 < le_) {   // the next layer's warm-up
             CpuWarm& w = *dm_->warm;
             warm_pool_->idle_stop();
-            w.layer = (int) (l + 1);
-            w.n_tok = std::min(n, (int) kVerifyMaxT);
-            w.xq = dm_->h_xq + (size_t) k * dm_->xq_stride;
-            w.res0 = dm_->shadow0.data() + (size_t) (l + 1) * g.n_expert;
-            w.res1 = dm_->pdev >= 0 ? dm_->shadow1.data() + (size_t) (l + 1) * g.n_expert : nullptr;
-            w.arrive.store(0, std::memory_order_relaxed);
-            w.ready.store(0, std::memory_order_relaxed);
-            w.blob = nullptr;
-            warm_pool_->idle_start(&warm_job, &w, 2 * warm_pool_->active_workers());
+            if ((size_t) (l + 1) < w.layer_has_cpu.size() && w.layer_has_cpu[(size_t) (l + 1)] != 0) {
+                w.layer = (int) (l + 1);
+                w.n_tok = std::min(n, (int) kVerifyMaxT);
+                w.xq = dm_->h_xq + (size_t) k * dm_->xq_stride;
+                w.res0 = dm_->shadow0.data() + (size_t) (l + 1) * g.n_expert;
+                w.res1 = dm_->pdev >= 0 ? dm_->shadow1.data() + (size_t) (l + 1) * g.n_expert : nullptr;
+                w.xres.clear();
+                for (const DecMoe::XPeer& x : dm_->xp) w.xres.push_back(x.shadow.data() + (size_t) (l + 1) * g.n_expert);
+                w.arrive.store(0, std::memory_order_relaxed);
+                w.ready.store(0, std::memory_order_relaxed);
+                w.blob = nullptr;
+                warm_pool_->idle_start(&warm_job, &w, 2 * warm_pool_->active_workers());
+            }
         }
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);

@@ -27,6 +27,10 @@ inline uint32_t pf_tag_run(uint64_t tag) { return static_cast<uint32_t>(tag & 0x
 }  // namespace
 
 bool KvDiskBacking::init_prefetch(std::string& err) {
+    if (fmt_ == kKvQ4) {   // NVFP4 carries its scales inline: no INT8 key cache, no prefetch pipeline
+        pf_cap_ = 0;
+        return true;
+    }
     pf_cap_ = std::min<int64_t>(staging_blocks_, kKvDiskMaxPrefetchBlocks);
     const size_t pf_blk_bytes = (size_t) pf_cap_ * sizeof(int32_t);
     {
@@ -160,7 +164,7 @@ KvDiskPrefetchDev KvDiskBacking::prefetch_dev(int layer) const {
 }
 
 void KvDiskBacking::drain_prefetch() {
-    if (!initialized_.load(std::memory_order_acquire) || !worker_.joinable()) return;
+    if (!prefetch_enabled() || !initialized_.load(std::memory_order_acquire) || !worker_.joinable()) return;
     uint64_t target = 0;
     {
         std::lock_guard<std::mutex> lk(drain_mu_);
@@ -295,45 +299,66 @@ void KvDiskBacking::handle_prefetch_request(uint32_t layer, uint32_t count) {
     }
 }
 
-void KvDiskBacking::resolve_with_prefetch(uint32_t layer, uint32_t count) {
+void KvDiskBacking::resolve_with_prefetch(uint32_t layer, uint32_t count, bool multi_owner) {
     if (error_latched_.load(std::memory_order_acquire)) {
         h_doorbell_->failed = 1;
         return;
     }
-    if (layer >= (uint32_t) n_layers_ || count == 0 || (int64_t) count > staging_blocks_) {
+    if (count == 0 || (int64_t) count > staging_blocks_ ||
+        (multi_owner ? (layer >= (uint32_t) n_qsa_layers_ || h_miss_owners_ == nullptr)
+                     : (layer >= (uint32_t) n_layers_))) {
         latch_error("kv_disk: invalid read request metadata");
         return;
     }
-    const LayerState& L = layers_[(size_t) layer];
-    if (!L.registered) {
+    if (!multi_owner && !layers_[(size_t) layer].registered) {
         latch_error("kv_disk: read requested for unregistered layer");
         return;
     }
 
-    // Harvest any prefetch completions that already landed before partitioning misses.
-    if (pf_has_inflight()) pump_prefetch_cqes(false);
-    // Stop submitting any further unsubmitted prefetch runs once exact misses are known.
-    if (pf_.runs_submitted < pf_.runs_total) pf_.runs_total = pf_.runs_submitted;
+    const bool pf_on = !multi_owner && prefetch_enabled();
+    if (pf_on) {
+        // Harvest any prefetch completions that already landed before partitioning misses.
+        if (pf_has_inflight()) pump_prefetch_cqes(false);
+        // Stop submitting any further unsubmitted prefetch runs once exact misses are known.
+        if (pf_.runs_submitted < pf_.runs_total) pf_.runs_total = pf_.runs_submitted;
+    }
 
     miss_scratch_.resize(count);
-    int32_t prev_blk = -1;
+    uint64_t prev_key = 0;
     bool sorted = true;
     for (uint32_t i = 0; i < count; ++i) {
+        int32_t stream_id = static_cast<int32_t>(layer);
+        if (multi_owner) {
+            const int32_t owner = h_miss_owners_[i];
+            if (owner < 0 || owner >= n_slots_) {
+                latch_error("kv_disk: read requested for out-of-range owner " + std::to_string(owner));
+                return;
+            }
+            stream_id = owner * n_qsa_layers_ + static_cast<int32_t>(layer);
+            if (!layers_[(size_t) stream_id].registered) {
+                latch_error("kv_disk: read requested for unregistered slot layer");
+                return;
+            }
+        }
         const int32_t blk = h_miss_blocks_[i];
-        if (blk < 0 || (int64_t) blk >= L.flushed_blocks) {
+        if (blk < 0 || (int64_t) blk >= layers_[(size_t) stream_id].flushed_blocks) {
             latch_error("kv_disk: read requested for out-of-range or un-flushed block " + std::to_string(blk));
             return;
         }
-        if (blk < prev_blk) sorted = false;
-        prev_blk = blk;
-        miss_scratch_[i] = (static_cast<uint64_t>(static_cast<uint32_t>(blk)) << 32) |
-                           static_cast<uint64_t>(static_cast<uint32_t>(h_miss_slots_[i]));
+        const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(stream_id)) << 32) |
+                             static_cast<uint64_t>(static_cast<uint32_t>(blk));
+        if (i > 0 && key < prev_key) sorted = false;
+        prev_key = key;
+        miss_scratch_[i] = MissEntry{key, h_miss_slots_[i]};
     }
-    if (!sorted) std::sort(miss_scratch_.begin(), miss_scratch_.end());
+    if (!sorted) {
+        std::sort(miss_scratch_.begin(), miss_scratch_.end(),
+                  [](const MissEntry& a, const MissEntry& b) { return a.key < b.key; });
+    }
 
     // Two-pointer merge of sorted exact misses against sorted prefetched blocks (deferring all host memcpys of
     // scales and ready prefetch blocks until AFTER residual DirectFile reads are submitted so copies overlap NVMe).
-    const bool pf_match = (pf_.active_layer == static_cast<int>(layer) && pf_.count > 0);
+    const bool pf_match = pf_on && pf_.active_layer == static_cast<int>(layer) && pf_.count > 0;
     pf_ready_hits_.clear();
     pf_pending_hits_.clear();
     pf_miss_rem_.clear();
@@ -342,10 +367,10 @@ void KvDiskBacking::resolve_with_prefetch(uint32_t layer, uint32_t count) {
 
     if (!pf_match) {
         for (uint32_t r = 0; r < count;) {
-            const int32_t start_blk = static_cast<int32_t>(miss_scratch_[r] >> 32);
+            const uint64_t start_key = miss_scratch_[r].key;
             uint32_t len = 1;
             while (r + len < count && len < kMaxCoalesceBlocks &&
-                   static_cast<int32_t>(miss_scratch_[r + len] >> 32) == start_blk + (int32_t) len) {
+                   miss_scratch_[r + len].key == start_key + static_cast<uint64_t>(len)) {
                 ++len;
             }
             run_scratch_.push_back((static_cast<uint64_t>(r) << 32) | static_cast<uint64_t>(len));
@@ -354,7 +379,7 @@ void KvDiskBacking::resolve_with_prefetch(uint32_t layer, uint32_t count) {
     } else {
         uint32_t pf_idx = 0;
         for (uint32_t i = 0; i < count; ++i) {
-            const int32_t blk = static_cast<int32_t>(miss_scratch_[i] >> 32);
+            const int32_t blk = static_cast<int32_t>(miss_scratch_[i].key & 0xFFFFFFFFull);
             bool covered = false;
             while (pf_idx < pf_.count && pf_.blocks[pf_idx] < blk) ++pf_idx;
             if (pf_idx < pf_.count && pf_.blocks[pf_idx] == blk) {
@@ -378,10 +403,10 @@ void KvDiskBacking::resolve_with_prefetch(uint32_t layer, uint32_t count) {
         const uint32_t n_rem = static_cast<uint32_t>(pf_miss_rem_.size());
         for (uint32_t p = 0; p < n_rem;) {
             const uint32_t start_i = pf_miss_rem_[p];
-            const int32_t start_blk = static_cast<int32_t>(miss_scratch_[start_i] >> 32);
+            const uint64_t start_key = miss_scratch_[start_i].key;
             uint32_t len = 1;
             while (p + len < n_rem && len < kMaxCoalesceBlocks && pf_miss_rem_[p + len] == start_i + len &&
-                   static_cast<int32_t>(miss_scratch_[start_i + len] >> 32) == start_blk + (int32_t) len) {
+                   miss_scratch_[start_i + len].key == start_key + static_cast<uint64_t>(len)) {
                 ++len;
             }
             run_scratch_.push_back((static_cast<uint64_t>(start_i) << 32) | static_cast<uint64_t>(len));
@@ -406,15 +431,17 @@ void KvDiskBacking::resolve_with_prefetch(uint32_t layer, uint32_t count) {
         host_copies_done = true;
         if (!sorted || half_scale_elems_ > 0) {
             for (uint32_t i = 0; i < count; ++i) {
-                const uint64_t packed = miss_scratch_[i];
-                const int32_t blk = static_cast<int32_t>(packed >> 32);
-                if (!sorted) h_miss_slots_[i] = static_cast<int32_t>(packed & 0xFFFFFFFFull);
+                const MissEntry& e = miss_scratch_[i];
+                const int stream_id = static_cast<int>(e.key >> 32);
+                const int32_t blk = static_cast<int32_t>(e.key & 0xFFFFFFFFull);
+                if (!sorted) h_miss_slots_[i] = e.slot;
                 if (half_scale_elems_ > 0) {
+                    const LayerState& Ls = layers_[(size_t) stream_id];
                     std::memcpy(h_stage_scales_ + (size_t) i * 2 * (size_t) half_scale_elems_,
-                                L.h_k_scale.data() + (size_t) blk * (size_t) half_scale_elems_,
+                                Ls.h_k_scale.data() + (size_t) blk * (size_t) half_scale_elems_,
                                 (size_t) half_scale_bytes_);
                     std::memcpy(h_stage_scales_ + ((size_t) i * 2 + 1) * (size_t) half_scale_elems_,
-                                L.h_v_scale.data() + (size_t) blk * (size_t) half_scale_elems_,
+                                Ls.h_v_scale.data() + (size_t) blk * (size_t) half_scale_elems_,
                                 (size_t) half_scale_bytes_);
                 }
             }
@@ -433,7 +460,7 @@ void KvDiskBacking::resolve_with_prefetch(uint32_t layer, uint32_t count) {
                             h_pf_codes_ + (size_t) ph.pf_idx * (size_t) page_bytes_, (size_t) page_bytes_);
             } else {
                 // Re-read this block via exact fallback path if its prefetch CQE failed.
-                const int32_t blk = static_cast<int32_t>(miss_scratch_[ph.miss_idx] >> 32);
+                const int32_t blk = static_cast<int32_t>(miss_scratch_[ph.miss_idx].key & 0xFFFFFFFFull);
                 std::string rerr;
                 if (!file_.read_all(file_offset((int) layer, blk),
                                     h_stage_codes_ + (size_t) ph.miss_idx * (size_t) page_bytes_,
@@ -455,9 +482,11 @@ void KvDiskBacking::resolve_with_prefetch(uint32_t layer, uint32_t count) {
                 const uint32_t r_idx = next_run + i;
                 const uint32_t start_i = static_cast<uint32_t>(run_scratch_[r_idx] >> 32);
                 const uint32_t n_blks = static_cast<uint32_t>(run_scratch_[r_idx] & 0xFFFFFFFFull);
-                const int32_t blk0 = static_cast<int32_t>(miss_scratch_[start_i] >> 32);
+                const uint64_t k0 = miss_scratch_[start_i].key;
+                const int stream_id = static_cast<int>(k0 >> 32);
+                const int32_t blk0 = static_cast<int32_t>(k0 & 0xFFFFFFFFull);
                 reqs[i] = platform::ReadRequest{
-                    file_offset((int) layer, blk0),
+                    file_offset(stream_id, blk0),
                     h_stage_codes_ + (size_t) start_i * (size_t) page_bytes_,
                     n_blks * static_cast<uint32_t>(page_bytes_),
                     static_cast<uint64_t>(r_idx),

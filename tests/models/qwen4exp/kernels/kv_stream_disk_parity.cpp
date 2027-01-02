@@ -1,8 +1,10 @@
-// tests/models/qwen4exp/kernels/kv_stream_disk_parity.cpp - disk-backed INT8/FP16 KV streaming parity & failure tests (GPU).
+// tests/models/qwen4exp/kernels/kv_stream_disk_parity.cpp - disk-backed INT8/FP16/NVFP4 KV streaming parity & failure
+// tests (GPU).
 //
-// Runs every case below for both KV formats --kv-disk supports: INT8 (4096 B block: codes + fp16 scales) and FP16
-// (8192 B block: raw unquantized K/V, no scales).  Compares disk-backed streaming (kv_stream_resolve_disk +
-// KvDiskBacking) against a fully resident pool OF THE SAME FORMAT:
+// Runs every case below for both generic KV formats --kv-disk supports: INT8 (4096 B block: codes + fp16 scales) and
+// FP16 (8192 B block: raw unquantized K/V, no scales), then the NVFP4 cases in kv_stream_disk_nvfp4_cases.inc
+// (4096 B sector: 1152 + 1152 B packed halves with inline E4M3 scales and zero padding).  Compares disk-backed
+// streaming (kv_stream_resolve_disk + KvDiskBacking) against a fully resident pool OF THE SAME FORMAT:
 //   1. Sequential decode past ring wrap & VRAM eviction, attending 1..8 queries per batch: bitwise equal attention output,
 //      map inversion invariants, zero overflow, non-zero disk reads & writes, un-flushed tail served from host ring.
 //   2. Full verification window (n_q = 8 queries selecting >4096 distinct blocks) packed via flush_from_stage:
@@ -870,6 +872,8 @@ int test_failed_mixed_ring_and_disk_reuse(const std::string& dir, int fmt) {
     return bad;
 }
 
+#include "kv_stream_disk_nvfp4_cases.inc"
+
 int main() {
     k::wait_abort_clear();
     const std::string dir = basalt::platform::temp_dir() + "/basalt_kv_disk_parity";
@@ -885,6 +889,10 @@ int main() {
         bad += test_failed_read_aborts(dir, fmt);
         bad += test_failed_mixed_ring_and_disk_reuse(dir, fmt);
     }
+    bad += test_nvfp4_decode_parity(dir);
+    bad += test_nvfp4_prefill_and_prefix_reuse(dir);
+    bad += test_nvfp4_prompt_then_decode_parity(dir);
+    bad += test_nvfp4_fused_post_ring();
     std::printf("%s\n", bad == 0 ? "PASS" : "FAIL");
     return bad == 0 ? 0 : 1;
 }

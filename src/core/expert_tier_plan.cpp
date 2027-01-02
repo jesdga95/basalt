@@ -368,7 +368,9 @@ bool ExpertTier::open_base(int64_t per_layer, std::string& err) {
         }
         if (any_tiered) base_cap_ = std::move(caps);
     }
-    const bool seg = s_.lend_segment > 0 && homes_.main == 0 && nb > 0 && core::vmm::supported();
+    const bool segment_homes = s_.segment_homes && peers_.empty() && !s_.diag_tier_frozen &&
+                               (!s_.path.empty() || s_.fd >= 0);
+    const bool seg = s_.lend_segment > 0 && (homes_.main == 0 || segment_homes) && nb > 0 && core::vmm::supported();
     if (seg) {
         // The arena's tail goes first, so a lend takes the deepest slot of every layer in turn: the layers with the most
         // copies give up the most, down to a common level. The experts off the card then stay as even across the layers
@@ -768,6 +770,13 @@ void ExpertTier::grow_start(bool live_fit) {
 }
 bool ExpertTier::grow_finish() { return finish_bulk(); }
 bool ExpertTier::grow(bool live_fit) {
+    if (!homes_out_.empty() && homes_.file > 0 && reads_.is_open()) {
+        std::string err;
+        if (!reclaim(err, true)) {
+            basalt::log::warn(s_.area.c_str(), "%s", err.c_str());
+            return false;
+        }
+    }
     grow_start(live_fit);
     return grow_finish();
 }

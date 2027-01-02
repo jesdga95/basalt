@@ -115,11 +115,21 @@ bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error
         return false;
     }
     if (st.kv_mode == 1) {
-        const auto& m = st.map;
-        if (m.n_blocks != st.n_pages || m.n_slots != st.n_slots || !m.page_table || !m.slot_block ||
-            !m.slot_stamp || !m.slot_ref || !m.ctl || !m.miss_block || !m.miss_slot) {
-            error = "conversation snapshot: invalid streaming map";
-            return false;
+        if (st.shared_map.ctl != nullptr) {
+            const auto& m = st.shared_map;
+            if (m.n_blocks != st.n_pages || m.n_slots != st.n_slots || !st.page_table || !m.page_tables ||
+                !m.slot_owner || !m.slot_block || !m.slot_stamp || !m.slot_ref || !m.ctl || !m.miss_owner ||
+                !m.miss_block || !m.miss_slot || st.shared_owner < 0 || st.shared_owner >= m.n_owners) {
+                error = "conversation snapshot: invalid shared streaming map";
+                return false;
+            }
+        } else {
+            const auto& m = st.map;
+            if (m.n_blocks != st.n_pages || m.n_slots != st.n_slots || !m.page_table || !m.slot_block ||
+                !m.slot_stamp || !m.slot_ref || !m.ctl || !m.miss_block || !m.miss_slot) {
+                error = "conversation snapshot: invalid streaming map";
+                return false;
+            }
         }
     }
     if (st.kv_mode == 2 && (!st.page_table ||
@@ -353,7 +363,7 @@ namespace {
 bool settle_resident(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error) {
     // VRAM slots still contain the outgoing conversation. Resolve must refill
     // them from the restored authoritative pools before any attention reads.
-    if (st.kv_mode == 1) basalt::kernels::kv_stream_reset(st.map, nullptr);
+    if (st.kv_mode == 1) qsa_state_evict(st, nullptr);
     if (st.kv_mode == 2 && upto > 0) {
         auto shapes = basalt::kernels::qsa_real_shapes();
         shapes.n_head_kv = g.n_head_kv; shapes.head_dim = g.head_dim;
