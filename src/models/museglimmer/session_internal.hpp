@@ -26,6 +26,7 @@
 #include "basalt/log.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/program/expert_spill.hpp"
 #include "basalt/vision/video.hpp"
 #include "models/museglimmer/drafter.hpp"
@@ -206,8 +207,14 @@ public:
         const int lim = batch_stage0_capable() ? 2 * kFullWindowSlots : kFullWindowSlots;
         return slots >= 2 && slots <= lim;
     }
+    /// Under the Windows driver model the cross-device waits serialize the overlapped split round: the plain
+    /// split window is faster with 2 or more slots (#5605).
+    static bool split_pipeline_worthwhile_rule(bool wddm, int n_slots, int total_rows, int batch_rows) {
+        if (wddm) return false;
+        return total_rows > n_slots || total_rows > batch_rows / 2;
+    }
     bool split_pipeline_worthwhile(int n_slots, int total_rows) const override {
-        return total_rows > n_slots || total_rows > batch_rows() / 2;
+        return split_pipeline_worthwhile_rule(basalt::platform::kBoundHostRegistration, n_slots, total_rows, batch_rows());
     }
     static constexpr int kFullWindowSlots = 3;
     int packed_draft_rows(int slots) const override {
