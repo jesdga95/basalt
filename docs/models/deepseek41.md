@@ -135,14 +135,14 @@ slots beside them adapt. The engine logs which at the start; no flag.
 ## Cards
 
 `gpu` names the cards and `gpu-mode` what they do ([GPUs](../configuration/gpus.md)); `"gpu": "0,1", "gpu-mode": "peer"`, or `"gpu":
-"all"`. The model runs `peer` on up to five cards (the main card and four peers) and `split` on two; `tensor` is refused with the
+"all"`. The model runs `peer` on up to nine cards (the main card and eight peers) and `split` on two; `tensor` is refused with the
 modes it runs.
 
 - **Peer:** each card after the main one holds the second-card experts of one contiguous block of layers, the blocks sized to each
   card's free memory (or by `gpu-share`) so that every layer keeps the same number of peer slots. A peer that would hold nothing is
   refused. The peer computes its experts in every decode window and its share of each prompt chunk. An sm_89 peer is taken in a
   `-DPEER_ADA=ON` build, and an sm_86 or sm_80 peer in a `-DPEER_AMPERE=ON` build ([older peer card](../configuration/gpus.md#an-older-peer-card)). Best for strongly asymmetric pairs (such as a large main card with a smaller/slower peer) or
-  three to five cards.
+  three to nine cards.
 - **Split:** a two-card layer split: the first card runs embeddings, vision, and layers `0..cut-1`, the second runs layers `cut..39`
   with the output head and sampling; each card runs its own expert tier over one shared CPU expert pool, and the DSpark drafter is
   placed dynamically on whichever card balances memory better (streaming target features asynchronously across the cut). The cut is
@@ -179,6 +179,15 @@ modes it runs.
   configurations, packs containing any STQ/EXL3 layer, single-worker pools and `--reproducible` keep the fixed
   small-row rule. Outside `--reproducible`, that rule skips experts already being copied to the card. Read-ahead and
   decode use their own schedules.
+- On one card with an all-STQ pack whose off-card experts are all in RAM, a prompt chunk of at least 1,536 tokens copies experts
+  of the next layer to the card while that layer's attention runs: the ones the last chunk routed most rows to, then the
+  expert profile's order (expert number order without a profile). As many as the link brings in 0.8 of the time it had before the
+  last layers read theirs, both measured as the read goes (`prefillp::stq_ahead_fit`; one for every 256 tokens before anything
+  is measured); at most 64 where the layer has no last chunk to go by, 128 where it has, and one for every 32 tokens of the
+  chunk (`prefillp::stq_ahead_count`). The last chunk counts while the prompt's workspace stays open: a read that gives way to
+  other slots' windows between chunks, or continues after a picture, is back at the limit of 64. The count follows the
+  machine's times, the output does not depend on it. The buffer (128 expert blobs) is taken last, only when it fits beside the margin a prompt leaves free:
+  then the log says `copies ahead`, and `no copies ahead` when it did not fit. Not with a peer card, and not while the pack's experts are read from the file.
 - Short prompts and chunk tails under 48 tokens run through batched decode windows beside the hot VRAM expert tier without
   lending it (`lends=0`), avoiding tier eviction and refill overhead on short multi-turn or agentic follow-ups.
 - The engine reads experts that neither a card nor the RAM tier holds from the pack file. On Linux it bypasses the OS
@@ -188,11 +197,10 @@ modes it runs.
   engine reads missing experts in launch order. Unused predictions cost a file read but no GPU copy.
 - `--no-prompt-skip` runs every row through every layer up to the last attention. Without it, rows further than 2,668 positions from the read's end stop
   at layer 20 (the math is the same; rounding differs; [precision](../precision/deepseek41.md#prompt-skip)).
-- On one card with prompt-skip on and native non-STQ experts, two consecutive prompt chunks whose leading chunk stops whole at the prompt-skip layer
-  (each at least 128 tokens, at the read-ahead threshold, with headroom for `dual_extra_bytes` and the read-ahead pool) run layers below that skip layer
-  two chunks at a time: attention and routing run per layer in causal order, then one read-ahead pass stages each expert group for both chunks. The
-  tier lends the extra second-chunk workspace for the prompt and gets it back at prompt end; without headroom, or on image reads, chunks stay single.
-  With DSpine2 both chunks must stop at the skip layer: the drafter reads the final layer's output for the last 128 rows.
+- On one card with native non-STQ experts, prompt-skip can pair chunks when the first stops entirely at the skip layer (both must stop there for DSpine2).
+  Each needs at least 128 tokens. At the read-ahead threshold, attention and routing run per layer in causal order below the skip layer,
+  then one read-ahead pass stages each expert group for both chunks. The tier lends `dual_extra_bytes` for the second chunk until prompt end.
+  Without headroom for this and the read-ahead pool, or on image reads, chunks stay single.
 - A next turn that starts with the held tokens (or the checkpoint) reads only the new tail. After a long read gives way and its
   request goes away, a shorter prompt may need to read part or all of the held tokens again. `pp=N/Mc` in
   the `done` line shows how many tokens were kept.
@@ -220,35 +228,23 @@ reasoning. A genuinely empty block with no later boundary holds its answer until
 
 ## Drafting
 
-On when the pack has the DSpark drafter. One block pass drafts up to 5 tokens and states each one's chance of acceptance. Under
-unseeded stochastic sampling (`temperature > 0`, `top_k <= 64`), the drafter draws drafts stochastically from its own proposal
-distribution and verifies them with lossless rejection sampling against the target logits, raising acceptance on sampled prose
-and conversation without changing the output distribution; seeded and greedy runs use deterministic argmax drafting. Each
-window takes the drafts that pay: of the windows of 1 to 6 rows, the one with the most expected tokens per millisecond, from those
-chances (calibrated by how often drafts of that chance were accepted) and the round times this machine measured for each window
-size (`include/basalt/spec/draft_policy.hpp`). The block drafts at most one token more than the last window used, and at least 2.
+DSpark proposes 2 to 5 tokens per block, at most one more than the last window used. Unseeded requests with `temperature > 0`
+and `top_k <= 64` draw proposals and use rejection sampling to preserve the target distribution. Seeded and greedy requests use argmax.
+`draft_policy.hpp` combines calibrated acceptance chances with measured timings to maximize expected tokens per millisecond (1 to 6 rows).
 `--spec N` caps the window (default 8, the most; 6, the last accepted token plus the whole block, with `--suffix-draft 0`).
-`--spec 0` turns it off. Each drafter stage keeps its 32 most routed experts (`--draft-experts`, default 32; 64, 96, 128 or 0 for all), ranked by
-`data/profiles/deepseek41-dspark-3x128.prof`, the same file for a pack with fewer routed experts of its own. The start line:
+`--spec 0` turns it off. Each drafter stage keeps its 32 most routed experts (`--draft-experts`, default 32; 64, 96, 128
+or 0 for all). The ranking in `data/profiles/deepseek41-dspark-3x128.prof` applies even to packs with fewer target experts.
+If you request fewer than 128 experts and the ranking is missing, empty or invalid, startup and `--gpu-plan` warn and
+account for all 128 experts per stage. This can take several GiB more VRAM. The startup line shows the number actually loaded.
 
 ```
 basalt deepseek41: drafter on GPU 0: 2.41 GiB, 32 of 128 experts per stage, windows of at most 6 tokens (--spec 0: off)
 ```
 
-### DSpine2
-
-Attach [Tencent's DSpine2](https://huggingface.co/tencent/DeepSeek-V4.1-Flash-1214-DSpine2-b8) (Apache-2.0) to a 1214 pack
-with BF16, Q8_0, Q6_K or Q5_K `token_embd.weight` and BF16 or Q6_K `output.weight`:
-
-```sh
-python3 tools/convert/dspine2_attach.py --drafter DeepSeek-V4.1-Flash-1214-DSpine2-b8 --into PACK.basalt --undo-dir DIR --keep-experts 64
-```
-
-The drafter reads layers 37 to 39 and the layer 20 rows selected by layers 32 and 36. It omits the two-hop token spine.
-DSpine2 runs on the main card with `--kv fp8`. `--drafter dspark` or `--gpu-mode split`
-uses DSpark instead. A Q6_K head needs `shortlist.weight` (`--into`, not `--out`). Allow 1.3 GB pinned RAM for the BF16
-embedding table. `--keep-experts` sets the count at conversion, not `--draft-experts`. MXFP4 takes 4.5 GiB of VRAM for 64
-experts per stage or 7.8 GiB for 128. Try `--expert-type q2_0` (2.9 GiB for 64) or add `--keep-experts 48 --tail-type iq4_nl` (2.45 GiB).
+The drafter uses a 128-token attention window and a SwiGLU clamp of 10 for routed and shared experts. The router uses
+sqrtsoftplus (GGUF gate ID `4`), normalizes the selected expert weights and scales them by 1.5. Older GGUFs may omit
+these settings. The loader rejects conflicting values, target layer or mask IDs outside the target model's ranges, and
+overlapping tensor data.
 
 ### What it costs
 
@@ -267,6 +263,10 @@ Measured on the UD-IQ1_M pack, 400 W + 180 W, 121 GiB of RAM, `--pool-workers 8`
 - Long conversation (125 to 141K tokens, thinking and tools, temperature 1, turns after the first): plain 62.15 tok/s, `--spec 3` with
   32 experts 63.15.
 - **Where it pays:** code and structured output. On long prose at temperature 1 it is about even.
+
+### DSpine2
+
+A 1214 pack with [DSpine2](../model-file/deepseek.md#dspine2) uses it on the main card with `--kv fp8`. Use `--drafter dspark` to switch back. `--gpu-mode split` falls back to DSpark when present.
 
 ## Parallel slots
 

@@ -105,6 +105,9 @@ class Dialect:
     def configure_tool_calls(self, parser, force: str | None, parallel: bool = True) -> None:
         """Pass request-level tool-call constraints (`force`, `parallel`) to `parser`."""
 
+    def configure_streaming(self, parser, stream_tool_args: bool = False) -> None:
+        """Pass optional streaming behavior to a parser."""
+
     def literal_tags(self, controls) -> dict[str, str]:
         """Texts that stay plain text inside a message, with the private-use mark standing for each while the
         prompt is rendered."""
@@ -122,6 +125,10 @@ class Dialect:
     def forced_opening(self, name: str | None) -> str:
         """The text that opens a call to tool `name` (None: any tool), for a forced tool choice."""
         raise NotImplementedError
+
+    def required_opening(self, tools: list[dict], encode) -> str:
+        """The opening when the grammar requires a call and the model chooses among several tools."""
+        return self.forced_opening(None)
 
     def unguarded_opening(self, name: str, tools: list[dict]) -> str:
         """The opening for a named tool when no grammar constrains the continuation."""

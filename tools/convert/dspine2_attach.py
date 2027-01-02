@@ -28,7 +28,6 @@ import argparse
 import contextlib
 import ctypes
 import json
-import multiprocessing
 import os
 import shutil
 import struct
@@ -47,7 +46,7 @@ from dflash2_attach import staged_file  # noqa: E402
 from dfly_attach import die, read_header  # noqa: E402
 from gguf_writer import TYPE_IDS, GGUFWriter  # noqa: E402
 from model_file import ModelFile, append_section, undo_append  # noqa: E402
-from model_sections import ConvertError, _dequantize, bounded_imap  # noqa: E402
+from model_sections import ConvertError, _dequantize, bounded_imap, worker_pool  # noqa: E402
 from quant_codecs import _bf16_to_f32, iq4_nl  # noqa: E402
 
 SECTION = "dspine2/gguf"
@@ -189,7 +188,7 @@ def _encode(job) -> bytes | str:
     """One matrix of the checkpoint, or its columns `cols`, as rows of `ty`; a message when it cannot be."""
     try:
         return _rows(*job)
-    except (ConvertError, SystemExit) as e:   # an exit would leave the pool waiting
+    except (ConvertError, SystemExit) as e:
         return f"{job[0]}: {e}"
 
 
@@ -373,7 +372,7 @@ def building(a, folder: Path):
         die(f"--expert-type {a.expert_type} needs --ggml-lib")
     spool = Path(tempfile.mkdtemp(dir=folder, prefix=".dspine2-"))
     try:
-        with multiprocessing.Pool(a.workers, _start, (ck, a.ggml_lib)) as pool:
+        with worker_pool(a.workers, initializer=_start, initargs=(ck, a.ggml_lib)) as pool:
             yield Build(a, ck, pool, spool)
     finally:
         shutil.rmtree(spool, ignore_errors=True)

@@ -134,6 +134,20 @@
 
     int capacity() const override { return cap_; }
 
+    void forget_rows() override {
+        for (int c = 0; c < nc_; ++c)
+            if (cd_[c].ffn) cd_[c].ffn->forget_rows();
+    }
+
+    bool drop_ahead() override {
+        bool any = false;
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(dev_[c]);
+            if (cd_[c].ffn && cd_[c].ffn->drop_ahead()) any = true;
+        }
+        return any;
+    }
+
     void detach() override {
         sync_streams();
         close_split_shares();

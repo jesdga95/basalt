@@ -466,6 +466,11 @@ Basalt refuses settings that would leave the machine without memory, and never s
   from the mapped files and there is no lend region. The start log names the bound (`page-locked complement bounded
   to ... GiB`). An explicit `--resident-budget-gib` is not lowered by that roof; it is still bounded by the free RAM
   above the reserve.
+- On a single-slot Qwen4 read whose borrowed cache slots are returning asynchronously, the next request's KV backing or
+  prompt read stops the return after the batches its worker has recorded, publishes that prefix and lends the remaining
+  mapped slots straight to the new prompt. Slots past the cache's live count after a KV shrink are dropped from the kept
+  loan, an owed loan with no read open is returned before a decode window backs its cells, and multi-slot barriers,
+  cache release or regrow and failure cleanup still wait for the whole return.
 
 ## Vision: `--vision`
 
