@@ -204,7 +204,6 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         r.type = t.get("type_id") ? (int) t.get("type_id")->num() : 0;
         if (const Json* sh = t.get("shape"))
             for (const Json& dd : sh->items) r.shape.push_back(dd.u64());
-        r.bytes = t.get("bytes") ? (uint64_t) t.get("bytes")->num() : 0;
         std::string section = "gguf";
         if (const Json* s = t.get("section"); s && s->is_string()) section = s->s;
         r.section = section;
@@ -213,6 +212,15 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             err = path + ": tensor " + name + " names a missing section " + section;
             return false;
         }
+        const Json* off = t.get("offset");
+        const Json* bytes = t.get("bytes");
+        if (!off || off->type != Json::Type::Int || off->neg || !bytes || bytes->type != Json::Type::Int || bytes->neg ||
+            off->u64() > sec->bytes || bytes->u64() > sec->bytes - off->u64()) {
+            err = path + ": invalid range for tensor " + name + " in section " + section;
+            return false;
+        }
+        r.bytes = bytes->u64();
+        r.offset = sec->offset + off->u64();
         int n = 0;
         if (stq_pair_type(r.type, n)) {
             if (section != "stq") {
@@ -240,11 +248,8 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
                       " does not match type_id rate " + std::to_string(n);
                 return false;
             }
-            if (const Json* off = t.get("offset"); !off || off->u64() % 256 != 0) {
+            if (off->u64() % 256 != 0) {
                 err = path + ": STQ_PAIR1 tensor " + name + " offset is not 256-byte aligned";
-                return false;
-            } else if (off->u64() > sec->bytes || r.bytes > sec->bytes - off->u64()) {
-                err = path + ": STQ_PAIR1 tensor " + name + " extends past section stq";
                 return false;
             }
             r.rate_n = n;
@@ -258,7 +263,6 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             else
                 has_stq_w16 = true;
         }
-        r.offset = sec->offset + t.get("offset")->u64();
         p.tensors.emplace(name, std::move(r));
     }
     p.drafter_blas = true;
