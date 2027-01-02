@@ -25,12 +25,17 @@ not inspected: the gate covers the shipped engine's kernels.
 also deliberate local arrays. This is a ratchet on growth, not a claim
 that every nonzero frame is a spill.
 
-Usage: check_spills.py BUILD_DIR [--update] [--list] [--baseline PATH]
+--resources FILE writes CSV maxima per architecture, object and kernel. REG is a register count,
+STACK, static SHARED and LOCAL are bytes. --compare-resources FILE prints changes from a prior
+CSV for the same build layout and demangler. The reports reuse the stack scan and do not change
+its thresholds. Compare builds with the same compiler to isolate source changes.
 Inspection failures (no cuobjdump, a failed subprocess, no kernels
 found, a baseline written under a different name mode) exit nonzero:
 the gate never passes by inspecting nothing.
 """
+import argparse
 import concurrent.futures
+import csv
 import os
 import pathlib
 import re
@@ -42,7 +47,8 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_BASELINE = ROOT / "tools" / "spill_baseline.txt"
 
 FUNCTION = re.compile(r"^\s*Function (.+):$")
-USAGE = re.compile(r"REG:(\d+) STACK:(\d+)")
+USAGE = re.compile(r"REG:(\d+)\s+STACK:(\d+)")
+EXTRA = re.compile(r"SHARED:(\d+)\s+LOCAL:(\d+)")
 GLOBAL_NS = re.compile(r"_GLOBAL__N__[0-9a-f]+_")
 TU_HASH = re.compile(r"_[0-9a-f]{8,}(?=[A-Za-z])")
 ARCH = re.compile(r"^arch = (\S+)$", re.MULTILINE)
@@ -101,11 +107,15 @@ def demangle_all(names, tool):
     return {n: normalize_demangled(d) for n, d in zip(names, out)}
 
 
-def parse_resource_usage(text):
+def parse_resource_usage(text, rows=None):
     """Mangled kernel name -> largest STACK frame in one object's output."""
     found = {}
-    current = None
+    current = arch = None
     for line in text.splitlines():
+        if line.startswith("arch = "):
+            arch = line.split("=", 1)[1].strip()
+            current = None
+            continue
         m = FUNCTION.match(line)
         if m:
             current = m.group(1)
@@ -113,6 +123,11 @@ def parse_resource_usage(text):
         if current is not None:
             u = USAGE.search(line)
             if u:
+                if rows is not None:
+                    extra = EXTRA.search(line)
+                    if not arch or not extra:
+                        raise RuntimeError(f"incomplete resource usage for {current}: {line}")
+                    rows.append((arch, current, tuple(map(int, u.groups() + extra.groups()))))
                 stack = int(u.group(2))
                 if stack > found.get(current, -1):
                     found[current] = stack
@@ -125,16 +140,16 @@ def parse_architectures(text):
     return set(ARCH.findall(text))
 
 
-def scan_object(tool, obj):
+def scan_object(tool, obj, rows=None):
     res = subprocess.run([tool, "--dump-resource-usage", str(obj)],
                          capture_output=True, text=True, errors="replace", check=False)
     if res.returncode != 0:
         msg = res.stderr.strip() or f"exit status {res.returncode}"
         raise RuntimeError(f"{tool} failed on {obj}: {msg}")
-    return parse_resource_usage(res.stdout), parse_architectures(res.stdout)
+    return parse_resource_usage(res.stdout, rows), parse_architectures(res.stdout)
 
 
-def collect(build, tool):
+def collect(build, tool, resources=None):
     # Prefer source-qualified CUDA objects. A plain .obj glob also finds host-only files that cuobjdump rejects.
     objs = sorted(obj for suffix in ("*.cu.o", "*.cu.obj") for obj in build.rglob(suffix))
     if not objs:
@@ -144,8 +159,11 @@ def collect(build, tool):
                     and "/tests/" in o.relative_to(build).as_posix())]
     if not objs:
         raise RuntimeError(f"no CUDA object files (*.cu.o, *.cu.obj or *.obj) found under {build}")
+    rows = [[] if resources is not None else None for _ in objs]
     with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as pool:
-        parts = list(pool.map(lambda o: scan_object(tool, o), objs))
+        parts = list(pool.map(lambda o, r: scan_object(tool, o, r), objs, rows))
+    if resources is not None:
+        resources.extend((o.relative_to(build).as_posix(), r) for o, r in zip(objs, rows))
     merged = {}
     archs = set()
     for part, part_archs in parts:
@@ -227,29 +245,80 @@ def offenders(current, baseline):
     return bad
 
 
+FIELDS = ("REG", "STACK", "SHARED", "LOCAL")
+COLUMNS = ("architecture", "object", "kernel", *FIELDS)
+
+
+def resource_table(parts, names):
+    """Per-field maxima for repeated definitions of the same function within a single object and architecture."""
+    table = {}
+    for obj, rows in parts:
+        for arch, mangled, values in rows:
+            key = arch, obj, names[mangled]
+            if key in table:
+                values = tuple(map(max, table[key], values))
+            table[key] = values
+    return table
+
+
+def write_resources(path, table):
+    with path.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.writer(stream, lineterminator="\n")
+        writer.writerow(COLUMNS)
+        for key in sorted(table):
+            writer.writerow((*key, *table[key]))
+
+
+def compare_resources(path, table):
+    with path.open(encoding="utf-8", newline="") as stream:
+        reader = csv.reader(stream)
+        if next(reader, None) != list(COLUMNS):
+            raise ValueError(f"{path}: expected a --resources CSV header")
+        old = {}
+        for row in reader:
+            key = tuple(row[:3])
+            if len(row) != len(COLUMNS) or key in old:
+                raise ValueError(f"{path}: invalid or duplicate resource row {reader.line_num}")
+            old[key] = tuple(map(int, row[3:]))
+    common = old.keys() & table.keys()
+    changed = 0
+    for key in sorted(common):
+        diff = [f"{field} {a} -> {b}" for field, a, b in zip(FIELDS, old[key], table[key]) if a != b]
+        if diff:
+            changed += 1
+            print(f"{key[0]} {key[1]} {key[2]}: {', '.join(diff)}")
+    print(f"resources: {len(common)} matched, {changed} changed, "
+          f"{len(table) - len(common)} added, {len(old) - len(common)} removed")
+
+
 def main(argv=None):
     argv = sys.argv if argv is None else argv
-    args = argv[1:]
-    if not args or args[0].startswith("-"):
-        print("usage: check_spills.py BUILD_DIR [--update] [--list] [--baseline PATH]", file=sys.stderr)
-        return 2
-    build = pathlib.Path(args[0])
-    update = "--update" in args
-    listing = "--list" in args
-    baseline_path = DEFAULT_BASELINE
-    if "--baseline" in args:
-        i = args.index("--baseline")
-        if i + 1 >= len(args):
-            print("--baseline needs a path", file=sys.stderr)
-            return 2
-        baseline_path = pathlib.Path(args[i + 1])
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("build", type=pathlib.Path)
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--update", action="store_true")
+    action.add_argument("--list", action="store_true")
+    parser.add_argument("--baseline", type=pathlib.Path, default=DEFAULT_BASELINE)
+    parser.add_argument("--resources", type=pathlib.Path, metavar="CSV", help="write per-architecture resource maxima")
+    parser.add_argument("--compare-resources", type=pathlib.Path, metavar="CSV", help="show changes from a prior report")
+    try:
+        args = parser.parse_args(argv[1:])
+        if args.list and args.compare_resources:
+            parser.error("--compare-resources would mix diagnostics into --list output")
+        if args.resources and args.resources.resolve() in {p.resolve() for p in
+                (args.baseline, DEFAULT_BASELINE, args.compare_resources) if p}:
+            parser.error("resource output must be separate from the baseline and comparison input")
+    except SystemExit as exc:
+        return exc.code
+    build, update, listing, baseline_path = args.build, args.update, args.list, args.baseline
     if not build.is_dir():
         print(f"build directory not found: {build}", file=sys.stderr)
         return 1
     try:
         tool = find_cuobjdump()
         dem_tool, mode = demangler()
-        raw, current_archs = collect(build, tool)
+        resources = [] if args.resources or args.compare_resources else None
+        raw, current_archs = collect(build, tool, resources)
         names = demangle_all(sorted(raw), dem_tool)
         if dem_tool is not None and all(names[m] == m for m in names) and any(m.startswith("_Z") for m in names):
             # The demangler understood none of the names (e.g. MSVC
@@ -262,7 +331,13 @@ def main(argv=None):
             ident = names[mangled]
             if stack > current.get(ident, -1):
                 current[ident] = stack
-    except RuntimeError as e:
+        if resources is not None:
+            table = resource_table(resources, names)
+            if args.compare_resources:
+                compare_resources(args.compare_resources, table)
+            if args.resources:
+                write_resources(args.resources, table)
+    except (RuntimeError, OSError, ValueError, csv.Error) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
     if listing:
