@@ -26,6 +26,7 @@
 
 #include "basalt/core/expert_source.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/send_stats.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/decode/phase_sampler.hpp"

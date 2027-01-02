@@ -125,6 +125,8 @@ Verifier::~Verifier() {
     if (ring_hi_) cudaStreamSynchronize(ring_hi_);
     for (cudaStream_t q : qs_)
         if (q) cudaStreamSynchronize(q);
+    // after the stream syncs: every send-stats record on cs_ has completed, so the pair can be destroyed
+    basalt::core::send_stats::exec_release(send_exec_);   // this verifier's send-stats event pair (per-instance), released under its device
     dm_free();
     for (auto& e : exec_)
         if (e) cudaGraphExecDestroy(e);

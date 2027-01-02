@@ -1,5 +1,6 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/core/send_stats.hpp"
 #include "basalt/kernels/wait_abort_text.hpp"
 #include "basalt/platform/clock.hpp"
 #include "common.hpp"
@@ -196,13 +197,28 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (!run_begin(T, tokens, pos0, err)) {
             release_gpu_waits(5000);
             tp_peer_->release_gpu_waits(5000);
+            // the local measurement was invalidated by run_begin's own failure path; the peer's run_begin
+            // succeeded, so the peer's measurement is still open - invalidate it here
+            if (basalt::core::send_stats::enabled()) basalt::core::send_stats::exec_abort(tp_peer_->send_exec_);
             return false;
         }
         if (served) served();
-        if (!commit_early(err)) return false;
+        if (!commit_early(err)) {
+            // both ranks launched: both measurements are open - neither run_end will run to resolve them
+            if (basalt::core::send_stats::enabled()) {
+                basalt::core::send_stats::exec_abort(send_exec_);
+                basalt::core::send_stats::exec_abort(tp_peer_->send_exec_);
+            }
+            return false;
+        }
         const bool ok0 = run_end(out, err);
         std::string err1;
         const bool ok1 = tp_peer_->run_end(nullptr, err1);
+        // Both ranks passed every check: close the send-stats window once for the pair, committing the exec
+        // samples both ranks staged.  Neither run_end closes a TP window - a rank whose peer failed must not
+        // commit the window - so the close happens here, after both results are known.  If either rank failed,
+        // the staged samples are discarded by the next window's exec_begin.
+        if (basalt::core::send_stats::enabled() && ok0 && ok1) basalt::core::send_stats::window_end();
         if (!ok0) return false;
         if (!ok1) { err = err1; return false; }
         return true;
@@ -224,6 +240,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     for (Verifier* v = this; v != nullptr && !one_card; v = v->next_)
         if (!v->run_begin(T, tokens, pos0, err)) {
             release_from(this, v);
+            // the stages before v launched but never reached run_end: their measurements are open too (v's own
+            // was invalidated by run_begin's failure path)
+            if (basalt::core::send_stats::enabled())
+                for (Verifier* s = this; s != nullptr && s != v; s = s->next_)
+                    basalt::core::send_stats::exec_abort(s->send_exec_);
             return false;
         }
     void* u = user;
@@ -231,10 +252,16 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (one_card && !v->run_begin(T, tokens, pos0, err)) return false;
         if (!v->run_serve(pool, u, err)) {
             release_from(v, one_card ? v->next_ : nullptr);
+            // this stage launched but never reached run_end: its measurement is open
+            if (basalt::core::send_stats::enabled()) basalt::core::send_stats::exec_abort(v->send_exec_);
             return false;
         }
         if (v->next_ == nullptr && served) served();
-        if (v->next_ == nullptr && !v->commit_early(err)) return false;
+        if (v->next_ == nullptr && !v->commit_early(err)) {
+            // this stage launched but never reached run_end: its measurement is open
+            if (basalt::core::send_stats::enabled()) basalt::core::send_stats::exec_abort(v->send_exec_);
+            return false;
+        }
         if (!v->run_end(v->next_ == nullptr ? out : nullptr, err)) {
             release_from(v->next_, one_card ? v->next_ : nullptr);
             return false;
@@ -356,6 +383,8 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         return false;
     }
     progress_at("verify window: launching graph at position", pos0);
+    // a layer-split window's first stage (layer 0) starts the window's staging; later stages keep what it staged
+    if (basalt::core::send_stats::enabled()) basalt::core::send_stats::exec_begin(send_exec_, cs_, lb_ == 0);
     const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[T] : exec_[T], cs_);
     if (le == cudaSuccess) progress_at("verify window: post-launch work at position", pos0);
     for (int i = 0; le == cudaSuccess && i < fill; ++i) (void) cudaMemsetAsync(fill_word, 0, 4, cs_);
@@ -364,6 +393,9 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     ms_launch += ms_since(tl);
     if (le != cudaSuccess) {
         if (tail) { release_gpu_waits(5000); (void) peer_released(); }
+        // the window cannot run: invalidate the open measurement so the drop is counted here, not by the next
+        // exec_begin's safety net (the same invalidation the failed-drain path runs)
+        if (basalt::core::send_stats::enabled()) basalt::core::send_stats::exec_abort(send_exec_);
         err = std::string("verify: launch: ") + cudaGetErrorString(le);
         return false;
     }
@@ -378,6 +410,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
                 release_gpu_waits(5000);
                 if (tp_peer_ != nullptr) tp_peer_->release_gpu_waits(5000);
                 (void) peer_released();
+                if (basalt::core::send_stats::enabled()) basalt::core::send_stats::exec_abort(send_exec_);
                 return false;
             }
             if (tp_peer_ != nullptr)
@@ -427,6 +460,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
                 if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
                     release_gpu_waits(5000);
                     (void) peer_released();
+                    if (basalt::core::send_stats::enabled()) basalt::core::send_stats::exec_abort(send_exec_);
                     return false;
                 }
                 ms_host += ms_since(tp);
@@ -545,6 +579,10 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             ms_host += ms_since(tp);
         }
         raise_flag(h_flag_, want);
+        if (basalt::core::send_stats::enabled()) {   // send side: the CPU's feed latency (ring -> flag) and this layer's plan volume
+            basalt::core::send_stats::feed_layer(static_cast<int64_t> (ms_since(b) * 1e6));
+            basalt::core::send_stats::expert_plan(sink_.counts[0], sink_.counts[1], sink_.counts[2]);
+        }
         if (tail_on() && T <= dm_rows_ && dm_->warm != nullptr && l + 1 < le_) {   // the next layer's warm-up
             CpuWarm& w = *dm_->warm;
             warm_pool_->idle_stop();
@@ -626,8 +664,17 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     // then releases every verifier's GPU waits (release_live_verifiers) before it ends the engine, so no spin kernel
     // outlives the process - which could leave the GPU in a lost state.  The wait itself stays a blocking sync: polling
     // with cudaStreamQuery here would cost decode time (a core calling the driver beside the expert workers).
+    if (basalt::core::send_stats::enabled()) basalt::core::send_stats::exec_end(send_exec_, cs_);
     const cudaError_t se = cudaStreamSynchronize(cs_);
     gm.mark(-1);
+    // On a failed drain the terminal event never completes, so resolving would block on it (hang until the stall
+    // watchdog) and record a bogus sample: a successful drain resolves the window's exec sample - staged now, but
+    // committed by window_end only after the checks below - and a failed drain abandons the measurement, counting
+    // it dropped so it is neither reported nor leaked into the next window.
+    if (basalt::core::send_stats::enabled()) {
+        if (se == cudaSuccess) basalt::core::send_stats::exec_resolve(send_exec_);
+        else basalt::core::send_stats::exec_abort(send_exec_);
+    }
     const bool ple_ok = ple_async_join(err);
     const bool dm_ok = dm_end(err);
     if (!ple_ok || !window_intact(err) || !dm_ok) return false;
@@ -646,6 +693,11 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
         return false;
     }
     if (!ar_plan_intact(err)) return false;
+    // The send-stats window closes at a success return below - after every check, the head sampling included - so
+    // a window that fails any of them is never committed.  A tensor-parallel window is closed by rank 0's run()
+    // once both ranks' run_end pass, so run_end closes only a standalone verifier's (tp_rank_ < 0) own window - and
+    // for a layer-split standalone verifier only its LAST stage reaches that return (earlier stages return above),
+    // so the window closes once with every stage's samples staged on this thread.
     if (fl_.do_ple && ple_dev_ != nullptr) {   // --exp ple_dev=2: the device's rows against the host's
         const size_t nf = (size_t) T * (size_t) g.n_embd;
         std::vector<float> dv(nf);
@@ -681,6 +733,9 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     // the position it samples, not to how the text was cut into windows, so a seed replays the same text whatever
     // the drafts were. Exact: a rejected row's draw is discarded, and no kept decision depends on a reused draw.
     if (le_ < g.n_layers || tp_rank_ == 1) {   // earlier stage or TP=2 rank 1: no host sampling or pick readback
+        // An earlier stage of a layer-split window does not close it - its samples are staged for the window the LAST
+        // stage (le_ == n_layers) closes at the success return below.  TP=2 rank 1 never closes a TP window (rank 0's
+        // run() does, once both ranks pass), so neither case window_ends here.
         ++windows;
         return true;
     }
@@ -703,6 +758,8 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     if (phase_.enabled) phase_.observe(reinterpret_cast<const int32_t*>(out), T);
     gm.mark(3);
+    // every check passed, the head sampling included: close the window, committing this window's staged samples.
+    if (basalt::core::send_stats::enabled() && tp_rank_ < 0) basalt::core::send_stats::window_end();
     ++windows;
     progress_at("decode");
     progress_beat();
