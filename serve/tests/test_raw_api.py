@@ -274,6 +274,39 @@ class Completions(RawApi):
                 self.assertTrue(events[0]["choices"][0]["text"].startswith(prompt))
                 self.assertEqual(events[-2]["choices"][0]["finish_reason"], "stop")
 
+    def test_solo_raw_completion_records_rolling_rate(self):
+        import threading
+        import time
+        from unittest import mock
+        from serve import service_raw
+
+        self.assertFalse(getattr(self.engine, "batch", 0))
+        t = [time.time()]
+
+        def clock():
+            t[0] += 0.1
+            return t[0]
+
+        def gen(ids, max_new, sampling, cancel, embeddings=None, session=None):
+            yield from self.tok.encode("abcdef")
+
+        self.engine.reply.generate = gen
+        fake_time = mock.Mock(wraps=time)
+        fake_time.time.side_effect = clock
+        samples = status = rate = None
+        with mock.patch.object(service_raw, "time", fake_time):
+            for kind, _ in self.svc.run_raw("hello", 6, {}, threading.Event()):
+                if kind == "piece" and len(self.svc.rate) == 6:
+                    samples = list(self.svc.rate)
+                    status = dict(self.svc.status)
+                    rate = self.svc._rate_of(status, samples, now=samples[-1][0])
+        self.assertIsNotNone(samples)
+        self.assertEqual([n for _, n in samples], [1, 2, 3, 4, 5, 6])
+        span = samples[-1][0] - samples[0][0]
+        self.assertGreaterEqual(span, 0.25)
+        self.assertAlmostEqual(rate, 5 / span)
+        self.assertNotAlmostEqual(rate, status["generated"] / span)
+
 
 class KoboldGenerate(RawApi):
     def test_the_text_and_what_the_engine_was_asked(self):
