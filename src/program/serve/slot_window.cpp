@@ -74,10 +74,16 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     const int own = s.own_window(sl.dprob, sl.n_dr);
     const bool is_tree = sl.n_dr > 0 && sl.dprob[0] > 1.5f;
     const bool sampled_req = !(sp.greedy || sp.temperature <= 0.0f);
-    const int policy_w = w.packed_rows ? w.packed_rows
-                         : sampled_req ? bpolicy->window_with_tail(sl.dprob, sl.n_dr_neural, sl.n_dr)
-                                       : bpolicy->window(sl.dprob, sl.n_dr);
-    w.T = std::max(1, std::min(is_tree || w.cost_planned ? sl.n_dr + 1 : own > 0 ? own : w.confident ? sl.n_dr + 1 : policy_w, most));
+    const auto policy_rows = [&]() -> int {
+        if (w.packed_rows) return w.packed_rows;
+        return sampled_req ? bpolicy->window_with_tail(sl.dprob, sl.n_dr_neural, sl.n_dr)
+                           : bpolicy->window(sl.dprob, sl.n_dr);
+    };
+    const int want_rows = is_tree || w.cost_planned ? sl.n_dr + 1
+                          : own > 0                 ? own
+                          : w.confident             ? sl.n_dr + 1
+                                                    : policy_rows();
+    w.T = std::max(1, std::min(want_rows, most));
     w.from_sfx = false;
     w.from_grammar = false;
     w.n_neural = 0;

@@ -121,6 +121,7 @@ private:
     uint64_t long_key_at(size_t end) const;
     void grow();   // both tables twice as wide, the keys in again
     bool is_prefix_of(const int32_t* tokens, size_t n) const;
+    void clear_history(size_t next_tokens);
     void sync_prefix(const int32_t* tokens, size_t n, bool extend);
 
     int min_match_, max_match_, fill_cap_;

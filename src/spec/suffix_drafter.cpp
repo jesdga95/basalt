@@ -27,10 +27,26 @@ SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_token
 }
 
 void SuffixDrafter::reset() {
+    clear_history(0);
+}
+
+void SuffixDrafter::clear_history(size_t next_tokens) {
+    // Release on reset or two short histories in a row. One short turn between long ones should not
+    // force a full rehash on the next long prompt.
+    const bool release = !next_tokens || (next_tokens <= kFirstCap && hist_.size() <= kFirstCap);
     hist_.clear();
     older_.clear();
-    for (const uint32_t d : dirty_) (d & kLongBit ? long_ : table_)[d & ~kLongBit] = Slot{};   // only what was filled
-    dirty_.clear();
+    if (release && mask_ + 1 > 4 * kFirstCap) {
+        std::vector<Slot>(kFirstCap).swap(table_);
+        std::vector<Slot>(kFirstCap).swap(long_);
+        std::vector<uint32_t>().swap(dirty_);
+        std::vector<Older>().swap(older_);
+        if (hist_.capacity() > (size_t) 1 << 20) std::vector<int32_t>().swap(hist_);
+        mask_ = kFirstCap - 1;
+    } else {
+        for (const uint32_t d : dirty_) (d & kLongBit ? long_ : table_)[d & ~kLongBit] = Slot{};   // only what was filled
+        dirty_.clear();
+    }
     used_[0] = used_[1] = 0;
     last_match_ = 0;
     cursor_ = {};
@@ -59,7 +75,7 @@ bool SuffixDrafter::is_prefix_of(const int32_t* tokens, size_t n) const {
 }
 
 void SuffixDrafter::sync_prefix(const int32_t* tokens, size_t n, bool extend) {
-    if (!extend) reset();
+    if (!extend) clear_history(n);
     last_match_ = 0;
     // A synchronized history is a fresh index: the cursor names a position in the history it was found in.
     cursor_ = {};

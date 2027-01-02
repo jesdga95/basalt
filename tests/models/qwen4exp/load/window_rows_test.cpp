@@ -35,6 +35,17 @@ int main() {
           "fractional acceptance thresholds round up and idle windows count");
     check(!series::cache_ready(3, 25, 8) && series::cache_ready(4, 25, 8),
           "one more expert adds a swap round");
+    check(series::short_warmup(true, false, false, false, 1, true) &&
+              !series::short_warmup(true, true, false, false, 1, true) &&
+              !series::short_warmup(true, false, true, false, 1, true) &&
+              !series::short_warmup(true, false, false, true, 1, true) &&
+              !series::short_warmup(true, false, false, false, 2, true) &&
+              !series::short_warmup(true, false, false, false, 1, false) &&
+              !series::short_warmup(false, false, false, false, 1, true),
+          "short series warm-up is limited to a lone single-card DFlash 2 session without MTP or DMTP");
+    check(!series::dflash_ready(7, 700, 700) && series::dflash_ready(8, 800, 640) &&
+              !series::dflash_ready(8, 800, 639) && !series::dflash_ready(8, 7, 7),
+          "short DFlash warm-up needs high acceptance and drafts offered before borrowing wide rows");
     check(series::rows(23, 16) == 0 && series::rows(24, 16) == 24 && series::rows(31, 24) == 0,
           "a wider ordinary graph still needs one more whole tile");
     check(series::prefix(15, 16) == 0 && series::prefix(16, 16) == 16 && series::prefix(31, 16) == 16,

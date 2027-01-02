@@ -224,11 +224,25 @@ int main() {
             o.expert_cache = -1;
             solo.window_slots = 1;
             const auto narrow = generate::late_bytes(solo, 8, 0, false);
-            solo.series_bytes = generate::series_bytes(solo, 8);
+            const uint64_t borrow = generate::series_bytes(solo, 8);
+            solo.series_bytes = borrow;
             const auto wide = generate::late_bytes(solo, generate::kDflashSeriesRows, 0, false);
-            check(wide.windows > narrow.windows && wide.held() == narrow.held() &&
-                      wide.solo_graphs >= models::qwen4exp::serve::kSoloGraphBytes + core::Verifier::kBatchGraphBytes,
-                  "series preserves the cache budget and leaves room for the new graph");
+            check(borrow > 0 && wide.windows > narrow.windows &&
+                      wide.solo_graphs == (narrow.solo_graphs > borrow ? narrow.solo_graphs - borrow : 0) &&
+                      wide.held() == narrow.held() + (borrow > narrow.solo_graphs ? borrow - narrow.solo_graphs : 0),
+                  "series budget moves arena into windows without underflowing graph reserve");
+            const uint64_t exact_budget = narrow.solo_graphs;
+            solo.series_bytes = exact_budget - 1;
+            const auto almost_zero = generate::late_bytes(solo, generate::kDflashSeriesRows, 0, false);
+            solo.series_bytes = exact_budget;
+            const auto at_zero = generate::late_bytes(solo, generate::kDflashSeriesRows, 0, false);
+            solo.series_bytes = exact_budget + 32ull * (1ull << 20);
+            const auto past_zero = generate::late_bytes(solo, generate::kDflashSeriesRows, 0, false);
+            check(almost_zero.solo_graphs == 1 && at_zero.solo_graphs == 0 &&
+                      at_zero.held() == narrow.held() - narrow.solo_graphs + (at_zero.windows - narrow.windows) &&
+                      past_zero.solo_graphs == 0 &&
+                      past_zero.held() == narrow.held() - narrow.solo_graphs + (past_zero.windows - narrow.windows),
+                  "clamped solo graph budget never underflows and keeps exact held-byte accounting");
             check(!generate::series_bytes(solo, 4), "other draft widths stay narrow");
             check(core::Verifier::arena_bytes(g, nullptr, la.n_vocab, 9, la.max_cells, 29, true) ==
                       core::Verifier::arena_bytes(g, nullptr, la.n_vocab, 9, la.max_cells, 29),

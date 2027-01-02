@@ -326,6 +326,63 @@ void unit_tests() {
         d.append(&doc[0], 3);   // the first 3 of it again: only the new history is searched
         check(d.propose(4, out) == 4 && out[0] == 503, "the history since the reset is");
     }
+    {   // a reset after a large history indexes a new, smaller one like a fresh drafter
+        SuffixDrafter big;
+        uint32_t state = 0x9E3779B9u;
+        for (int i = 0; i < 60000; ++i) {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            big.append((int32_t) (100000 + (state % 600000)));
+        }
+        // Replacing a large history can reuse its tables. The old entries must still be gone.
+        std::vector<int32_t> replacement(60000);
+        for (int i = 0; i < 60000; ++i) replacement[i] = 1 + i % 257;
+        big.sync(replacement.data(), replacement.size());
+        SuffixDrafter reference;
+        reference.sync(replacement.data(), replacement.size());
+        int32_t reused[16] = {}, rebuilt[16] = {};
+        const int count = big.propose(16, reused);
+        check(count > 0 && count == reference.propose(16, rebuilt) && std::equal(reused, reused + count, rebuilt),
+              "a long replacement proposes the same tokens with reused and fresh tables");
+        auto mixed = big;
+        for (int offset : {1, 2}) {
+            const auto* short_doc = replacement.data() + offset;
+            mixed.sync(short_doc, 8192);
+            SuffixDrafter short_ref;
+            short_ref.sync(short_doc, 8192);
+            const int n = mixed.propose(16, reused);
+            check(n > 0 && n == short_ref.propose(16, rebuilt) && std::equal(reused, reused + n, rebuilt),
+                  "both short replacements after a long history match a fresh index");
+        }
+        big.reset();
+        check(big.size() == 0 && big.last_match() == 0, "a reset after a large history leaves size and match at zero");
+        SuffixDrafter fresh;
+        std::vector<int32_t> next_doc;
+        for (int i = 0; i < 3000; ++i) next_doc.push_back(1000 + ((i * 37) % 800));
+        for (int i = 0; i < 40; ++i) next_doc.push_back(1000 + i);   // an exact quoted tail
+        big.sync(next_doc.data(), next_doc.size());
+        fresh.sync(next_doc.data(), next_doc.size());
+        bool same = true;
+        for (int k = 1; k <= 32; k *= 2) {
+            int32_t a[32] = {}, b[32] = {};
+            const int na = big.propose(k, a), nb = fresh.propose(k, b);
+            same = same && na == nb && big.last_match() == fresh.last_match() && std::equal(a, a + na, b);
+        }
+        const int32_t extra[] = {1012, 1013, 1014};
+        int32_t a[16] = {}, b[16] = {};
+        int ma = 0, mb = 0;
+        const int na = big.propose_after(extra, 3, 8, a, &ma), nb = fresh.propose_after(extra, 3, 8, b, &mb);
+        check(same && na == nb && ma == mb && std::equal(a, a + na, b),
+              "after a big reset the rebuilt index proposes exactly like a fresh index");
+        std::vector<int32_t> newer(2500, 42);
+        big.sync(newer.data(), newer.size());   // non-prefix sync: reset then append
+        fresh.sync(newer.data(), newer.size());
+        int32_t c[8] = {}, e[8] = {};
+        const int nc = big.propose(8, c), ne = fresh.propose(8, e);
+        check(nc == ne && big.last_match() == fresh.last_match() && std::equal(c, c + nc, e),
+              "a non-prefix sync after a big reset matches a fresh index");
+    }
     {   // bounded memory: appending beyond the nominal capacity does not crash and still works
         SuffixDrafter d(3, 32, 1024);
         std::vector<int32_t> doc;
