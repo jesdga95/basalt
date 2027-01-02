@@ -211,5 +211,21 @@ assert.equal(at('{ "engine": { "kv": "in|'), null); assert.equal(at('{ "ser|'), 
   reply(); await settle();
   assert.ok(!field.hidden, "a late card conflict cannot replace the saved draft");
   assert.equal(field.value, edit);
+
+  // The validation for Save belongs to the draft that requested it, even if its text is entered again.
+  const priorFetch = ctx.fetch;
+  let resumeCheck;
+  ctx.fetch = async (url, opts) => {
+    const response = await priorFetch(url, opts);
+    if (url === "api/config/check") await new Promise(resolve => { resumeCheck = resolve; });
+    return response;
+  };
+  type(original);
+  const oldSave = key("s", { ctrlKey: true }); await settle();
+  click("close"); await settle();
+  ctx.BTConfig.open(); await settle();
+  type(original);
+  resumeCheck(); await oldSave; await settle();
+  assert.equal(file.text, edit, "a discarded Save cannot write the next draft");
   console.log("ok");
 })().catch(e => { console.error(e); process.exit(1); });
