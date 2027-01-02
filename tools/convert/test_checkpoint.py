@@ -193,6 +193,14 @@ class RoundBf16AndMtpNonFiniteTest(unittest.TestCase):
                 with self.assertRaisesRegex(S.ConvertError, msg):
                     list(mtp.dense_chunks())
 
+    def test_mtp_bf16_matrix_stays_packed(self):
+        from unittest import mock
+        raw = np.array([0, 0x8000, 1, 0x8001, 0x7F7F, 0xFF7F], dtype="<u2").tobytes()
+        with tempfile.TemporaryDirectory() as tmp:
+            mtp = self._mtp(Path(tmp), {"mtp.fc.weight": ("BF16", (2, 3), raw)})
+            with mock.patch.object(S, "_bf16_to_f32", side_effect=AssertionError("widened a BF16 matrix")):
+                self.assertEqual(b"".join(mtp.dense_chunks()), raw)
+
     def test_dense_chunks_checks_finiteness_before_emitting(self):
         from unittest import mock
         with tempfile.TemporaryDirectory() as tmp:
