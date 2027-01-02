@@ -212,3 +212,6 @@ details. It shows the tool `name` (up to 240 characters) and the last 2,048 char
 is true, the beginning of the arguments is missing. This text is **unvalidated** (`unvalidated: true`) and may be
 incomplete or rejected. Never execute it. The preview disappears when the call ends and stays out of the request
 list, history and client streams. Only validated calls enter `tool_calls`.
+
+With `--no-web-monitor` (or `"web-monitor": false` in a config file) the Requests link is gone and `/api-monitor`,
+`/api/monitor` and `/api/monitor/clear` answer 404: the request payloads stay unreachable from the page.

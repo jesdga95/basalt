@@ -432,12 +432,16 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             if path in ("/docs", "/redoc"):
                 return self._html(docs_page(path).encode())
             if path in ("", "/api-monitor"):                # one shell serves both views; it is inert without the data, so it needs no key
+                if path == "/api-monitor" and not shared.web_monitor:
+                    return self._json(404, {"error": {"message": "not found"}})
                 asset = web_files.page(api_script)          # api_script: split ports, before any script, where the client APIs are
                 if asset is None:
                     return self._json(404, {"error": {"message": "not found"}})
                 return self._static(asset, "text/html; charset=utf-8", "no-cache",
                                     {"Content-Security-Policy": frame_ancestors(shared.trusted_origins)})
             if path == "/api/monitor":
+                if not shared.web_monitor:
+                    return self._json(404, {"error": {"message": "not found"}})
                 if not self._authorized():
                     return
                 q = parse_qs(urlsplit(self.path).query)
@@ -533,6 +537,9 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             if (path.startswith("/v1/") or path in MODEL_PATHS) and self._foreign_page():
                 self._drain_body()
                 return
+            if path == "/api/monitor/clear" and not shared.web_monitor:
+                self._drain_body()               # the hidden route answers 404 whatever the body, as the GET does
+                return self._json(404, {"error": {"message": "not found"}})
             # own page and JSON only before reading any body: a form POST from any site must not control the server
             own_what = OWN_PAGE_ROUTES.get(path)
             if own_what is not None and not self._own_page(own_what):

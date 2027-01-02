@@ -46,6 +46,7 @@ class UIState:
                 if key != previous or time.monotonic() >= deadline:
                     data = self.router.metrics(self.router.shown(), include_slots=True, combined=True) if self.router.services \
                         else self.router.starting_frame()
+                    data["monitor"] = bool(getattr(getattr(self.router, "shared", None), "web_monitor", True))
                     pack = lambda d: b"event: state\ndata: " + json.dumps(d, ensure_ascii=False).encode() + b"\n\n"
                     frame, config = pack(data), getattr(getattr(self.router, "shared", None), "config_text", None)
                     edit_frame = pack({**data, "config_restart": True}) if config is not None and config.pending() else frame
