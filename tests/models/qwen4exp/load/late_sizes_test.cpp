@@ -497,30 +497,39 @@ int main() {
                   "solo elastic ringed MTP keeps its ring in fixed workspace with zero elastic draft bytes");
         }
 
-        // Split streamed FP16 floor order: batching is disabled before choosing kElasticKvBase vs kElasticKvBaseBatch,
-        // matching memory_plan and runtime sessions/layer_plan 1-to-1.
+        // Non-batchable split K/V floor order (K8V4): batching is disabled before choosing kElasticKvBase vs
+        // kElasticKvBaseBatch, matching memory_plan and runtime sessions/layer_plan 1-to-1. Streamed FP16 now has
+        // batch windows, so split streamed FP16 keeps batching and selects kElasticKvBaseBatch.
         {
             Options o;
             o.serve = true;
             o.batch = 2;
-            o.kv = "fp16";
-            o.kv_resident = 24576;
+            o.kv = "k8v4";
+            o.kv_resident = 0;
             Options planner_o = o;
             if (basalt::models::qwen4exp::cli::batch_slots_off_reason(planner_o.serve, planner_o.batch, false, true, planner_o.kv,
                                                                     (int) planner_o.kv_resident) != nullptr)
                 planner_o.batch = 0;
-            check(planner_o.batch == 0, "split streamed fp16 disables batching");
+            check(planner_o.batch == 0, "split k8v4 disables batching");
             const int64_t rt_32k = generate::elastic_kv_floor_cells(o, 32768, true, true);
             const int64_t pl_32k = generate::elastic_kv_floor_cells(planner_o, 32768, true, true);
             check(rt_32k == 0 && pl_32k == 0,
-                  "split streamed fp16 at 32768 selects eager floor (0) in both runtime and planner");
+                  "split k8v4 at 32768 selects eager floor (0) in both runtime and planner");
             const int64_t rt_64k = generate::elastic_kv_floor_cells(o, 65536, true, true);
             const int64_t pl_64k = generate::elastic_kv_floor_cells(planner_o, 65536, true, true);
             check(rt_64k == core::kElasticKvBase && pl_64k == core::kElasticKvBase,
-                  "split streamed fp16 at 65536 selects solo elastic floor (32768) in both runtime and planner");
-            check(generate::elastic_kv_floor_cells(o, 32768, false, true) == core::kElasticKvBaseBatch,
+                  "split k8v4 at 65536 selects solo elastic floor (32768) in both runtime and planner");
+            Options fp16_s = o;
+            fp16_s.kv = "fp16";
+            fp16_s.kv_resident = 24576;
+            check(basalt::models::qwen4exp::cli::batch_slots_off_reason(fp16_s.serve, fp16_s.batch, false, true, fp16_s.kv,
+                                                                        (int) fp16_s.kv_resident) == nullptr,
+                  "split streamed fp16 keeps batching");
+            check(generate::elastic_kv_floor_cells(fp16_s, 32768, true, true) == core::kElasticKvBaseBatch,
+                  "split streamed fp16 keeps batch elastic floor (4096)");
+            check(generate::elastic_kv_floor_cells(fp16_s, 32768, false, true) == core::kElasticKvBaseBatch,
                   "single-GPU streamed fp16 keeps batch elastic floor (4096)");
-            Options split_int8 = o;
+            Options split_int8 = fp16_s;
             split_int8.kv = "int8";
             check(generate::elastic_kv_floor_cells(split_int8, 32768, true, true) ==
                       core::kElasticKvBaseBatch,

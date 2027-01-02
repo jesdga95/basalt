@@ -786,6 +786,16 @@ void page_cache_policy() {
           "page cache policy rejects insufficient headroom with host allocations");
     check(!page_cache_fits(UINT64_MAX - 10, 20, UINT64_MAX, UINT64_MAX), "page cache policy guards sum overflow");
     check(!page_cache_fits(UINT64_MAX - GiB, 0, UINT64_MAX, UINT64_MAX), "page cache policy guards margin overflow");
+    check(page_cache_margin(512 * GiB) == 32 * GiB && page_cache_margin(1024 * GiB) == 32 * GiB &&
+              page_cache_margin(0) == 32 * GiB, "page cache margin stays at 32 GiB on large or unknown machines");
+    check(page_cache_margin(128 * GiB) == 8 * GiB && page_cache_margin(32 * GiB) == 4 * GiB,
+          "page cache margin follows the machine's RAM down to 4 GiB");
+    // A pack that fits beside the smaller margin and not beside the full one.
+    const uint64_t read = 196 * GiB / 10, usable = 271 * GiB / 10, margin = page_cache_margin(64 * GiB);
+    check(page_cache_fits(read, GiB / 2, usable, kUnlimited, margin) && !page_cache_fits(read, GiB / 2, usable, kUnlimited),
+          "page cache policy uses the given margin");
+    check(!page_cache_fits(read, GiB / 2, read + GiB / 2 + margin - 1, kUnlimited, margin),
+          "page cache policy rejects 1 byte short of the given margin");
     const uint64_t prev_reserve = basalt::platform::ram_reserve();
     basalt::platform::set_ram_reserve(~uint64_t{0} >> 1);
     uint64_t avail_out = 1;

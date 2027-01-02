@@ -13,6 +13,7 @@
 #include "basalt/platform/compiler.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/gdn_window.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "basalt/models/qwen4exp/kernels/native_ple_postops.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
@@ -65,6 +66,10 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
         }
     }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU; restart the engine"; return false; }
+    if (ss_ != nullptr && ss_->kv_disk != nullptr && ss_->kv_disk->has_error()) {
+        err = "verify: kv_disk failed (" + ss_->kv_disk->last_error() + "); the window is discarded; restart the engine";
+        return false;
+    }
     if (basalt::kernels::wait_abort_code() != 0) { err = "verify: a device wait timed out in an earlier window; restart the engine"; return false; }
     if (fold_ != nullptr && !fold_stage(slots, lens, S, err)) return false;   // the outstanding window dies first
     const ModelGeometry& g = *g_;
@@ -73,6 +78,18 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
             err = "verify: slot " + std::to_string(slots[s]) + " runs past its context";
             return false;
         }
+    if (ss_ != nullptr && ss_->kv_disk != nullptr) {
+        const int64_t ps = shapes_of(g).page_size;
+        for (int sg = 0; sg < S; ++sg) {
+            bool rewound = false;
+            SessionState& sx = *slots_[(size_t) slots[sg]];
+            if (!ss_->kv_disk->prepare_slot_decode_pos(sx.kv_disk_slot, pos0[sg], ps, rewound, err)) return false;
+            if (rewound) {
+                for (int64_t j = 0; j < sx.qsa_alloc; ++j)
+                    qsa_state_evict(sx.qsa_states[sx.qsa_ord0 + j], cs_);
+            }
+        }
+    }
     const auto adapter_of = [&](int slot) { return g.adapters != nullptr ? slot_ad_[(size_t) slot] : -1; };
     adapted_ = adapter_of(slots[0]) >= 0;
     for (int s = 1; s < S; ++s)
@@ -137,6 +154,7 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
         h_segf_[sg] = h_segb_[r0];   // the segment's first row (n_keep: commit_slots_begin sets it)
         last_seg_slot_[sg] = slots[sg];
         last_seg_len_[sg] = n;
+        last_seg_pos0_[sg] = pos0[sg];
         r0 += n;
     }
     for (int t = R; t < Rb; ++t) {   // masked padding rows: valid token/pos for dense/MoE, slot -1 so GDN/QSA/PLE skip them
@@ -470,6 +488,15 @@ bool Verifier::commit_slots_end(std::string& err) {
         if (se != cudaSuccess) { err = std::string("verify: batch commit: ") + cudaGetErrorString(se); return false; }
     }
     if (tp_peer_ != nullptr && !tp_peer_->commit_slots_end(err)) return false;
+    if (ss_ != nullptr && ss_->kv_disk != nullptr && next_ == nullptr) {
+        const int64_t ps = shapes_of(*g_).page_size;
+        for (int sg = 0; sg < last_nseg_; ++sg) {
+            const int keep = commit_next_keep_.empty() ? last_seg_len_[sg] : commit_next_keep_[(size_t) sg];
+            const int64_t complete_blocks = (last_seg_pos0_[sg] + keep) / ps;
+            const SessionState& sx = *slots_[(size_t) last_seg_slot_[sg]];
+            if (!ss_->kv_disk->flush_slot_layers(sx.kv_disk_slot, complete_blocks, err, 64)) return false;
+        }
+    }
     ms_commit += ms_since(commit_t0_);
     return next_ == nullptr || next_->commit_slots(commit_next_keep_.empty() ? nullptr : commit_next_keep_.data(), err);
 }

@@ -311,7 +311,11 @@ public:
     void set_adapter(int adapter) override { adapter_ = adapter; }
     void stage_adapters(std::span<const int32_t> rows, void* stream) override;
     void adapt_window(int il, At at, const float* x, float* y, int rows, void* stream) override { adapt(il, {{at, y}}, x, rows, 0, stream); }
-    bool adapts_chunk(int il, At at) const override { return adapter_ >= 0 && m_.adapters()->host(place_of(il, at), adapter_) != nullptr; }
+    bool adapts_chunk(int il, At at) const override {
+        if (adapter_ < 0) return false;
+        if (m_.adapters()->host(place_of(il, at), adapter_) != nullptr) return true;
+        return at == At::Stream && m_.adapters()->host(place_of(il, At::StreamJoint), adapter_) != nullptr;
+    }
     void adapt_chunk(int il, At at, const float* x, float* y, int64_t rows, void* stream) override;
     void adapt_chunk_experts(int il, const int32_t* experts, int n, int64_t rows, const int32_t* bounds,
                              const void* h, adapter::Num h_num, float* down, const float* const* down_scale,

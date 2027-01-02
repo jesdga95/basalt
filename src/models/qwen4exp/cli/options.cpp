@@ -1,4 +1,5 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "kv_batch.hpp"
 #include "options.hpp"
 #include "../../../program/cli/help.hpp"
 
@@ -169,8 +170,6 @@ const char* kv_disk_error(const Options& o, bool split_mode) {
                   " for this run's verify windows";
         return min_err.c_str();
     }
-    if (o.max_running > 1 || o.batch > 1)
-        return "--kv-disk currently supports only a single active conversation (--max-running 1)";
     if (o.conversation_cache_mib > 0 || o.conversation_cache_disk_mib > 0)
         return "--kv-disk does not support conversation parking/restoration (--conversation-cache-mib / --conversation-cache-disk-mib)";
     if (split_mode || o.diag_gpu_same) return "--kv-disk does not support --gpu-mode split";
@@ -194,9 +193,15 @@ std::optional<int> lookup_window(const CommonOptions& o) {
 }
 
 int kv_stream_window_rows(const CommonOptions& o) {
-    // the width normalize_speculation_options will land on: lookup's bonus when the flags leave it on
+    // the width normalize_speculation_options will land on: lookup's bonus when the flags leave it on.
+    // With multiple batch slots sharing one VRAM KV pool, every row of a batch verify window must fit simultaneously.
     const auto width = lookup_window(o);
-    return basalt::kernels::solo_window_rows(o.batch, width ? *width : o.spec);
+    const int eff_spec = width ? *width : o.spec;
+    const int eff_slots = o.batch > 0 ? o.batch : (o.max_running > 1 ? o.max_running : 0);
+    const int solo_r = basalt::kernels::solo_window_rows(eff_slots, eff_spec);
+    if (eff_slots > 1 && kv_has_batch_kernels(o.kv, (int) o.kv_resident))
+        return std::max(solo_r, basalt::kernels::verify_window_rows(eff_slots, o.spec));
+    return solo_r;
 }
 
 const char* spec_window_error(const CommonOptions& o) {
