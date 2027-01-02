@@ -3,7 +3,6 @@ its sections into memory, and the vision programs open the projector inside the 
 from __future__ import annotations
 
 import errno
-import json
 import os
 import struct
 import sys
@@ -14,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 from model_file import ModelFile  # noqa: E402
 from serve.models import chat_protocol, dialect_for  # noqa: E402
+from serve.pack_meta import serving_metadata  # noqa: E402
 from serve.engine.flags import flag_value  # noqa: E402
 
 VISION_EXE = "basalt-vision"
@@ -103,7 +103,7 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
     set up)."""
     path, vision = spec.path, spec.vision
     mf = ModelFile(path)
-    meta = json.loads(mf.read("meta"))
+    meta = serving_metadata(mf)
     path = os.path.abspath(path)
     cdir = cache_dir(mf)
     words = with_conversation_dir(list(spec.engine_words), cdir)

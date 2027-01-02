@@ -26,3 +26,7 @@ An immutable table packs a pair and its result into a 64-bit row. A side table p
 The splitter follows `QWEN35_PATTERN` and builds a deduplicated Unicode page table once from the installed regex library. The scan for large runs is detached in bounded chunks. A string with isolated surrogates follows the Python path.
 
 Within a plain run, each ASCII digit is an independent piece. Repeated literals between numeric fields can therefore be encoded once and replayed with the original digits. A temporary digit keeps the whitespace lookahead identical at the end of each literal. The plan stays within one run. It cannot cross cuts or special-token boundaries. Its limits are 512 distinct literals, 65,536 operations and 1 MiB of input. The ordinary split handles other runs. This creates no cross-request cache of additional text.
+
+## Model settings
+
+The optional `serving_meta` function projects large Qwen4 metadata onto the settings used by the server before Python parses them. If all tokenizer sections are present, it can omit the three GGUF arrays for tokens, types and merges. It preserves the other fields, including sampling defaults and the vision configuration. It never writes to the model file. The ordinary JSON loader handles small metadata, incomplete layouts, other models, older modules and parsing errors.

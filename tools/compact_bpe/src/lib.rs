@@ -1,6 +1,7 @@
 //! Numeric BPE for complete byte-level Qwen vocabularies. No Python references are
 //! retained, so long pieces can be merged without holding the interpreter lock.
 #![forbid(unsafe_code)]
+mod metadata;
 mod runs;
 use pyo3::exceptions::{PyIndexError, PyMemoryError, PyValueError};
 use pyo3::prelude::*;
@@ -427,6 +428,7 @@ mod split;
 #[pymodule]
 fn _basalt_compact_bpe(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("API_VERSION", 4)?;
+    m.add_function(wrap_pyfunction!(metadata::serving_meta, m)?)?;
     m.add_function(wrap_pyfunction!(split::unicode_plane, m)?)?;
     m.add_class::<split::QwenSplitter>()?;
     m.add_class::<Table>()
