@@ -1,9 +1,9 @@
 // tests/program/split_pipe_backing_test.cpp - split-pipeline KV backing, drain-before-card1-mutation, and overlap
 // invariants (CPU only: a fake two-stage session on a pooled KV model with explicit card-1 busy race detection).
 #include "session_runtime.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <atomic>
-#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <memory>
