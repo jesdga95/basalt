@@ -541,7 +541,9 @@ Flow Request::restore() {
             // is then read back from RAM or disk), or the request waits. One more try then, from wherever the start is held now.
             const bool was_admitted = room_admitted_;
             if (!was_admitted) {
-                runtime_.slot_session(slot_b).kv_trim(0);
+                auto& dest = runtime_.slot_session(slot_b);
+                if (runtime_.conversations) runtime_.conversations->limit_reuse(0, &dest);
+                dest.kv_trim(0);
                 runtime_.park_keep = -1;
                 admit_reused_ = slot_tokens;
                 if (const Flow flow = admit_room(); flow != Flow::proceed) return flow;
