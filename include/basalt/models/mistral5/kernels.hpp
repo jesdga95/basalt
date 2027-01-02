@@ -331,7 +331,9 @@ constexpr int64_t kv_stride(const SdsaCache& c) { return c.cs ? c.cs : (int64_t)
 constexpr int64_t idx_stride(const SdsaCache& c) { return c.idx_cs ? c.idx_cs : (c.cs ? c.cs : (int64_t) kIdxRowBytes); }
 
 /// The rows' keys and values (k, v: 256 values each at row r * ld) into their positions' cache rows.
-void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream);
+/// With `write_kv` false (e.g., TP2 rank 1 sharing rank 0's host-VMM KV), skips writing K/V rows.
+void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream,
+              bool write_kv = true);
 
 /// The indexer's inputs of the rows: k = layernorm(kw[r][0..128)) (weights, biases, eps) to the positions' indexer rows;
 /// q (rows of `heads` x kIdxDim, from the q product) rounded per (row, head) to E4M3 with a power-of-two scale into qf
@@ -481,6 +483,9 @@ void tp_latent_merge_allreduce_norm(const float* e, const float* w, const int32_
 /// Broadcasts `n` (1..128) device `int32_t` from Rank 0 (`val[0..n)`) to Rank 1 (`val[0..n)`) over `sync`'s 4-slot ring
 /// in one exchange (a verify window's picks to Rank 1's MTP rows).
 void tp_broadcast_i32(int32_t* val, const basalt::kernels::TpSync& sync, void* stream, int n = 1);
+
+/// One system-scope barrier epoch across the pair (orders Rank 0 shared host-VMM KV writes before Rank 1 reads).
+void tp_barrier(const basalt::kernels::TpSync& sync, void* stream);
 
 /// A verify window's accepted row by exact match: *a_out = the first row r < rows - 1 with pick[r] != tok[r + 1], else
 /// rows - 1; out [width] = h's row *a_out ([rows][width]). One block; graph-capture & PDL safe.

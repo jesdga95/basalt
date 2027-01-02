@@ -5,6 +5,7 @@
 
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/ram_load.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/mx_vhead.hpp"
 #include "basalt/platform/memory.hpp"
@@ -64,6 +65,18 @@ bool open_pack(const std::string& path, Pack& p, std::string&) {
         p.geo.v_patch = 16;
         p.geo.v_layers = 4;
     }
+    if (path == "tensor_kv") {
+        p.geo.blocks.assign(8, Block{});
+        for (int i = 0; i < 8; ++i) {
+            Block& b = p.geo.blocks[(size_t) i];
+            b.layer = i;
+            b.kind = Kind::Sdsa;
+            const std::string n = "blk." + std::to_string(i) + ".";
+            for (const char* t : {"attn_norm", "attn_read", "attn_write", "attn_retain", "attn_qkv", "attn_out",
+                                  "idx_q", "idx_kw", "idx_q_norm", "idx_q_norm_b", "idx_k_norm", "idx_k_norm_b"})
+                p.tensors[n + t].bytes = 4096;
+        }
+    }
     p.geo.n_moe = layers;
     p.geo.n_expert = experts;
     p.geo.n_used = 10;
@@ -93,7 +106,12 @@ core::ExpertTier::Reserve tier_reserve(const Sizing&) {
     r.homes = r.beside_homes = 6 * GiB;   // no extra slots past the homes
     return r;
 }
-uint64_t cell_bytes(const Geometry&, KvFmt, bool) { return 0; }
+uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp) {
+    const uint64_t idx = (kIdxRowBytes + 15ull) & ~15ull;
+    const uint64_t kv_b = (kv_row_bytes(kv) + 15ull) & ~15ull;
+    const uint64_t mtp_b = mtp ? (((kv_row_bytes(KvFmt::Bf16) + 15ull) & ~15ull) + idx) : 0;
+    return (uint64_t) g.sdsa_layers() * (kv_b + idx) + mtp_b;
+}
 uint64_t scratch_bytes(const Geometry&, int, int, int64_t, bool) { return 0; }
 uint64_t ImageEncoder::staged_bytes(const Geometry&) { return 0; }
 uint64_t draft_head_bytes(const Geometry&, size_t) { return 0; }
@@ -325,6 +343,59 @@ int main() {
             multi.why.find("--max-running 1") == std::string::npos) {
             std::fprintf(stderr, "tensor vision: %s / %s / %s / %s\n", text.why.c_str(), image.why.c_str(),
                          missing.why.c_str(), multi.why.c_str());
+            ++failures;
+        }
+    }
+    // Tensor-mode --kv-resident host: 1x shared host-VMM KV RAM and per-card VRAM indexer rows.
+    {
+        using namespace basalt::models::mistral5;
+        available = 64 * GiB;
+        Geometry lg;
+        lg.blocks.assign(8, Block{});
+        for (Block& b : lg.blocks) b.kind = basalt::models::mistral5::Kind::Sdsa;
+        const TpKvSizing dev_s = tp_kv_sizing(lg, KvFmt::Fp8, false, 32768, false);
+        const TpKvSizing host_s = tp_kv_sizing(lg, KvFmt::Fp8, false, 32768, true);
+        const TpKvSizing host_mtp = tp_kv_sizing(lg, KvFmt::Fp8, true, 32768, true);
+        if (dev_s.vram_row != 5376 || dev_s.host_bytes != 0 || dev_s.state_slack != 0 ||
+            host_s.vram_row != 1152 || host_s.host_bytes != 4224ull * 32768ull ||
+            host_s.state_slack != (4ull << 20) ||
+            host_s.cells != 1152ull * 32768ull + (4ull << 20) ||
+            host_mtp.vram_row != 1296 || host_mtp.host_bytes != 5248ull * 32768ull) {
+            std::fprintf(stderr,
+                         "tp_kv_sizing mismatch: dev=%llu/%llu host=%llu/%llu/%llu mtp=%llu/%llu\n",
+                         (unsigned long long) dev_s.vram_row, (unsigned long long) dev_s.host_bytes,
+                         (unsigned long long) host_s.vram_row, (unsigned long long) host_s.host_bytes,
+                         (unsigned long long) host_s.state_slack,
+                         (unsigned long long) host_mtp.vram_row, (unsigned long long) host_mtp.host_bytes);
+            ++failures;
+        }
+        basalt::model::MemoryAsk t;
+        t.req.paths = {"tensor_kv"};
+        t.req.gpus.mode = basalt::program::GpuMode::Tensor;
+        t.req.sessions = 1;
+        t.req.vram_reserve_given = true;
+        t.req.vram_reserve_mib = 512;
+        t.cards = {{0, 0, 14 * GiB, 16 * GiB}, {1, 1, 14 * GiB, 16 * GiB}};
+        t.context = 65536;
+        t.kv = "fp8";
+        t.host_available = available;
+        basalt::model::MemoryPlan p_dev, p_host;
+        plan_memory(t, p_dev);
+        t.req.kv_host_vmm = true;
+        plan_memory(t, p_host);
+        const bool have_hvmm =
+            basalt::core::vmm::host_granularity() > 0 && basalt::core::vmm::host_mappable(1);
+        const uint64_t want_tok = have_hvmm ? 1152ull : 5376ull;
+        const uint64_t want_pin = p_dev.host.pinned + (have_hvmm ? 4224ull * 65536ull : 0ull);
+        if (!p_dev.why.empty() || !p_host.why.empty() || p_host.cards.size() != 2 ||
+            p_host.cards[0].kv_per_token != want_tok || p_host.cards[1].kv_per_token != want_tok ||
+            p_host.host.pinned != want_pin) {
+            std::fprintf(stderr,
+                         "tensor host KV plan mismatch (hvmm=%d): tok=%llu/%llu pin=%llu/%llu (%s / %s)\n",
+                         have_hvmm ? 1 : 0, (unsigned long long) p_host.cards[0].kv_per_token,
+                         (unsigned long long) p_host.cards[1].kv_per_token,
+                         (unsigned long long) p_host.host.pinned, (unsigned long long) want_pin,
+                         p_dev.why.c_str(), p_host.why.c_str());
             ++failures;
         }
     }

@@ -145,8 +145,19 @@ void test_host_kv_loan() {
     check(kv_stage_loan_bytes(UINT64_MAX, 528, pool, 0) == 0, "reject size overflow");
     check(kv_stage_loan_bytes(UINT64_MAX, 1, pool, 0) == 0, "reject alignment overflow");
 
+    using basalt::models::mistral5::tp_kv_stage_bytes;
+    constexpr uint64_t grown = tp_kv_stage_bytes(true, 524288, 120018, 16384, 250000 - 120018, 528);
+    check(grown == 132000000 && grown > 92 * mib, "reserve past the 92 MiB left after expert lending, through 250K");
+    check(tp_kv_stage_bytes(true, 524288, 250000, 250000, 0, 528) == 264000000,
+          "500K continuation includes cached rows even without a total");
+    check(tp_kv_stage_bytes(true, 524288, 250000, 250000, 500000, 528) == 264 * mib,
+          "staging stops at the context limit");
+    check(tp_kv_stage_bytes(false, 524288, 250000, 250000, 0, 528) == 0, "VRAM KV adds no staging");
+
     using basalt::models::mistral5::kv_stage_loan_bytes_for;
     using basalt::models::mistral5::kv_stage_loan_fits;
+    check(!kv_stage_loan_fits(250000, 528, 92 * mib) && kv_stage_loan_fits(250000, 528, grown),
+          "the old spare is too small, but the reserved rank buffer holds all rows");
     constexpr uint64_t full_1m = 1048576, prompt_192k = 192230;
     const uint64_t stage_192k = (prompt_192k * 528 + 255) & ~uint64_t(255);
     check(kv_stage_loan_bytes_for(393216, prompt_192k, 528, pool, 0) == stage,

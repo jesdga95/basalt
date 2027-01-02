@@ -390,6 +390,32 @@ int main() {
         e.trim(0);
         check(e.reclaimable(0) == 0, "empty array has 0 reclaimable");
     }
+    if (n >= 2 && basalt::core::vmm::host_granularity() > 0 &&
+        basalt::core::vmm::host_mappable(0) && basalt::core::vmm::host_mappable(1)) {
+        const uint64_t hgran = basalt::core::vmm::host_granularity();
+        const std::vector<int> devs = {0, 1};
+        check(cudaSetDevice(0) == cudaSuccess, "host_vmm multi-gpu: select device 0");
+        ElasticArray shared;
+        check(shared.open(hgran * 2, err, 1, false, true, true, &devs), "host_vmm multi-gpu: open shared array");
+        check(shared.host_vmm(), "host_vmm multi-gpu: reports host_vmm");
+        check(shared.ensure(hgran, 0, err) && shared.backed() == hgran, "host_vmm multi-gpu: ensure backs granule");
+        std::vector<uint8_t> src(4096), dst(4096, 0);
+        for (size_t i = 0; i < src.size(); ++i) src[i] = pattern(i + 29);
+        check(cudaMemcpy(shared.data(), src.data(), src.size(), cudaMemcpyHostToDevice) == cudaSuccess,
+              "host_vmm multi-gpu: device 0 write");
+        check(cudaSetDevice(1) == cudaSuccess, "host_vmm multi-gpu: select device 1");
+        check(cudaMemcpy(dst.data(), shared.data(), dst.size(), cudaMemcpyDeviceToHost) == cudaSuccess && dst == src,
+              "host_vmm multi-gpu: device 1 reads identical bytes");
+        for (size_t i = 0; i < src.size(); ++i) src[i] = pattern(i + 97);
+        check(cudaMemcpy(shared.data(), src.data(), src.size(), cudaMemcpyHostToDevice) == cudaSuccess,
+              "host_vmm multi-gpu: device 1 write");
+        check(cudaSetDevice(0) == cudaSuccess, "host_vmm multi-gpu: return to device 0");
+        dst.assign(src.size(), 0);
+        check(cudaMemcpy(dst.data(), shared.data(), dst.size(), cudaMemcpyDeviceToHost) == cudaSuccess && dst == src,
+              "host_vmm multi-gpu: device 0 reads device 1 write");
+        shared.trim(0);
+        check(shared.backed() == 0, "host_vmm multi-gpu: trim releases shared backing");
+    }
     {   // PooledKv VMM COW prefix sharing: SharedKvPool exact physical accounting, KvReservoir refcount,
         // rewind COW privatization, sole-owner flip, shorter re-share over stale RO, fits_after, and unique_backing.
         basalt::core::SharedKvPool shared;

@@ -184,11 +184,11 @@ public:
     bool end(std::string& err);
     /// A pass of up to `rows` rows at pos0 (`rows` comes back as those taken); `windows` set when there is no room for the
     /// path's buffers and the rows should be read in decode windows.
-    bool run_pass(Session& sess, const int32_t* tokens, int& rows, int64_t pos0, const std::function<bool()>& stop,
-                  bool& windows, std::string& err);
+    bool run_pass(Session& sess, const int32_t* tokens, int& rows, int64_t pos0, uint64_t kv_bytes,
+                  const std::function<bool()>& stop, bool& windows, std::string& err);
 
 private:
-    bool begin(int rows, bool& windows, std::string& err);
+    bool begin(int rows, uint64_t kv_bytes, bool& windows, std::string& err);
     void destroy();
 
     Mistral5Model& m_;
@@ -467,6 +467,10 @@ private:
         Work w;
         core::PooledKv pk;
         uint8_t* cells = nullptr;
+        int64_t idx_cs = 0;
+        uint8_t* idx_cells = nullptr;
+        std::vector<uint8_t*> kv_layers;
+        std::vector<int64_t> kv_layer_cs;
         std::vector<SdsaCache> caches;
         SdsaCache mtp_cache;
         float *gs = nullptr, *gs_win = nullptr, *gconv = nullptr;
@@ -499,7 +503,8 @@ private:
     void sdsa_keys_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows,
                        const int32_t* pos, bool keys_only, bool xq = false);
     void sdsa_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows,
-                  const int32_t* pos, int64_t keys, float* out, bool xq = false);
+                  const int32_t* pos, int64_t keys, float* out, bool xq = false,
+                  const basalt::kernels::TpSync* barrier = nullptr);
     void shared_expert_tp2(int rank, Work& w, const MoeWeights& mw, const float* x, int rows, float* out, bool xq);
     void moe_local_tp2(int rank, Work& w, const MoeWeights& mw, int rows, const int32_t* ids, cudaStream_t st);
     bool ensure_full_logits_tp2(std::string& err);

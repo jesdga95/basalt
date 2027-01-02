@@ -25,7 +25,9 @@ public:
     /// memory management the whole array is allocated at once. Shareable ranges map one granule per handle so a prefix
     /// can end inside a grow; other ranges cap each mapping at 8 MiB (rounded up to a step) unless backed by a reservoir.
     /// With `host_vmm`, backs the range with host NUMA VMM (pinned host RAM mapped into the GPU) when supported.
-    bool open(uint64_t bytes, std::string& err, uint32_t step_granules = 4, bool shareable = false, bool host_vmm = false);
+    /// With `all_devices`, maps host-VMM extents into `devices` (or every host_mappable GPU when `devices` is null).
+    bool open(uint64_t bytes, std::string& err, uint32_t step_granules = 4, bool shareable = false, bool host_vmm = false,
+              bool all_devices = false, const std::vector<int>* devices = nullptr);
     /// The array on `bytes` of a range another array reserved, from `base` (whole granules from a granule; needs virtual
     /// memory management): this array backs and gives back its bytes there and never releases the range, which outlives it.
     bool open_at(uint8_t* base, uint64_t bytes, std::string& err, uint32_t step_granules = 4);
@@ -113,6 +115,9 @@ private:
     bool plain_ = false;   // one cudaMalloc, no virtual memory
     bool borrowed_ = false;   // the range is another array's (open_at): it is not released here
     bool host_vmm_ = false;   // backed by host NUMA VMM rather than device VRAM
+    bool host_all_devices_ = false;
+    bool has_host_devices_ = false;
+    std::vector<int> host_devices_;
     std::vector<Extent> extents_;
     KvReservoir* reservoir_ = nullptr;   // the source of extents_' pages (one granule each); null: its own mappings
 };

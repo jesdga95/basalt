@@ -245,7 +245,8 @@ unsigned long long map(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
     return (unsigned long long) h;
 }
 
-unsigned long long map_host(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
+unsigned long long map_host(uint8_t* va, uint64_t bytes, bool* out_of_memory, bool all_devices,
+                            const std::vector<int>* devices) {
     if (out_of_memory) *out_of_memory = false;
     const Fns& v = fns();
     CUmemAllocationProp prop{};
@@ -267,7 +268,7 @@ unsigned long long map_host(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
         v.release(h);
         return 0;
     }
-    std::vector<CUmemAccessDesc> access = host_access(prop.location, dev, false, nullptr);
+    std::vector<CUmemAccessDesc> access = host_access(prop.location, dev, all_devices, devices);
     if (const CUresult r = v.set_access(p, (size_t) bytes, access.data(), access.size()); r != CUDA_SUCCESS) {
         if (out_of_memory) *out_of_memory = r == CUDA_ERROR_OUT_OF_MEMORY;
         basalt::log::warn("basalt memory", "host VMM cuMemSetAccess failed: %s (%d) for %llu B", error_name(r), (int) r,
@@ -277,6 +278,10 @@ unsigned long long map_host(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
         return 0;
     }
     return (unsigned long long) h;
+}
+
+unsigned long long map_host(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
+    return map_host(va, bytes, out_of_memory, false, nullptr);
 }
 
 bool unmap(uint8_t* va, uint64_t bytes, unsigned long long handle) {

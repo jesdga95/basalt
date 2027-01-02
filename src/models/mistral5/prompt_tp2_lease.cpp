@@ -20,7 +20,7 @@ namespace bk = basalt::kernels;
 namespace mx = basalt::prefill::mxfp8;
 using namespace tp_pf;
 
-bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
+bool TpPromptPath::begin(int rows, uint64_t kv_bytes, bool& windows, std::string& err) {
     TpExpertStore* ex = m_.tp_experts();
     if (!began_) fit_ = kTpMaxChunk;
     const int want = std::min(fit_, std::max(kMinChunk, (rows + 127) / 128 * 128));
@@ -28,6 +28,7 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
     // multi-pass stream buffers if a single-chunk prompt follows a multi-pass prompt (returns ~1.7 GiB to VRAM experts).
     const bool need_multi_pass = rows > want;
     if (began_ && rows_ >= want && tp_->ex_gen == ex->generation() &&
+        tp_->rk[0].kv_stage_cap >= kv_bytes && tp_->rk[1].kv_stage_cap >= kv_bytes &&
         (need_multi_pass || tp_->pass_rows.size() == 1))
         return true;
     if (began_ && !end(err)) return false;
@@ -103,12 +104,15 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
         return eb;
     };
     int want_p = init_want_p(rows_);
-    uint64_t extra_need = target_extra_bytes(rows_, want_p);
-    uint64_t own = rank_work_bytes(m_, rows_, need_xln, sp) + extra_need + kMargin;
+    // Reserve the KV copy before lending and before spending spare bytes on extra pass streams.
+    const auto base_bytes = [&] {
+        return rank_work_bytes(m_, rows_, need_xln, sp) + core::cuda_malloc_bytes(kv_bytes) + kMargin;
+    };
     int most0 = 0, most1 = 0;
     most_off_pair(most0, most1);
     bool did_lend = false;
     for (int round = 0;; ++round) {
+        const uint64_t own = base_bytes() + target_extra_bytes(rows_, want_p);
         const uint64_t need0 = own + 2 * (uint64_t) most0 * slot;
         const uint64_t need1 = own + 2 * (uint64_t) most1 * slot;
         size_t free0 = 0, tot0 = 0, free1 = 0, tot1 = 0;
@@ -126,8 +130,6 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
         if (lent) did_lend = true;
         if (!lent && want_p > 1) {
             --want_p;
-            extra_need = target_extra_bytes(rows_, want_p);
-            own = rank_work_bytes(m_, rows_, need_xln, sp) + extra_need + kMargin;
             round = -1;
             continue;
         }
@@ -135,8 +137,6 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
             rows_ = fit_ = std::max(kMinChunk, rows_ / 2);
             basalt::log::info("basalt mistral5", "tensor-mode prompt path: chunks of %d rows", rows_);
             want_p = init_want_p(rows_);
-            extra_need = target_extra_bytes(rows_, want_p);
-            own = rank_work_bytes(m_, rows_, need_xln, sp) + extra_need + kMargin;
             round = -1;
             continue;
         }
@@ -149,7 +149,7 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
     if ((most0 > 0 || most1 > 0) && rows_ < rows) {
         size_t free0 = 0, tot0 = 0, free1 = 0, tot1 = 0;
         worker.run_pair([&] { cudaMemGetInfo(&free0, &tot0); }, [&] { cudaMemGetInfo(&free1, &tot1); });
-        const uint64_t base_own = rank_work_bytes(m_, rows_, need_xln, sp) + kMargin;
+        const uint64_t base_own = base_bytes();
         const uint64_t need0 = floor + base_own + 2 * (uint64_t) most0 * slot;
         const uint64_t need1 = floor + base_own + 2 * (uint64_t) most1 * slot;
         const uint64_t sp0 = free0 > need0 ? free0 - need0 : 0;
@@ -178,8 +178,8 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
 
     tp_->sp_layout = sp;
     cudaError_t st0 = cudaSuccess, st1 = cudaSuccess;
-    worker.run_pair([&] { st0 = alloc_rank_pf(m_, tp_->rk[0], rows_, most0, need_xln, sp); },
-                    [&] { st1 = alloc_rank_pf(m_, tp_->rk[1], rows_, most1, need_xln, sp); });
+    worker.run_pair([&] { st0 = alloc_rank_pf(m_, tp_->rk[0], rows_, most0, need_xln, sp, kv_bytes); },
+                    [&] { st1 = alloc_rank_pf(m_, tp_->rk[1], rows_, most1, need_xln, sp, kv_bytes); });
     if (st0 != cudaSuccess || st1 != cudaSuccess) {
         const cudaError_t ce = st0 != cudaSuccess ? st0 : st1;
         if (ce == cudaErrorMemoryAllocation) return fallback();
@@ -293,6 +293,11 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
     basalt::log::info("basalt mistral5",
                       "tensor-mode prompt path: %d-row chunks, pass=%zu, staging %d/%d cold experts/layer (lat=%s, res=%s AG, streams=FP32, route=2pass, sp=%s)",
                       rows_, tp_->pass_rows.size(), most0, most1, lat_mode, res_mode, sp ? "on" : "off");
+    for (int r = 0; r < 2; ++r) {
+        tp_->rk[r].kv_stage_en = m_.kv_host_vmm();
+        tp_->rk[r].kv_pass_layer = -1;
+        tp_->rk[r].kv_pass_staged = 0;
+    }
     tp_->ex_gen = ex->generation();
     began_ = true;
     return true;

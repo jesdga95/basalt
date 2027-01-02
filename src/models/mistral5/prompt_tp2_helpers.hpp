@@ -5,6 +5,7 @@
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/memcpy_batch.hpp"
+#include "basalt/log.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/router.hpp"
@@ -71,6 +72,15 @@ struct TpRankPf {
     const void** dn_ptrs = nullptr;
     int32_t *ids_skip = nullptr, *ids_mine = nullptr;
     uint8_t* pf_mask = nullptr;
+    cudaStream_t kv_copy = nullptr;
+    cudaEvent_t kv_src_ready = nullptr, kv_copied = nullptr;
+    uint8_t* kv_stage = nullptr;
+    const uint8_t* kv_pass_src = nullptr;
+    size_t kv_stage_cap = 0;
+    int64_t kv_pass_staged = 0;
+    int kv_pass_layer = -1;
+    bool kv_copy_pending = false;
+    bool kv_stage_en = false;
     uint8_t* staging = nullptr;
     int stage_n = 0;
     std::vector<std::vector<TpStaged>> ram;
@@ -240,7 +250,7 @@ inline uint64_t rank_work_bytes(const Mistral5Model& m, int rows, bool need_xln,
 }
 
 inline cudaError_t alloc_rank_pf(const Mistral5Model& m, TpRankPf& p, int rows, int stage_n, bool need_xln,
-                                 bool sp = false) {
+                                 bool sp = false, uint64_t kv_bytes = 0) {
     uint64_t off = 0;
     alignas(256) static uint8_t mark[256];
     lay_tp_pf_arena(m, p, rows, need_xln, [&](size_t b) -> void* {
@@ -256,6 +266,13 @@ inline cudaError_t alloc_rank_pf(const Mistral5Model& m, TpRankPf& p, int rows, 
         cur += align256(b);
         return ptr;
     }, sp);
+    if (kv_bytes) {
+        if (const cudaError_t e = cudaMalloc(&p.kv_stage, kv_bytes); e != cudaSuccess) return e;
+        p.kv_stage_cap = kv_bytes;
+        if (const auto e = cudaStreamCreateWithFlags(&p.kv_copy, cudaStreamNonBlocking); e != cudaSuccess) return e;
+        if (const auto e = cudaEventCreateWithFlags(&p.kv_src_ready, cudaEventDisableTiming); e != cudaSuccess) return e;
+        if (const auto e = cudaEventCreateWithFlags(&p.kv_copied, cudaEventDisableTiming); e != cudaSuccess) return e;
+    }
     p.plan_rows = 0, p.stage_n = stage_n;
     if (stage_n > 0) {
         const size_t bytes = 2 * (size_t) stage_n * m.stage_slot() + 4096;
@@ -268,11 +285,53 @@ inline void free_rank_pf(TpRankPf& p) {
     if (p.blas) cublasSetWorkspace((cublasHandle_t) p.blas, nullptr, 0);
     for (void* ptr : p.bufs) cudaFree(ptr);
     p.bufs.clear();
+    if (p.kv_copy) (void) cudaStreamSynchronize(p.kv_copy);
+    if (p.kv_stage) { cudaFree(p.kv_stage); p.kv_stage = nullptr; p.kv_stage_cap = 0; }
+    if (p.kv_copied) { cudaEventDestroy(p.kv_copied); p.kv_copied = nullptr; }
+    if (p.kv_src_ready) { cudaEventDestroy(p.kv_src_ready); p.kv_src_ready = nullptr; }
+    if (p.kv_copy) { cudaStreamDestroy(p.kv_copy); p.kv_copy = nullptr; }
+    p.kv_pass_src = nullptr; p.kv_pass_staged = 0; p.kv_pass_layer = -1; p.kv_copy_pending = false;
     if (p.staging) cudaFree(p.staging);
     p.staging = nullptr, p.blas_ws = nullptr, p.stage_n = 0, p.w = Work{}, p.eb = ExpertBufs{}, p.plan_rows = 0;
     p.sp_plane[0] = p.sp_plane[1] = nullptr, p.sp_ex_gdp = p.sp_ex_sdsa = nullptr, p.sp_iq = nullptr,
     p.sp_idx_pack = nullptr, p.sp_peer_ab = nullptr, p.sp_ab_send = nullptr;
     p.pass_streams.clear(); p.pass_io.clear(); p.ram.clear();
+}
+
+// Mirror of PromptPath::stage_kv_begin/wait for TP=2 host-VMM KV: DMA [from, chunk_rows) sequentially on kv_copy
+// behind indexer scoring so sdsa_attend_rows reads VRAM instead of scattered PCIe host-VMM rows.
+inline uint8_t* stage_tp_kv_begin(TpRankPf& p, int layer, const uint8_t* src, int64_t chunk_rows,
+                                  int64_t pass_rows, size_t row_bytes, cudaStream_t st) {
+    p.kv_copy_pending = false;
+    if (!p.kv_stage_en || !src || chunk_rows <= 0 || row_bytes == 0) return nullptr;
+    if ((uint64_t) std::max(chunk_rows, pass_rows) > p.kv_stage_cap / row_bytes)
+        throw std::runtime_error("tensor-mode prompt exceeds the reserved KV staging buffer");
+    if (layer < 0 || layer != p.kv_pass_layer || src != p.kv_pass_src || chunk_rows < p.kv_pass_staged) {
+        p.kv_pass_staged = 0;
+    }
+    const int64_t from = std::min(p.kv_pass_staged, chunk_rows);
+    if (chunk_rows > from) {
+        const size_t off = (size_t) from * row_bytes;
+        const size_t len = (size_t) (chunk_rows - from) * row_bytes;
+        if (cudaEventRecord(p.kv_src_ready, st) != cudaSuccess ||
+            cudaStreamWaitEvent(p.kv_copy, p.kv_src_ready, 0) != cudaSuccess ||
+            cudaMemcpyAsync(p.kv_stage + off, src + off, len, cudaMemcpyDefault, p.kv_copy) != cudaSuccess ||
+            cudaEventRecord(p.kv_copied, p.kv_copy) != cudaSuccess) {
+            throw std::runtime_error("tensor-mode prompt failed to stage host KV");
+        }
+        p.kv_pass_layer = layer;
+        p.kv_pass_src = src;
+        p.kv_pass_staged = chunk_rows;
+        p.kv_copy_pending = true;
+    }
+    return p.kv_stage;
+}
+
+inline void stage_tp_kv_wait(TpRankPf& p, cudaStream_t st) {
+    if (!p.kv_copy_pending) return;
+    if (cudaStreamWaitEvent(st, p.kv_copied, 0) != cudaSuccess)
+        throw std::runtime_error("tensor-mode prompt failed to wait for host KV");
+    p.kv_copy_pending = false;
 }
 
 inline void plan_rows_pf(TpRankPf& p, int rows, cudaStream_t st) {

@@ -85,6 +85,7 @@ struct SpCtx {
     bk::TpSpPlan plan;
     int64_t kb;
     int64_t pos_end = 0;
+    int64_t pass_pos_end = 0;
     float* rgs;
     float* rgconv;
     const std::vector<SdsaCache>& caches;
@@ -470,7 +471,16 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
             sp_flush_pending(c);
             if (has_moe) split_peer_ids(w.ids, p.pf_mask + (size_t) b.moe.layer * NE, p.ids_skip, p.ids_mine, nr * k, st);
         }
-        kv_store(qkv_buf + qd, qkv_buf + qd + g.head_dim, ld, pos, nr, sc, st);
+        kv_store(qkv_buf + qd, qkv_buf + qd + g.head_dim, ld, pos, nr, sc, st, !p.kv_stage_en || c.rank == 0);
+        if (p.kv_stage_en) tp_barrier(sync, st);
+        SdsaCache att_sc = sc;
+        if (p.kv_stage_en && c.pos_end > 0) {
+            if (uint8_t* stg = stage_tp_kv_begin(p, b.state, sc.kv, c.pos_end, c.pass_pos_end,
+                                                 kv_row_bytes(sc.fmt), st)) {
+                att_sc.kv = stg;
+                att_sc.cs = (int64_t) kv_row_bytes(sc.fmt);
+            }
+        }
         idx_prepare_unpack(p.sp_idx_pack, pos, nr, H, sc, w.qf, w.qw, st);
         uint32_t* k_panels = nullptr;
         float* q_panels = nullptr;
@@ -487,7 +497,8 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
                                    c.kb, w.scores, st);
                 idx_topk(w.scores, c.kb, pos + g0 + o, nn, g.top_k, c.kb, w.sel + (size_t) o * g.top_k, w.top_scr, st);
             }
-            sdsa_attend_rows(qkv_buf + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g.n_head, g.top_k, scale, sc,
+            stage_tp_kv_wait(p, st);
+            sdsa_attend_rows(qkv_buf + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g.n_head, g.top_k, scale, att_sc,
                              w.att + (size_t) g0 * qd, st);
         }
         auto sdsa_out = [&](int r0, int sn) { mx8_pf(p, sw.out, w.att + (size_t) r0 * qd, sn, w.upd + (size_t) r0 * E, st); };
@@ -525,6 +536,7 @@ inline void sp_use_chunk(SpCtx& c, int s, const std::vector<bk::TpSpPlan>& plans
     c.plan = plans[(size_t) s];
     c.kb = kbs[(size_t) s];
     c.pos_end = pos_ends[(size_t) s];
+    c.pass_pos_end = pos_ends.back();
 }
 
 /// All blocks of the pass's S chunks on the sequence-parallel residual (each chunk's streams hold this rank's own rows,

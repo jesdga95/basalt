@@ -71,7 +71,9 @@ public:
     /// A cache of `per_cell` bytes a position over `cells` positions, reserved on the current device and backed on demand;
     /// its fixed address (null with `err` when the range cannot be reserved). With `shareable`, maps one granule per
     /// handle so complete immutable prefix granules can be copy-on-write shared across sessions.
-    void* add(uint64_t per_cell, int64_t cells, std::string& err, bool host_vmm = false, bool shareable = false);
+    /// For host VMM, all_devices maps into the selected devices (all host-mappable GPUs when null).
+    void* add(uint64_t per_cell, int64_t cells, std::string& err, bool host_vmm = false, bool shareable = false,
+              bool all_devices = false, const std::vector<int>* devices = nullptr);
     /// Caches of `per_cell[i]` bytes a position over `cells` positions in one range, a position's cells side by side (each
     /// at a 16-byte offset): cache i's cell p at at[i] + p * stride. The range maps whole allocation granules as the
     /// conversation grows, so a sequence's cells cost one granule of every stride x granule positions, not a granule of
