@@ -24,6 +24,7 @@
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
+#include "models/deepseek41/dspark_weights.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/ops.hpp"
 
@@ -56,14 +57,12 @@ struct W {
     int type = 0;
 };
 
-struct Stage {
-    W wq_a, wq_b, wkv, wo_a, wo_b, sh_gate, sh_up, sh_down, gate_exps, up_exps, down_exps;
+struct Stage : RoutedWeights {
+    W wq_a, wq_b, wkv, wo_a, wo_b, sh_gate, sh_up, sh_down;
     float *q_norm = nullptr, *kv_norm = nullptr, *sinks = nullptr, *attn_norm = nullptr, *ffn_norm = nullptr;
     float *hc_attn_fn = nullptr, *hc_attn_scale = nullptr, *hc_attn_base = nullptr;
     float *hc_ffn_fn = nullptr, *hc_ffn_scale = nullptr, *hc_ffn_base = nullptr;
-    float *router = nullptr, *router_bias = nullptr;
     uint16_t* ring = nullptr;   ///< [kWindowSlots][512] fp16
-    int n_exp = kExperts;       ///< routed experts kept, the router's choices
 };
 
 }  // namespace dspark_detail
@@ -108,7 +107,7 @@ struct DsparkDrafter::Impl {
           *oa = nullptr, *mws = nullptr, *sh_g = nullptr, *sh_u = nullptr, *sh_h = nullptr,
           *moe_d = nullptr, *logits = nullptr, *col = nullptr, *conf_hp = nullptr, *dconf = nullptr, *hcout = nullptr,
           *feat = nullptr, *mainx = nullptr, *mainxn = nullptr;
-    void *xq = nullptr, *xq2 = nullptr, *sh_q1 = nullptr, *sh_q2 = nullptr, *moe_hq = nullptr, *moe_gws = nullptr,
+    void *xq = nullptr, *xq2 = nullptr, *sh_q1 = nullptr, *sh_q2 = nullptr, *moe_scratch = nullptr, *moe_gws = nullptr,
          *markov_ws = nullptr, *sample_ws = nullptr, *vhead_ws = nullptr;
     int32_t *ids = nullptr, *dmeta = nullptr, *dpos = nullptr, *dstart = nullptr, *dn = nullptr, *dlim = nullptr,
             *dsel = nullptr, *dlive = nullptr, *dtok = nullptr, *dpos1 = nullptr, *d_q_ids = nullptr;
@@ -182,6 +181,7 @@ struct DsparkDrafter::Impl {
     void inject_staged(int w, int n);
     static void after(cudaStream_t from, cudaStream_t to, cudaEvent_t ev);
     // dspark_run.cpp
+    void run_routed(const Stage& s, int rows, const int32_t* live_rows, int live_stride);
     void run_body();
     void run_head(int n, bool draw_stochastic);
     void run_stage_pre_attn_batch(int S, int l);
