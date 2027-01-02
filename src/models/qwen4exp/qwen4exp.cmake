@@ -30,6 +30,7 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/kv_stream.cu
   src/models/qwen4exp/kernels/kv_stream_warm_seed.cu
   src/models/qwen4exp/kernels/kv_disk.cpp
+  src/models/qwen4exp/kernels/kv_disk_snapshot.cpp
   src/models/qwen4exp/kernels/kv_disk_prefetch.cpp
   src/models/qwen4exp/kernels/kv_disk_prefetch.cu
   src/models/qwen4exp/kernels/kv_q4.cu

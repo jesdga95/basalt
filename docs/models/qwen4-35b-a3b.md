@@ -141,7 +141,7 @@ bin/basalt serve Qwen4-35B-A3B-NVFP4.basalt --kv int8 --max-context 262144 --ple
   With `--kv int8`, `--kv nvfp4` or unquantized `--kv fp16`, `--kv-disk DIR` streams the remaining K/V blocks from disk
   instead (INT8 and NVFP4 use one 4096 B sector; FP16 blocks are 8192 B, twice the INT8 block). Set `--kv-resident N` explicitly
   (see the [resident minimum](../configuration/index.md#context-and-kv-cache)) and run one or more active conversations
-  with conversation parking disabled. Split mode is unsupported. With multiple cards in peer mode, use `--no-prompt-split`.
+  with conversation parking disabled. For one slot with INT8 or FP16, stream parking is also supported. Split mode is unsupported. With multiple cards in peer mode, use `--no-prompt-split`.
 - **Slots:** one request runs at a time unless `--max-running N` asks for up to 64, each slot's cells and recurrent state
   from the KV pool ([running](../running.md#concurrent-requests)). Requests beyond the slots queue
   and are admitted as the pool has room. `--kv-pool N` or `full` holds that much of the pool's KV from the end of the start.

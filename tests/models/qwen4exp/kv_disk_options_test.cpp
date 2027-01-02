@@ -215,16 +215,21 @@ int main() {
         if (!expect_null(o, false, "batch=4 spec=1 at floor 20480")) ++fail;
     }
 
-    // Conversation parking/restoration rejected.
-    {
-        Options o = base_valid();
-        o.conversation_cache_mib = 512;
-        if (!expect_err(o, false, "conversation parking", "ram parking")) ++fail;
-    }
-    {
-        Options o = base_valid();
-        o.conversation_cache_disk_mib = 1024;
-        if (!expect_err(o, false, "conversation parking", "disk parking")) ++fail;
+    // Only INT8 and FP16 have disk snapshot readers and writers.
+    for (const char* kv : {"int8", "fp16", "nvfp4"}) {
+        for (const bool disk : {false, true}) {
+            Options o = base_valid();
+            o.kv = kv;
+            if (disk) o.conversation_cache_disk_mib = 1024;
+            else o.conversation_cache_mib = 512;
+            const char* label = disk ? "disk parking" : "RAM parking";
+            if (o.kv == "nvfp4") {
+                if (!expect_err(o, false, "conversation parking", label)) ++fail;
+            } else if (!expect_null(o, false, label)) ++fail;
+            o.max_running = 2;
+            o.kv_resident = 65536;
+            if (!expect_err(o, false, "conversation parking", label)) ++fail;
+        }
     }
 
     // Split mode and diag_gpu_same rejected.

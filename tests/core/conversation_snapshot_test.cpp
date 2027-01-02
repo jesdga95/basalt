@@ -7,6 +7,7 @@
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
 #include <cuda_runtime.h>
@@ -14,6 +15,7 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <limits>
 #include <map>
 #include <memory>
@@ -193,23 +195,33 @@ void ring_pages() {
 // K/V layers held in RAM given to a sink as a disk read would: pieces that end mid-page
 class ImageKvRead final : public ConversationKvRead {
 public:
-    explicit ImageKvRead(const std::vector<ConversationKv>& kv) : kv_(kv) {}
+    explicit ImageKvRead(const std::vector<ConversationKv>& kv, bool part_major = false)
+        : kv_(kv), part_major_(part_major) {}
     size_t layers() const override { return kv_.size(); }
     uint64_t bytes(size_t layer, int part) const override { return buffer(layer, part).size(); }
     bool read(const ConversationKvSink& sink, std::string& error) override {
         std::vector<uint8_t> piece;
-        for (size_t j = 0; j < kv_.size(); ++j)
-            for (int i = 0; i < 5; ++i) {
-                const ConversationBuffer& b = buffer(j, i);
-                for (uint64_t o = 0, step = 65543; o < b.size(); o += step) {
-                    const uint64_t n = std::min<uint64_t>(step, b.size() - o);
-                    piece.resize(n);
-                    if (!b.read(piece.data(), o, n) || !sink(j, i, o, piece.data(), n)) {
-                        error = "a piece was not taken";
-                        return false;
-                    }
+        auto send = [&](size_t j, int i) {
+            const ConversationBuffer& b = buffer(j, i);
+            for (uint64_t o = 0, step = 65543; o < b.size(); o += step) {
+                const uint64_t n = std::min<uint64_t>(step, b.size() - o);
+                piece.resize(n);
+                if (!b.read(piece.data(), o, n) || !sink(j, i, o, piece.data(), n)) {
+                    error = "a piece was not taken";
+                    return false;
                 }
             }
+            return true;
+        };
+        if (part_major_) {
+            for (int i = 0; i < 5; ++i)
+                for (size_t j = 0; j < kv_.size(); ++j)
+                    if (!send(j, i)) return false;
+        } else {
+            for (size_t j = 0; j < kv_.size(); ++j)
+                for (int i = 0; i < 5; ++i)
+                    if (!send(j, i)) return false;
+        }
         return true;
     }
 
@@ -219,6 +231,7 @@ private:
         return i == 0 ? k.k : i == 1 ? k.v : i == 2 ? k.k_scale : i == 3 ? k.v_scale : k.pooled;
     }
     const std::vector<ConversationKv>& kv_;
+    bool part_major_ = false;
 };
 
 // A session of a server on one GPU (elastic KV): its layers' pool arrays share one range, each array's pages page_mul
@@ -514,12 +527,272 @@ void elastic_backing() {
     check(conversation_kv_restore(image,f.state,f.g,3,true,err)==false,"a shorter extent than the image is incompatible");
     f.state.kv_arena=nullptr;
 }
+
+// Disk-backed KV (--kv-disk) streaming park & restore: tests INT8 and FP16, flushed disk + circular ring + partial
+// tail block on save, multi-threaded ConversationStore::KvFileRead restore, bounded stripe spill-and-merge under
+// adversarial ImageKvRead (all K before V with unaligned chunks), and bit-exact verify.
+void kv_disk_snapshots() {
+    for (bool int8 : {true, false}) {
+        ModelGeometry g;
+        g.n_layers = 16;   // 4 QSA layers (qsa_interval=4), 12 GDN layers
+        g.n_expert = 256;
+        g.ssm_state_size = 2;
+        g.ssm_v_heads = 2;
+        g.ssm_conv_channels = 8;
+        const int64_t K = g.n_qsa_layers();
+        const int64_t cells = 24576;   // > qsa_kv_resident_min()=20480 so kv_disk activates
+        const int64_t upto = 22530;    // 5632 complete blocks + 1 partial tail block
+        const std::string base = basalt::platform::temp_dir() + "/basalt-kvdisk-snap-" +
+                                 std::to_string((long long) basalt::platform::process_id()) + (int8 ? "-int8" : "-f16");
+        const std::string kv_dir = base + "-kv";
+        const std::string store_dir = base + "-store";
+        std::filesystem::create_directories(kv_dir);
+
+        std::string err;
+        qsa_set_kv_int8(int8);
+        qsa_set_kv_resident(1024);
+        qsa_set_kv_disk_dir(kv_dir);
+        qsa_set_kv_elastic(cells);
+        SessionState ss;
+        void* sb = nullptr;
+        cuda_check(cudaMalloc(&sb, session_bytes(g, cells, K)));
+        check(session_init(g, cells, K, sb, ss) > 0 && ss.kv_disk != nullptr, "kv_disk elastic session initialized");
+        qsa_set_kv_elastic(0);
+        qsa_set_kv_disk_dir("");
+        qsa_set_kv_resident(0);
+        qsa_set_kv_int8(false);
+
+        std::vector<ConversationKvTarget> targets;
+        for (int64_t j = 0; j < ss.qsa_alloc; ++j) targets.push_back({&ss.qsa_states[ss.qsa_ord0 + j], true});
+        check((int64_t) targets.size() == K, "kv_disk target count");
+
+        std::mt19937_64 rng(int8 ? 101 : 202);
+        auto make_pattern = [&](int64_t n_tok, uint64_t seed) {
+            std::mt19937_64 gen(seed);
+            std::vector<ConversationKv> out((size_t) K);
+            for (int64_t j = 0; j < K; ++j) {
+                check(conversation_kv_save(out[(size_t) j], *targets[(size_t) j].state, g, n_tok, true, err),
+                      "kv_disk template save");
+                for (ConversationBuffer* b : {&out[(size_t) j].k, &out[(size_t) j].v,
+                                              &out[(size_t) j].k_scale, &out[(size_t) j].v_scale}) {
+                    b->visit(0, b->size(), [&](uint8_t* p, size_t n, size_t) {
+                        for (size_t x = 0; x < n; ++x) p[x] = (uint8_t) gen();
+                        return true;
+                    });
+                }
+                out[(size_t) j].pooled.visit(0, out[(size_t) j].pooled.size(), [&](uint8_t* p, size_t n, size_t) {
+                    const size_t nf = n / sizeof(float);
+                    auto* f = reinterpret_cast<float*>(p);
+                    for (size_t x = 0; x < nf; ++x) f[x] = (float) ((int) (gen() % 2000) - 1000) * 0.002f + 0.001f;
+                    return true;
+                });
+            }
+            return out;
+        };
+
+        auto read_pf_block = [&](const QsaState& st, int64_t blk, std::vector<int8_t>& codes, uint16_t& scale) {
+            const auto pf = st.kv_disk->prefetch_dev(st.kv_disk_layer);
+            codes.assign((size_t) pf.idx_dim, 0);
+            scale = 0;
+            cuda_check(cudaMemcpy(codes.data(), pf.idx_q8p_codes + blk * pf.idx_dim, (size_t) pf.idx_dim,
+                                  cudaMemcpyDeviceToHost));
+            cuda_check(cudaMemcpy(&scale, pf.idx_q8p_scales + blk, sizeof(scale), cudaMemcpyDeviceToHost));
+        };
+        auto read_pf_synced = [&](const QsaState& st) -> int32_t {
+            const auto pf = st.kv_disk->prefetch_dev(st.kv_disk_layer);
+            int32_t synced = -1;
+            cuda_check(cudaMemcpy(&synced, pf.idx_q8p_synced, sizeof(synced), cudaMemcpyDeviceToHost));
+            return synced;
+        };
+
+        const std::vector<ConversationKv> pat_a = make_pattern(upto, rng());
+        const std::vector<ConversationKv> pat_b = make_pattern(upto, rng());
+        {
+            const size_t spare_row = (size_t) (upto / qsa_real_shapes().idx_block);
+            const size_t row_bytes = (size_t) g.idx_key_dim * sizeof(float);
+            std::vector<uint8_t> dead_row(row_bytes);
+            for (int64_t j = 0; j < K; ++j) {
+                const QsaState& st = *targets[(size_t) j].state;
+                check(pat_a[(size_t) j].pooled.read(dead_row.data(), spare_row * row_bytes, row_bytes),
+                      "read pat_a spare pooled row");
+                cuda_check(cudaMemcpy(st.idx_dead, dead_row.data(), row_bytes, cudaMemcpyHostToDevice));
+            }
+            cuda_check(cudaDeviceSynchronize());
+        }
+
+        // Restore pat_a via adversarial ImageKvRead (all K before V, unaligned chunks, exceeding active stripe pool).
+        std::vector<int8_t> pf_a_first, pf_a_last;
+        uint16_t pf_a_first_sc = 0, pf_a_last_sc = 0;
+        {
+            const auto before_cnt = ss.kv_disk->counters();
+            ImageKvRead adv(pat_a, /*part_major=*/true);
+            check(conversation_kv_restore(adv, targets, g, upto, err), "kv_disk adversarial spill-merge restore");
+            const auto after_cnt = ss.kv_disk->counters();
+            const uint64_t final_blocks = (uint64_t) K * (uint64_t) (upto / 4);
+            const uint64_t dw = after_cnt.disk_writes - before_cnt.disk_writes;
+            const uint64_t db = after_cnt.bytes_written - before_cnt.bytes_written;
+            const uint64_t page_bytes = (uint64_t) ss.kv_disk->half_code_bytes() * 2;
+            check(dw > final_blocks && db == dw * page_bytes &&
+                      after_cnt.write_batches > before_cnt.write_batches,
+                  "kv_disk restore accounts for spilled stripes in write counters");
+            for (int64_t j = 0; j < K; ++j) {
+                const QsaState& st = *targets[(size_t) j].state;
+                check(ss.kv_disk->flushed_blocks((int) j) == upto / 4, "kv_disk flushed complete blocks published");
+                check(read_pf_synced(st) == (int32_t) (upto / 4), "kv_disk adversarial restore synced prefetch index");
+                uint64_t fp = 0;
+                check(conversation_kv_verify(pat_a[(size_t) j], st, g, upto, true, fp, err),
+                      "kv_disk adversarial restore bit-exact verify");
+            }
+            read_pf_block(*targets[0].state, 0, pf_a_first, pf_a_first_sc);
+            read_pf_block(*targets[0].state, upto / 4 - 1, pf_a_last, pf_a_last_sc);
+            check(pf_a_first_sc != 0 && pf_a_last_sc != 0, "kv_disk restored prefetch scales non-zero");
+        }
+
+        // Mixed disk + circular ring save: rewind flushed_blocks and populate trailing blocks in the host ring.
+        {
+            const int64_t ring_blks = ss.kv_disk->ring_blocks();
+            const int64_t cb = ss.kv_disk->half_code_bytes();
+            const int64_t sb_bytes = ss.kv_disk->half_scale_bytes();
+            const int64_t keep_flushed = 5470;
+            std::vector<uint8_t> tmp_c((size_t) cb), tmp_s((size_t) std::max<int64_t>(sb_bytes, 1));
+            for (int64_t j = 0; j < K; ++j) {
+                const QsaState& st = *targets[(size_t) j].state;
+                ss.kv_disk->rewind_blocks((int) j, keep_flushed);
+                for (int64_t blk = keep_flushed; blk <= upto / 4; ++blk) {
+                    const int64_t slot = blk % ring_blks;
+                    check(pat_a[(size_t) j].k.read(tmp_c.data(), (size_t) (blk * cb), (size_t) cb), "read pat_a k");
+                    cuda_check(cudaMemcpy(reinterpret_cast<uint8_t*>(int8 ? (void*) st.host.k_q : (void*) st.host.k_pool) +
+                                              (size_t) (slot * cb),
+                                          tmp_c.data(), (size_t) cb, cudaMemcpyDefault));
+                    check(pat_a[(size_t) j].v.read(tmp_c.data(), (size_t) (blk * cb), (size_t) cb), "read pat_a v");
+                    cuda_check(cudaMemcpy(reinterpret_cast<uint8_t*>(int8 ? (void*) st.host.v_q : (void*) st.host.v_pool) +
+                                              (size_t) (slot * cb),
+                                          tmp_c.data(), (size_t) cb, cudaMemcpyDefault));
+                    if (int8) {
+                        check(pat_a[(size_t) j].k_scale.read(tmp_s.data(), (size_t) (blk * sb_bytes), (size_t) sb_bytes),
+                              "read pat_a ks");
+                        cuda_check(cudaMemcpy(reinterpret_cast<uint8_t*>(st.host.k_scale) + (size_t) (slot * sb_bytes),
+                                              tmp_s.data(), (size_t) sb_bytes, cudaMemcpyDefault));
+                        check(pat_a[(size_t) j].v_scale.read(tmp_s.data(), (size_t) (blk * sb_bytes), (size_t) sb_bytes),
+                              "read pat_a vs");
+                        cuda_check(cudaMemcpy(reinterpret_cast<uint8_t*>(st.host.v_scale) + (size_t) (slot * sb_bytes),
+                                              tmp_s.data(), (size_t) sb_bytes, cudaMemcpyDefault));
+                    }
+                }
+            }
+        }
+
+        // Full streaming ConversationStore park -> overwrite with pat_b -> multi-threaded KvFileRead restore -> verify.
+        std::vector<int32_t> ids((size_t) upto);
+        for (int64_t i = 0; i < upto; ++i) ids[(size_t) i] = (int32_t) (i + 1);
+        std::vector<ConversationImageKey> imgs;
+        std::vector<ConversationCheckpoint> cks;
+        const ConversationView view{ids, imgs, cks, 0};
+        {
+            ConversationStore store;
+            store.set_row_cells(qsa_real_shapes().idx_block);
+            check(store.open(store_dir, int8 ? 11 : 12, 1ull << 30, err), "open kv_disk conversation store");
+            ConversationSource src;
+            check(conversation_snapshot_source(src, view, ss, g, nullptr, err), "kv_disk snapshot source");
+            check(store.write(src, err), "kv_disk streaming store write");
+            check(store.queued_bytes() == 0, "kv_disk streaming write queued zero RAM");
+            // Prime the shared reader cache on layer 0 K with A and keep `src` alive across the B restore.
+            std::vector<uint8_t> head_a(32, 0), expect_a(32, 0), expect_b(32, 0);
+            check(pat_a[0].k.read(expect_a.data(), 0, 32) && pat_b[0].k.read(expect_b.data(), 0, 32) &&
+                      expect_a != expect_b,
+                  "kv_disk A and B differ at offset 0");
+            check(src.kv[0].parts[0].read(0, head_a.data(), 32) && head_a == expect_a,
+                  "kv_disk primed reader sees A");
+
+            ImageKvRead overwrite_b(pat_b);
+            check(conversation_kv_restore(overwrite_b, targets, g, upto, err), "kv_disk overwrite with B");
+            {
+                std::vector<int8_t> pf_b_first;
+                uint16_t pf_b_first_sc = 0;
+                read_pf_block(*targets[0].state, 0, pf_b_first, pf_b_first_sc);
+                check(read_pf_synced(*targets[0].state) == (int32_t) (upto / 4) && pf_b_first != pf_a_first,
+                      "kv_disk overwrite B refreshed prefetch index codes");
+            }
+            // A fresh source created while the older `src` is still alive must observe B, never cached A.
+            {
+                ConversationSource fresh_b;
+                check(conversation_snapshot_source(fresh_b, view, ss, g, nullptr, err), "kv_disk fresh B source");
+                std::vector<uint8_t> head_b(32, 0);
+                check(fresh_b.kv[0].parts[0].read(0, head_b.data(), 32) && head_b == expect_b,
+                      "kv_disk fresh source after B restore sees B while older source is alive");
+            }
+
+            std::vector<int32_t> probe = ids;
+            probe.push_back(77);
+            const auto match = store.best(probe.data(), probe.size(), imgs, 0);
+            check(match.tokens == upto, "kv_disk store matched full extent");
+            SavedConversation head;
+            std::unique_ptr<ConversationKvRead> kv_read;
+            check(store.load(match, head, err, &kv_read) && kv_read && head.kv.size() == (size_t) K &&
+                      head.kv[0].k.empty(),
+                  "kv_disk load left KV in files");
+            check(conversation_snapshot_restore(head, ss, g, nullptr, err, kv_read.get()) == ConversationRestore::restored,
+                  "kv_disk multi-threaded KvFileRead restore");
+            for (int64_t j = 0; j < K; ++j) {
+                const QsaState& st = *targets[(size_t) j].state;
+                check(ss.kv_disk->flushed_blocks((int) j) == upto / 4, "kv_disk restored flushed_blocks");
+                check(read_pf_synced(st) == (int32_t) (upto / 4), "kv_disk KvFileRead restore synced prefetch index");
+                uint64_t fp = 0;
+                const bool vok = conversation_kv_verify(pat_a[(size_t) j], st, g, upto, true, fp, err);
+                check(vok, "kv_disk KvFileRead restored bytes bit-exact");
+                std::vector<int32_t> pt((size_t) st.n_pages);
+                cuda_check(cudaMemcpy(pt.data(), st.page_table, pt.size() * 4, cudaMemcpyDeviceToHost));
+                check(std::all_of(pt.begin(), pt.end(), [](int32_t x) { return x == -1; }),
+                      "kv_disk restore invalidated stale VRAM page table");
+            }
+            {
+                std::vector<int8_t> pf_got_first, pf_got_last;
+                uint16_t pf_got_first_sc = 0, pf_got_last_sc = 0;
+                read_pf_block(*targets[0].state, 0, pf_got_first, pf_got_first_sc);
+                read_pf_block(*targets[0].state, upto / 4 - 1, pf_got_last, pf_got_last_sc);
+                check(pf_got_first == pf_a_first && pf_got_first_sc == pf_a_first_sc &&
+                          pf_got_last == pf_a_last && pf_got_last_sc == pf_a_last_sc,
+                      "kv_disk KvFileRead restore rebuilt exact A prefetch index codes");
+            }
+        }
+
+        // Exact page-aligned (4096) & empty (0) extents via single-layer ConversationKv restore.
+        for (int64_t ex : {int64_t{4096}, int64_t{0}}) {
+            const std::vector<ConversationKv> p = make_pattern(ex, rng());
+            for (int64_t j = 0; j < K; ++j) {
+                check(conversation_kv_restore(p[(size_t) j], *targets[(size_t) j].state, g, ex, true, err),
+                      "kv_disk single-layer restore aligned/empty");
+            }
+            for (int64_t j = 0; j < K; ++j) {
+                const QsaState& st = *targets[(size_t) j].state;
+                check(ss.kv_disk->flushed_blocks((int) j) == ex / 4, "kv_disk single-layer flushed_blocks preserved");
+                check(read_pf_synced(st) == (int32_t) (ex / 4), "kv_disk single-layer prefetch index synced");
+                if (ex > 0) {
+                    std::vector<int8_t> c;
+                    uint16_t sc = 0;
+                    read_pf_block(st, ex / 4 - 1, c, sc);
+                    check(sc != 0, "kv_disk single-layer restored tail prefetch scale non-zero");
+                }
+                uint64_t fp = 0;
+                check(conversation_kv_verify(p[(size_t) j], st, g, ex, true, fp, err),
+                      "kv_disk single-layer verify aligned/empty");
+            }
+        }
+
+        session_release(ss);
+        cuda_check(cudaFree(sb));
+        std::error_code ec;
+        std::filesystem::remove_all(store_dir, ec);
+        std::filesystem::remove_all(kv_dir, ec);
+    }
+}
 }
 
 int main() {
     int devices=0;
     if (cudaGetDeviceCount(&devices)!=cudaSuccess || !devices) return 77;
     elastic_backing();
+    kv_disk_snapshots();
     ring_pages();
     grouped_streams(false);
     grouped_streams(true);
