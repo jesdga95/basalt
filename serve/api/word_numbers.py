@@ -7,6 +7,8 @@ import re
 import typing
 from xml.etree import ElementTree
 
+from serve.api.symbol_fonts import signs
+
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 _MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
 # No words of the paragraph: its settings, a text box again for old readers, what a change took away, a pronunciation.
@@ -62,8 +64,7 @@ _ORDINALS = {"one": "first", "two": "second", "three": "third", "five": "fifth",
              "twelve": "twelfth"}
 _ENGLISH = ("ordinal", "cardinalText", "ordinalText")       # formats in the language of the text
 _SYMBOL_FONTS = ("Symbol", "Webdings", "Wingdings 2", "Wingdings 3")
-# The signs behind the letters of Wingdings, as far as lists use them. Word writes its letters from U+F000 on.
-_WINGDINGS = dict(zip("lnoqruv\xa7\xa8\xd8\xe0\xe8\xf0\xfb\xfc\xfd\xfe", "●■□❑❒◆❖▪□➢→➔⇨✗✓☒☑", strict=True))
+_WINGDINGS = set("lnoqruv\xa7\xa8\xd8\xe0\xe8\xf0\xfb\xfc\xfd\xfe")   # its letters that lists use
 _TICKS = "✗✓☒☑"
 
 
@@ -169,7 +170,7 @@ def _bullet(text: str, font: str) -> str:
         return ""
     letter = chr(ord(text) - 0xf000) if "\uf000" <= text <= "\uf0ff" and len(text) == 1 else text
     if font == "Wingdings":
-        return _WINGDINGS.get(letter, "•")
+        return signs(letter, font, font, font) if letter in _WINGDINGS else "•"
     if letter == text == "o":
         return "◦"
     return "•" if font in _SYMBOL_FONTS or any("\ue000" <= c <= "\uf8ff" for c in text) else text
@@ -339,7 +340,7 @@ class _Count:
 def _first_words(node) -> tuple | None:
     """(element, index) of the first words of a paragraph, which may come after a text box anchored in front of them."""
     for at, child in enumerate(node):
-        if child.tag in (f"{_W}tab", f"{_W}noBreakHyphen") or child.tag == f"{_W}t" and child.text:
+        if child.tag in (f"{_W}tab", f"{_W}noBreakHyphen", f"{_W}sym") or child.tag == f"{_W}t" and child.text:
             return node, at
         found = _first_words(child) if child.tag not in _APART else None
         if found is not None:
@@ -389,7 +390,7 @@ def write_numbers(root, numbering, styles=None) -> None:
         # A number or a tick can be all that a paragraph shows, as in a column of a table. Another bullet alone says nothing.
         words = _first_words(paragraph)
         if words is not None or any(c.isalnum() or c in _TICKS for c in label):
-            text = ElementTree.Element(f"{_W}t")
-            text.text = label if words is not None else label.rstrip()
+            number = ElementTree.Element(f"{_W}r")                     # a run of its own, without the font of the words
+            ElementTree.SubElement(number, f"{_W}t").text = label if words is not None else label.rstrip()
             parent, at = words or (paragraph, len(paragraph))
-            parent.insert(at, text)
+            parent.insert(at, number)

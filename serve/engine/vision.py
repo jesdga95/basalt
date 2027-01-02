@@ -57,7 +57,7 @@ def _run_probe(cmd: list[str]) -> subprocess.CompletedProcess:
     for attempt in range(PROBE_ATTEMPTS):
         try:
             return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                                  timeout=PROBE_TIMEOUT_S)
+                                  timeout=PROBE_TIMEOUT_S, creationflags=lifeline.console_flags())
         except (FileNotFoundError, NotADirectoryError, PermissionError, IsADirectoryError):
             # Waiting on each flag cannot fix a bad engine path or missing execute permission.
             raise
