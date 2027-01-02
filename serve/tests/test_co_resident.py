@@ -225,6 +225,19 @@ class IdleUnload(CoResident):
 class Parked(CoResident):
     CACHE = 10_000
 
+    def test_reset_reaches_parked_model_on_wake(self):
+        self.chat("A")
+        self.wait_for_idle()
+        self.router.vram(3000)
+        self.chat("B")
+        self.chat("C")
+        self.wait_for_idle()
+        self.assertTrue(self.engines["A"].asleep)
+        self.router.vram(None)
+        self.assertNotIn(("vram", "A", None), self.events)
+        self.assertEqual(self.chat("A")[0], 200)
+        self.assertIn(("vram", "A", None), self.events)
+
     def test_a_model_that_makes_room_is_parked_and_wakes_beside_the_other(self):
         for name in ("A", "B", "C"):
             self.chat(name)
