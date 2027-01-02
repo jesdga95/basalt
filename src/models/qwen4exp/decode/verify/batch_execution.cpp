@@ -373,12 +373,14 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
     // the sampling is queued behind the window's graph before the host waits for it: the picks' launches overlap the graph's
     // tail instead of following its wait (the stream orders them; a window that fails is discarded whole, its picks with it)
     const bool tail_sample = le_ >= g.n_layers;
-    if (tail_sample && !sample_rows(R, err, false)) return false;
+    std::string head_err;   // even a failed head must wait for the window and its peers before the fold ends
+    const bool head_ok = !tail_sample || sample_rows(R, head_err, false);
     progress_at("verify batch: waiting for the GPU to finish the window", R);
     const cudaError_t se = cudaStreamSynchronize(cs_);
     ms_stage_run += ms_since(run0);
     const bool dm_ok = !dm || dm_end(err);
     if (!window_intact(err) || !dm_ok) return false;
+    if (!head_ok) { err = head_err; return false; }
     if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
     if (!basalt::core::cuda_drain_error("the batch window's end")) {
         err = "verify batch: an error latched at the window's end";
