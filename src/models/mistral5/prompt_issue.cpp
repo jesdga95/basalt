@@ -181,6 +181,10 @@ void PromptPath::start(cudaStream_t st, int first_rows, int total) {
     read_.reset();
     first_pending_ = staging_ && m_.geo().n_moe > 0 && !routed_;
     pass_rows_ = 0;
+    if (staging_ && routed_) {   // the first layer's experts have the blocks before its choices to arrive
+        cudaEventRecord(free_ev_[0], st);
+        copy_ahead(0);
+    }
     if (!first_pending_) return;
     cudaEventRecord(done_[0], st);   // the previous pass has finished reading both buffers
     cudaEventRecord(done_[1], st);

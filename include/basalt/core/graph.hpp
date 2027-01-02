@@ -57,7 +57,7 @@ public:
     bool begin(void* stream, std::string& err);
 
     /// End a failed capture on its recording thread without instantiating or launching partial work.
-    static void discard(void* stream) noexcept;
+    void discard() noexcept { if (capturing_) reset(); }
 
     /// Launch uses the replay stream's priority for all kernels. Captured keeps each kernel's stream priority.
     enum class Priority { Launch, Captured };
@@ -83,6 +83,8 @@ public:
 
 private:
     void reset();
+    void* capture_stream_ = nullptr;   // the stream begin() captured on, while a capture is active
+    bool capturing_ = false;
     cudaGraph_t graph_ = nullptr;
     cudaGraphExec_t exec_ = nullptr;
     cudaEvent_t done_ = nullptr;

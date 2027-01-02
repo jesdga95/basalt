@@ -30,7 +30,7 @@ struct FakeGraph {
         return ok;
     }
     bool begin(int, std::string& err) { return step('b', begins, err); }
-    void discard(int) noexcept { calls += 'd'; }
+    void discard() noexcept { calls += 'd'; }
     bool end(int, std::string& err) { return step('e', ends, err); }
     bool launch(int, std::string& err) { return step('l', launches, err); }
     cudaError_t status() const { return code; }

@@ -20,7 +20,7 @@ CaptureRun capture_or_direct(Graph& graph, Stream stream, Body&& body, Recover&&
             body();
         } catch (...) {
             // A failed copy can throw while the shared stream is still recording.
-            graph.discard(stream);
+            graph.discard();
             throw;
         }
         captured = graph.end(stream, err);

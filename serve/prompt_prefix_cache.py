@@ -386,7 +386,11 @@ class PromptPrefixCache:
             if best_entry is not None:
                 prefix_end = best_entry.bounds[best_seg]
                 prefix_bounds = best_entry.bounds[:best_seg + 1]
-                prefix_ids = list(best_entry.ids[:best_entry.seg_tok_ends[best_seg - 1]])
+                # Concatenation with the suffix builds a fresh list. Only slice at an interior checkpoint.
+                prefix_ids = best_entry.ids
+                end = best_entry.seg_tok_ends[best_seg - 1]
+                if end < len(prefix_ids):
+                    prefix_ids = prefix_ids[:end]
                 prefix_geni = best_entry.geni_str[:best_entry.seg_geni_ends[best_seg - 1]]
                 tok_ends = list(best_entry.seg_tok_ends[:best_seg])
                 img_ends = list(best_entry.seg_img_ends[:best_seg])

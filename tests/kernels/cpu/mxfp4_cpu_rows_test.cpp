@@ -26,6 +26,14 @@
 
 namespace cpu = basalt::kernels::cpu;
 
+// CPU-only test stub for the CUDA-only device counterpart called by Placement::apply.
+namespace basalt::kernels {
+bool resident_mxfp4(uint8_t* const*, int n, bool, bool& valid) {
+    valid = true;
+    return n == 0;
+}
+}  // namespace basalt::kernels
+
 namespace {
 
 enum class Mode { Avx2Base, Avx2Vnni, Avx2Disp, Avx512, Neon };
@@ -279,8 +287,7 @@ int check_sector_pool(const std::vector<uint8_t>& weights) {
     pool.run_split_multi_native(f, &job, 1);
     Placement work;
     work.host.push_back(blob->data + kPlane);
-    pool.idle_start(Placement::run, &work, 1);
-    if (!pool.idle_finish(&work) || work.rejected.load()) return 1;
+    if (!work.apply(pool, false) || work.rejected.load()) return 1;
     f.down_sectors = true;
     const auto cores = cpu::detect_cpu_topology(false).worker_cores;
     for (int grouped = 0; grouped < 2; ++grouped) {
@@ -299,10 +306,25 @@ int check_sector_pool(const std::vector<uint8_t>& weights) {
             }
         }
     }
-    work.inverse = true;
-    pool.idle_start(Placement::run, &work, 1);
-    if (!pool.idle_finish(&work)) return 1;
-    return std::memcmp(blob->data + kPlane, weights.data(), kPlane) != 0;
+    if (!work.apply(pool, true) || std::memcmp(blob->data + kPlane, weights.data(), kPlane) != 0) return 1;
+    cpu::ExpertPool solo(1);
+    if (!work.apply(solo, false) || work.rejected.load() ||
+        std::memcmp(blob->data + kPlane, weights.data(), kPlane) == 0) return 1;
+    if (!work.apply(solo, true) || std::memcmp(blob->data + kPlane, weights.data(), kPlane) != 0) return 1;
+    struct alignas(64) Plane { uint8_t data[kPlane]; };
+    auto extra = std::make_unique<Plane[]>(3);
+    Placement many;
+    for (int i = 0; i < 3; ++i) {
+        std::memcpy(extra[i].data, weights.data(), kPlane);
+        many.host.push_back(extra[i].data);
+    }
+    if (!many.apply(pool, false) || many.rejected.load()) return 1;
+    for (int i = 0; i < 3; ++i)
+        if (std::memcmp(extra[i].data, weights.data(), kPlane) == 0) return 1;
+    if (!many.apply(pool, true)) return 1;
+    for (int i = 0; i < 3; ++i)
+        if (std::memcmp(extra[i].data, weights.data(), kPlane) != 0) return 1;
+    return 0;
 }
 
 int check_sectors(bool bench) {

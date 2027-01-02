@@ -64,7 +64,7 @@ class SessionRuntime final : public Runtime {
 public:
     SessionRuntime(CommonOptions& options, basalt::core::ModelFile& file, std::string& error, basalt::model::Started& started)
         : Runtime(options, file, error, started.model->desc().n_vocab, vocab_), model_(*started.model),
-          sessions_(std::move(started.sessions)) {}
+          sessions_(std::move(started.sessions)), disk_prefix_(sessions_.size()) {}
 
     /// Joins the split-pipeline worker before any member is destroyed. Its stage 1 runs against the raw
     /// ModelSession* of sessions_ (make_job captures slot_session's pointers at launch), and every exit
@@ -137,7 +137,18 @@ public:
     /// Writing between the slots' windows (write_beside): the most the write goes on before they run.
     static constexpr std::chrono::milliseconds kBesideWriteGap{100};
     static constexpr const char* kBesideFailed = "a batch window beside a disk-tier write failed";
-    bool write_beside(basalt::core::ConversationSource& src, std::string& e, bool& failed);
+    bool write_beside(basalt::core::ConversationSource& src, std::string& e, bool& failed,
+                      basalt::core::ConversationStore::DiskBlocks* blocks_out = nullptr);
+    void limit_disk_prefix(int slot, int64_t first_dirty) override;
+    void clear_disk_prefixes() override;
+    void set_disk_prefix(int slot, uint64_t store_id, uint64_t adapter, const std::array<int64_t, 18>& geometry,
+                         int64_t layer_lo, int64_t layer_hi, const std::vector<int32_t>& ids,
+                         const std::vector<ImgKey>& imgs, const basalt::core::ConversationStore::DiskBlocks& db,
+                         int64_t immutable_tokens);
+    std::vector<uint64_t> known_disk_blocks(int slot, uint64_t store_id, uint64_t adapter,
+                                            const std::array<int64_t, 18>& geometry, int64_t layer_lo,
+                                            int64_t layer_hi, const std::vector<int32_t>& ids,
+                                            const std::vector<ImgKey>& imgs, int64_t positions);
     /// The least such a write puts on disk, for the disk tier's checks before anything makes room for it: the running
     /// state and the cells, before adding any checkpoint states.
     size_t least_written(int64_t positions) { return session().running_bytes() + session().cells_bytes(positions); }
@@ -265,6 +276,16 @@ private:
     Clock::time_point room_beat_{};     // when the last bounded `WAIT` heartbeat went out while no slot could run
     basalt::model::LoadedModel& model_;
     std::vector<std::unique_ptr<basalt::model::ModelSession>> sessions_;
+    struct DiskPrefixTrack {
+        uint64_t store_id = 0, adapter = 0;
+        std::array<int64_t, 18> geometry{};
+        int64_t layer_lo = 0, layer_hi = 0;
+        std::vector<int32_t> ids;       ///< length == blocks.size() * kBlockCells
+        std::vector<ImgKey> imgs;       ///< pictures with start < ids.size()
+        std::vector<uint64_t> blocks;   ///< verified block keys 0 .. blocks.size() - 1
+        int64_t unchanged_tokens = 0;   ///< monotonically clamped on every KV mutation
+    };
+    std::vector<DiskPrefixTrack> disk_prefix_;
     int active_ = 0;
     bool in_window_ = false;   ///< next_batch_window runs: a write from a session in it holds every slot (no window nests)
 };
