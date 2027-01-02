@@ -196,7 +196,7 @@ public:
     bool shed_park_pool();
     void report_park_pool();
     size_t park_prefault_inflight_bytes() const;
-    int next_idle_line(int ms);
+    virtual int next_idle_line(int ms);
     /// The refusal of a capture of `tokens` tokens (a snapshot of `snapshot_bytes`): counted, and said in the log once
     /// per episode, at warn level, while admission stays closed. `what` names the step ("parking", "disk write").
     void refuse_parking(const basalt::core::Admission& why, const char* what, size_t tokens, uint64_t snapshot_bytes);
@@ -513,6 +513,8 @@ public:
     void take_input(std::string& out);   // in_mu held
     uint64_t requests_taken = 0;
     bool request_active = false;
+    bool idle_reclaim_pending = false;
+    Clock::time_point idle_reclaim_since{};
     std::deque<uint64_t> pending_stops;
     std::deque<std::string> in_lines{};
     bool in_eof{};

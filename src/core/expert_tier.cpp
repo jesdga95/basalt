@@ -609,7 +609,7 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
                              : platform::MappedFile::open_ro(s_.path, &err);
         if (!mf) return false;
         file_ = std::move(*mf);
-        platform::ram_guard_reclaim_view(file_.data(), file_.size());
+        platform::ram_guard_reclaim_view(file_.data(), file_.size(), s_.fd);
     }
     auto uniform_scales = [&](int gu, int down) {
         if ((gu == GGML_TYPE_NVFP4) == (down == GGML_TYPE_NVFP4)) return true;

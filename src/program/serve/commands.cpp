@@ -12,6 +12,8 @@
 namespace basalt::program::serve {
 
 namespace {
+constexpr int kIdleReclaimDelayMs = 5000;   // minimum idle time before a pending view is given back
+
 // the busy clock runs while a request or a batch window does
 struct BusyClock {
     double& total;
@@ -33,6 +35,12 @@ void drop_gent_ref(Runtime& rt, const char* tail) {
     if (!parse_gent_ref(tail, seq)) return;
     std::lock_guard<std::mutex> lk(rt.gent_mu);
     rt.gent_ids.erase(seq);
+}
+
+void note_between_requests(Runtime& rt) {
+    rt.slot_session(0).between_requests();
+    rt.idle_reclaim_pending = basalt::platform::ram_guard_idle_reclaim_enabled();
+    rt.idle_reclaim_since = Clock::now();
 }
 
 }  // namespace
@@ -194,12 +202,12 @@ Flow Runtime::dispatch() {
             stats_tick(active != (size_t) std::count_if(bs.begin(), bs.end(), [](const BSlot& b) { return b.active; }));
             if (!batch_on()) {
                 stats_peer_slots();
-                slot_session(0).between_requests();
+                note_between_requests(*this);
             }
             return Flow::next;
         }
         if (!drain_split_pipeline()) return Flow::error;
-        if (!batch_on() && line != "QUIT" && !is_request_line(line)) slot_session(0).between_requests();
+        if (!batch_on() && line != "QUIT" && !is_request_line(line)) note_between_requests(*this);
     } else {
         if (trace_state_.load() != 0) trace_reply(true);   // a TRACE taken while slots decoded, its dump not
                                                            // finished then: idle now, so wait for it here
@@ -244,9 +252,27 @@ Flow Runtime::dispatch() {
                 if ((park_wait_ms = park_wait_ms_for(next_park_due())) == 0) break;
             }
         }
+        // Keep the first spill and all parking deadlines unchanged. Only a registered WSL view
+        // replaces the blocking pipe read with a timed read for the rest of its idle grace.
+        int expire_wait_ms = kExpireCheckMs;
+        while (!asleep && !got && idle_reclaim_pending) {
+            if ((got = try_next_line(line))) break;
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - idle_reclaim_since);
+            if (elapsed.count() >= kIdleReclaimDelayMs) {
+                idle_reclaim_pending = false;
+                basalt::platform::ram_guard_reclaim_idle();
+                break;
+            }
+            const int wait_ms = kIdleReclaimDelayMs - static_cast<int>(elapsed.count());
+            const int r = next_idle_line(wait_ms);
+            if (r == 0) expire_wait_ms = std::max(0, expire_wait_ms - wait_ms);
+            if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
+            got = r == 1;
+        }
         // with --conversation-idle-seconds the wait wakes now and then, so an abandoned conversation expires on a quiet engine
         while (!asleep && !got && o.conversation_idle_seconds > 0) {
-            const int r = next_idle_line(kExpireCheckMs);
+            const int r = next_idle_line(expire_wait_ms);
+            expire_wait_ms = kExpireCheckMs;
             if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
             if ((got = r == 1 || try_next_line(line))) break;
             const BusyScope busy_scope("expire idle");
@@ -389,7 +415,7 @@ Flow Runtime::dispatch() {
     const BusyScope busy_scope("request");
     const BusyClock busy(busy_s, busy_on, busy_from);
     const Flow flow = run_request();
-    if (flow == Flow::next && !batch_on()) slot_session(0).between_requests();
+    if (flow == Flow::next && !batch_on()) note_between_requests(*this);
     return flow;
 }
 

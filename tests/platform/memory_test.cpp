@@ -3,6 +3,7 @@
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/clock.hpp"
 #include "basalt/platform/working_set.hpp"
+#include "basalt/platform/system.hpp"
 
 #include "basalt/platform/file.hpp"
 

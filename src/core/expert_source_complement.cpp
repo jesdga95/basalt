@@ -701,7 +701,7 @@ bool FileExpertSource::finish_complement(bool unbuffered, std::string& err) {
     basalt::log::info("basalt", "FileExpertSource: cache complement: allocation %.1f s, registration %.1f s, %.2f GB read in "
                  "the start's pass (%s)", pc.alloc_s, pc.reg_s, (double) pc.read_bytes / 1e9, unbuffered ? "unbuffered" : "buffered");
     // The GPU cache's experts are not in the complement: refilling a lent slot reads them through the view again.
-    basalt::platform::ram_guard_reclaim_view(base_, mapped_bytes_);
+    basalt::platform::ram_guard_reclaim_view(base_, mapped_bytes_, file_ ? file_->fd() : -1, file_off_);
     basalt::log::info("basalt", "FileExpertSource: %s cache complement ready: resident %.2f GiB, pinned %.2f GiB in %.0f s%s%s",
                  complement_pinned_ ? "mapped pinned" : complement_locked_ ? "locked resident" : "pageable resident",
                  (double) resident_bytes() / 1073741824.0, (double) pinned_bytes() / 1073741824.0,

@@ -1,6 +1,6 @@
-// The serve guard with a view handed to it: with a reading within its lead of the floor the guard gives the view's
-// pages back (Windows; Linux leaves them to MemAvailable) and they read back as written; once the view is withdrawn
-// the guard leaves it alone. The floor is left at 0 afterwards, so the guard thread never reads low again.
+// The serve guard with a view handed to it: Windows and WSL2 give it back; native Linux leaves it mapped. The bytes read
+// back as written; once the view is withdrawn the guard leaves it alone. The floor is left at 0 afterwards, so the guard
+// thread never reads low again.
 int guard_reclaim_cases() {
     using namespace basalt::platform;
     int fail = 0;
@@ -14,6 +14,7 @@ int guard_reclaim_cases() {
         if (!f) return 1;
     }
     const uint8_t* base = nullptr;
+    int view_fd = -1;
 #if defined(_WIN32)
     const std::wstring wpath = basalt::platform::to_wide(path);
     HANDLE h = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -25,24 +26,28 @@ int guard_reclaim_cases() {
         CloseHandle(h);
     }
 #else
-    const int fd = ::open(path.c_str(), O_RDONLY);
-    if (fd >= 0) {
-        void* view = mmap(nullptr, (size_t) bytes, PROT_READ, MAP_PRIVATE, fd, 0);
-        ::close(fd);
+    view_fd = ::open(path.c_str(), O_RDWR);
+    if (view_fd >= 0) {
+        const bool clean = fsync(view_fd) == 0;   // dirty pages cannot be discarded by the cache hint
+        void* view = clean ? mmap(nullptr, (size_t) bytes, PROT_READ, MAP_PRIVATE, view_fd, 0) : MAP_FAILED;
         if (view != MAP_FAILED) base = (const uint8_t*) view;
     }
 #endif
     if (base == nullptr) {
+#if !defined(_WIN32)
+        if (view_fd >= 0) ::close(view_fd);
+#endif
         std::printf("guard view %-57s   <-- cannot map\n", "read-only view");
         std::filesystem::remove(path);
         return 1;
     }
+    const uint64_t page = system_page_size();
     auto touch = [&]() {
         volatile uint8_t sink = 0;
         // A sequential scan can lose its first pages before we measure residency. Visit every page once
         // in a nonsequential order. The odd stride is coprime to the power-of-two page count.
-        const uint64_t pages = bytes / 4096;
-        for (uint64_t i = 0; i < pages; ++i) sink = (uint8_t) (sink + base[(i * 257 % pages) * 4096]);
+        const uint64_t pages = bytes / page;
+        for (uint64_t i = 0; i < pages; ++i) sink = (uint8_t) (sink + base[(i * 257 % pages) * page]);
     };
     auto intact = [&]() {
         for (uint64_t i = 0; i < bytes; i += 997) if (base[i] != pattern[i]) return false;
@@ -51,15 +56,42 @@ int guard_reclaim_cases() {
     // the share of the view's pages in the process's working set; -1 where it is not measured
     auto resident = [&]() -> double {
 #if defined(_WIN32)
-        const uint64_t pages = bytes / 4096;
+        const uint64_t pages = bytes / page;
         std::vector<PSAPI_WORKING_SET_EX_INFORMATION> ws(pages);
-        for (uint64_t i = 0; i < pages; ++i) ws[i].VirtualAddress = (PVOID) (base + i * 4096);
+        for (uint64_t i = 0; i < pages; ++i) ws[i].VirtualAddress = (PVOID) (base + i * page);
         if (!QueryWorkingSetEx(GetCurrentProcess(), ws.data(), (DWORD) (pages * sizeof ws[0]))) return 0.0;
         uint64_t in = 0;
         for (const PSAPI_WORKING_SET_EX_INFORMATION& w : ws) in += w.VirtualAttributes.Valid;
         return (double) in / (double) pages;
 #else
+        const int pm = ::open("/proc/self/pagemap", O_RDONLY);
+        if (pm < 0) return -1.0;
+        const uint64_t pages = bytes / page;
+        const uint64_t first = (uintptr_t) base / page;
+        uint64_t in = 0;
+        for (uint64_t i = 0; i < pages; ++i) {
+            uint64_t entry = 0;
+            if (pread(pm, &entry, sizeof entry, (off_t) ((first + i) * sizeof entry)) != (ssize_t) sizeof entry) {
+                ::close(pm);
+                return -1.0;
+            }
+            in += entry >> 63;
+        }
+        ::close(pm);
+        return (double) in / (double) pages;
+#endif
+    };
+    // Linux mincore sees the file cache even after this process's mappings have gone.
+    auto cached = [&]() -> double {
+#if defined(_WIN32)
         return -1.0;
+#else
+        const uint64_t pages = bytes / page;
+        std::vector<unsigned char> ws(pages);
+        if (mincore((void*) base, (size_t) bytes, ws.data()) != 0) return -1.0;
+        uint64_t in = 0;
+        for (const unsigned char b : ws) in += b & 1;
+        return (double) in / (double) pages;
 #endif
     };
     // half a GiB under the physical-RAM reading the guard compares against: inside the guard's lead without reading as
@@ -76,12 +108,24 @@ int guard_reclaim_cases() {
         fail |= !ok;
     };
     const bool measured = resident() >= 0;
+    const bool wsl = host_os_name() == "WSL2";
 
     touch();
     const double before = resident();
     report("read, before the guard has it", before, !measured || before > 0.9);
+    const double cache_before = cached();
+    report("read, the file cache before reclaim", cache_before, !wsl || cache_before > 0.9);
 
-    ram_guard_reclaim_view(base, bytes);
+    ram_guard_reclaim_view(base, bytes, view_fd);
+    const bool idle_enabled = ram_guard_idle_reclaim_enabled();
+    report("idle reclaim enabled only on WSL2", idle_enabled ? 1.0 : 0.0, idle_enabled == wsl);
+#if !defined(_WIN32)
+    if (view_fd >= 0) {
+        ::close(view_fd);
+        view_fd = -1;
+    }
+#endif
+    ram_guard_reclaim_idle();
     double given = before;
     for (int i = 0; i < 60; ++i) {
         start_ram_guard(near_floor());
@@ -89,7 +133,14 @@ int guard_reclaim_cases() {
         given = resident();
         if (measured && given < 0.1) break;
     }
-    report("handed to the guard, reading within the lead", given, !measured || given < 0.1);
+#if defined(_WIN32)
+    const bool expect_reclaim = true;
+#else
+    const bool expect_reclaim = wsl;
+#endif
+    report("handed to the guard and reclaimed", given, !measured || (expect_reclaim ? given < 0.1 : given > 0.9));
+    const double cache_given = cached();
+    report("after idle reclaim, the file cache", cache_given, !wsl || cache_given < 0.1);
     report("given back, the bytes read as written", -1.0, intact());
 
     ram_guard_reclaim_view(nullptr, 0);
