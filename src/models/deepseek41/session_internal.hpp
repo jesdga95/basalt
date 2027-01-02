@@ -29,6 +29,7 @@
 #include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
+#include "models/deepseek41/dspine2_rows.hpp"
 #include "basalt/adapter/apply.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/model.hpp"
@@ -295,6 +296,18 @@ private:
     void close_prompt_path(bool reset_prompt = true);
     void tap_features();
     bool flush_features(int64_t upto, std::string& err);
+    // session_dspine2.cpp: the DSpine2 drafter in DSpark's place
+    bool init_dspine2(std::string& err);
+    void dspine2_tap(int il, const float* x, int T, float* aux, void* stream);
+    bool dspine2_ids(int il, const int32_t* rows, int T, void* stream);
+    void dspine2_prompt_taps();
+    bool dspine2_flush(int64_t upto, std::string& err);
+    Dspine2DraftContext dspine2_context() const;
+    bool dspine2_draw(int64_t pos, DsparkDrawMeta& dm) const;
+    bool dspine2_item(int32_t anchor, int64_t pos, int n, DsparkDrawMeta& dm, DsparkBatchItem& it, std::string& err);
+    model::Result dspine2_draft_begin(int32_t anchor, int64_t pos, int n);
+    model::Result dspine2_draft_batch(ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
+                                      int count);
     // session_decode.cpp
     core::HeadRows head_rows() const { return {logits_, stream_, d_hist_, history_len_}; }   // on the head card
     bool can_use_vhead(int ncols, bool want_logits) const;
@@ -432,9 +445,9 @@ private:
     core::ExpertTier* lossy_ = nullptr;   ///< in a decode window with --route-tail-skip / --route-prior on: the tier
     static constexpr int kHistoryCap = 4096;
     struct DrawnPack {
-        int32_t ids[kDsparkBlock];
-        int32_t q_ids[kDsparkBlock * kDsparkQMax];
-        float q_p[kDsparkBlock * kDsparkQMax];
+        int32_t ids[kMaxDrafts];
+        int32_t q_ids[kMaxDrafts * kDsparkQMax];
+        float q_p[kMaxDrafts * kDsparkQMax];
     };
     kernels::SamplerParams sampling_{};
     bool has_sampling_ = false, draw_kernel_ = false;
@@ -510,6 +523,12 @@ private:
     void* q8_ = nullptr;
     // the drafter and the main model's side of its feature hand-off
     std::shared_ptr<DsparkDrafter> drafter_;
+    // the DSpine2 drafter instead (at most one of the two is set): its aux taps fill dfeat_, and its pending rows are
+    // feat_pos0_/feat_n_, as DSpark's are
+    std::shared_ptr<Dspine2Drafter> dspine2_;
+    float* d2_hl40_ = nullptr;                    // [128][n_embd] the output matrix's input
+    int32_t* d2_idx_[2] = {nullptr, nullptr};     // [kMaxT][kTopK] layer 32's and 36's ids
+    int d2_idx_row_ = 0;                          // the pending row the first id slot holds
     int dwin_ = 0;               // this session's window in the drafter
     DsparkDraft held_;           // the drafts of a draft_batch, which draft_end returns
     DsparkDraft last_drawn_{};   // last completed draft block (token + proposal distribution for drawn_drafts)

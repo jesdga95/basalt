@@ -30,6 +30,7 @@
 #include "models/deepseek41/attn_batch.hpp"
 #include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/dspark.hpp"
+#include "models/deepseek41/dspine2_rows.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
 #include "models/deepseek41/prefill.hpp"
 #include "models/deepseek41/prefill_ffn.hpp"
@@ -187,6 +188,31 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
         }
     }
     return true;
+}
+
+bool DsModel::keep_drafter(const model::LoadRequest& req, std::string& note) {
+    const auto type = [&](const char* name) {
+        const TensorRef* t = pack_.find(name);
+        return t ? t->type : -1;
+    };
+    DrafterChoice c;
+    c.name = req.drafter;
+    c.dspine2 = !pack_.dspine2.empty();
+    c.dspark = !pack_.dspark.empty();
+    c.fp8 = cache_format_ == CacheFormat::Fp8;
+    c.split = req.gpus.mode == program::GpuMode::Split;
+    c.main_card = req.drafter_device < 0 || req.gpus.cards.empty() || req.drafter_device == req.gpus.cards[0].device;
+    c.matrices = dspine2_reads_table(type("token_embd.weight")) && dspine2_reads_head(type("output.weight"));
+    bool refused = false;
+    const std::string section = drafter_section(c, note, refused);
+    // A DSpine2-only pack has not yet had the shared target matrices checked.
+    if (!c.dspark && section == "dspine2/gguf" && !dspark_detail::dspark_target_problem(pack_).empty()) {
+        note = "dspine2: invalid target token or output matrix";
+        return false;
+    }
+    if (section != "dspine2/gguf") pack_.dspine2 = {};
+    if (section != "dspark/gguf") pack_.dspark = {};
+    return !refused;
 }
 
 int64_t DsModel::ctxp_default() { return ctxp::kLegacyContext; }
@@ -653,6 +679,11 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     CacheFormat fmt = CacheFormat::Fp8;
     if (!req.kv.empty() && !ctxp::cache_format(req.kv, fmt)) return {model::Status::Error, "deepseek41: --kv " + req.kv + ": fp8 or fp16"};
     set_cache_format(fmt);
+    if (req.draft) {
+        std::string note;
+        if (!keep_drafter(req, note)) return {model::Status::Error, "deepseek41: " + note};
+        if (!note.empty()) basalt::log::info("basalt deepseek41", "%s", note.c_str());
+    }
     set_diag_dump(req.diag_dump);
     set_diag_tier(req.diag_tier_ram, req.diag_tier_vram);
     set_tiers(req);

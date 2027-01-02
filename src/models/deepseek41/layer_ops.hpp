@@ -100,6 +100,15 @@ public:
     /// A new sequence starts: gives back the cache memory a long earlier one left mapped (`ensure_positions` maps it
     /// again as positions arrive).
     virtual void trim_positions() {}
+    /// Read-only views of the card's caches for the DSpine2 drafter (null where this card has none): the last indexer
+    /// pass's ids [rows][kTopK] of a decode or batch window, those of the prompt path's last attention_batch, a layer's
+    /// window ring [kWindowSlots][win_row_bytes] and its compressed rows [position][latent_row_bytes], of which
+    /// compressed_capacity are reserved (those of positions read so far are backed).
+    virtual const int32_t* index_rows() const { return nullptr; }
+    virtual const int32_t* batch_index_rows() const { return nullptr; }
+    virtual const void* window_rows(int il) const { (void) il; return nullptr; }
+    virtual const void* compressed_rows(int il) const { (void) il; return nullptr; }
+    virtual int64_t compressed_capacity(int il) const { (void) il; return 0; }
     /// Gives the KV pool back the caches past `positions` (0: every row).
     virtual void trim_to(int64_t positions) { (void) positions; }
     /// The device bytes the caches map now.

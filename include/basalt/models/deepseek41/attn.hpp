@@ -105,7 +105,7 @@ struct MqaArgs {
     const void* comp = nullptr;                        ///< compressed rows
     LatentType comp_type = LatentType::F32;
     const int32_t* sel = nullptr;                      ///< [T][n_sel]; null or n_sel == 0: window only
-    int n_sel = 0;                                     ///< at most 512
+    int n_sel = 0;                                     ///< at most 896 (the model's caches: 512)
     const int32_t* comp_limit = nullptr;               ///< [T]: visible rows (ids at or above are masked)
     const float* sinks = nullptr;                      ///< [64]
     float scale = 0.044194174f;                        ///< 512^-0.5

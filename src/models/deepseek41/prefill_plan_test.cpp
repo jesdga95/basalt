@@ -444,6 +444,9 @@ int main() {
         const int64_t first_pair_min_tokens = cap + cut_margin;
         CHECK(first_pair_min_tokens >= cap + kDualMinChunkTokens);
         CHECK(dual_pair_shape_ok(flash, cap, cap, kDualMinChunkTokens, cap, yl));
+        // DSpine2 needs the single-chunk path even if only the last row reaches the final layer.
+        CHECK(!dual_pair_shape_ok(flash, cap, cap, kDualMinChunkTokens, cap + kDualMinChunkTokens - 1, yl, true));
+        CHECK(dual_pair_shape_ok(flash, cap, cap, kDualMinChunkTokens, cap + kDualMinChunkTokens, yl, true));
         CHECK(!dual_pair_shape_ok(flash, cap, cap, kDualMinChunkTokens - 1, cap, yl));
         CHECK(!dual_pair_shape_ok(flash, cap, cap, kDualMinChunkTokens, cap - 1, yl));
         CHECK(!dual_pair_shape_ok(flash, cap, cap - 1, kDualMinChunkTokens, cap, yl));

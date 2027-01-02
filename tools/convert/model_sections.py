@@ -703,7 +703,7 @@ def read_safetensors_header(path):
     return head, 8 + n
 
 
-def worker_pool(workers: int, *, mp_context=None):
+def worker_pool(workers: int, *, mp_context=None, initializer=None, initargs=()):
     """The workers a conversion's chunk jobs run in.
 
     A worker that dies abruptly (a native crash, an OOM kill, a DLL that fails to load) leaves a
@@ -714,7 +714,7 @@ def worker_pool(workers: int, *, mp_context=None):
     objects (two of them its own queues), so the worker count is capped at 61 there."""
     if sys.platform == "win32":
         workers = min(workers, 61)
-    return ProcessPoolExecutor(max_workers=workers, mp_context=mp_context)
+    return ProcessPoolExecutor(max_workers=workers, mp_context=mp_context, initializer=initializer, initargs=initargs)
 
 
 def bounded_imap(pool, fn, jobs, depth: int):

@@ -777,7 +777,7 @@ size_t sparse_mqa_workspace_floats(int n_tokens, int n_sel) {
 
 void sparse_mqa(const MqaArgs& a, float* workspace, void* stream) {
     if (a.n_tokens < 1 || a.n_tokens > kAttnMaxTokens) basalt::throw_invalid("sparse_mqa: n_tokens");
-    if (a.n_sel > 512 || a.n_sel < 0) basalt::throw_invalid("sparse_mqa: n_sel");
+    if (a.n_sel < 0 || win_chunks() + sel_chunks(a.n_sel) > kMaxMergeChunks) basalt::throw_invalid("sparse_mqa: n_sel");
     if (!a.out && !a.xq_out) basalt::throw_invalid("sparse_mqa: null outputs");
     cudaStream_t s = (cudaStream_t) stream;
     const bool sparse = a.sel != nullptr && a.n_sel > 0;

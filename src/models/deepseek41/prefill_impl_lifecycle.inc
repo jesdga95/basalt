@@ -154,6 +154,8 @@
         cancel_ahead();
         layer_tap = {};
         chunk_done = {};
+        index_tap = {};
+        tail_tap = {};
         cut_ = 0;
         left_rows_ = false;
         dual_ready_ = false;

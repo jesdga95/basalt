@@ -116,7 +116,7 @@ bool Session::init(std::string& err) {
         if (!init_card(c, err)) return false;
     }
     set_card(0);
-    if (drafter_) {
+    if (drafter_ || dspine2_) {
         for (int c = 0; c < nc_; ++c) {
             set_card(c);
             if (cudaEventCreateWithFlags(&feat_ev_, cudaEventDisableTiming) != cudaSuccess ||
@@ -181,6 +181,11 @@ bool Session::init_card(int card, std::string& err) {
     if (!ops_) return false;
     if (logits_b) logits_ = (float*) ops_->fixed_extra();
     if (dfeat_b) dfeat_ = (float*) ((uint8_t*) ops_->fixed_extra() + logits_b);
+    if (dspine2_ && dfeat_) {   // dspine2_session_bytes: the aux taps, h_l40, the two id rows
+        d2_hl40_ = dfeat_ + (size_t) kDspine2TailRows * kDspine2Taps * n;
+        d2_idx_[0] = (int32_t*) (d2_hl40_ + (size_t) kDspine2TailRows * n);
+        d2_idx_[1] = d2_idx_[0] + (size_t) kMaxT * kTopK;
+    }
     const EngramInfo& en = m_.pack().engram;
     const size_t cols = (size_t) en.hash.n_cols() * 256;
     // the card's window rows, made by the first session on it
@@ -267,6 +272,7 @@ bool Session::init_card(int card, std::string& err) {
 // The shared drafter, once, on its card (where its stages read the target rows): the split's own choice from the
 // model, or the device --drafter-device names when it gives one.
 bool Session::init_drafter(std::string& err) {
+    if (m_.tiers().draft && !m_.pack().dspine2.empty()) return init_dspine2(err);
     if (!m_.tiers().draft || m_.pack().dspark.empty()) return true;
     if (m_.tiers().drafter_device >= 0) {
         drafter_dev_ = m_.tiers().drafter_device;
@@ -470,7 +476,8 @@ std::unique_ptr<model::ModelSession> make_session_impl(DsModel& model, std::stri
 
 uint64_t DsModel::session_rows_bytes(int card, bool logits_only) const {
     const uint64_t logits = card == head_card() ? ((uint64_t) geo().n_vocab * kMaxWindow * sizeof(float) + 255) & ~(uint64_t) 255 : 0;
-    return logits + (logits_only || !tiers().draft ? 0 : dspark_feature_bytes(pack()));
+    if (logits_only || !tiers().draft) return logits;
+    return logits + (pack().dspine2.empty() ? dspark_feature_bytes(pack()) : dspine2_session_bytes((int) geo().n_embd));
 }
 
 size_t session_vhead_bytes(int n_embd) { return kernels::native_q8_1_bytes(n_embd, kMaxWindow); }

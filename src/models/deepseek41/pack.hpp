@@ -85,6 +85,7 @@ struct Pack {
     EngramInfo engram;
     core::FileRange vision;   ///< the vision/mmproj section (empty when the pack carries none)
     core::FileRange dspark;   ///< the dspark/gguf section (empty when the pack carries none)
+    core::FileRange dspine2;  ///< the dspine2/gguf section, likewise; a load keeps one of the two (DsModel::keep_drafter)
 
     const TensorRef* find(const std::string& n) const {
         auto it = tensors.find(n);

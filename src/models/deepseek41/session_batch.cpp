@@ -115,9 +115,10 @@ void Session::batch_take(const model::BatchView& v, int i) {
     const Session* lead = static_cast<const Session*>(v.ss[0]);
     const int h = v.head[i];
     const size_t V = (size_t) g_.n_vocab;
-    if (drafter_) {
+    if (drafter_ || dspine2_) {
         feat_pos0_ = r.pos;
         feat_n_ = r.n_tokens;
+        d2_idx_row_ = 0;
     }
     if (h == 0) return;
     const int row0_h = sg.row0 + sg.rows - h;
@@ -190,6 +191,7 @@ bool Session::batch_prologue(const int32_t* tokens, int T, int64_t pos, bool car
         whole_from_ = 0;
         for (int c = 0; c < c_end; ++c) op_[(size_t) c]->reset();
         if (drafter_) drafter_->reset(dwin_);
+        if (dspine2_) dspine2_->reset(dwin_);
     }
     {
         // the driver waits for the batch stream only, the head card's: with a split the first card's staged rows
@@ -287,6 +289,14 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
                 for (int i = 0; i < v.n; ++i)
                     dspark_hc_mean(x_ + row0(i) * kHcMult * n, rows(i), (int) n, seg(i)->dfeat_on((int) card) + (size_t) slot * n, drafter_->feature_floats(), st);
         }
+        if (dspine2_ && dspine2_->feature_slot(il) >= 0)
+            for (int i = 0; i < v.n; ++i) {
+                if (dspine2_->feature_slot(il) == 0) {   // a session's last commit read its rows behind its own stream
+                    DS_CUDA(cudaEventRecord(seg(i)->feat_ev_, seg(i)->stream_));
+                    DS_CUDA(cudaStreamWaitEvent(stream_, seg(i)->feat_ev_, 0));
+                }
+                dspine2_tap(il, x_ + row0(i) * kHcMult * n, rows(i), seg(i)->dfeat_, stream_);
+            }
         const float* pre_prev = il > 0 ? coef_f_[(il - 1) & 1] : nullptr;
         float* coef_f = coef_f_[il & 1];
         DS_CUDA(cudaEventRecord(mix_ev_[0], stream_));
@@ -346,6 +356,9 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
         if (!ops_->shared_expert_window(il, R, normed_, sh_out_, st, err_)) return false;
         DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
         if (il == 0 || (split_ && il == xcut_)) ops_->begin_token(v.reqs[0].pos, R);
+        if (dspine2_)
+            for (int i = 0; i < v.n; ++i)
+                if (!seg(i)->dspine2_ids(il, ops_->index_rows() + row0(i) * kTopK, rows(i), stream_)) return fail(seg(i)->err_);
         if (drafter_ && il == feat_last_) {
             // every target row is in the sessions' feature rows: the drafter stages one session's beside the window (it
             // holds one staging); the others' go in when they next draft (inject), as a window that could not stage
@@ -410,6 +423,12 @@ bool Session::batch_layers(const model::BatchView& v) {
     ops_->adapt_window(g_.n_layers - 1, At::Stream, x_, x_, R, st);
     hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, cur_, st);
     rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps, normed_, st);
+    if (dspine2_)
+        for (int i = 0; i < v.n; ++i) {
+            const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
+            DS_CUDA(cudaMemcpyAsync(static_cast<Session*>(v.ss[i])->d2_hl40_, normed_ + (size_t) sg.row0 * n,
+                                    (size_t) sg.rows * n * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+        }
     if (!run_batch_head(v, R, st)) return false;
     for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
     return true;   // the leader stays on the head card, where its take and draw are served from

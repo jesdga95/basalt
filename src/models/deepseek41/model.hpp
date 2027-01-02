@@ -60,6 +60,7 @@ inline void dense_f32(const DevTensor& w, const float* x, void* scratch_q8_1, fl
 }
 
 class AttnBatch;
+class Dspine2Drafter;
 class Prefill;
 
 /// The most second cards whose expert tiers a start uses (gpu-mode peer takes no more cards than the main card and these).
@@ -167,6 +168,7 @@ public:
     model::BatchShared& batch_shared() const { return batch_; }
     /// The drafter the sessions share, while one holds it.
     std::weak_ptr<DsparkDrafter>& shared_drafter() const { return shared_drafter_; }
+    std::weak_ptr<Dspine2Drafter>& shared_dspine2() const { return shared_dspine2_; }
     /// The sessions that will hold a context each.
     int sessions() const { return tiers_.sessions > 0 ? tiers_.sessions : 1; }
     /// Rows of the sessions' batch windows (model::batch_window_rows): every session's window side by side, at most kMaxRows.
@@ -241,6 +243,9 @@ private:
     bool split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string& err) override;
     std::string split_part(size_t card) const override;
 
+    /// Leaves in `pack_` the section of the one drafter the request runs (dspine2_rows.hpp's drafter_section); needs the
+    /// cache format. False with `note` when --drafter names one that cannot run; else `note` says why DSpine2 is off.
+    bool keep_drafter(const model::LoadRequest& req, std::string& note);
     /// Opens the pack and allocates every dense tensor, their reads queued in `reads`.
     bool load(core::LoadPlan& reads, bool ple_ram, std::string& err);
 
@@ -279,6 +284,7 @@ private:
     mutable std::array<int, 2> shared_attn_batch_cap_{0, 0};
     mutable std::shared_ptr<kernels::cpu::ExpertPool> split_pool_;   // gpu-mode split: one CPU pool both cards' tiers join
     mutable std::weak_ptr<DsparkDrafter> shared_drafter_;
+    mutable std::weak_ptr<Dspine2Drafter> shared_dspine2_;
     mutable model::BatchShared batch_;
     mutable std::array<core::SharedKvPool, 2> kv_pool_;
     mutable VisionBlas vision_blas_;

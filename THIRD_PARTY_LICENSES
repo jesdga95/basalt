@@ -608,6 +608,17 @@ MIT; LICENSE.md in the checkpoint), which requires the notice to be kept and a c
 Model-as-a-Service businesses and for organizations above 1 billion US dollars of revenue. Basalt's own license is unaffected.
 
 ================================================================================
+DSpine (https://github.com/Tencent/DSpine,
+https://huggingface.co/tencent/DeepSeek-V4.1-Flash-1214-DSpine2-b8), Apache License 2.0
+Copyright (C) 2026 Tencent. All rights reserved.
+================================================================================
+
+The DSpine2 drafter of DeepSeek-V4.1 (src/models/deepseek41/dspine2*) and its converter
+(tools/convert/dspine2_attach.py) follow DSpine's released model and its SGLang runtime as the reference design, not its
+code, and leave out the token spine. The drafter's weights, which the converter repacks or quantizes into a pack, are
+under the same license. Licensed under the Apache License, Version 2.0, reproduced above.
+
+================================================================================
 DeepSeek-V4.1 chat encoding (https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017), in
 serve/models/deepseek41_encoding.py
 ================================================================================

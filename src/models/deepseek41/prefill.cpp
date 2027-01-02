@@ -127,8 +127,9 @@ public:
             // Pair two consecutive chunks layer-major across 0..yl-1 when chunk 0 stops at layer yl, halving cold-expert H2D.
             const int rem0 = n - off - T;
             const int T1 = rem0 > 0 ? std::min(cap_, rem0) : 0;
+            tail_rows = 0;   // only chunk() can supply rows to the tail tap
             const bool pair_ok = dual_ready_ && nc_ == 1 && tokens && !embd && dump_dir_.empty() &&
-                                 prefillp::dual_pair_shape_ok(pd, cap_, T, T1, cut_ - (pos0 + off), yl) &&
+                                 prefillp::dual_pair_shape_ok(pd, cap_, T, T1, cut_ - (pos0 + off), yl, (bool) tail_tap) &&
                                  cd_[0].ffn && cd_[0].ffn->can_dual_ahead(T);
             int step = T;
             const int32_t* next_ptr = nullptr;
@@ -387,9 +388,15 @@ private:
         const int yl = skip_layer();
         const int cut = yl > 0 && cut_ > pos0 ? (int) std::min<int64_t>(cut_ - pos0, T) : 0;
         const int n_run = cut == T ? yl + 1 : g_.n_layers;
-        // Nothing reads what leaves the last layer here (the prompt's last token runs as a decode step): once its
-        // attention has written the cache, the chunk is done. A dump still gets all of it.
-        const int n_ffn = cut == T ? yl : g_.n_layers - (dump_dir_.empty() ? 1 : 0);
+        // Only the tail tap reads what leaves the last layer here (the prompt's last token runs as a decode step): once its
+        // attention has written the cache, its FFN runs the tapped rows alone, or the chunk is done. A dump still gets
+        // all of it.
+        tail_rows = tail_tap && n_run == g_.n_layers ? std::min(T - cut, kWindow) : 0;
+        const bool dumps = !dump_dir_.empty();
+        const int n_ffn = cut == T ? yl : g_.n_layers - (dumps || tail_rows > 0 ? 0 : 1);
+        const auto ffn_from = [&](int il) {   // the first row of the layer's FFN
+            return il + 1 == g_.n_layers && !dumps ? T - tail_rows : yl > 0 && il >= yl ? cut : 0;
+        };
 
         // Engram rows for every Engram layer: reuse lookahead if it matches, else issue only the first Engram layer
         // before embedding lookup so its SSD reads overlap embeddings and layer 0 without mutex or I/O contention from
@@ -446,7 +453,7 @@ private:
 
         {
             std::vector<int> layer_tokens((size_t) n_ffn);
-            for (size_t il = 0; il < layer_tokens.size(); ++il) layer_tokens[il] = T - (yl > 0 && (int) il >= yl ? cut : 0);
+            for (size_t il = 0; il < layer_tokens.size(); ++il) layer_tokens[il] = T - ffn_from((int) il);
             // the FFNs take their card's layers in its order: card 0's entries are layer 0 up, card 1's the cut up
             const size_t n0 = std::min(layer_tokens.size(), nc_ > 1 ? (size_t) xcut_ : layer_tokens.size());
             if (cd_[0].ffn && n0 > 0)
@@ -567,8 +574,8 @@ private:
 
             // past layer yl only the rows from the cut on; at it every row reaches the attention sublayer's input
             const int r0 = yl > 0 && il > yl ? cut : 0;
-            const int r1 = yl > 0 && il >= yl ? cut : 0;
-            const int Ta = T - r0, Tf = T - r1;
+            const int rq = yl > 0 && il >= yl ? cut : 0, r1 = ffn_from(il);
+            const int Ta = T - r0, Tq = T - rq, Tf = T - r1;
             if (cd.ffn && il < n_ffn && !cd.ffn->prime_files(il, Tf, err)) return fail(err);
             if (layer_tap) layer_tap(il, cd.x + (size_t) r0 * 4 * n, Ta, st);
             // attention sublayer
@@ -583,8 +590,9 @@ private:
             }
             cudaEventRecord(ev_[(size_t) il * 3], st);
             if (il == yl && cut > 0 && !op_[card]->compress_batch(il, pos0, cut, cd.normed, st, err)) return fail(err);
-            if (Tf > 0 && !op_[card]->attention_batch(il, pos0 + r1, Tf, tokens + r1, cd.normed + (size_t) r1 * n, cd.attn + (size_t) r1 * n, (int) n, st, err))
+            if (Tq > 0 && !op_[card]->attention_batch(il, pos0 + rq, Tq, tokens + rq, cd.normed + (size_t) rq * n, cd.attn + (size_t) rq * n, (int) n, st, err))
                 return fail(err);
+            if (Tq > 0 && index_tap && !index_tap(il, Tq, st)) return fail("deepseek41: the index rows' tap failed");
             cudaEventRecord(ev_[(size_t) il * 3 + 1], st);
             if (Tf > 0 && il < n_ffn) {
                 dump_rows("attn_out", il, pos0 + r1, Tf, cd.attn + (size_t) r1 * n, n, card);
@@ -628,6 +636,16 @@ private:
             finish_reads(cur);
             issue_reads(ahead_, cur, next, next_T, pos0 + T, hist);
             ahead_pending = false;
+        }
+        if (tail_rows > 0) {   // the head's input for the chunk's last rows, as a decode window computes it
+            const int card = m_.card_of(g_.n_layers - 1);
+            core::OnDevice here(dev_[(size_t) card]);
+            Card& cd = cd_[(size_t) card];
+            const size_t from = (size_t) (T - tail_rows);
+            hc_pre_rms_norm(cd.x + from * 4 * n, pre_prev + from * kHcCoef, kHcCoef,
+                            (const float*) m_.tensor("output_norm.weight")->ptr, tail_rows, (int) n, g_.rms_eps, nullptr,
+                            cd.normed, st_[(size_t) card]);
+            if (!tail_tap(cd.normed, tail_rows, st_[(size_t) card])) return fail("deepseek41: the last rows' tap failed");
         }
         for (int c = 0; c < nc_; ++c) {
             core::progress_at("deepseek41 prefill: waiting for CUDA device", dev_[c], pos0);

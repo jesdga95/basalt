@@ -254,6 +254,13 @@ public:
         return shared_impl(il, T, x, out, stream, err);
     }
     bool graph_capable() const override { return true; }
+    const int32_t* index_rows() const override { return ids_; }
+    const int32_t* batch_index_rows() const override { return batch_ ? batch_->index_rows() : nullptr; }
+    const void* window_rows(int il) const override { return ring_[(size_t) il]; }
+    const void* compressed_rows(int il) const override { return comp_kv_[(size_t) il]; }
+    int64_t compressed_capacity(int il) const override {
+        return comp_kv_[(size_t) il] ? (int64_t) ctx_ / g_.compress_ratio[(size_t) il] + 1 : 0;
+    }
     bool ensure_positions(int64_t positions, std::string& err) override;
     bool kv_pool_short() const override { return pool_short_; }
 

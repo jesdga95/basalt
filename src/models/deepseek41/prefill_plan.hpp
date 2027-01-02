@@ -341,8 +341,10 @@ constexpr int kDualMinChunkTokens = 128;
 /// Whether two chunks (T0 == cap, T1 following) may run dual-chunk layer-major on layers 0..skip_layer-1, given cut
 /// relative to T0's start (cut_ - off_pos; cut_rel < T0 means T0 does not stop whole at skip_layer's compressor).
 /// Shared by PrefillImpl::run_rows and Session's lending/fit gates so lending never borrows for pairs that cannot run.
-inline bool dual_pair_shape_ok(const Dims& d, int cap, int T0, int T1, int64_t cut_rel, int skip_layer) {
-    return skip_layer > 0 && cap > 0 && T0 == cap && T1 >= kDualMinChunkTokens && cut_rel >= T0 &&
+/// Only the single-chunk path captures index rows and the final hidden states. With a tail tap both chunks must stop early.
+inline bool dual_pair_shape_ok(const Dims& d, int cap, int T0, int T1, int64_t cut_rel, int skip_layer, bool tail_tap = false) {
+    const int64_t stop = (int64_t) T0 + (tail_tap ? T1 : 0);
+    return skip_layer > 0 && cap > 0 && T0 == cap && T1 >= kDualMinChunkTokens && cut_rel >= stop &&
            dual_extra_bytes(d, cap) > 0 && (int64_t) T0 * d.n_used >= kAheadPairs;
 }
 

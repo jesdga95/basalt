@@ -121,6 +121,7 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
         const int slot = drafter_->feature_slot(il);
         if (slot >= 0) dspark_hc_mean(x_, T, (int) n, dfeat_ + (size_t) slot * n, drafter_->feature_floats(), st);
     }
+    if (dspine2_) dspine2_tap(il, x_, T, dfeat_, st);
     const float* pre_prev = il > 0 ? coef_f_[(il - 1) & 1] : nullptr;
     float* coef_f = coef_f_[il & 1];
     HcArgs hca;
@@ -253,9 +254,10 @@ bool Session::step(const int32_t* tokens, int T, int64_t pos, bool want_out, int
     kv_valid_ = std::min(kv_valid_, pos);
     bool ok = flush_features(pos, err_) && step_impl(tokens, T, pos, want_out, next, logits_out);
     if (ok) kv_valid_ = (int64_t) hist_.size();
-    if (ok && drafter_) {
+    if (ok && (drafter_ || dspine2_)) {
         feat_pos0_ = pos;
         feat_n_ = T;
+        d2_idx_row_ = 0;
     }
     if (!ok) {
         // Early reads and their deferred projection or deferred peer share may still be in flight.
@@ -290,6 +292,7 @@ void Session::sync_rewind(int64_t pos) {
         if (pos == 0) op_[(size_t) c]->trim_positions();
     }
     if (pos == 0 && drafter_) drafter_->reset(dwin_);
+    if (pos == 0 && dspine2_) dspine2_->reset(dwin_);
     if (pos > 0 && (int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
 }
 
@@ -309,6 +312,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         whole_from_ = 0;
         for (int c = 0; c < nc_; ++c) op_[(size_t) c]->reset();
         if (drafter_) drafter_->reset(dwin_);
+        if (dspine2_) dspine2_->reset(dwin_);
     }
     // Issue the first Engram layer's SSD reads immediately at window entry (before stage_token and embedding upload)
     // so they overlap both window setup and layer 0; defer later Engram layers until after the first Engram layer's
@@ -411,12 +415,14 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         // later Engram layers' reads launch behind the first Engram layer's head so they never contend with it on the SSD queue
         if (!graphs) {
             if (!enqueue_head(il, pos, token, st, false)) return false;
+            if (dspine2_ && !dspine2_ids(il, ops_->index_rows(), T, st)) return false;
             if (!en.layers.empty() && il == en.layers[efirst_]) engram_ask(false);
             if (il == 0 || (split_ && il == xcut_)) ops_->begin_token(pos, T);
             if (!ops_->routed_experts_staged(il, normed_, ids_, rw_, moe_out_, st, err_)) return false;
             if (!enqueue_tail(il, pos, st)) return false;
         } else {
             if (!run_head(il, pos, token, tail_pending, T)) return false;
+            if (dspine2_ && !dspine2_ids(il, ops_->index_rows(), T, st)) return false;
             if (!en.layers.empty() && il == en.layers[efirst_]) engram_ask(false);
             if (il == 0 || (split_ && il == xcut_)) ops_->begin_token(pos, T);
             tail_pending = true;
@@ -494,6 +500,9 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         }
     }
     if (tail_pending && !run_tail(g_.n_layers - 1, pos, T)) return false;
+    if (dspine2_)   // the head's input, for a window that runs no head too
+        hc_pre_rms_norm(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, (const float*) m_.tensor("output_norm.weight")->ptr, T,
+                        (int) n, g_.rms_eps, nullptr, d2_hl40_, st);
     if (!want_out && !next && !logits_out) {
         for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
         for (int c = 0; c < nc_; ++c) DS_CUDA(core::window_sync::host_sync(stream_on(c)));

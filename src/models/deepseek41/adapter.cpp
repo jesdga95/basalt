@@ -88,9 +88,19 @@ public:
     void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { DsModel::plan_memory(ask, out); }
 
 
-    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int&) const override {
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int& code) const override {
         if (row.id == model::Flag::ple_row_cache) {
             o.engram_cache_rows = value.number;
+            return true;
+        }
+        if (row.id == model::Flag::drafter) {
+            const std::string name = value.text;
+            if (name == "dspine2" || name == "dspark") {
+                o.drafter = name;
+            } else {
+                basalt::log::error("basalt deepseek41", "--drafter %s: dspine2 or dspark", name.c_str());
+                code = 2;
+            }
             return true;
         }
         if (row.id != model::Flag::draft_experts) return false;
@@ -121,16 +131,17 @@ public:
         core::ModelFile file;
         std::string err;
         const bool opened = !o.model.empty() && file.open(o.model, err, true);
-        const bool drafter = opened && file.find("dspark/gguf") != nullptr;
+        const bool dspine2 = opened && file.find("dspine2/gguf") != nullptr && o.drafter != "dspark";
+        const bool drafter = dspine2 || (opened && file.find("dspark/gguf") != nullptr);
         // the pack's drafter offers a whole block (the window policy takes the rows that pay) unless --spec caps it;
         // a token file drafts in its place
         if (!o.spec_given) {
-            o.spec = drafter ? (o.suffix_draft > 0 ? kMaxT : kDsparkBlock + 1) : (o.suffix_draft > 0 ? kMaxT : 0);
+            o.spec = dspine2 || o.suffix_draft > 0 ? kMaxT : drafter ? kDsparkBlock + 1 : 0;
             if (opened && !drafter)
-                basalt::log::info("basalt deepseek41", "no dspark/gguf section: %s", o.spec >= 2 ? "prompt lookup" : "plain decode");
+                basalt::log::info("basalt deepseek41", "no dspine2/gguf or dspark/gguf section: %s", o.spec >= 2 ? "prompt lookup" : "plain decode");
         }
         if (o.spec >= 2 && o.spec_oracle.empty() && !drafter && o.suffix_draft <= 0) {
-            basalt::log::warn("basalt deepseek41", "--spec %d off: the pack has no dspark/gguf section", o.spec);
+            basalt::log::warn("basalt deepseek41", "--spec %d off: the pack has no dspine2/gguf or dspark/gguf section", o.spec);
             o.spec = 0;
         }
         const bool meta = opened && file.load_meta(err);

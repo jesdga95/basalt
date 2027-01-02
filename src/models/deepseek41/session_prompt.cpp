@@ -432,7 +432,7 @@ bool Session::dual_prompt_ok(int tokens, int cap, int64_t rows_after, bool text_
     const int64_t cut_rel = rows_after >= 0
                                 ? (int64_t) tokens + rows_after - (int64_t) (g_.n_layers - yl) * (kWindow - 1) - kWindow
                                 : -1;
-    return prefillp::dual_pair_shape_ok(d, cap, T0, T1, cut_rel, yl);
+    return prefillp::dual_pair_shape_ok(d, cap, T0, T1, cut_rel, yl, dspine2_ != nullptr);
 }
 
 uint64_t Session::prefill_lend_bytes(int tokens, int64_t rows_after, bool text_prompt) const {
@@ -620,6 +620,7 @@ void Session::close_prompt_path(bool reset_prompt) {
 // taps into its own feature rows; the flush assembles the slots across cards (with a split the callback runs on
 // the card whose layer tapped, where the resolver stands for that card's rows).
 void Session::tap_features() {
+    if (dspine2_) return dspine2_prompt_taps();
     if (!drafter_) return;
     prefill_->layer_tap = [this](int il, const float* x, int T, void* st) {
         const int card = m_.card_of(il);
@@ -643,6 +644,7 @@ void Session::tap_features() {
 // The features of the last rows before `upto` (the accepted ones) go to the drafter: on a single card holding the
 // drafter, project directly from device memory without a host roundtrip; otherwise read each card's slots to host.
 bool Session::flush_features(int64_t upto, std::string& err) {
+    if (dspine2_) return dspine2_flush(upto, err);
     if (!drafter_ || !feat_n_) return true;
     const int q = (int) std::clamp<int64_t>(upto - feat_pos0_, 0, feat_n_);
     feat_n_ = 0;

@@ -65,6 +65,10 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
     m.cache_format_ = fmt;
     m.tiers_ = req;
+    if (std::string note; req.draft && !m.keep_drafter(req, note)) {
+        p.reason = "deepseek41: " + note;
+        return;
+    }
     m.path_ = req.paths.front();
     m.gpus_ = req.gpus;
     m.tier_lo_ = {0, 0};
@@ -123,7 +127,13 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // the session's own buffers before the tier opens: its expert staging and the drafter's weights beside it (its
     // scratch comes later, within the tier's reserve)
     c.workspace = m.session_bytes();
-    if (req.draft && !m.pack_.dspark.empty()) {
+    uint64_t token_table = 0;   // the DSpine2 drafter's, pinned in host memory
+    if (req.draft && !m.pack_.dspine2.empty()) {
+        c.weights += m.pack_.dspine2.bytes;
+        const TensorRef* embd = m.pack_.find("token_embd.weight");
+        token_table = embd->shape[0] * embd->shape[1] * sizeof(uint16_t);   // in BF16, whatever the pack stores
+        p.host.pinned += token_table;
+    } else if (req.draft && !m.pack_.dspark.empty()) {
         uint64_t dsp = 0, dsp_host = 0;
         if (!dspark_weight_bytes(m.pack_, read.draft_experts, dsp, err, &dsp_host)) {
             p.reason = "deepseek41: " + err;
@@ -173,11 +183,11 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     } else {
         t.host_available = ask.host_available;
     }
-    if (p.host.ple_mode == "direct") {
-        // The row cache still has to be allocated within each live limit.
-        t.host_available -= std::min(t.host_available, p.host.ple);
-        t.host_physical -= std::min(t.host_physical, p.host.ple);
-        if (t.cgroup_available != ~uint64_t{0}) t.cgroup_available -= std::min(t.cgroup_available, p.host.ple);
+    // The row cache and the drafter's token table still have to be allocated within each live limit.
+    if (const uint64_t takes = (p.host.ple_mode == "direct" ? p.host.ple : 0) + token_table; takes > 0) {
+        t.host_available -= std::min(t.host_available, takes);
+        t.host_physical -= std::min(t.host_physical, takes);
+        if (t.cgroup_available != ~uint64_t{0}) t.cgroup_available -= std::min(t.cgroup_available, takes);
     }
     t.host_total = hm.capacity(phys).shared_room(true);
     t.host_buffers = p.host.ple + p.host.pinned;

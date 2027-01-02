@@ -202,12 +202,12 @@ modes it runs.
   can start a small batch of reads during attention. They try the previous chunk's first launches in expert ID
   order, then the startup ranking. If the reader cannot start or the batch fails, routing still proceeds. The
   engine reads missing experts in launch order. Unused predictions cost a file read but no GPU copy.
-- `--no-prompt-skip` runs every row through every layer, the last one up to its attention (nothing reads its experts' output in a prompt). Without it, rows further than 2,668 positions from the read's end stop
+- `--no-prompt-skip` runs every row through every layer up to the last attention. Without it, rows further than 2,668 positions from the read's end stop
   at layer 20 (the math is the same; rounding differs; [precision](../precision/deepseek41.md#prompt-skip)).
-- On one card with prompt-skip on and native non-STQ experts, two consecutive prompt chunks whose leading chunk stops whole at the prompt-skip layer
-  (each at least 128 tokens, at the read-ahead threshold, with headroom for `dual_extra_bytes` and the read-ahead pool) run layers below that skip layer
-  two chunks at a time: attention and routing run per layer in causal order, then one read-ahead pass stages each expert group for both chunks. The
-  tier lends the extra second-chunk workspace for the prompt and gets it back at prompt end; without headroom, or on image reads, chunks stay single.
+- On one card with native non-STQ experts, prompt-skip can pair chunks when the first stops entirely at the skip layer (both must stop there for DSpine2).
+  Each needs at least 128 tokens. At the read-ahead threshold, attention and routing run per layer in causal order below the skip layer,
+  then one read-ahead pass stages each expert group for both chunks. The tier lends `dual_extra_bytes` for the second chunk until prompt end.
+  Without headroom for this and the read-ahead pool, or on image reads, chunks stay single.
 - A next turn that starts with the held tokens (or the checkpoint) reads only the new tail. After a long read gives way and its
   request goes away, a shorter prompt may need to read part or all of the held tokens again. `pp=N/Mc` in
   the `done` line shows how many tokens were kept.
@@ -235,13 +235,9 @@ reasoning. A genuinely empty block with no later boundary holds its answer until
 
 ## Drafting
 
-On when the pack has the DSpark drafter. One block pass drafts up to 5 tokens and states each one's chance of acceptance. Under
-unseeded stochastic sampling (`temperature > 0`, `top_k <= 64`), the drafter draws drafts stochastically from its own proposal
-distribution and verifies them with lossless rejection sampling against the target logits, raising acceptance on sampled prose
-and conversation without changing the output distribution; seeded and greedy runs use deterministic argmax drafting. Each
-window takes the drafts that pay: of the windows of 1 to 6 rows, the one with the most expected tokens per millisecond, from those
-chances (calibrated by how often drafts of that chance were accepted) and the round times this machine measured for each window
-size (`include/basalt/spec/draft_policy.hpp`). The block drafts at most one token more than the last window used, and at least 2.
+DSpark proposes 2 to 5 tokens per block, at most one more than the last window used. Unseeded requests with `temperature > 0`
+and `top_k <= 64` draw proposals and use rejection sampling to preserve the target distribution. Seeded and greedy requests use argmax.
+`draft_policy.hpp` combines calibrated acceptance chances with measured timings to maximize expected tokens per millisecond (1 to 6 rows).
 `--spec N` caps the window (default 8, the most; 6, the last accepted token plus the whole block, with `--suffix-draft 0`).
 `--spec 0` turns it off. Each drafter stage keeps its 32 most routed experts (`--draft-experts`, default 32; 64, 96, 128
 or 0 for all). The ranking in `data/profiles/deepseek41-dspark-3x128.prof` applies even to packs with fewer target experts.
@@ -274,6 +270,10 @@ Measured on the UD-IQ1_M pack, 400 W + 180 W, 121 GiB of RAM, `--pool-workers 8`
 - Long conversation (125 to 141K tokens, thinking and tools, temperature 1, turns after the first): plain 62.15 tok/s, `--spec 3` with
   32 experts 63.15.
 - **Where it pays:** code and structured output. On long prose at temperature 1 it is about even.
+
+### DSpine2
+
+A 1214 pack with [DSpine2](../model-file/deepseek.md#dspine2) uses it on the main card with `--kv fp8`. Use `--drafter dspark` to switch back. `--gpu-mode split` falls back to DSpark when present.
 
 ## Parallel slots
 

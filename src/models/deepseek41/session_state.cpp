@@ -65,6 +65,7 @@ model::Result Session::running_restored(int64_t pos, const uint8_t*) {
     staged_ = false;
     last_drawn_.drawn = false;
     if (drafter_) drafter_->forget_from(dwin_, pos);
+    if (dspine2_) dspine2_->forget_from(dwin_, pos);
     return {};
 }
 
@@ -226,6 +227,7 @@ void Session::cells_restored(int64_t positions) {
     drop_row0();
     if (prefill_) prefill_->cancel_ahead();
     if (drafter_) drafter_->reset(dwin_);
+    if (dspine2_) dspine2_->reset(dwin_);
 }
 
 model::Result Session::set_history(const int32_t* tokens, int64_t n) {
@@ -248,6 +250,7 @@ void Session::kv_trim(int64_t positions) {
         staged_ = false;
         last_drawn_.drawn = false;
         if (drafter_) drafter_->forget_from(dwin_, keep);
+        if (dspine2_) dspine2_->forget_from(dwin_, keep);
     }
 }
 
