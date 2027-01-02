@@ -97,9 +97,10 @@ __global__ void layernorm_k(float* x, const float* w, const float* b, __nv_bfloa
 }
 
 // one block a token: the 16 x 2 x 36 rotary pairs of q and k, then v
-__global__ void qkv_epilogue_k(const float* g, const float* bias, const float* rope, __half* q, __half* k, __half* v, int n) {
-    const int t = blockIdx.x;
-    const float* r = g + (size_t) t * 3 * E;
+__global__ void qkv_epilogue_k(const float* g, const float* bias, const float* rope, __half* q, __half* k, __half* v, int n,
+                               int r0) {
+    const int t = r0 + blockIdx.x;
+    const float* r = g + (size_t) blockIdx.x * 3 * E;
     for (int i = threadIdx.x; i < 2 * H * 36; i += blockDim.x) {
         const int part = i / (H * 36), rem = i % (H * 36), hd = rem / 36, j = rem % 36;
         const int base = part * E + hd * D;
@@ -166,9 +167,9 @@ __global__ void embed_finish_interp_k(float* x, const float* bias, const float* 
 }
 
 // the split of the plain qkv product (no rotation): bias, then the fp16 head-major q, k, v
-__global__ void qkv_plain_k(const float* g, const float* bias, __half* q, __half* k, __half* v, int n) {
-    const int t = blockIdx.x;
-    const float* r = g + (size_t) t * 3 * E;
+__global__ void qkv_plain_k(const float* g, const float* bias, __half* q, __half* k, __half* v, int n, int r0) {
+    const int t = r0 + blockIdx.x;
+    const float* r = g + (size_t) blockIdx.x * 3 * E;
     for (int i = threadIdx.x; i < H * D; i += blockDim.x) {
         const int hd = i / D, d = i % D;
         const size_t o = ((size_t) hd * n + t) * DP + d;
@@ -455,8 +456,8 @@ void launch_layernorm(const float* x, const float* w, const float* b, __nv_bfloa
     else layernorm_k<E, false><<<blocks(n, 4), 128, 0, s>>>(xm, w, b, y, n, eps);
 }
 void launch_qkv_epilogue(const float* g, const float* bias, const float* rope, __half* q, __half* k, __half* v, int n,
-                         cudaStream_t s) {
-    qkv_epilogue_k<<<n, 256, 0, s>>>(g, bias, rope, q, k, v, n);
+                         int r0, int count, cudaStream_t s) {
+    if (count > 0) qkv_epilogue_k<<<count, 256, 0, s>>>(g, bias, rope, q, k, v, n, r0);
 }
 void launch_attention(const __half* q, const __half* k, const __half* v, __nv_bfloat16* out, int n, int q_begin, int q_end,
                       int head_dim, float scale_log2, cudaStream_t s) {
@@ -480,8 +481,9 @@ void launch_embed_finish_interp(float* x, const float* bias, const float* pos_ta
                 isy = gy == table_edge ? 0.0f : (float) (1.0 / (((double) gy + 0.1) / table_edge));
     embed_finish_interp_k<<<n, 128, 0, s>>>(x, bias, pos_table, gx, table_edge, isx, isy);
 }
-void launch_qkv_plain(const float* g, const float* bias, __half* q, __half* k, __half* v, int n, cudaStream_t s) {
-    qkv_plain_k<<<n, 256, 0, s>>>(g, bias, q, k, v, n);
+void launch_qkv_plain(const float* g, const float* bias, __half* q, __half* k, __half* v, int n, int r0, int count,
+                      cudaStream_t s) {
+    if (count > 0) qkv_plain_k<<<count, 256, 0, s>>>(g, bias, q, k, v, n, r0);
 }
 void launch_rmsnorm(const float* x, const float* w, __nv_bfloat16* y, int n, float eps, cudaStream_t s) {
     rmsnorm_k<<<blocks(n, 4), 128, 0, s>>>(x, w, y, n, eps);

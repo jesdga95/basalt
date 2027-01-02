@@ -5,6 +5,7 @@
 
 #include <cstdio>
 #include <string>
+#include <vector>
 
 namespace {
 int failures = 0;
@@ -108,6 +109,76 @@ int main() {
               std::to_string(image_geometry(model, 0).max_tokens));
         check(image_geometry(model, 1 << 20).max_tokens == model.max_tokens, "a limit does not raise the model's own",
               std::to_string(image_geometry(model, 1 << 20).max_tokens));
+    }
+    // Batch pre-attach error handling and multi-encode resident slot selection.
+    {
+        using basalt::models::qwen4exp::serve::ImageAttachStatus;
+        using basalt::models::qwen4exp::serve::image_attach_slots;
+        using basalt::models::qwen4exp::serve::run_image_batch;
+        // Recoverable capacity refusal on peak_tokens still lets an earlier smaller picture finish in order.
+        int pre_calls = 0;
+        std::vector<size_t> ran;
+        const bool refused_ok = run_image_batch(
+            2, 16384, 0,
+            [&](int64_t tok) {
+                ++pre_calls;
+                return tok == 16384 ? ImageAttachStatus::CapacityRefused : ImageAttachStatus::Ok;
+            },
+            [&](size_t i) {
+                ran.push_back(i);
+                return i == 0;   // first small image completes; second oversized image fails with its own refusal
+            });
+        check(!refused_ok && pre_calls == 1 && ran == std::vector<size_t>({0, 1}),
+              "batch pre-attach capacity refusal lets earlier small image finish",
+              "pre=" + std::to_string(pre_calls) + " ran=" + std::to_string(ran.size()));
+        // Fatal pre-attach error (e.g. adaptive swap, device sync, or refill failure) propagates immediately.
+        pre_calls = 0;
+        ran.clear();
+        const bool fatal_ok = run_image_batch(
+            2, 4096, 0,
+            [&](int64_t) {
+                ++pre_calls;
+                return ImageAttachStatus::Error;
+            },
+            [&](size_t i) {
+                ran.push_back(i);
+                return true;
+            });
+        check(!fatal_ok && pre_calls == 1 && ran.empty(),
+              "batch pre-attach fatal error propagates without encoding",
+              "pre=" + std::to_string(pre_calls) + " ran=" + std::to_string(ran.size()));
+        // Valid ascending batch pre-attaches once and encodes every image in order.
+        pre_calls = 0;
+        ran.clear();
+        const bool asc_ok = run_image_batch(
+            3, 4096, 0,
+            [&](int64_t tok) {
+                ++pre_calls;
+                return tok == 4096 ? ImageAttachStatus::Ok : ImageAttachStatus::Error;
+            },
+            [&](size_t i) {
+                ran.push_back(i);
+                return true;
+            });
+        check(asc_ok && pre_calls == 1 && ran == std::vector<size_t>({0, 1, 2}),
+              "ascending batch pre-attaches once for peak tokens",
+              "pre=" + std::to_string(pre_calls) + " ran=" + std::to_string(ran.size()));
+        // Already attached >= peak_tokens or single-image batch skips pre-attach.
+        pre_calls = 0;
+        check(run_image_batch(2, 1024, 4096, [&](int64_t) { ++pre_calls; return ImageAttachStatus::Ok; },
+                              [](size_t) { return true; }) &&
+                  pre_calls == 0,
+              "batch within attached arena skips pre-attach", std::to_string(pre_calls));
+        check(run_image_batch(1, 4096, 0, [&](int64_t) { ++pre_calls; return ImageAttachStatus::Ok; },
+                              [](size_t) { return true; }) &&
+                  pre_calls == 0,
+              "single image skips batch pre-attach", std::to_string(pre_calls));
+        // Multi-encode resident slot upgrade: only when prefer_resident is set and resident_slots fits usable_slots.
+        check(image_attach_slots(200, 950, 2900, false) == 200, "single encode keeps streamed minimum slots", "200");
+        check(image_attach_slots(200, 950, 2900, true) == 950, "multi-encode upgrades to resident when cache fits", "950");
+        check(image_attach_slots(200, 950, 950, true) == 950, "multi-encode upgrades at exact usable boundary", "950");
+        check(image_attach_slots(200, 951, 950, true) == 200, "multi-encode stays streamed when resident exceeds usable", "200");
+        check(image_attach_slots(200, 0, 2900, true) == 200, "zero resident_slots keeps minimum", "200");
     }
     return failures == 0 ? 0 : 1;
 }

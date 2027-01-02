@@ -137,6 +137,7 @@ public:
     // pictures
     bool reads_patches() const override;
     void images_begin(const std::vector<ImageKvHold>& holds) override;
+    void images_expect(int count) override;
     basalt::model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                        basalt::model::ImageGrid& grid) override;
     int image_tokens(int w, int h) const override;
@@ -146,6 +147,9 @@ public:
     bool pairs_images() const override {
         return e_.o.vision_in_engine && e_.tp.active && e_.aux_vis_enc != nullptr && e_.aux_vis_command;
     }
+    basalt::model::Result encode_images(const std::vector<std::vector<uint8_t>>& files,
+                                        const std::function<bool(size_t, basalt::model::ImageEncoding&&)>& done) override;
+    bool batches_images() const override { return e_.o.vision_in_engine && !e_.tp.active; }
     basalt::model::Result encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) override;
     EncodeTurns encode_turns() const override {   // only measured on one card
         const bool one_card = !e_.multi_gpu && !e_.tp.active && !e_.peer.valid() && e_.xpeers.empty();

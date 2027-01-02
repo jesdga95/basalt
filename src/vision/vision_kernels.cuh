@@ -20,9 +20,9 @@ void launch_rope_table(float* tab, int n, int gx, cudaStream_t s);
 /// y[t] = (x[t] - mean) / sqrt(var + eps) * w + b, as bf16; rows of `cols` (1152 or 1024).
 void launch_layernorm(const float* x, const float* w, const float* b, __nv_bfloat16* y, int n, int cols, float eps,
                       cudaStream_t s);
-/// g [n][3456] + bias, rotary on q and k, split into the fp16 head-major q, k, v.
+/// g [count][3456] (rows r0 .. r0 + count) + bias, rotary on q and k, split into the fp16 head-major q, k, v.
 void launch_qkv_epilogue(const float* g, const float* bias, const float* rope, __half* q, __half* k, __half* v, int n,
-                         cudaStream_t s);
+                         int r0, int count, cudaStream_t s);
 /// Full attention of the queries [q_begin, q_end) over all n tokens, 16 heads of `head_dim` (72 or 64): out
 /// [q_end - q_begin][16 * head_dim] bf16 (head h at columns h * head_dim).
 void launch_attention(const __half* q, const __half* k, const __half* v, __nv_bfloat16* out, int n, int q_begin, int q_end,
@@ -39,8 +39,9 @@ void launch_bias_copy(const float* g, const float* bias, float* y, int n, int co
 /// grid with the reference's scale factor (size + 0.1) / table_edge, for the patch at merge-order row t.
 void launch_embed_finish_interp(float* x, const float* bias, const float* pos_table, int n, int gx, int gy, int table_edge,
                                 cudaStream_t s);
-/// g [n][3456] + bias split into the fp16 head-major q, k, v (no rotation).
-void launch_qkv_plain(const float* g, const float* bias, __half* q, __half* k, __half* v, int n, cudaStream_t s);
+/// g [count][3456] (rows r0 .. r0 + count) + bias split into the fp16 head-major q, k, v (no rotation).
+void launch_qkv_plain(const float* g, const float* bias, __half* q, __half* k, __half* v, int n, int r0, int count,
+                      cudaStream_t s);
 /// y[t] = x[t] / sqrt(mean(x[t]^2) + eps) * w, as bf16; rows of 1152.
 void launch_rmsnorm(const float* x, const float* w, __nv_bfloat16* y, int n, float eps, cudaStream_t s);
 /// y[t][c] = bf16(gelu_erf(g[t][c] + bias[c]))
