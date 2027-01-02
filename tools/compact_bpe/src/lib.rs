@@ -13,6 +13,18 @@ const NONE: u32 = u32::MAX;
 const RELEASE_AT: usize = 4096;
 const MAX_RULES: usize = 4_000_000;
 const CHAR_COUNT: usize = 384;
+// Two symbol IDs take 44 bits, leaving 20 for the result. An exceptional table stores
+// the two high result bits beside its explicit ranks. Ordinarily the row index is the rank.
+const BITS: u32 = 22;
+const MASK: u32 = (1 << BITS) - 1;
+const PAIR_MASK: u64 = (1u64 << (2 * BITS)) - 1;
+const BYTE_PAIRS: usize = 256 * 256;
+const RESULT_BITS: u32 = 64 - 2 * BITS;
+const _: () = assert!(MAX_RULES <= MASK as usize);
+
+fn key(left: u32, right: u32) -> u64 {
+    ((left as u64) << BITS) | right as u64
+}
 
 #[derive(Clone, Copy)]
 struct Rule {
@@ -24,8 +36,10 @@ struct Rule {
 
 #[pyclass(frozen, module = "_basalt_compact_bpe")]
 struct Table {
-    rules: Vec<Rule>,
+    rules: Vec<u64>,
+    extra: Option<Vec<u32>>,
     slots: Vec<u32>,
+    byte_pairs: Vec<u32>,
     chars: [u32; CHAR_COUNT],
     alphabet: [char; 256],
     byte_ids: [u32; 256],
@@ -33,39 +47,82 @@ struct Table {
 }
 
 impl Table {
-    fn locate(&self, left: u32, right: u32) -> usize {
-        let mask = self.slots.len() - 1;
+    #[inline]
+    fn locate(&self, left: u32, right: u32) -> (usize, u32) {
         let mut x = ((left as u64) << 32) | right as u64;
         x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
         x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
-        let mut pos = ((x ^ (x >> 31)) as usize) & mask;
+        x ^= x >> 31;
+        // Reduce the low hash word into the exact slot count. A ten-bit tag avoids
+        // reading a random row on most misses. A hit still compares both symbol IDs.
+        let count = self.slots.len();
+        let mut pos = ((x as u32 as u64 * count as u64) >> 32) as usize;
+        let tag = ((x >> 32) as u32) & !MASK;
+        let target = key(left, right);
         loop {
             let at = self.slots[pos];
-            if at == NONE {
-                return pos;
+            let id = at & MASK;
+            if id == MASK || (at & !MASK == tag && self.rules[id as usize] & PAIR_MASK == target) {
+                return (pos, tag);
             }
-            let r = &self.rules[at as usize];
-            if r.left == left && r.right == right {
-                return pos;
+            pos += 1;
+            if pos == count {
+                pos = 0;
             }
-            pos = (pos + 1) & mask;
         }
     }
 
+    #[inline]
+    fn row(&self, i: u32) -> Rule {
+        let row = self.rules[i as usize];
+        let r = self.extra.as_ref().map_or(i, |v| v[i as usize]);
+        Rule {
+            left: (row >> BITS) as u32 & MASK,
+            right: row as u32 & MASK,
+            rank: r & MASK,
+            result: (row >> (2 * BITS)) as u32 | ((r >> BITS) << RESULT_BITS),
+        }
+    }
+
+    #[inline]
     fn find(&self, l: u32, r: u32) -> Option<(u32, Rule)> {
-        let i = self.slots[self.locate(l, r)];
-        self.rules.get(i as usize).map(|rule| (i, *rule))
+        if l > MASK || r > MASK {
+            return None;
+        }
+
+        let i = if (l | r) < 256 && !self.byte_pairs.is_empty() {
+            self.byte_pairs[((l << 8) | r) as usize]
+        } else {
+            self.slots[self.locate(l, r).0] & MASK
+        };
+        (i != MASK).then(|| (i, self.row(i)))
     }
 
-    fn insert(&mut self, r: Rule) {
-        let pos = self.locate(r.left, r.right);
-        if self.slots[pos] == NONE {
-            self.slots[pos] = self.rules.len() as u32;
-            self.rules.push(r);
-        } else {
-            // The first insertion fixes the iteration order, the last sets the rank.
-            self.rules[self.slots[pos] as usize].rank = r.rank;
+    fn insert(&mut self, r: Rule) -> PyResult<()> {
+        let (pos, tag) = self.locate(r.left, r.right);
+        let id = self.slots[pos] & MASK;
+        // A duplicate fixes the last rank at an existing index. All subsequent
+        // new rows then have explicit ranks too. Earlier rows still have rank i.
+        if self.extra.is_none() && (id != MASK || r.result >= (1 << RESULT_BITS)) {
+            let mut ranks = Vec::new();
+            ranks
+                .try_reserve_exact(self.rules.capacity())
+                .map_err(|_| memory_error())?;
+            ranks.extend(0..self.rules.len() as u32);
+            self.extra = Some(ranks);
         }
+        let meta = r.rank | ((r.result >> RESULT_BITS) << BITS);
+        if id == MASK {
+            self.slots[pos] = self.rules.len() as u32 | tag;
+            self.rules
+                .push(key(r.left, r.right) | ((r.result as u64) << (2 * BITS)));
+            if let Some(extra) = &mut self.extra {
+                extra.push(meta);
+            }
+        } else if let Some(extra) = &mut self.extra {
+            extra[id as usize] = meta;
+        }
+        Ok(())
     }
 
     fn merge(&self, text: &str, threshold: usize) -> Result<Option<Vec<u32>>, ()> {
@@ -158,7 +215,7 @@ impl Table {
             }
         }
         while let Some(Reverse((_, i, idx))) = pairs.pop() {
-            let r = self.rules[idx as usize];
+            let r = self.row(idx);
             let j = next[i as usize];
             if ids[i as usize] != r.left || j >= n || ids[j as usize] != r.right {
                 continue;
@@ -232,15 +289,18 @@ impl Table {
             byte_ids,
             longest,
             rules: Vec::new(),
+            extra: None,
+            byte_pairs: Vec::new(),
             slots: Vec::new(),
             chars,
         };
-        let capacity = (count + count / 3 + 1).max(16).next_power_of_two();
+        // Keep the load below two thirds with room for an empty sentinel.
+        let capacity = (count + count / 2 + 1).max(16);
         table
             .slots
             .try_reserve_exact(capacity)
             .map_err(|_| memory_error())?;
-        table.slots.resize(capacity, NONE);
+        table.slots.resize(capacity, MASK);
         table
             .rules
             .try_reserve_exact(count)
@@ -266,7 +326,22 @@ impl Table {
                 right: get(r)?,
                 result: get(&joined)?,
                 rank: rank as u32,
-            });
+            })?;
+        }
+        // Initial byte pairs dominate the first reduction pass. Keep this index
+        // only for large tables; its entries are row indices, never token IDs.
+        if table.rules.len() >= BYTE_PAIRS {
+            table
+                .byte_pairs
+                .try_reserve_exact(BYTE_PAIRS)
+                .map_err(|_| memory_error())?;
+            table.byte_pairs.resize(BYTE_PAIRS, MASK);
+            for i in 0..table.rules.len() {
+                let r = table.row(i as u32);
+                if (r.left | r.right) < 256 {
+                    table.byte_pairs[((r.left << 8) | r.right) as usize] = i as u32;
+                }
+            }
         }
         Ok(table)
     }
@@ -276,14 +351,16 @@ impl Table {
     #[getter]
     fn nbytes(&self) -> usize {
         size_of::<Self>()
-            + self.rules.capacity() * size_of::<Rule>()
+            + self.rules.capacity() * size_of::<u64>()
+            + self.byte_pairs.capacity() * size_of::<u32>()
+            + self.extra.as_ref().map_or(0, Vec::capacity) * size_of::<u32>()
             + self.slots.capacity() * size_of::<u32>()
     }
     fn item(&self, i: usize) -> PyResult<(u32, u32, u32)> {
-        let r = self
-            .rules
-            .get(i)
-            .ok_or_else(|| PyIndexError::new_err("merge index"))?;
+        if i >= self.rules.len() {
+            return Err(PyIndexError::new_err("merge index"));
+        }
+        let r = self.row(i as u32);
         Ok((r.left, r.right, r.rank))
     }
     fn rank(&self, left: u32, right: u32) -> Option<u32> {

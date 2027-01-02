@@ -11,14 +11,14 @@ cd tools/compact_bpe
 PYO3_BUILD_EXTENSION_MODULE=1 PYO3_PYTHON="$(command -v python3)" cargo build --release --locked
 cp target/release/lib_basalt_compact_bpe.so ../_basalt_compact_bpe.abi3.so
 cd ../..
-PYTHONPATH=tools:. python3 -m unittest serve.tests.test_compact_bpe serve.tests.test_compact_split
+PYTHONPATH=tools:. python3 -m unittest serve.tests.test_compact_bpe serve.tests.test_compact_split serve.tests.test_compact_rows
 ```
 
 The Python server uses the ordinary implementation without the extension. It also falls back on a loader error, an API version mismatch, an incomplete merge vocabulary or an unsupported table size. Invalid inputs still go through the ordinary validation. Memory exhaustion is propagated. A successful construction logs `compact Rust BPE loaded` when the tokenizer is first needed. To roll back, omit the extension from the next installation and restart the server.
 
 ## Representation
 
-An immutable table uses 32-bit token IDs and ranks with open addressing. The first insertion establishes pair iteration order and later duplicate entries update the rank. Every merged result must belong to the vocabulary. The short-piece scan and the priority queue for long pieces use the same rank and leftmost tie break. For byte-mapped words of at least 4096 UTF-8 bytes the numeric work runs outside the Python GIL. No Python references are held by the native table.
+An immutable table packs a pair and its result into a 64-bit row. A side table preserves explicit ranks for duplicate rules and high bits for large result IDs. Open addressing compares the full pair on a tag match. A direct index handles the first 256 IDs in larger vocabularies. The first insertion establishes pair iteration order and later duplicate entries update the rank. Every merged result must belong to the vocabulary. The short-piece scan and the priority queue for long pieces use the same rank and leftmost tie break. For byte-mapped words of at least 4096 UTF-8 bytes the numeric work runs outside the Python GIL. No Python references are held by the native table.
 
 
 ## Splitting and repeated records
