@@ -141,6 +141,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v, bool kv_only) {
     const bool staged = st.kv_mode == 1;
     const bool disk_kv = staged && st.kv_disk != nullptr;
     const bool need_warm_seed = staged && !st.kv_hybrid && c0 + T == run.n && st.map.ctl != nullptr &&
+                                st.shared_map.ctl == nullptr &&
                                 st.map.n_slots >= basalt::kernels::kKvStreamMinSlots && m.sel_scores != nullptr;
     const bool need_select = !kv_only || need_warm_seed;
     using basalt::models::qwen4exp::Proj;
@@ -656,7 +657,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v, bool kv_only) {
         adapt(v.layer(), {{Proj::O, m.bo, N}}, m.attn_h);
     }
     // Warm-seed the streamed layer's resident VRAM pool from the current stage pool on the prompt's final chunk so decode
-    // starts with hot blocks already resident instead of hitting a cold-start NVMe/PCIe miss wave.
+    // starts with hot blocks already resident instead of hitting a cold-start NVMe/PCIe miss wave (private pools only).
     if (need_warm_seed) {
         const int64_t total_blocks = (p0 + T + s.page_size - 1) / s.page_size;
         const bool stage_full = !sparse_history && !disk_selected;

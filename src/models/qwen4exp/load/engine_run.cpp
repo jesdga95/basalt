@@ -349,8 +349,14 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     // width before the flags that quote its minimum are validated.  The width is this engine pass's configuration:
     // the guard hands it back to the default for whatever starts next in the process, as memory_plan's does.
     basalt::core::qsa_set_kv_window_rows(cli::kv_stream_window_rows(o));
+    const int shared_kv_slots =
+        (o.serve && o.batch > 1 && !split_same && cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident)) ? o.batch : 1;
+    basalt::core::qsa_set_kv_shared_slots(shared_kv_slots);
     struct KvWindowGuard {
-        ~KvWindowGuard() { basalt::core::qsa_set_kv_window_rows(0); }
+        ~KvWindowGuard() {
+            basalt::core::qsa_set_kv_window_rows(0);
+            basalt::core::qsa_set_kv_shared_slots(1);
+        }
     } kv_window_guard;
     if (const auto code = cli::validate_kv_streaming(o)) return *code;
     if (const auto code = cli::validate_kv_disk(o, split_mode)) return *code;
