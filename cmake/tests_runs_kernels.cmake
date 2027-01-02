@@ -10,6 +10,12 @@ target_include_directories(route_tail_skip_parity PRIVATE ${_gpu_include_directo
 target_link_libraries(route_tail_skip_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME route_tail_skip_parity COMMAND route_tail_skip_parity)
 set_tests_properties(route_tail_skip_parity PROPERTIES SKIP_RETURN_CODE 77)
+
+add_executable(route_good_lossy_parity tests/kernels/route_good_lossy_parity.cpp)
+target_include_directories(route_good_lossy_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(route_good_lossy_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME route_good_lossy_parity COMMAND route_good_lossy_parity)
+set_tests_properties(route_good_lossy_parity PROPERTIES SKIP_RETURN_CODE 77)
 if(BASALT_BUILD_BENCH)
   add_executable(dense_window_bench tests/kernels/dense_window_bench.cpp)
   target_link_libraries(dense_window_bench PRIVATE kernels mmq ${_gpu_runtime_target})

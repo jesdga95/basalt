@@ -1,5 +1,5 @@
 // include/basalt/core/route_report.hpp - the lines a run with the lossy routing flags ends with: what they changed, from
-// the counters route_tail_skip and a residency-biased router add to (basalt/kernels/route_lossy.hpp).
+// the counters route_tail_skip, route_good_lossy and a residency-biased router add to (basalt/kernels/route_lossy.hpp).
 #pragma once
 
 #include <cstdio>
@@ -9,8 +9,10 @@
 namespace basalt::core {
 
 /// c: [0] entries the tail skip saw, [1] of them no GPU held, [2] dropped; [3] entries a counting biased router picked,
-/// [4] picked only because of the bias, [5] held by no GPU.  A flag that is off, or saw nothing, gives no line.
-inline std::vector<std::string> route_report(const unsigned long long c[6], int tail_skip, float prior) {
+/// [4] picked only because of the bias, [5] held by no GPU; with `share` or `gap` on, also [6] entries route_good_lossy
+/// saw, [7] of them no GPU held, [8] dropped, [9] swapped.  A flag that is off, or saw nothing, gives no line.
+inline std::vector<std::string> route_report(const unsigned long long* c, int tail_skip, float prior, float share = 0.0f,
+                                             float gap = 0.0f) {
     std::vector<std::string> out;
     char b[240];
     if (tail_skip > 0 && c[0] > 0) {
@@ -24,6 +26,14 @@ inline std::vector<std::string> route_report(const unsigned long long c[6], int 
                       (double) prior, 100.0 * (double) c[4] / (double) c[3], c[3], 100.0 * (double) c[5] / (double) c[3]);
         out.push_back(b);
     }
+    const auto good = [&](const char* flag, float v, unsigned long long done, const char* what) {
+        std::snprintf(b, sizeof b, "%s %g: %llu of %llu routed entries no GPU held %s (%.1f%%); %.1f%% of all %llu entries",
+                      flag, (double) v, done, c[7], what, c[7] > 0 ? 100.0 * (double) done / (double) c[7] : 0.0,
+                      100.0 * (double) done / (double) c[6], c[6]);
+        out.push_back(b);
+    };
+    if (share > 0.0f && c[6] > 0) good("route-tail-skip-share", share, c[8], "dropped");
+    if (gap > 0.0f && c[6] > 0) good("route-substitution-gap", gap, c[9], "swapped for held ones");
     return out;
 }
 

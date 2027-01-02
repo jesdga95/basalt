@@ -69,8 +69,17 @@ struct TierExperts::Impl {
     cudaEvent_t log_done = nullptr;
     int32_t* d_log = nullptr;
     int32_t* h_log = nullptr;
+    // with route_good_lossy: the router's own choices and their shares beside the log, [learn_layers] in its layout
+    int32_t* d_orig_log = nullptr;
+    int32_t* h_orig_log = nullptr;
+    float* d_w_log = nullptr;
+    float* h_w_log = nullptr;
+    std::vector<int32_t> learn_ids;      // [pairs] a layer's router choice where the window kept the entry, else -1
+    std::vector<int32_t> seen;           // [2 * pairs] the experts a weighted lookup stamps: final and original
+    std::vector<uint64_t> seen_mark;     // [n_expert] the collect that last added the expert to `seen`
+    uint64_t seen_gen = 0;
     int log_rows = 0;
-    std::vector<uint64_t> before;        // [pairs] the recency of a layer's distinct choices before their lookup
+    std::vector<uint64_t> before;        // [pairs, 2 * pairs with route_good_lossy] the recency of what a lookup stamps
     std::vector<uint8_t> row_kept;       // [rows_cap] the pending window's rows its sessions kept (0 until they settle)
     int layers_per_event = 1;
     std::vector<cudaEvent_t> done_ev;    // after the last merge in each group
@@ -110,8 +119,9 @@ struct TierExperts::Impl {
         if (d_tab) cudaFree(d_tab);
         if (d_tally) cudaFree(d_tally);
         if (log_done) cudaEventDestroy(log_done);
-        if (d_log) cudaFree(d_log);
-        for (void* p : {(void*) bell, (void*) x_m, (void*) ids_m, (void*) h_tab, (void*) h_log})
+        for (void* p : {(void*) d_log, (void*) d_orig_log, (void*) d_w_log})
+            if (p) cudaFree(p);
+        for (void* p : {(void*) bell, (void*) x_m, (void*) ids_m, (void*) h_tab, (void*) h_log, (void*) h_orig_log, (void*) h_w_log})
             if (p) cudaFreeHost(p);
         if (acts) platform::free_aligned(acts);
     }
@@ -379,8 +389,9 @@ struct TierExperts::Impl {
         }
         const int n = log_rows * k;
         const bool refill = tier->reads_open();
+        const bool weighted = d_orig_log != nullptr;
         tier->begin_token(log_rows);
-        int nu = 0;
+        int nu = 0, n_seen = 0;
         const int32_t* ids = nullptr;
         const size_t stride = log_stride(log_rows);
         const bool ok = learn_layers_ordered(
@@ -395,6 +406,7 @@ struct TierExperts::Impl {
                     for (int j = 0; j < nu && !seen; ++j) seen = uniq[(size_t) j] == e;
                     if (!seen) uniq[(size_t) nu++] = e;
                 }
+                if (weighted) collect(ids, h_orig_log + (size_t) l * stride, n, nu, n_seen);
                 return nu > 0;
             },
             [&](int group, std::string& e) {
@@ -405,8 +417,19 @@ struct TierExperts::Impl {
                 return true;
             },
             [&](int l, std::string& e) {
-                tier->stamps_of(l, uniq.data(), nu, before.data());
                 core::ExpertTier::Lookup lk;
+                if (weighted) {   // the final choices ran, the tier learns the router's own of the entries kept
+                    const size_t at = (size_t) l * stride;
+                    tier->stamps_of(l, seen.data(), n_seen, before.data());
+                    if (!tier->lookup_weighted(l, uniq.data(), nu, h_orig_log + at, ids, h_w_log + at, n, lk, e)) return false;
+                    if (DecodePlan::has(log_copies, l))
+                        for (int i = 0; i < nu; ++i) copy_hits += lk.dev[i] == nullptr;
+                    if (!copies.held(l)) tier->promote_weighted(l, lk);
+                    tier->stamp_rows(l, learn_ids.data(), log_rows, k, row_kept.data(), seen.data(), n_seen, before.data());
+                    tier->stamp_ran(l, ids, log_rows, k, row_kept.data());
+                    return true;
+                }
+                tier->stamps_of(l, uniq.data(), nu, before.data());
                 if (!tier->lookup(l, uniq.data(), nu, lk, e)) return false;
                 if (DecodePlan::has(log_copies, l))
                     for (int i = 0; i < nu; ++i) copy_hits += lk.dev[i] == nullptr;
@@ -429,6 +452,24 @@ struct TierExperts::Impl {
                                                            cs == cudaStreamCaptureStatusActive ? cudaEventRecordExternal : cudaEventRecordDefault);
             ce != cudaSuccess)
             fail(std::string("merge event: ") + cudaGetErrorString(ce));
+    }
+
+    // A weighted layer's entries (`ids` final, `orig` the router's, [n]): learn_ids, the router's choice of each entry
+    // kept; `seen`, the `nu` final experts of uniq then the originals not among them.
+    void collect(const int32_t* ids, const int32_t* orig, int n, int nu, int& n_seen) {
+        const uint64_t mark = ++seen_gen;
+        n_seen = 0;
+        for (int i = 0; i < nu; ++i) {
+            seen[(size_t) n_seen++] = uniq[(size_t) i];
+            seen_mark[(size_t) uniq[(size_t) i]] = mark;
+        }
+        for (int i = 0; i < n; ++i) {
+            const int32_t e = ids[i] >= 0 ? orig[i] : -1;
+            learn_ids[(size_t) i] = e >= 0 && e < n_expert ? e : -1;
+            if (learn_ids[(size_t) i] < 0 || seen_mark[(size_t) e] == mark) continue;
+            seen_mark[(size_t) e] = mark;
+            seen[(size_t) n_seen++] = e;
+        }
     }
 };
 
@@ -498,6 +539,21 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
         err = "mistral5: cannot set up the experts' tables and hand-off";
         return nullptr;
     }
+    if (tier.route_good_lossy()) {   // the router's own choices and shares beside the log (route_good_lossy's)
+        const size_t words = (size_t) p.learn_layers * p.log_stride(rows_cap);
+        if (cudaMalloc(&p.d_orig_log, words * sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc(&p.d_w_log, words * sizeof(float)) != cudaSuccess ||
+            cudaHostAlloc((void**) &p.h_orig_log, p.log_bytes(rows_cap), cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc((void**) &p.h_w_log, p.log_bytes(rows_cap), cudaHostAllocDefault) != cudaSuccess) {
+            cudaGetLastError();
+            err = "mistral5: cannot set up the lossy routing's choice logs";
+            return nullptr;
+        }
+        p.learn_ids.assign((size_t) p.pairs, -1);
+        p.seen.assign((size_t) 2 * p.pairs, 0);
+        p.seen_mark.assign((size_t) p.n_expert, 0);
+        p.before.assign((size_t) 2 * p.pairs, 0);
+    }
     // RAM promotions can wait for several merges, saving external event nodes in the graph.
     // Keep peer refills, file-backed refills and doorbell order unchanged, with a release at every layer so
     // disk-backed reads start immediately after layer 0 and overlap all but the final layer (with visit_reads, so each
@@ -554,6 +610,7 @@ bool TierExperts::release_copies(cudaStream_t stream, std::string& err) {
     p.tables = false;
     if (!p.copies.release(stream, err)) return false;
     if (!p.ready(stream, err)) return false;
+    if (p.d_orig_log) p.tier->publish_held(stream, p.copies.ready());
     if (cudaStreamSynchronize(stream) != cudaSuccess) {
         err = "cannot synchronize after releasing decode copies";
         return false;
@@ -594,6 +651,18 @@ int32_t* TierExperts::choices(int l, int rows) const {
     return p.d_log + (size_t) l * p.log_stride(l < p.learn_layers ? rows : p.rows_cap);
 }
 
+bool TierExperts::route_good_lossy() const { return impl_->d_orig_log != nullptr; }
+int32_t* TierExperts::orig_choices(int l, int rows) const {
+    const Impl& p = *impl_;
+    return p.d_orig_log ? p.d_orig_log + (size_t) l * p.log_stride(rows) : nullptr;
+}
+float* TierExperts::orig_weights(int l, int rows) const {
+    const Impl& p = *impl_;
+    return p.d_w_log ? p.d_w_log + (size_t) l * p.log_stride(rows) : nullptr;
+}
+kernels::ResidentTabs TierExperts::held_tabs(int l) const { return impl_->tier->held_tabs(l); }
+unsigned long long* TierExperts::route_counts() const { return impl_->tier->route_counts(); }
+
 bool TierExperts::begin_window(cudaStream_t stream, std::string& err, bool draft) {
     Impl& p = *impl_;
     if (failed(err)) return false;
@@ -617,7 +686,10 @@ bool TierExperts::begin_window(cudaStream_t stream, std::string& err, bool draft
             std::equal(res.end() - p.n_expert, res.end(), p.seen_res.end() - p.n_expert) && ram_ok)
             return true;
     }
-    return p.ready(stream, err, /*window=*/true, /*drain_restore=*/false);
+    if (!p.ready(stream, err, /*window=*/true, /*drain_restore=*/false)) return false;
+    // the experts the GPUs hold as the window's tables do, for route_good_lossy
+    if (!draft && p.d_orig_log) p.tier->publish_held(stream, p.copies.ready());
+    return true;
 }
 
 bool TierExperts::launch_peers(int rows, std::string& err) {
@@ -709,6 +781,12 @@ void TierExperts::end_window(int rows, cudaStream_t stream) {
     if (const cudaError_t ce = cudaMemcpyAsync(p.h_log, p.d_log, p.log_bytes(rows), cudaMemcpyDeviceToHost, stream);
         ce != cudaSuccess)
         p.fail(std::string("choice log read-back: ") + cudaGetErrorString(ce));
+    if (p.d_orig_log) {
+        const cudaError_t ce = cudaMemcpyAsync(p.h_orig_log, p.d_orig_log, p.log_bytes(rows), cudaMemcpyDeviceToHost, stream);
+        const cudaError_t cw = cudaMemcpyAsync(p.h_w_log, p.d_w_log, p.log_bytes(rows), cudaMemcpyDeviceToHost, stream);
+        if (ce != cudaSuccess || cw != cudaSuccess)
+            p.fail(std::string("router choice log read-back: ") + cudaGetErrorString(ce != cudaSuccess ? ce : cw));
+    }
     if (const cudaError_t ce = cudaEventRecord(p.log_done, stream); ce != cudaSuccess)
         p.fail(std::string("choice log event: ") + cudaGetErrorString(ce));
 }

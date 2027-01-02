@@ -23,6 +23,7 @@
 #include "basalt/kernels/router.hpp"
 
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/router_gate.cuh"
 #include "basalt/throw.hpp"
 #include "router_warp_sum.cuh"
 #include "sm_count_cache.hpp"
@@ -392,7 +393,7 @@ router_select_warp_kernel(const float* __restrict__ logits, const float* __restr
     float s[EP], b[EP];
 #pragma unroll
     for (int j = 0; j < EP; ++j) {
-        s[j] = score(tl[lane + 32 * j], gate);
+        s[j] = router_gate_score(tl[lane + 32 * j], gate);
         b[j] = bias ? s[j] + bias_reg[j] : s[j];
         if (isnan(b[j])) { b[j] = -INFINITY; s[j] = 0.f; }
     }

@@ -292,6 +292,31 @@ scored teacher-forced at `ppl_t=16` over all 417 conversations (491,059 assistan
   `1.004689 ± 0.000196`. Rejected on both gates; an independent speed gain alone would not make it
   adoptable without also passing the paired KLD bar.
 
+## Lossy routing flags
+
+What the flags do and why both should be set together: [quality](quality.md#lossy-routing-flags).
+
+The table below serves as a recommendation for choosing flag values on 16 GB VRAM systems, since setting either flag alone or using uncoordinated values gives worse results than the pairs in the table.
+
+**Measured system and setup:** `RTX 5060 Ti` (`16 GiB` VRAM at `180 W`, `PCIe 3.0 x8`, `6.9 GB/s` host-to-device), `Intel Xeon CPU E5-2696 v4, 22 cores` (`57.5 GB/s` RAM read), running the MXFP4 pack with `--gpu 1 --max-context 262144 --vram-reserve-mib 0 --kv fp8 --vision --spec 3 --pool-workers 21` (unseeded `basalt-bench`).
+
+In every row below, `VRAM lookups`, `conv (tok/s)`, `struct (tok/s)`, and `prose (tok/s)` are the arithmetic means of four unseeded `basalt-bench -t conv,struct,prose --spec 3` runs with `--pool-workers 21` (starting with both flags off at `0`, `0`). `KLD`, `Same top-1`, and `PPL` are measured from the full 417-conversation / 491,059-row assistant quality suite (`ref_mistral5_nano_assistant.safetensors`, `--quality-max-context 34000`, `--spec 3`, `--pool-workers 21`; BF16 reference `1.2776` PPL).
+
+| `--route-tail-skip-share` | `--route-substitution-gap` | KLD | Same top-1 | PPL | VRAM lookups | conv (tok/s) | struct (tok/s) | prose (tok/s) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `0` | `0` | `0.0060` | `97.30%` | `1.2843` | `78.2%` | `111.47` | `433.59` | `114.63` |
+| `0.107` | `0.0135` | `0.0162` | `95.68%` | `1.2989` | `88.6%` | `122.84` | `467.72` | `120.03` |
+| `0.204` | `0.04` | `0.0409` | `93.28%` | `1.3351` | `94.6%` | `123.77` | `482.24` | `124.69` |
+| `0.312` | `0.04` | `0.0716` | `91.27%` | `1.3822` | `95.9%` | `130.38` | `494.33` | `127.23` |
+| `0.47` | `0.0235` | `0.1557` | `87.39%` | `1.5144` | `97.0%` | `133.18` | `504.34` | `127.84` |
+
+Throughput increases and effective per-step decode latency decreases monotonically across every successive row on all three fixtures (`conv` `17.13 → 15.68 → 14.87 → 14.49 → 14.14 ms/window`, `struct` `26.23 → 24.07 → 23.19 → 22.23 → 21.19 ms/window`, `prose` `15.19 → 14.68 → 14.21 → 13.87 → 13.58 ms/window`).
+
+- **Optimized for `prose` at low KLD and `conv` at higher KLD:** rows 2–3 optimize `prose` decode speed because Mistral spends a particularly large share of generation time in Thinking, whose token dynamics are closest to `prose`. Rows 4–5 optimize `conv` decode speed because in this higher-KLD region raising KLD further yields no meaningful gain for `prose` while still accelerating `conv` decode.
+- **16 GB VRAM system vs other VRAM budgets:** this table was adjusted for 16 GB VRAM system (109/512 experts in VRAM). On systems with larger total VRAM, more experts remain GPU-resident, so speedups will be significantly lower, while the KLD increase will also be smaller. Conversely, running with less available VRAM or a larger `--vram-reserve-mib` (including the default `512 MiB` vs `0` here) keeps fewer experts in VRAM, so speedups will be higher than shown in the table, while the KLD increase will also be larger.
+- **Weaker CPUs:** on systems with weaker CPUs than the measured host, the decode speedup is larger than shown in the table.
+- **Setup (`--spec 3`, `--pool-workers 21`, and `--max-context 262144`):** `--spec 3` is used because it delivers slightly higher generation speed on this system, and `--pool-workers 21` pins one worker per remaining physical core alongside the host loop thread. `--max-context 262144` is much closer to realistic model usage, and on a small model like Mistral 5 Nano enough experts fit in VRAM—while the lossy flags cushion extra misses as context fills—so the performance penalty of a large context window stays relatively low. Because Mistral 5 backs KV cache beyond 32,768 tokens dynamically as the conversation grows ([memory](../models/mistral5.md#memory)), raising `--max-context` above `32768` does not cut the initial expert count in VRAM at startup (prompt start); expert slots are reclaimed only as active context fills past 32,768 tokens, where fewer resident experts increase both the relative speedup and the KLD cost.
+
 ## Reproduce
 
 ```sh

@@ -237,7 +237,8 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
     if (threadIdx.x == 0) bk::doorbell_store_release(&bell->ring, mode | (uint32_t) layer << 8 | (uint32_t) rows << 16);
 }
 
-// Block p: a pair off the card takes row p of the host's rows once its ticket is done; the card's pairs stay.
+// Block p: a pair off the card takes row p of the host's rows once its ticket is done; the card's pairs stay, a dropped
+// pair's (id -1) row is zeroed.
 __global__ void __launch_bounds__(kRingThreads) moe_merge_kernel(const int32_t* __restrict__ ids,
                                                                  const unsigned long long* __restrict__ tab,
                                                                  const float* host_rows, float* __restrict__ out, int width,
@@ -255,7 +256,12 @@ __global__ void __launch_bounds__(kRingThreads) moe_merge_kernel(const int32_t* 
         return;
     }
     const int e = ids[p];
-    if (e < 0 || tab[e]) return;
+    if (e < 0) {   // a pair the routing dropped: its weight is 0, over a zero row
+        float* o = out + (size_t) p * width;
+        for (int c = threadIdx.x; c < width; c += kRingThreads) o[c] = 0.f;
+        return;
+    }
+    if (tab[e]) return;
     const int peer = link.has != nullptr ? link.has[e] : 0;   // a peer card's pair (1: the link's card, 2: its second): the flag was waited for (peer_wait)
     __shared__ uint32_t taken;
     if (threadIdx.x == 0)
@@ -332,18 +338,27 @@ moe_merge_combine_kernel(const int32_t* __restrict__ ids, const float* __restric
 
     __shared__ float s_w[kK];
     __shared__ uint32_t s_off_mask;
+    __shared__ uint32_t s_drop_mask;
     if (threadIdx.x == 0) {
         uint32_t mask = 0;
+        uint32_t drop = 0;
         for (int j = 0; j < kK; ++j) {
             const int e = ids[(size_t) r * kK + j];
-            if (e >= 0 && !tab[e]) mask |= 1u << j;
-            s_w[j] = weights[(size_t) r * kK + j];
+            if (e < 0) {
+                drop |= 1u << j;
+                s_w[j] = 0.f;
+            } else {
+                if (!tab[e]) mask |= 1u << j;
+                s_w[j] = weights[(size_t) r * kK + j];
+            }
         }
         if (mask && !bk::doorbell_spin(&bell->done, *seq, &bell->abort, 8)) mask = 0;
         s_off_mask = mask;
+        s_drop_mask = drop;
     }
     __syncthreads();
     const uint32_t off_mask = s_off_mask;
+    const uint32_t drop_mask = s_drop_mask;
 
     float wj[kK];
 #pragma unroll
@@ -359,7 +374,9 @@ moe_merge_combine_kernel(const int32_t* __restrict__ ids, const float* __restric
 #pragma unroll
         for (int j = 0; j < kK; ++j) {
             const size_t idx = ((size_t) r * kK + j) * kWidth + i;
-            ev[j] = (off_mask & (1u << j)) ? __ldcv(host_rows + idx) : card_rows[idx];
+            // Dropped picks (id -1) leave stale card_rows untouched; guard directly so 0 * Inf/NaN never poisons output.
+            ev[j] = (drop_mask & (1u << j)) ? 0.f
+                                            : ((off_mask & (1u << j)) ? __ldcv(host_rows + idx) : card_rows[idx]);
         }
         float v = 0.f;
 #pragma unroll

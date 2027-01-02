@@ -14,7 +14,7 @@ Numerics changes: report these next to the previous build's, with the paired err
 
 ## Lossy routing flags
 
-Two opt-in flags on every mixture-of-experts model trade accuracy for fewer experts that no GPU holds. Each one given is named in
+Opt-in flags on the mixture-of-experts models trade accuracy for fewer experts that no GPU holds. Each one given is named in
 the start's one lossy warning, `--serve` reports it (`INFO lossy=`), `basalt-bench` marks the run LOSSY and `--community`
 refuses it.
 
@@ -30,13 +30,28 @@ refuses it.
   sigmoid one (DeepSeek, Hy4, ERNIE-5.5). The weights stay the router's own scores of the picked experts, normalised over the picks as the
   model normalises them. LAMBDA is in (0, 16]; the flag alone is each model's own default (0.5 on Flash-Next, 0.1 on
   DeepSeek, 0.01 on Hy4, 0.05 on ERNIE-5.5), since the scores' scales differ.
+- `--route-tail-skip-share SHARE` (Mistral 5 Nano only): in a decode window, a token's experts no GPU holds are
+  taken lightest first while their summed share of its router weight stays at or below SHARE. Such an expert is neither copied
+  nor computed (weight 0) unless another entry of the window still runs it on the CPU; the other weights stay. SHARE is in (0, 1).
+- `--route-substitution-gap GAP` (Mistral 5 Nano only): in a decode window, for an expert no GPU holds, substitutes the held
+  expert its token did not pick with the highest biased router score (`s + bias`) when their biased scores differ by at most
+  GAP of the token's summed gate score. The substitute expert's weight is `min(s_new, s_old)` over the token's original sum, scaled
+  as the router's are; the other weights stay. GAP is in (0, 1).
 
-"Held" means a main-card slot or a second card's. Both flags are off for prompts and for the drafters' own routing, and off when
-every expert is held by a GPU (nothing to skip). DeepSeek and Hy4 read which experts are held at the start of each decode window,
-so a copy that lands during a window counts from the next one. Routing then follows placement, and placement follows history, so
-the same prompt can give different text on different runs. Their final `TIER` lines count what `--route-tail-skip` dropped.
+The last two are designed to work together. For any chosen KLD budget you are willing to trade, setting only one of the
+two flags is not justified: the highest decode throughput at that KLD comes from a joint pair of values for both flags,
+tuned experimentally and listed per model on its precision page. With these two flags, the tier rates its experts by the
+share of router weight the router's own picks carried, not by what ran in their place; Mistral 5 Nano's tensor mode
+leaves them off.
+
+"Held" means a main-card slot or a second card's. The flags are off for prompts and for the drafters' own routing, and off when
+every expert is held by a GPU (nothing to skip). DeepSeek, Hy4 and Mistral 5 Nano read which experts are held at the start of
+each decode window, so a copy that lands during a window counts from the next one. Routing then follows placement, and placement
+follows history, so the same prompt can give different text on different runs. Their final `TIER` lines count what `--route-tail-skip` and
+`--route-tail-skip-share` dropped and what `--route-substitution-gap` substituted.
 Each model's page has the measured cost and speed: [Flash-Next](qwen38-flash-next.md#lossy-routing-flags),
-[DeepSeek](deepseek41.md#lossy-routing-flags), [Hy4-flash](hy4-flash.md#lossy-routing-flags).
+[DeepSeek](deepseek41.md#lossy-routing-flags), [Hy4-flash](hy4-flash.md#lossy-routing-flags),
+[Mistral 5 Nano](mistral5.md#lossy-routing-flags).
 
 ## Greedy identity
 

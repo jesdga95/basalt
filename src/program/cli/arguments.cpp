@@ -338,7 +338,9 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::yarn_beta_fast: o.rope.beta_fast = v.real; break;
     case Flag::yarn_beta_slow: o.rope.beta_slow = v.real; break;
     case Flag::route_tail_skip:
-    case Flag::route_prior: {
+    case Flag::route_prior:
+    case Flag::route_tail_skip_share:
+    case Flag::route_substitution_gap: {
         int code = 0;
         model::read_route_flag(row.id, args, o.route, code);
         if (code != 0) return code;

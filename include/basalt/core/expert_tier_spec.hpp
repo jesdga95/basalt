@@ -152,6 +152,9 @@ struct ExpertTierSpec {
     /// table of the experts the GPUs hold that the model's decode windows route with (ExpertTier::publish_held).
     int route_tail_skip = 0;
     float route_prior = 0.0f;
+    /// --route-tail-skip-share / --route-substitution-gap: route_good_lossy's table and weight policy (lookup_weighted).
+    float route_tail_skip_share = 0.0f;
+    float route_substitution_gap = 0.0f;
     /// Permute gateless MXFP4 down matrices column-major once in RAM before seeding card copies so CPU sparse down,
     /// GPU sparse down, and prefill W4A8 share one layout when every expert fits in RAM on an AVX2 + FMA or AVX-512 host.
     bool sparse_down = false;

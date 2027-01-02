@@ -521,6 +521,8 @@ class Precedence(unittest.TestCase):
     def test_route_prior_config_words(self):
         _, _, file_words, _ = parse([], {"engine": {"route-prior": 1.5}})
         self.assertEqual(file_words, ["--route-prior", "1.5"])
+        _, _, file_words, _ = parse([], {"engine": {"route-tail-skip-share": 0.05, "route-substitution-gap": "0.1"}})
+        self.assertEqual(file_words, ["--route-tail-skip-share", "0.05", "--route-substitution-gap", "0.1"])
 
     def test_the_command_line_wins_over_the_file(self):
         # the engine reads its words in order and a later flag wins

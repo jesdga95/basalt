@@ -1,7 +1,8 @@
 // include/basalt/kernels/route_lossy.hpp - the opt-in routing changes that trade accuracy for fewer missed experts
-// (--route-tail-skip, --route-prior; basalt/model/route_flags.hpp): which experts the GPUs hold, and the tail skip's rule.
+// (--route-tail-skip, --route-prior, --route-tail-skip-share, --route-substitution-gap; basalt/model/route_flags.hpp):
+// which experts the GPUs hold, the tail skip's rule, and the share and swap changes.
 //
-// Both change the output, so a model applies them to its decode windows only.
+// All change the output, so a model applies them to its decode windows only.
 #pragma once
 
 #include <cstdint>
@@ -103,5 +104,29 @@ ROUTE_LOSSY_HD inline bool route_token_weight_sum(const float* w, int base, int 
 /// counts (device, optional): [0] entries, [1] entries no GPU holds, [2] entries dropped (added to).
 void route_tail_skip(int32_t* ids, float* weights, const ResidentTabs& held, int n_entries, int k, int rank, int n_expert,
                      unsigned long long* counts, void* stream, float file_frac = 0.0f);
+
+/// The tokens of one route_good_lossy window, and the most routed experts per token it takes.
+constexpr int kRouteGoodLossyRows = 32;
+constexpr int kRouteGoodLossyMaxK = 16;
+
+/// --route-tail-skip-share (`share`) and --route-substitution-gap (`gap`; 0 = off) over a router's choice: ids and
+/// weights [n_tokens][k], picked from `logits` [n_tokens][n_expert] under `gate` (RouterGate: SqrtSoftplus or Sigmoid,
+/// `bias` [n_expert] or null), each weight the expert's score over the chosen ones' sum times weight_scale.  Each window
+/// of kRouteGoodLossyRows tokens (the last may be shorter) on its own:
+///   p, an entry's share: its gate score over the sum of its token's k (a token whose sum is not finite and positive is
+///   left as it is, its p 0);
+///   share: a token's entries no GPU holds, lightest first (a tie to the later slot), are drop candidates while their p
+///   sums to `share` or less;
+///   gap: each other entry no GPU holds with finite gate score and biased score (`s + bias`), in slot order, takes the held
+///   expert its token does not name with the highest finite biased score `b = s + bias` (then the higher gate score `s`,
+///   then the lower id) when that biased score is at most `gap` times the token's summed gate score below the entry's own
+///   biased score; its weight becomes `min(s(c*), s_entry)` over the token's sum times `weight_scale`;
+///   share: a candidate whose expert no other entry of the window still runs from the CPU gets id -1 and weight 0.
+/// The other weights are kept.  orig_ids and orig_p ([n_tokens][k], optional): the ids as given and each entry's p.
+/// counts (device, optional; ExpertTier::route_counts): [6] entries, [7] entries no GPU holds, [8] entries dropped,
+/// [9] entries swapped (added to).  k <= 16, n_expert <= 512.
+void route_good_lossy(const float* logits, const float* bias, const ResidentTabs& held, int n_tokens, int k, int n_expert,
+                      int gate, float weight_scale, float share, float gap, int32_t* ids, float* weights,
+                      int32_t* orig_ids, float* orig_p, unsigned long long* counts, void* stream);
 
 }  // namespace basalt::kernels

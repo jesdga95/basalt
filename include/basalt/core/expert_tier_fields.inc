@@ -183,8 +183,8 @@ private:
     int32_t claim(int layer, int e, const uint8_t* src, cudaStream_t stream, bool homes_too = false, bool whole = false,
                   bool later = false, uint64_t recent_span = 0);
     bool vram_by_use() const { return s_.victim_half_life > 0; }
-    /// Pick a fitting VRAM victim by recency or use, returning its stamp in best. Exact swaps must preserve size.
-    /// A nonzero recent_span boosts recent hits. A stamp of tick_ protects the current lookup.
+    /// Pick a fitting VRAM victim by recency or heat (looks_ or w_score_), returning its stamp in best. Exact swaps must
+    /// preserve size; nonzero recent_span boosts recent hits, and tick_ protects the current lookup.
     int32_t oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes = 0, uint64_t recent_span = 0,
                         const int32_t* logical = nullptr, const uint8_t* prompt_hits = nullptr) const;
     /// Byte capacity of a main-card slot (exact multi-class size when base_cap_ is active, else layer max blob_bytes).
@@ -436,6 +436,23 @@ private:
 
     int route_tail_skip_ = 0;
     float route_prior_ = 0.0f;
+    float route_tail_skip_share_ = 0.0f;
+    float route_substitution_gap_ = 0.0f;
+    /// With route_good_lossy(): the main card's victims and the promotions go by w_score_ in place of looks_.
+    bool weight_policy_ = false;
+    static constexpr uint32_t kWeightUnit = 1024;    ///< w_score_ of a pick that carries its token's whole weight
+    static constexpr uint32_t kMaxWScore = 16384;
+    std::vector<uint32_t> w_score_;          ///< [layer * n_expert + e] its picks' router weight, halved with looks_
+    std::vector<uint64_t> w_mark_, w_seen_;  ///< [e] the tick of lookup_weighted that has it in uniq, that counted it
+    std::vector<int32_t> w_at_;              ///< [e] its entry of uniq in that lookup
+    /// Victim heat metric: w_score_ under weight_policy_, else looks_; heat_margin is admit_margin scaled by heat_unit().
+    bool by_heat() const { return weight_policy_ || vram_by_use(); }
+    int heat(size_t idx) const { return weight_policy_ ? (int) w_score_[idx] : (int) looks_[idx]; }
+    int heat_unit() const { return weight_policy_ ? (int) (kWeightUnit / (uint32_t) std::max(1, s_.top_k)) : 1; }
+    int slot_heat(size_t idx, uint64_t st, uint64_t recent_span) const;
+    int heat_margin() const;
+    /// Whether `e` beats the main-card victim oldest_slot gives by heat_margin().
+    bool beats_victim(int layer, int e, bool homes_too = true) const;
     bool sparse_down_ = false;
     bool init_sparse_down(std::string& err, bool permute = true);
     uint64_t backing_epoch_ = 0;
@@ -497,6 +514,7 @@ private:
     int32_t* held_pin_ = nullptr;            ///< its staging (pinned host)
     std::vector<int32_t> held_pub_;          ///< what was published last
     cudaEvent_t held_ev_ = nullptr;          ///< behind the last publish's copies
+    static constexpr int kRouteCounts = 16;   ///< route_counts_'s counters (route_report)
     unsigned long long* route_counts_ = nullptr;
     float* zero_row_ = nullptr;
 

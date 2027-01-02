@@ -4,6 +4,7 @@
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
+#include "basalt/model/route_flags.hpp"
 #include "basalt/program/options.hpp"
 #include "models/mistral5/meta.hpp"
 #include "models/mistral5/model.hpp"
@@ -107,7 +108,7 @@ public:
         }
         // the MTP block drafts its depth of tokens after the anchor unless --spec caps it
         if (!o.spec_given) o.spec = 4;
-        return std::nullopt;
+        return model::finish_route_flags(o, 0, 0.0f, "basalt mistral5");
     }
     // </s> ends a reply, [INST] opens a user turn, runs of [IMG] hold a picture's rows.
     model::TokenNames token_names() const override { return {{"</s>"}, "[INST]", "[IMG]", "", "", ""}; }

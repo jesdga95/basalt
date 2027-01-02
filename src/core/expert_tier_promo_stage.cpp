@@ -166,15 +166,7 @@ void ExpertTier::promote_pinned(int layer, const Lookup& lk, int i) {
     // (and non-spilling or explicit admit_uses tiers) promote on repeat misses gated by admit_margin below.
     if (use_gate ? !core::policy::count_use(uses_[(size_t) layer * n_expert_ + lk.experts[i]]) : !lk.again[i]) return;
     if (pin_ok && move_to_peer(layer, lk.experts[i], lk.host[i])) return;
-    if (s_.admit_margin > 0 && vram_by_use()) {   // only an expert looked up enough more than its main-card victim
-        uint64_t best = 0;
-        const uint64_t need = blob_bytes_at(layer, lk.experts[i]);
-        const int32_t vs = oldest_slot(layer, /*homes_too=*/pin_ok, best, need);
-        if (vs < 0 || best == tick_) return;
-        const int32_t vo = owner_[(size_t) vs];
-        const int lv = vo >= 0 ? looks_[(size_t) layer * n_expert_ + vo] : 0;
-        if ((int) looks_[(size_t) layer * n_expert_ + lk.experts[i]] < lv + s_.admit_margin) return;
-    }
+    if (s_.admit_margin > 0 && by_heat() && !beats_victim(layer, lk.experts[i], pin_ok)) return;
     claim(layer, lk.experts[i], lk.host[i], copy_stream_, /*homes_too=*/pin_ok, /*whole=*/false, /*later=*/true);
 }
 

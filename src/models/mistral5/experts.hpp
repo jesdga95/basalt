@@ -60,10 +60,19 @@ public:
 
     /// The off-card tier's choice log doubles as the window router's output, rows * k IDs per layer.
     int32_t* choices(int l, int rows) const;
+    /// --route-tail-skip-share / --route-substitution-gap (core::ExpertTier::route_good_lossy): a window's main layers
+    /// change their choices with kernels::route_good_lossy, which logs beside them the router's own (orig_choices) and
+    /// each one's share of its row's router weight (orig_weights), the window's learning; held_tabs and route_counts are
+    /// what the kernel reads and counts into.
+    bool route_good_lossy() const;
+    int32_t* orig_choices(int l, int rows) const;
+    float* orig_weights(int l, int rows) const;
+    kernels::ResidentTabs held_tabs(int l) const;
+    unsigned long long* route_counts() const;
 
     /// Before a window: the copies the one before carried land and the tables are written again (on `stream`) when the
-    /// placement moved. A draft with its own unchanged layer can run while the copies finish. The doorbell's
-    /// thread spins from here.
+    /// placement moved, with route_good_lossy() the held table too. A draft with its own unchanged layer can run while the
+    /// copies finish. The doorbell's thread spins from here.
     bool begin_window(cudaStream_t stream, std::string& err, bool draft = false);
     /// After begin_window, when a second card can be reached card to card: has its chain for a window of `rows` rows queued
     /// (by a thread of its own, the launches may wait on the card), so the window's second-card pairs skip the host. Rows

@@ -8,18 +8,23 @@ bool ExpertTier::held(int layer, int e) const {
 
 // The lossy routing flags' table, counters and zero row, once the slots are placed; off when every expert is held.
 bool ExpertTier::open_route(std::string& err) {
-    if (s_.route_tail_skip <= 0 && s_.route_prior <= 0.0f) return true;
+    const bool good = s_.route_tail_skip_share > 0.0f || s_.route_substitution_gap > 0.0f;
+    if (s_.route_tail_skip <= 0 && s_.route_prior <= 0.0f && !good) return true;
     bool all = true;
     for (int l = 0; all && l < n_layers_; ++l)
         for (int e = 0; all && e < n_expert_; ++e) all = held(l, e);
     if (all) {
         if (s_.route_tail_skip > 0) basalt::log::info(s_.area.c_str(), "route-tail-skip is off: every expert is held by a GPU");
         if (s_.route_prior > 0.0f) basalt::log::info(s_.area.c_str(), "route-prior is off: every expert is held by a GPU");
+        if (s_.route_tail_skip_share > 0.0f)
+            basalt::log::info(s_.area.c_str(), "route-tail-skip-share is off: every expert is held by a GPU");
+        if (s_.route_substitution_gap > 0.0f)
+            basalt::log::info(s_.area.c_str(), "route-substitution-gap is off: every expert is held by a GPU");
         return true;
     }
     const size_t n = (size_t) n_layers_ * n_expert_;
     if (cudaMalloc((void**) &held_dev_, n * 4) != cudaSuccess || cudaHostAlloc((void**) &held_pin_, n * 4, cudaHostAllocPortable) != cudaSuccess ||
-        cudaMalloc((void**) &route_counts_, 8 * 8) != cudaSuccess || cudaMemset(route_counts_, 0, 8 * 8) != cudaSuccess ||
+        cudaMalloc((void**) &route_counts_, kRouteCounts * 8) != cudaSuccess || cudaMemset(route_counts_, 0, kRouteCounts * 8) != cudaSuccess ||
         cudaMalloc((void**) &zero_row_, (size_t) s_.n_embd * 4) != cudaSuccess || cudaMemset(zero_row_, 0, (size_t) s_.n_embd * 4) != cudaSuccess ||
         cudaMemset(held_dev_, 0xff, n * 4) != cudaSuccess || cudaEventCreateWithFlags(&held_ev_, cudaEventDisableTiming) != cudaSuccess) {
         cudaGetLastError();
@@ -29,10 +34,19 @@ bool ExpertTier::open_route(std::string& err) {
     held_pub_.assign(n, -1);
     route_tail_skip_ = s_.route_tail_skip;
     route_prior_ = s_.route_prior;
+    route_tail_skip_share_ = s_.route_tail_skip_share;
+    route_substitution_gap_ = s_.route_substitution_gap;
+    weight_policy_ = route_good_lossy();
+    if (weight_policy_) {
+        w_score_.assign(n, 0u);
+        w_mark_.assign((size_t) n_expert_, 0);
+        w_seen_.assign((size_t) n_expert_, 0);
+        w_at_.assign((size_t) n_expert_, -1);
+    }
     return true;
 }
 
-void ExpertTier::publish_held(cudaStream_t stream) {
+void ExpertTier::publish_held(cudaStream_t stream, uint32_t layer_mask) {
     if (held_dev_ == nullptr) return;
     cudaEventSynchronize(held_ev_);   // the last publish's copies have read the staging
     const size_t ne = (size_t) n_expert_;
@@ -41,10 +55,11 @@ void ExpertTier::publish_held(cudaStream_t stream) {
         // a run of layers that changed goes out in one copy
         const auto changed = [&](int layer) {
             bool c = false;
+            const bool all_layer = layer < 32 && ((layer_mask >> layer) & 1u) != 0;
             int32_t* pin = held_pin_ + (size_t) layer * ne;
             int32_t* pub = held_pub_.data() + (size_t) layer * ne;
             for (int e = 0; e < n_expert_; ++e) {
-                const int32_t v = held(layer, e) ? 0 : (has_file && !pinned(layer, e)) ? kernels::ResidentTabs::kInFile : -1;
+                const int32_t v = (all_layer || held(layer, e)) ? 0 : (has_file && !pinned(layer, e)) ? kernels::ResidentTabs::kInFile : -1;
                 c |= v != pub[e];
                 pin[e] = pub[e] = v;
             }

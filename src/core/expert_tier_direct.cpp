@@ -372,7 +372,7 @@ void ExpertTier::direct_dispatch(int layer, const Lookup& lk, const Use* use, co
         if (slot < 0 || best == tick_) continue;
         ++staged;
         const int old = logical_owner_[slot];
-        if (old >= 0 && looks_[base + e] < looks_[base + old] + s_.admit_margin) continue;
+        if (old >= 0 && by_heat() && heat(base + e) < heat(base + old) + heat_margin()) continue;
         dispatch_changes_.push_back({(int) base, e, old, slot});
         if (old >= 0) logical_res_[base + old] = -1;
         logical_res_[base + e] = slot;
@@ -484,9 +484,9 @@ int ExpertTier::fetch_direct_ssd(int layer, Lookup& lk, const Use* use, const in
         blobs_.push_back({off - skip, fits ? padded : span, stage});
         // Apply the same admission margin as promote(). The CPU can consume a cold miss from the
         // ring after await_reads(), without evicting a hotter expert or faulting the mapped pack.
-        const int margin = retained ? s_.prompt_admit_margin : s_.admit_margin;
+        const int margin = (retained ? s_.prompt_admit_margin : s_.admit_margin) * heat_unit();
         if (no_slot || (s_.admit_uses > 0 && !lk.again[i]) ||
-            (old_e >= 0 && margin > 0 && vram_by_use() && looks_[base + e] < looks_[base + old_e] + margin)) {
+            (old_e >= 0 && margin > 0 && by_heat() && heat(base + e) < heat(base + old_e) + margin)) {
             if (gpu[i]) {
                 lk.dev[i] = stage_dev_ + (size_t) ss * stage_stride_ + skip;
                 lk.host[i] = nullptr;
