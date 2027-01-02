@@ -3,6 +3,7 @@
 
 #include "models/museglimmer/places.hpp"
 
+#include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/models/context_room.hpp"
 #include "basalt/models/vram_reserve.hpp"
@@ -77,8 +78,15 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                                                                         models::kMuseglimmerReserve.mib, 0).mib * kMiB;
         pack.geo.chunk = auto_chunk(pack, req, want, kv, gran, rows, spare, place_free > w ? place_free - w : 0);
     }
-    const SingleCardPlacement pl = kv_auto ? plan_auto_placement(pack, req, want, kv, place_free, true, host_pinnable, adapters.dense)
-                                           : plan_single_card_placement(pack, req, want, kv, place_free, true, host_pinnable, adapters.dense);
+    SingleCardPlacement pl = kv_auto ? plan_auto_placement(pack, req, want, kv, place_free, true, host_pinnable, adapters.dense)
+                                     : plan_single_card_placement(pack, req, want, kv, place_free, true, host_pinnable, adapters.dense);
+    if (kv_host_vmm && !kv_auto) {
+        if (const auto* t = pack.find("token_embd.weight")) {
+            const uint64_t table = core::cuda_malloc_bytes(t->bytes) + (pack.mx8 ? 0 : core::cuda_malloc_bytes(sizeof(float)));
+            const uint64_t other = pl.gpu_weights - std::min(pl.gpu_weights, table);
+            place_host_embedding(pl, pack, req, want, kv, place_free > other ? place_free - other : 0, pl.reserve, host_pinnable, 0);
+        }
+    }
     c.weights = pl.gpu_weights;
     c.reserve = pl.reserve;
     c.kv_full = pl.conv;

@@ -345,28 +345,49 @@ void check_mx8_sizing(const basalt::model::GpuCards& c) {
                    plan.cards[0].weights == all_weights - (mapped ? embd_vram : 0) &&
                    plan.host.pinned == pins - (mapped ? 0 : te_bytes);
         };
-        check(layout.map_embd_host == host && !place(ask.cards[0].total, pins - 1).map_embd_host,
-              "host KV gets its pins before the embedding even with ample VRAM");
-        check(host_agrees(limit, pins, host) && host_agrees(limit - 1, pins, true) && host_agrees(limit, pins - 1, false),
-              host ? "--gpu-plan maps the embedding with host KV even when the table fits on the card"
-                   : "--gpu-plan falls back to the base runtime term without host VMM");
-        if (host) {
-            auto two = ask;
-            two.req.sessions = 2;
-            two.context = ctx - 1;
-            two.cards[0].free = two.cards[0].total;
-            const uint64_t kv_pins = 4 * host_array(two.context);  // separate K and V for each slot
-            for (bool fits : {false, true}) {
-                const uint64_t budget = kv_pins + te_bytes - (fits ? 0 : 1);
-                two.host_pinnable = budget;
-                const auto loaded = plan_single_card_placement(p8, two.req, two.context, kv, two.cards[0].free, true, budget);
+        check(!layout.map_embd_host && host_agrees(ask.cards[0].total, pins, false),
+              "spare pins alone leave the embedding on the card");
+        check(host_agrees(limit, pins, false) && host_agrees(limit - 1, pins, true),
+              "one conversation keeps the embedding at exact fit and spills one byte below");
+        if (host) for (int slots : {2, 4}) {
+            auto multi = ask;
+            multi.req.sessions = slots;
+            multi.req.kv_floor = -1;
+            multi.context = ctx - 1;
+            const uint64_t kv_pins = 2 * slots * host_array(multi.context);
+            const auto dry = [&](uint64_t free, uint64_t budget) {
+                multi.cards[0].free = free + runtime;
+                multi.host_pinnable = budget;
                 basalt::model::MemoryPlan plan;
-                plan_memory(two, plan);
-                check(loaded.map_embd_host == fits && plan.why.empty() && plan.cards.size() == 1 &&
-                          plan.cards[0].weights == loaded.gpu_weights && plan.host.pinned == kv_pins + (fits ? te_bytes : 0),
-                      fits ? "two unaligned slots leave exactly enough pins for the embedding"
-                           : "one byte short after rounding each slot's K and V keeps the embedding on the card");
-            }
+                plan_memory(multi, plan);
+                return plan;
+            };
+            // Find the full pool boundary independently, with no pins left for the embedding.
+            const uint64_t fit_pool = least_room([&](uint64_t f) { return dry(f, kv_pins).why.empty(); });
+            const auto agrees_pool = [&](uint64_t free, uint64_t budget, bool spill, bool fits) {
+                auto loaded = plan_single_card_placement(p8, multi.req, multi.context, kv, free, true, budget);
+                if (!loaded.map_embd_host)
+                    place_host_embedding(loaded, p8, multi.req, multi.context, kv, free - all_weights + embd_vram, loaded.reserve, budget, 0);
+                const auto plan = dry(free, budget);
+                return loaded.map_embd_host == spill && plan.why.empty() == fits && plan.cards.size() == 1 &&
+                       plan.cards[0].weights == loaded.gpu_weights && plan.host.pinned == kv_pins + (spill ? te_bytes : 0);
+            };
+            const auto measured = [&](uint64_t free) {
+                auto pl = plan_single_card_placement(p8, multi.req, multi.context, kv, free, true, kv_pins + te_bytes);
+                place_host_embedding(pl, p8, multi.req, multi.context, kv, free - all_weights + embd_vram,
+                                     pl.reserve, kv_pins + te_bytes, kAutoUncounted);
+                return pl.map_embd_host;
+            };
+            const uint64_t measured_fit = least_room([&](uint64_t extra) { return !measured(fit_pool - 1 + extra); }) + fit_pool - 1;
+            check(measured_fit > fit_pool && measured_fit <= fit_pool + kAutoUncounted &&
+                      !measured(measured_fit) && measured(measured_fit - 1),
+                  "loader counts pending multi-slot resources at the pool boundary");
+            check(agrees_pool(fit_pool, kv_pins + te_bytes, false, true), "full pool boundary keeps the embedding on device");
+            check(agrees_pool(fit_pool - 1, kv_pins + te_bytes, true, true), "one byte below the full pool boundary spills");
+            check(agrees_pool(fit_pool - embd_vram - 1, kv_pins + te_bytes, false, false),
+                  "a pool still short after moving the table is refused");
+            check(agrees_pool(fit_pool - 1, kv_pins + te_bytes - 1, false, false),
+                  "unaligned slots reserve each rounded K and V array before spilling");
         }
         ask.req.kv_host_vmm_auto = true;
 

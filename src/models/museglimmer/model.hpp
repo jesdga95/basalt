@@ -213,7 +213,12 @@ inline bool allow_selector_offload(const model::LoadRequest& req) {
 SingleCardPlacement decide_single_card_placement(const Pack& pack, uint64_t packed_weights, uint64_t workspace,
                                                  uint64_t reserve, uint64_t conv, uint64_t free_vram,
                                                  bool vram_known, std::optional<uint64_t> host_pinnable,
-                                                 bool draft = true, bool host_kv = false);
+                                                 bool draft = true);
+
+/// Test the explicit host-KV pool with and without the deferred input table.
+void place_host_embedding(SingleCardPlacement& pl, const Pack& pack, const model::LoadRequest& req, int64_t want,
+                          KvType kv, uint64_t free_before_table, uint64_t reserve, std::optional<uint64_t> pins,
+                          uint64_t attach_margin);
 
 /// The other weights are in place. Would moving just token_embd to host recover a conversation that no longer fits?
 bool embedding_spill_fits(uint64_t table_bytes, uint64_t one_conv, uint64_t free_vram, bool has_scale);
