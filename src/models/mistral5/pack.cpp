@@ -154,8 +154,9 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         std::istringstream ls(line);
         long long l, gu, dt;
         unsigned long long off, by;
-        if (!(ls >> l >> gu >> dt >> off >> by) || l < 0 || l >= n_layers || seen[(size_t) l] || gu != kTypeMxfp4 ||
-            dt != kTypeMxfp4) {
+        if (!(ls >> l >> gu >> dt >> off >> by) || l < 0 || l >= n_layers || seen[(size_t) l] ||
+            !((gu == kTypeMxfp4 && dt == kTypeMxfp4) ||
+              kernels::native_expert_supported((int) gu, (int) dt, g.n_latent, g.n_ff_exp))) {
             err = "experts.layout: bad line '" + line + "'";
             return false;
         }

@@ -45,11 +45,19 @@ constexpr int kMaxDrafts = 3;
 // are given rows kDraftCtxMin at a time
 constexpr int64_t kDraftCtxRows = 512, kDraftCtxPromptRows = 384, kDraftCtxMin = 4;
 
-/// An MXFP8 matrix (type 46) [rows][K] on the card.
+/// One slice of a concatenated projection whose source GGUF tensors have distinct quant types (e.g. GDP q/k/v/gate).
+struct MatPart {
+    const uint8_t* w = nullptr;
+    int64_t row0 = 0, rows = 0;
+    int type = kTypeMxfp8;
+};
+/// A quantized matrix [rows][K] on the card: MXFP8 (type 46), native IQ/K-quant, or mixed-type `parts`.
 struct Mx8 {
     const uint8_t* w = nullptr;
     int64_t rows = 0, K = 0;
+    int type = kTypeMxfp8;
     bool paired = false;
+    std::vector<MatPart> parts = {};
 };
 /// A BF16 matrix [rows][K] on the card.
 struct Bf16 {
@@ -239,6 +247,8 @@ private:
 
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err);
     bool mx8(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx8& m, std::string& err);
+    bool mx8_or_parts(const std::string& name, const std::vector<std::pair<std::string, int64_t>>& parts, int64_t rows,
+                      int64_t K, core::LoadPlan& reads, int file, Mx8& m, std::string& err);
     bool bf16(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Bf16& m, std::string& err);
     bool ports(const std::string& b, const char* port, core::LoadPlan& reads, int file, Ports& p, std::string& err);
     bool sdsa(const std::string& b, core::LoadPlan& reads, int file, SdsaWeights& w, std::string& err);

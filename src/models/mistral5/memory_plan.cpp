@@ -54,7 +54,9 @@ struct Dense {
         for (const char* k : {"_read", "_write", "_retain"}) add(b + port + k);
     }
     void sdsa(const std::string& b) {
-        for (const char* n : {"attn_qkv", "attn_out", "idx_q", "idx_kw", "idx_q_norm", "idx_q_norm_b", "idx_k_norm", "idx_k_norm_b"}) add(b + n);
+        if (pk.find(b + "attn_qkv")) add(b + "attn_qkv");
+        else for (const char* n : {"attn_q", "attn_k", "attn_v"}) add(b + n);
+        for (const char* n : {"attn_out", "idx_q", "idx_kw", "idx_q_norm", "idx_q_norm_b", "idx_k_norm", "idx_k_norm_b"}) add(b + n);
     }
     void moe(const std::string& b) {
         for (const char* n : {"moe_norm", "moe_router_bias", "moe_lat_norm", "moe_router", "moe_lat_down", "moe_lat_up", "shexp_up", "shexp_down"})
@@ -310,7 +312,9 @@ uint64_t dense_weight_bytes(const Pack& pack, bool mtp, std::string& missing) {
         d.add(n + "attn_norm");
         d.ports(n, "attn");
         if (b.kind == Kind::Gdp) {
-            for (const char* k : {"gdp_in", "gdp_out", "gdp_ab", "gdp_conv", "gdp_a_log", "gdp_dt_bias", "gdp_norm"}) d.add(n + k);
+            if (pack.find(n + "gdp_in")) d.add(n + "gdp_in");
+            else for (const char* k : {"gdp_q", "gdp_k", "gdp_v", "gdp_gate"}) d.add(n + k);
+            for (const char* k : {"gdp_out", "gdp_ab", "gdp_conv", "gdp_a_log", "gdp_dt_bias", "gdp_norm"}) d.add(n + k);
         } else {
             d.sdsa(n);
         }

@@ -301,9 +301,19 @@ void Session::draft_chain(int n, int64_t keys) {
         // map (as sample_greedy_top_prob leaves it), else its log probability (as row_logprobs)
         const Mx8& head = m_.draft_head();
         float* lp = ds_.lp + (size_t) j * bk::kLogprobStride;
-        bk::native_quantize_q8_1(w.hn, w.xq, E, 1, stream_);
-        bk::mx_screen_top1(m_.head_screen(), head.w, w.xq, E, head.rows, m_.draft_map(), ds_.screen, ds_.io + kMaxDrafts + 1 + j,
-                           m_.draft_map() ? lp : nullptr, m_.draft_map() ? nullptr : lp, stream_);
+        if (m_.head_screen() && head.type == kTypeMxfp8) {
+            bk::native_quantize_q8_1(w.hn, w.xq, E, 1, stream_);
+            bk::mx_screen_top1(m_.head_screen(), head.w, w.xq, E, head.rows, m_.draft_map(), ds_.screen, ds_.io + kMaxDrafts + 1 + j,
+                               m_.draft_map() ? lp : nullptr, m_.draft_map() ? nullptr : lp, stream_);
+        } else {
+            mx8(w, head, w.hn, 1, logits_);
+            bk::SamplerParams greedy;
+            greedy.greedy = true;
+            greedy.temperature = 0.f;
+            int32_t* pick = ds_.io + kMaxDrafts + 1 + j;
+            bk::sample_tokens(logits_, 1, (int) head.rows, nullptr, 0, greedy, pick, stream_);
+            bk::row_logprobs(logits_, 1, (int) head.rows, pick, 0, lp, static_cast<float*>(ds_.screen), stream_);
+        }
     }
 }
 

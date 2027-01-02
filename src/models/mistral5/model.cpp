@@ -82,6 +82,10 @@ uint64_t draft_head_bytes(const Geometry& g, size_t ids) {
 }
 
 bool Mistral5Model::draft_vocab(std::string& err) {
+    if (head_[0].type != kTypeMxfp8) {
+        basalt::log::info("basalt mistral5", "draft head: the whole vocabulary (type %d head)", head_[0].type);
+        return true;
+    }
     const int V = (int) pack_.geo.n_vocab;
     std::vector<int32_t> ids;
     std::string path, note;
@@ -193,8 +197,12 @@ float* Mistral5Model::small(const std::string& name, uint64_t floats, core::Load
 bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx8& m,
                         std::string& err) {
     const TensorRef* t = pack_.find(name);
-    if (!t || t->type != kTypeMxfp8 || K % 128 || rows % 16 || t->bytes != mx8_bytes(rows, K)) {
-        err = name + (t ? " is not MXFP8 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
+    if (!t || !(is_native_mat_type(t->type) || t->type == kTypeBF16) || t->bytes != mat_bytes(t->type, rows, K) ||
+        (t->type == kTypeMxfp8 && (K % 128 || rows % 16)) ||
+        (t->type != kTypeMxfp8 && t->type != kTypeBF16 && (K % 256 || kernels::iq_row_bytes(t->type, K) == 0))) {
+        err = name + (t ? " has unsupported type/size [" + std::to_string(rows) + "][" + std::to_string(K) + "] (type " +
+                              std::to_string(t->type) + ")"
+                        : " is missing");
         return false;
     }
     void* p = dense_buf(t->bytes);
@@ -209,8 +217,46 @@ bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::
     it.dev = p;
     it.device = device_;
     reads.add(it);
-    m = {static_cast<const uint8_t*>(p), rows, K};
+    m = {static_cast<const uint8_t*>(p), rows, K, t->type, false, {}};
     weight_bytes_ += t->bytes;
+    return true;
+}
+
+bool Mistral5Model::mx8_or_parts(const std::string& name, const std::vector<std::pair<std::string, int64_t>>& parts,
+                                 int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx8& m, std::string& err) {
+    if (pack_.find(name)) return mx8(name, rows, K, reads, file, m, err);
+    m = {nullptr, rows, K, kTypeMxfp8, false, {}};
+    int64_t row0 = 0;
+    for (const auto& [pname, prows] : parts) {
+        const TensorRef* t = pack_.find(pname);
+        if (!t || !(is_native_mat_type(t->type) || t->type == kTypeBF16) || t->bytes != mat_bytes(t->type, prows, K) ||
+            (t->type == kTypeMxfp8 && (K % 128 || prows % 16)) ||
+            (t->type != kTypeMxfp8 && t->type != kTypeBF16 && (K % 256 || kernels::iq_row_bytes(t->type, K) == 0))) {
+            err = pname + (t ? " has unsupported part type/size [" + std::to_string(prows) + "][" + std::to_string(K) +
+                                   "] (type " + std::to_string(t->type) + ")"
+                             : " is missing");
+            return false;
+        }
+        void* p = dense_buf(t->bytes);
+        if (!p) {
+            err = "out of device memory loading " + pname;
+            return false;
+        }
+        core::LoadItem it;
+        it.file = file;
+        it.off = t->offset;
+        it.bytes = t->bytes;
+        it.dev = p;
+        it.device = device_;
+        reads.add(it);
+        m.parts.push_back({static_cast<const uint8_t*>(p), row0, prows, t->type});
+        row0 += prows;
+        weight_bytes_ += t->bytes;
+    }
+    if (row0 != rows) {
+        err = name + ": parts sum to " + std::to_string(row0) + " rows, expected " + std::to_string(rows);
+        return false;
+    }
     return true;
 }
 
@@ -248,8 +294,11 @@ bool Mistral5Model::sdsa(const std::string& b, core::LoadPlan& reads, int file, 
     const Geometry& g = pack_.geo;
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.head_dim;
     const int64_t kw_rows = ((int64_t) g.idx_dim + g.idx_heads + 15) / 16 * 16;
-    return mx8(b + "attn_qkv", qd + 2 * g.head_dim, E, reads, file, w.qkv, err) && mx8(b + "attn_out", E, qd, reads, file, w.out, err) &&
-           mx8(b + "idx_q", (int64_t) g.idx_heads * g.idx_dim, E, reads, file, w.idx_q, err) &&
+    return mx8_or_parts(b + "attn_qkv", {{b + "attn_q", qd}, {b + "attn_k", g.head_dim}, {b + "attn_v", g.head_dim}},
+                        qd + 2 * g.head_dim, E, reads, file, w.qkv, err) &&
+           mx8(b + "attn_out", E, qd, reads, file, w.out, err) &&
+           mx8_or_parts(b + "idx_q", {{b + "idx_q", (int64_t) g.idx_heads * g.idx_dim}},
+                        (int64_t) g.idx_heads * g.idx_dim, E, reads, file, w.idx_q, err) &&
            bf16(b + "idx_kw", kw_rows, E, reads, file, w.idx_kw, err) &&
            (w.q_norm = small(b + "idx_q_norm", (uint64_t) E, reads, file, err)) &&
            (w.q_norm_b = small(b + "idx_q_norm_b", (uint64_t) E, reads, file, err)) &&
@@ -366,7 +415,11 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
             w.state = n_gdp++;
             GdpWeights& d = w.gdp;
             const int64_t in_rows = gs.conv_cols() + gs.out_cols();
-            if (!mx8(b + "gdp_in", in_rows, E, reads, file, d.in, err) || !mx8(b + "gdp_out", E, gs.out_cols(), reads, file, d.out, err) ||
+            if (!mx8_or_parts(b + "gdp_in",
+                              {{b + "gdp_q", gs.q_cols()}, {b + "gdp_k", gs.k_cols()}, {b + "gdp_v", gs.v_cols()},
+                               {b + "gdp_gate", gs.out_cols()}},
+                              in_rows, E, reads, file, d.in, err) ||
+                !mx8(b + "gdp_out", E, gs.out_cols(), reads, file, d.out, err) ||
                 !bf16(b + "gdp_ab", (int64_t) gs.heads * (1 + gs.n), E, reads, file, d.ab, err) ||
                 !(d.conv = S("gdp_conv", (uint64_t) gs.conv_cols() * gs.conv)) || !(d.a_log = S("gdp_a_log", (uint64_t) gs.heads)) ||
                 !(d.dt_bias = S("gdp_dt_bias", (uint64_t) gs.heads)) || !(d.norm = S("gdp_norm", (uint64_t) gs.out_cols())))
@@ -394,17 +447,23 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         mtp_ = true;
         drafts_ = std::min({req.spec - 1, g.mtp_depth, kMaxDrafts});
         if (!draft_vocab(err)) return fail(err);
-        // the drafts pick from the draft head through a 2-bit copy of its rows: the rows near the copy's best scored exactly
+        // the drafts pick from the draft head through a 2-bit copy of its rows (MXFP8 heads only; native IQ/K-quant heads
+        // score directly through mx8())
         const int64_t dv = dmap_[0] ? dhead_[0].rows : V;
-        if (!basalt::kernels::mx_screen_supported((int) E) ||
-            !(head_screen_[0] = (uint8_t*) device_buf(basalt::kernels::mx_screen_bytes((int) E, dv))))
-            return fail("the draft head's 2-bit copy: " + std::to_string(basalt::kernels::mx_screen_bytes((int) E, dv) >> 20) + " MiB");
-        basalt::log::info("basalt mistral5", "draft head: a 2-bit copy of its %lld rows, %.0f MiB", (long long) dv,
-                          (double) basalt::kernels::mx_screen_bytes((int) E, dv) / (1 << 20));
+        if (head_[0].type == kTypeMxfp8) {
+            if (!basalt::kernels::mx_screen_supported((int) E) ||
+                !(head_screen_[0] = (uint8_t*) device_buf(basalt::kernels::mx_screen_bytes((int) E, dv))))
+                return fail("the draft head's 2-bit copy: " + std::to_string(basalt::kernels::mx_screen_bytes((int) E, dv) >> 20) + " MiB");
+            basalt::log::info("basalt mistral5", "draft head: a 2-bit copy of its %lld rows, %.0f MiB", (long long) dv,
+                              (double) basalt::kernels::mx_screen_bytes((int) E, dv) / (1 << 20));
+        }
     }
-    for (const ExpertLayer& el : pack_.experts)
-        if (el.blob_bytes != (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17)
-            return fail("experts.layout: a blob is not an MXFP4 [up | down] expert of the geometry");
+    for (const ExpertLayer& el : pack_.experts) {
+        kernels::NativeExpertLayout L = kernels::native_expert_layout(el.gu_type, el.d_type, g.n_latent, g.n_ff_exp);
+        kernels::native_expert_gateless(L, g.clamp);
+        if (el.blob_bytes != L.bytes)
+            return fail("experts.layout: a blob size does not match a gateless [up | down] expert of the geometry");
+    }
 
     // [vision] the encoder's weights in page-locked RAM; an encode borrows its buffers from the expert tier's slots
     if (req.vision) {
@@ -451,8 +510,9 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     if (need + reserved > free_b)
         return {model::Status::Error, core::refuse_settings(models::context_room_refusal(want, need + reserved, reserved, free_b))};
     ctx_ = want;
-    // the verify head's 2-bit copy (mx_vhead), before the tier takes the card
-    if (vhead_bytes(g, pack_.experts, sz, req.expert_cache, free_b, (uint64_t) reserve.mib * kMiB) > 0) {
+    // the verify head's 2-bit copy (mx_vhead), before the tier takes the card (MXFP8 heads only)
+    if (head_[0].type == kTypeMxfp8 &&
+        vhead_bytes(g, pack_.experts, sz, req.expert_cache, free_b, (uint64_t) reserve.mib * kMiB) > 0) {
         const size_t pb = basalt::kernels::mx_vproxy_bytes((int) E, V);
         vproxy_[0] = static_cast<uint8_t*>(device_buf(pb));
         vhead_scr_ = vproxy_[0] ? device_buf(basalt::kernels::mx_vhead_scratch_bytes()) : nullptr;
@@ -539,7 +599,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     s.shared_ram_ok = true;  // pool replicas may share one canonical RAM expert region (ExpertTier gates it)
     if (layers == (int) std::size(kLayerSlotWeights) || layers == (int) std::size(kLayerSlotWeights) - 1)   // the drafter's block last
         s.layer_weights.assign(std::begin(kLayerSlotWeights), std::begin(kLayerSlotWeights) + layers);
-    if (g.mtp_layers > 0 && layers == g.n_moe) {   // no drafter: the profile still ranks the drafter's layer too, which the tier drops
+    if ((g.mtp_layers > 0 || (layers == 28 && g.n_expert == 512)) && layers == g.n_moe) {   // no drafter: the profile still ranks the drafter's layer too, which the tier drops
         s.profile_layers = g.n_moe + 1;
         s.profile_layer_lo = 0;
     }
@@ -549,7 +609,10 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
         s.host.bytes = [kv_host] { return kv_host; };
         reads.planned_ram_bytes += kv_host;
     }
-    s.sparse_down = true;
+    bool all_mxfp4 = true;
+    for (const ExpertLayer& el : pack_.experts)
+        if (el.gu_type != kTypeMxfp4 || el.d_type != kTypeMxfp4) all_mxfp4 = false;
+    s.sparse_down = all_mxfp4;
     // The final layer is the drafter. Its weights keep the pack layout.
     if (slots_ == 1 && mtp_ && req.gpus.cards.size() <= 1 && g.n_moe == 28 && layers == g.n_moe + 1 &&
         g.n_expert == 512 && g.n_used == 10 && (req.expert_cache <= 0 || req.diag_tier_frozen))
@@ -583,7 +646,9 @@ bool Mistral5Model::pack_paired_downs(int rank, std::string& err) {
     if (slots_ > 1) return true;   // batch windows can exceed 32 rows; keep paired layout for solo windows
     namespace mx = basalt::prefill::mxfp8;
     auto fits = [](const Mx8& m) {
-        if (!m.w || m.rows != 3072 || (m.K != 2048 && m.K != 4096 && m.K != 6144 && m.K != 12288)) return false;
+        if (!m.w || m.type != kTypeMxfp8 || !m.parts.empty() || m.rows != 3072 ||
+            (m.K != 2048 && m.K != 4096 && m.K != 6144 && m.K != 12288))
+            return false;
         return mx::dense_paired_shape_fits(m.K, m.rows, m.w);
     };
     size_t max_b = 0;

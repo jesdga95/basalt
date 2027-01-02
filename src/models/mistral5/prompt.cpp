@@ -18,6 +18,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/log.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/prefill/mx8_dense.hpp"
 #include "models/mistral5/experts.hpp"
@@ -249,11 +250,18 @@ cudaError_t PromptPath::alloc_all() {
     // output. Once the experts have been combined, the latent, indexer and key products
     // can use the update if the normalized latent lives separately in xr. The products
     // writing the update use xa beyond the scan output (attention has finished reading xa).
+    // When a GDP block is not MXFP8 in/out, PromptPath::bf16 (gdp_ab) and gdp_gate_norm write
+    // act_ while w_->proj is live; aliasing act_ onto w_->upd (which overlays w_->proj when
+    // overlay is active) clobbers upper rows of Q/K/V/gate in w_->proj.
+    const bool gdp_uses_act = std::any_of(m_.blocks().begin(), m_.blocks().end(), [](const BlockWeights& b) {
+        return b.b.kind == Kind::Gdp && (b.gdp.in.type != kTypeMxfp8 || !b.gdp.in.parts.empty() ||
+                                         b.gdp.out.type != kTypeMxfp8 || !b.gdp.out.parts.empty());
+    });
     const int64_t width = std::max<int64_t>(g.n_embd, (int64_t) g.n_head * g.head_dim);
     const size_t half = (size_t) R * g.n_embd * sizeof(uint16_t);
     own_scan_bufs_ = false;
-    inp_alias_ = ok && w_->latn == w_->xr && 2 * g.gdp.out_cols() <= g.n_embd && mx::act_bytes(R, width) <= half &&
-                 input_bytes(g, R, true) <= 2 * half;
+    inp_alias_ = ok && !gdp_uses_act && w_->latn == w_->xr && 2 * g.gdp.out_cols() <= g.n_embd &&
+                 mx::act_bytes(R, width) <= half && input_bytes(g, R, true) <= 2 * half;
     if (inp_alias_) {
         route_act_ = reinterpret_cast<uint16_t*>(w_->routed);
         act_ = reinterpret_cast<uint16_t*>(w_->upd);
@@ -296,6 +304,10 @@ void PromptPath::free_all() {
         kv_stage_loan_ = false;
         kv_stage_ = nullptr;
     }
+    if (mmq_ids_) { cudaFree(mmq_ids_); mmq_ids_ = nullptr; mmq_ids_cap_ = 0; }
+    if (mmq_xq_) { cudaFree(mmq_xq_); mmq_xq_ = nullptr; mmq_xq_cap_ = 0; }
+    if (mmq_xq_h_) { cudaFree(mmq_xq_h_); mmq_xq_h_ = nullptr; mmq_xq_h_cap_ = 0; }
+    if (mmq_h_) { cudaFree(mmq_h_); mmq_h_ = nullptr; mmq_h_cap_ = 0; }
     kv_stage_cap_ = 0;
     kv_pass_end_ = 0;
     kv_chunk_end_ = 0;
@@ -656,8 +668,6 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         basalt::log::info("basalt mistral5", "prompt path: passes of %d chunks of %d rows%s (the experts off the card copied in once a "
                           "pass)", pass_cap(), rows_, tail.c_str());
     }
-    bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
-    bk::native_expert_gateless(L, g.clamp);
     // A direct host KV read can stall an entire pass. Give one layer priority over the optional
     // scan buffers, before lent_copy assigns the remaining prefix to displaced experts.
     if (m_.kv_host_vmm() && !protect && boundary_ < 0 && bufs_.base && bufs_.left && m_.context() > 0) {
@@ -687,6 +697,9 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     ram_.assign((size_t) NL, {});
     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
     for (int l = 0; l < NL; ++l) {
+        const ExpertLayer& el = m_.pack().experts.empty() ? ExpertLayer{kTypeMxfp4, kTypeMxfp4, 0, 0} : m_.pack().experts[(size_t) l];
+        bk::NativeExpertLayout L = bk::native_expert_layout(el.gu_type, el.d_type, g.n_latent, g.n_ff_exp);
+        bk::native_expert_gateless(L, g.clamp);
         int k = 0, nb = 0, tail = stage_n_;
         const int occupied = l < banks_ ? 0 : (int) ram_[(size_t) l - banks_].size();
         for (int e = 0; e < NE; ++e) {

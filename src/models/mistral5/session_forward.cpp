@@ -35,8 +35,9 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, kv_rows = 2LL * g_.head_dim, kwr = s.idx_kw.rows;
     const int H = keys_only ? 0 : g_.idx_heads;
-    const bool mx_slice = keys_only && !w.prompt && rows <= kRows && !s.qkv.paired &&
-                          s.qkv.K % 128 == 0 && qd % 16 == 0 && s.qkv.rows == qd + kv_rows && kv_rows % 16 == 0;
+    const bool mx_slice = keys_only && !w.prompt && rows <= kRows && !s.qkv.paired && s.qkv.type == kTypeMxfp8 &&
+                          s.qkv.parts.empty() && s.qkv.K % 128 == 0 && qd % 16 == 0 && s.qkv.rows == qd + kv_rows &&
+                          kv_rows % 16 == 0;
     const int64_t ld = mx_slice ? kv_rows : s.qkv.rows;
     const int64_t k_off = mx_slice ? 0 : qd;
     if (mx_slice) {
@@ -46,7 +47,7 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
         mx8(w, kv, xq ? nullptr : x, rows, w.proj);
         adapt(w, {{At::K, w.proj}, {At::V, w.proj + g_.head_dim}}, ld, x, rows, w.ad_z);
     } else {
-        mx8(w, s.qkv, xq ? nullptr : x, rows, w.proj);
+        mx8(w, s.qkv, (xq && s.qkv.parts.empty()) ? nullptr : x, rows, w.proj);
         adapt(w, {{At::Q, w.proj}, {At::K, w.proj + qd}, {At::V, w.proj + qd + g_.head_dim}}, ld, x, rows, w.ad_z);
     }
     bf16(w, s.idx_kw.w, kwr, E, x, rows, w.kw, kwr);
@@ -415,10 +416,11 @@ void Session::decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t*
         bk::moe_plan(ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_,
                      ex.tally(mw.layer));
     }
-    bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
+    const ExpertLayer& el = m_.pack().experts[(size_t) mw.layer];
+    bk::NativeExpertLayout L = bk::native_expert_layout(el.gu_type, el.d_type, LT, g_.n_ff_exp);
     bk::native_expert_gateless(L, g_.clamp);
-    L.colmajor_down = m_.tier() && m_.tier()->fmt(mw.layer).sparse_down;
-    L.down_sectors = m_.tier() && m_.tier()->fmt(mw.layer).down_sectors;
+    L.colmajor_down = el.d_type == kTypeMxfp4 && m_.tier() && m_.tier()->fmt(mw.layer).sparse_down;
+    L.down_sectors = el.d_type == kTypeMxfp4 && m_.tier() && m_.tier()->fmt(mw.layer).down_sectors;
     const int pairs = rows * k;
     bk::native_expert_grouped(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, std::min(pairs, g_.n_expert), pairs, w.exq,
                               w.ex_scr, w.ex_rows, stream_);
@@ -431,7 +433,8 @@ void Session::glu(Work& w, float* h, int64_t n) {
 
 void Session::window_mlp(Work& w, const Mx8& up, const Mx8& down, int rows, bool xq) {
     const bool apart = touched(w, At::Up) || touched(w, At::Down);   // the fused call shows no hidden row
-    if (!apart && !up.paired && rows <= 16 && up.K % 128 == 0 && up.rows % 16 == 0) {
+    if (!apart && !up.paired && up.type == kTypeMxfp8 && down.type == kTypeMxfp8 && up.parts.empty() &&
+        down.parts.empty() && rows <= 16 && up.K % 128 == 0 && up.rows % 16 == 0) {
         if (!xq) bk::native_quantize_q8_1(w.xf, w.xq, (int) up.K, rows, stream_);
         bk::native_mxfp8_mmvq_relu2_q8_1(up.w, w.xq, w.ffh, (int) up.K, (int) up.rows, rows, g_.clamp, stream_);
         if (down.paired) bk::native_mxfp8_paired_mmvq(down.w, w.ffh, w.upd, (int) down.K, rows, stream_);
@@ -489,6 +492,21 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             step({b.ffn.read, b.ffn_norm, w.xf}, {}, 1);
             mid();
             adapted_mlp(w, up, down, rows);
+        } else if (up.type != kTypeMxfp8 || down.type != kTypeMxfp8 || !up.parts.empty() || !down.parts.empty()) {
+            step({b.ffn.read, b.ffn_norm, w.xf}, {}, 1);
+            mid();
+            // w.ffh is not sized for unadapted prompt chunks; use a bounded device tile.
+            const int tile = std::max(1, std::min(rows, (int) ((32ull << 20) / ((size_t) up.rows * sizeof(float)))));
+            float* ffh = nullptr;
+            if (cudaMallocAsync(&ffh, (size_t) tile * (size_t) up.rows * sizeof(float), stream_) != cudaSuccess)
+                throw std::runtime_error("mistral5 prompt iq mlp: out of device memory for hidden tile");
+            for (int r0 = 0; r0 < rows; r0 += tile) {
+                const int n = std::min(tile, rows - r0);
+                prompt_->mx8(up, w.xf + (size_t) r0 * up.K, n, ffh, stream_);
+                relu2(ffh, ffh, (int64_t) n * up.rows, g_.clamp, stream_);
+                prompt_->mx8(down, ffh, n, w.upd + (size_t) r0 * down.rows, stream_);
+            }
+            cudaFreeAsync(ffh, stream_);
         } else {
             step({b.ffn.read, b.ffn_norm, nullptr, nullptr, prompt_->input_planes()}, {}, 1);
             mid();
@@ -526,7 +544,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             moe_finish(w, b.moe, rows, true, w.routed, bi + 1 < blocks.size() ? &blocks[bi + 1] : nullptr, overlap);
         };
         StreamRead attn{b.attn.read, b.attn_norm, w.xa, xq};
-        if (!fork && b.b.kind == Kind::Gdp) {
+        if (!fork && b.b.kind == Kind::Gdp && b.gdp.in.type == kTypeMxfp8 && b.gdp.in.parts.empty()) {
             // Both projections read after the routed branch has used the prompt's own input planes.
             // The BF16 rows and the MXFP8 planes (33 bytes per 32 values) fit in the FP32 rows.
             attn.out = nullptr;
@@ -535,10 +553,15 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         }
         // Keep synchronous when At::Up/At::Down adapters run: with inp_alias_, w.xf == w.xr == w.latn,
         // so mid()'s latent_combine(..., w.latn) would overwrite w.xf before adapted_mlp() reads it.
+        // Also keep synchronous for non-MXFP4 experts, which read FP32 w.lat instead of quantized route_act_.
+        const bool moe_mxfp4 = b.moe.layer < 0 ||
+                               (m_.pack().experts[(size_t) b.moe.layer].gu_type == kTypeMxfp4 &&
+                                m_.pack().experts[(size_t) b.moe.layer].d_type == kTypeMxfp4);
         const bool scan_beside = !fork && b.b.kind == Kind::Gdp && prompt_->own_scan_bufs() &&
-                                 !touched(w, At::Up) && !touched(w, At::Down);
+                                 !touched(w, At::Up) && !touched(w, At::Down) && moe_mxfp4;
         // A routed read's experts are still on their way while the mixer runs; their products come where scan_beside collects its rows.
-        const bool experts_behind = !fork && b.moe.layer >= 0 && prompt_->mixer_first(b.moe.layer) && !touched(w, At::Up) && !touched(w, At::Down);
+        const bool experts_behind = !fork && b.moe.layer >= 0 && prompt_->mixer_first(b.moe.layer) && !touched(w, At::Up) &&
+                                    !touched(w, At::Down) && moe_mxfp4;
         if (b.moe.layer >= 0) {
             StreamRead routed_rd{b.moe.read, b.moe.norm, w.xr, nullptr};
             if (!fork) {

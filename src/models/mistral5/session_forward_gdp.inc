@@ -129,7 +129,62 @@ void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y) {
         prompt_->mx8(m, x, rows, y, stream_);
         return;
     }
-    if (x) bk::native_quantize_q8_1(x, w.xq, (int) m.K, rows, stream_);
+    if (m.parts.empty() && m.type == kTypeBF16) {
+        bk::bf16_gemv_fp32_mmvf_multi(x, m.K, reinterpret_cast<const uint16_t*>(m.w), y, m.rows, m.K, m.rows, rows, stream_);
+        return;
+    }
+    const bool need_q = m.parts.empty() || [&] {
+        for (const MatPart& pt : m.parts)
+            if (pt.type != kTypeBF16) return true;
+        return false;
+    }();
+    if (x && need_q) bk::native_quantize_q8_1(x, w.xq, (int) m.K, rows, stream_);
+    if (!m.parts.empty()) {
+        for (const MatPart& pt : m.parts) {
+            if (pt.type == kTypeBF16) {
+                bk::bf16_gemv_fp32_mmvf_multi(x, m.K, reinterpret_cast<const uint16_t*>(pt.w), y + pt.row0, m.rows,
+                                              m.K, pt.rows, rows, stream_);
+                continue;
+            }
+            if (rows == 1) {
+                if (pt.type == kTypeMxfp8)
+                    bk::native_mxfp8_mmvq(pt.w, w.xq, y + pt.row0, (int) m.K, (int) pt.rows, 1, stream_);
+                else
+                    bk::iq_mmvq(pt.type, pt.w, w.xq, y + pt.row0, (int) m.K, (int) pt.rows, 1, stream_);
+            } else {
+                // Multi-row mixed-type part: write contiguous to w.ffh (if large enough) or w.ad_z? Use a device temp.
+                float* tmp = nullptr;
+                const size_t tmp_b = (size_t) rows * (size_t) pt.rows * sizeof(float);
+                if (cudaMallocAsync(&tmp, tmp_b, stream_) != cudaSuccess)
+                    throw std::runtime_error("mistral5 decode: out of device memory for mixed-type part output");
+                const int64_t qstride = m.K / 32 * 36;  // block_q8_1 = 36 bytes
+                for (int c0 = 0; c0 < rows; c0 += 8) {
+                    const int nc = std::min(8, rows - c0);
+                    const void* xq_c = static_cast<const uint8_t*>(w.xq) + (size_t) c0 * (size_t) qstride;
+                    float* y_c = tmp + (size_t) c0 * (size_t) pt.rows;
+                    if (pt.type == kTypeMxfp8)
+                        bk::native_mxfp8_mmvq(pt.w, xq_c, y_c, (int) m.K, (int) pt.rows, nc, stream_);
+                    else
+                        bk::iq_mmvq(pt.type, pt.w, xq_c, y_c, (int) m.K, (int) pt.rows, nc, stream_);
+                }
+                cudaMemcpy2DAsync(y + pt.row0, (size_t) m.rows * sizeof(float), tmp,
+                                  (size_t) pt.rows * sizeof(float), (size_t) pt.rows * sizeof(float), (size_t) rows,
+                                  cudaMemcpyDeviceToDevice, stream_);
+                cudaFreeAsync(tmp, stream_);
+            }
+        }
+        return;
+    }
+    if (m.type != kTypeMxfp8) {
+        const int64_t qstride = m.K / 32 * 36;  // block_q8_1 = 36 bytes
+        for (int c0 = 0; c0 < rows; c0 += 8) {
+            const int nc = std::min(8, rows - c0);
+            const void* xq_c = static_cast<const uint8_t*>(w.xq) + (size_t) c0 * (size_t) qstride;
+            float* y_c = y + (size_t) c0 * (size_t) m.rows;
+            bk::iq_mmvq(m.type, m.w, xq_c, y_c, (int) m.K, (int) m.rows, nc, stream_);
+        }
+        return;
+    }
     if (rows == 32 && bk::native_mxfp8_full32(m.w, w.xq, y, (int) m.K, (int) m.rows, m.paired, w.scores,
                                               (size_t) w.score_cap * sizeof(float), stream_))
         return;
@@ -167,7 +222,12 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
     float* ab = window && !batch ? rec_ab_ + (size_t) b.state * stride * abw : w.ab;
     const int64_t lab = window ? abw : abw + (int64_t) s.heads * s.rec_n();   // a prompt slice's rows keep their inner products after the decays
     if (w.prompt_rows(rows)) {
-        prompt_->gdp_input(b.gdp, reinterpret_cast<const uint16_t*>(w.xa), rows, w.proj, ab, lab, stream_);
+        if (b.gdp.in.type == kTypeMxfp8 && b.gdp.in.parts.empty()) {
+            prompt_->gdp_input(b.gdp, reinterpret_cast<const uint16_t*>(w.xa), rows, w.proj, ab, lab, stream_);
+        } else {
+            prompt_->mx8(b.gdp.in, w.xa, rows, w.proj, stream_);
+            prompt_->bf16(b.gdp.ab.w, abw, E, w.xa, rows, ab, lab, stream_);
+        }
     } else {
         mx8(w, b.gdp.in, xq ? nullptr : w.xa, rows, w.proj);
         bf16(w, b.gdp.ab.w, abw, E, w.xa, rows, ab, lab);
@@ -204,13 +264,14 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
         }
     }
     const bool chunk = w.prompt_rows(rows);
-    gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, touched(w, At::Out) ? w.go : nullptr,
+    const bool out_f32 = touched(w, At::Out) || b.gdp.out.type != kTypeMxfp8 || !b.gdp.out.parts.empty();
+    gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, out_f32 ? w.go : nullptr,
                   chunk ? prompt_->input_planes() : w.xq, chunk ? GdpCodes::MXFP8 : GdpCodes::Q8_1, stream_);
     if (join_pending_) {
         cudaStreamWaitEvent(stream_, join_ev_, 0);
         join_pending_ = false;
     }
-    mx8(w, b.gdp.out, nullptr, rows, w.upd);
+    mx8(w, b.gdp.out, out_f32 ? w.go : nullptr, rows, w.upd);
     adapt(w, {{At::Out, w.upd}}, E, w.go, rows, w.ad_z);
     adapt(w, {{At::OutAfter, w.upd}}, E, w.upd, rows, w.ad_z);
 }

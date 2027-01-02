@@ -27,6 +27,9 @@
 #include "models/mistral5/prompt_file_ring.hpp"
 #include "models/mistral5/routed_split.hpp"
 
+namespace basalt::prefill::mmq {
+class Context;
+}
 namespace basalt::kernels {
 struct RouterArgs;
 }
@@ -245,6 +248,15 @@ private:
     uint16_t *route_act_ = nullptr, *act_ = nullptr, *out_act_ = nullptr;
     void* blas_ = nullptr;                           // cublasHandle_t
     void* blas_ws_ = nullptr;
+    std::unique_ptr<prefill::mmq::Context> mmq_;
+    int32_t* mmq_ids_ = nullptr;
+    size_t mmq_ids_cap_ = 0;
+    void* mmq_xq_ = nullptr;
+    size_t mmq_xq_cap_ = 0;
+    void* mmq_xq_h_ = nullptr;
+    size_t mmq_xq_h_cap_ = 0;
+    float* mmq_h_ = nullptr;
+    size_t mmq_h_cap_ = 0;
     ExpertBufs eb_;
     // the experts: [n_moe][n_expert] up and down matrix addresses; the staging of two layers' experts off the card
     const void** up_ptrs_ = nullptr;
