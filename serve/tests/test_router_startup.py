@@ -168,6 +168,24 @@ class Startup(unittest.TestCase):
         unload.assert_not_called()
         sleep.assert_not_called()
 
+    def test_shutdown_stops_the_service_first(self):
+        stopped_at_close = []
+
+        def listen(router, **kw):
+            finish = router.registry.finish
+
+            def registered():
+                for svc in router.engines:
+                    svc.engine.close = lambda s=svc: stopped_at_close.append((router.stopping, s.stopping.is_set()))
+                finish()
+
+            router.registry.finish = registered
+            return mock.MagicMock()
+
+        code, err, _, _ = self.run_main({"models": [{"model": "a.basalt"}, {"model": "b.basalt"}]}, listen=listen)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(stopped_at_close, [(True, True), (True, True)])
+
     def test_stop_after_registration_closes_model_without_boot_load(self):
         def listen(router, **kw):
             finish = router.registry.finish
