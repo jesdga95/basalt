@@ -201,7 +201,7 @@ struct SingleCardPlacement {
 /// `host_pinnable`: known page-locked host RAM budget in bytes, or nullopt when unknown.
 SingleCardPlacement decide_single_card_placement(const Pack& pack, uint64_t packed_weights, uint64_t workspace,
                                                  uint64_t reserve, uint64_t conv, uint64_t free_vram,
-                                                 bool vram_known, std::optional<uint64_t> host_pinnable);
+                                                 bool vram_known, std::optional<uint64_t> host_pinnable, bool host_kv = false);
 
 /// The other weights are in place. Would moving just token_embd to host recover a conversation that no longer fits?
 bool embedding_spill_fits(uint64_t table_bytes, uint64_t one_conv, uint64_t free_vram, bool has_scale);

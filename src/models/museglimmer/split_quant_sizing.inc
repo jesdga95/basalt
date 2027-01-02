@@ -336,8 +336,10 @@ void check_mx8_sizing(const basalt::model::GpuCards& c) {
             return plan.why.empty() && plan.cards.size() == 1 && plan.cards[0].runtime == runtime &&
                    plan.cards[0].weights == weights;
         };
-        check(host_agrees(limit, all_weights) && host_agrees(limit - 1, all_weights - embd_vram),
-              host ? "--gpu-plan accounts for host KV at both embedding boundaries"
+        check(layout.map_embd_host == host && !place(ask.cards[0].total, pins - 1).map_embd_host,
+              "host KV gets its pins before the embedding even with ample VRAM");
+        check(host_agrees(limit, host ? all_weights - embd_vram : all_weights) && host_agrees(limit - 1, all_weights - embd_vram),
+              host ? "--gpu-plan maps the embedding with host KV even when the table fits on the card"
                    : "--gpu-plan falls back to the base runtime term without host VMM");
         ask.req.kv_host_vmm_auto = true;
 

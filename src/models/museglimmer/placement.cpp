@@ -192,7 +192,7 @@ bool embedding_spill_fits(uint64_t table_bytes, uint64_t one_conv, uint64_t free
 
 SingleCardPlacement decide_single_card_placement(const Pack& pack, uint64_t packed_weights, uint64_t workspace,
                                                  uint64_t reserve, uint64_t conv, uint64_t free_vram,
-                                                 bool vram_known, std::optional<uint64_t> host_pinnable) {
+                                                 bool vram_known, std::optional<uint64_t> host_pinnable, bool host_kv) {
     SingleCardPlacement out;
     out.gpu_weights = packed_weights;
     out.workspace = workspace;
@@ -200,7 +200,8 @@ SingleCardPlacement decide_single_card_placement(const Pack& pack, uint64_t pack
     out.conv = conv;
     const uint64_t need = out.workspace + out.reserve + out.conv;
     const bool tight = vram_known && (out.gpu_weights > free_vram || need > free_vram - out.gpu_weights);
-    if (tight) {
+    // Explicit host KV leaves VRAM for other work. Only spend known spare pins after budgeting the KV.
+    if (tight || (host_kv && vram_known && host_pinnable.has_value())) {
         const TensorRef* te = pack.find("token_embd.weight");
         if (te && te->type == (pack.mx8 ? kTypeMxfp8 : kTypeNvfp4Planes)) out.try_map_embedding(*te, host_pinnable);
     }
@@ -281,7 +282,7 @@ SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::Lo
         conv_b,
         free_vram,
         vram_known,
-        embd_pinnable);
+        embd_pinnable, kv_host_vmm);
 }
 
 static uint64_t auto_attach_margin(int slots) { return slots > 1 ? kAutoUncounted : 0; }
