@@ -6,7 +6,9 @@
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 #include "nvfp4_oracle.hpp"
 
 #include <cuda_fp16.h>
@@ -435,6 +437,441 @@ int main(int argc, char** argv) {
         }
         cudaFree(flush);
     }
+    // ---- NVFP4 draft layer wide window (mode 6, explicit draft_window, rotated and plain, kFlash G=12 and kA3b G=8)
+    {
+        namespace q4 = basalt::models::qwen4exp;
+        const int saved_shape = q4::active_shape_index_ref();
+        const int dcap = 32768;
+        const size_t sf = k::qsa_decode_attn_scratch_floats(dcap, s);
+        float* scr = dalloc<float>(sf);
+        int32_t* ids = dalloc<int32_t>(dcap);
+        std::vector<int32_t> hid(dcap);
+        const k::QsaAttnPools a = pools_of(6);
+        const auto hq = down(q, (size_t) NH * D);
+        const auto hqf = down(qfull, (size_t) NH * 2 * D);
+        std::vector<float> hqf_poison(hqf.size());
+        for (size_t i = 0; i < hqf.size(); ++i) hqf_poison[i] = -hqf[i] - 3.0f;
+        float* qfull_cand = dalloc<float>((size_t) NH * 2 * D);
+        cudaStream_t st_prod = nullptr;
+        ck(cudaStreamCreate(&st_prod), "st_prod");
+        cudaEvent_t e0, e1, ev_gate, ev_poison;
+        ck(cudaEventCreate(&e0), "e0");
+        ck(cudaEventCreate(&e1), "e1");
+        ck(cudaEventCreate(&ev_gate), "ev_gate");
+        ck(cudaEventCreate(&ev_poison), "ev_poison");
+        char* flush = nullptr;
+        const size_t fn = 256u << 20;
+        ck(cudaMalloc(&flush, fn), "malloc flush");
+        auto fwht256_cpu = [](std::vector<double>& x) {
+            for (int h = 1; h < 256; h <<= 1) {
+                for (int i = 0; i < 256; i += 2 * h) {
+                    for (int j = 0; j < h; ++j) {
+                        const double u = x[i + j], v = x[i + j + h];
+                        x[i + j] = u + v;
+                        x[i + j + h] = u - v;
+                    }
+                }
+            }
+            for (int i = 0; i < 256; ++i) x[i] *= 0.0625;
+        };
+        struct ShapeCfg { const char* name; int idx; int nh; int g; };
+        const ShapeCfg cfgs[] = {
+            {"kFlash", q4::kFlashShape, q4::kFlash.heads, q4::kFlash.heads / H},
+            {"kA3b",   q4::kA3bShape,   q4::kA3b.heads,   q4::kA3b.heads / H},
+        };
+        for (const auto& cfg : cfgs) {
+            q4::active_shape_index_ref() = cfg.idx;
+            k::QsaShapes scfg = s;
+            scfg.n_head = cfg.nh;
+            const size_t nhd = (size_t) cfg.nh * D;
+            const size_t q8_bytes = k::native_q8_1_bytes(cfg.nh * D, 1);
+            for (int rot = 0; rot < 2; ++rot)
+                for (int masked = 0; masked < 4; ++masked) {   // 0: plain, 1: partial, 2: all-masked, 3: whole-chunk masked
+                    const std::vector<int> widths = masked == 2
+                        ? std::vector<int>{300, 64}
+                        : masked == 3
+                              ? std::vector<int>{768}
+                              : (cfg.idx == q4::kFlashShape
+                                     ? std::vector<int>{32768, 20000, 16321, 16320, 8192, 6081, 6080, 1250, 257, 256, 255, 129, 128, 127, 65, 64, 63, 33, 32, 31, 1, 0}
+                                     : std::vector<int>{32768, 20000, 16321, 16320, 8192, 6081, 1250, 65, 64, 1, 0});
+                    for (const int w : widths) {
+                        std::vector<int32_t> tb = table;
+                        if (masked == 1) for (int i = 0; i < pages; i += 7) tb[i] = -1;
+                        if (masked == 2) for (int i = 0; i < pages; ++i) tb[i] = -1;
+                        const int n_kv = w > 0 ? std::min(max_cells, w + 777) : 1, start = w > 0 ? n_kv - w : 0;
+                        if (masked == 3) {   // chunk 0 [0..63] and chunk 2 [128..191] masked, chunk 1 [64..127] valid
+                            for (int c = 0; c < w; ++c) {
+                                if (c < 64 || (c >= 128 && c < 192)) tb[(start + c) / P] = -1;
+                            }
+                        }
+                        up(p.table, tb);
+                        std::vector<int32_t> hs(k::kStepCount);
+                        k::qsa_step_fill(hs.data(), n_kv - 1, scfg);
+                        hs[k::kStepWidth] = w;
+                        for (int c = 0; c < w; ++c) hid[c] = start + c;
+                        up(ids, hid);
+                        up(steps, hs);
+                        // Predecessor GPU path reads its own stable qfull (never written by st_prod)
+                        k::qsa_decode_attn_batch(q, a, ids, steps, dcap, scfg, scr, out_ref, 1, st);
+                        if (rot) k::fwht256_inplace_cuda(out_ref, cfg.nh, st);
+                        k::native_qsa_gate_apply(out_ref, qfull, gated_ref, cfg.nh, D, st);
+                        // Poison separate qfull_cand on st, then let delayed st_prod overwrite it before recording ev_gate
+                        ck(cudaMemcpyAsync(qfull_cand, hqf_poison.data(), hqf.size() * 4, cudaMemcpyHostToDevice, st), "qf poison");
+                        ck(cudaEventRecord(ev_poison, st), "rec poison");
+                        ck(cudaStreamWaitEvent(st_prod, ev_poison, 0), "prod wait poison");
+                        if (w == 1250 && masked == 0)
+                            ck(cudaMemsetAsync(flush, (w + rot) & 255, 16u << 20, st_prod), "prod delay");
+                        ck(cudaMemcpyAsync(qfull_cand, hqf.data(), hqf.size() * 4, cudaMemcpyHostToDevice, st_prod), "qf prod");
+                        ck(cudaEventRecord(ev_gate, st_prod), "rec gate");
+                        k::qsa_dec_attn(q, a, ids, steps, dcap, scfg, scr, out_new, 1, st, qfull_cand, gated_new, xq_fm, (void*) ev_gate, rot != 0, true);
+                        // Independent gate + q8_1 verification from candidate's own out_new using stable qfull
+                        k::native_qsa_gate_apply(out_new, qfull, gated_fm, cfg.nh, D, st);
+                        k::native_quantize_q8_1(gated_new, xq_ref, cfg.nh * D, 1, st);
+                        ck(cudaStreamSynchronize(st), "sync nvfp4 draft");
+                        const auto o_old = down(out_ref, nhd), o_new = down(out_new, nhd);
+                        const auto g_old = down(gated_ref, nhd), g_new = down(gated_new, nhd), g_ind = down(gated_fm, nhd);
+                        const auto q0 = down(xq_ref, q8_bytes), q1 = down(xq_fm, q8_bytes);
+                        const bool gate_bit_ok = std::memcmp(g_ind.data(), g_new.data(), nhd * 4) == 0;
+                        const bool xq_ok = std::memcmp(q0.data(), q1.data(), q8_bytes) == 0;
+                        double max_ref = 0, max_gref = 0, e_new = 0, e_old = 0, e_gate = 0, max_h_rel = 0;
+                        double l2_num = 0, l2_den = 0, l2_old_num = 0;
+                        bool finite = true;
+                        for (size_t i = 0; i < nhd; ++i)
+                            finite = finite && std::isfinite(o_old[i]) && std::isfinite(o_new[i]) &&
+                                     std::isfinite(g_old[i]) && std::isfinite(g_new[i]);
+                        for (int h = 0; h < cfg.nh; ++h) {
+                            const int kvh = h / cfg.g;
+                            std::vector<double> sc;
+                            std::vector<int> rowv;
+                            sc.reserve(w); rowv.reserve(w);
+                            double mx = -1e300;
+                            for (int c = 0; c < w; ++c) {
+                                const int cell = hid[c];
+                                const int pg = tb[cell / P];
+                                if (pg < 0) continue;
+                                const int r = (pg * H + kvh) * P + (cell % P);
+                                double dot = 0;
+                                for (int d = 0; d < D; ++d) dot += (double) hq[(size_t) h * D + d] * dequant_fp4(0, r, d);
+                                const double sv = dot / std::sqrt((double) D);
+                                mx = std::max(mx, sv);
+                                sc.push_back(sv); rowv.push_back(r);
+                            }
+                            std::vector<double> acc(D, 0.0);
+                            double l = 0;
+                            for (size_t i = 0; i < sc.size(); ++i) {
+                                const double pw = std::exp(sc[i] - mx);
+                                l += pw;
+                                for (int d = 0; d < D; ++d) acc[d] += pw * dequant_fp4(1, rowv[i], d);
+                            }
+                            for (int d = 0; d < D; ++d) acc[d] = l > 0 ? acc[d] / l : 0.0;
+                            if (rot) fwht256_cpu(acc);
+                            double h_max = 0, h_err = 0;
+                            for (int d = 0; d < D; ++d) {
+                                const size_t idx = (size_t) h * D + d;
+                                const double dn = std::fabs(acc[d] - o_new[idx]);
+                                const double dold = std::fabs((double) o_old[idx] - o_new[idx]);
+                                h_max = std::max(h_max, std::fabs(acc[d]));
+                                h_err = std::max(h_err, dn);
+                                max_ref = std::max(max_ref, std::fabs(acc[d]));
+                                max_gref = std::max(max_gref, (double) std::fabs(g_old[idx]));
+                                e_new = std::max(e_new, dn);
+                                e_old = std::max(e_old, dold);
+                                e_gate = std::max(e_gate, (double) std::fabs(g_old[idx] - g_new[idx]));
+                                l2_num += dn * dn; l2_den += acc[d] * acc[d]; l2_old_num += dold * dold;
+                            }
+                            if (h_max > 1e-6) max_h_rel = std::max(max_h_rel, h_err / h_max);
+                        }
+                        const double rel_l2 = l2_den > 0 ? std::sqrt(l2_num / l2_den) : 0.0;
+                        // PDL count + 200-repeat determinism under active PdlScope + optional null pointers
+                        size_t unstable = 0;
+                        bool pdl_ok = true, null_ok = true;
+                        if (masked < 2 && (w == 32768 || w == 1250)) {
+                            const long pdl_before = k::pdl_count();
+                            {
+                                k::PdlScope pdl_on(true);
+                                k::qsa_dec_attn(q, a, ids, steps, dcap, scfg, scr, out_ref, 1, st, qfull, gated_ref, xq_ref, nullptr, rot != 0, true);
+                                for (int rep = 0; rep < 200; ++rep) {
+                                    k::qsa_dec_attn(q, a, ids, steps, dcap, scfg, scr, out_fm, 1, st, qfull, gated_fm, nullptr, nullptr, rot != 0, true);
+                                    ck(cudaStreamSynchronize(st), "sync rep");
+                                    const auto ag = down(out_fm, nhd), agg = down(gated_fm, nhd);
+                                    if (std::memcmp(ag.data(), o_new.data(), nhd * 4) != 0 ||
+                                        std::memcmp(agg.data(), g_new.data(), nhd * 4) != 0) ++unstable;
+                                }
+                            }
+                            const long pdl_after = k::pdl_count();
+                            const auto ap = down(out_ref, nhd), gp = down(gated_ref, nhd);
+                            const auto qp = down(xq_ref, q8_bytes);
+                            pdl_ok = (pdl_after > pdl_before) &&
+                                     std::memcmp(ap.data(), o_new.data(), nhd * 4) == 0 &&
+                                     std::memcmp(gp.data(), g_new.data(), nhd * 4) == 0 &&
+                                     std::memcmp(qp.data(), q1.data(), q8_bytes) == 0;
+                            // Optional null-pointer combinations (no gate / no xq) must leave attn bitwise identical
+                            k::qsa_dec_attn(q, a, ids, steps, dcap, scfg, scr, out_fm, 1, st, nullptr, nullptr, nullptr, nullptr, rot != 0, true);
+                            ck(cudaStreamSynchronize(st), "sync null");
+                            const auto an = down(out_fm, nhd);
+                            null_ok = std::memcmp(an.data(), o_new.data(), nhd * 4) == 0;
+                        }
+                        const bool zero_case = masked == 2 || w == 0;
+                        const bool ok = finite && gate_bit_ok && xq_ok && pdl_ok && null_ok && unstable == 0 &&
+                                        (zero_case ? (e_new == 0.0 && e_old == 0.0 && e_gate == 0.0)
+                                                   : (e_new <= 4e-3 * std::max(max_ref, 1e-6) &&
+                                                      e_old <= 4e-3 * std::max(max_ref, 1e-6) &&
+                                                      e_gate <= 4e-3 * std::max(max_gref, 1e-6) &&
+                                                      max_h_rel <= 6e-3 && rel_l2 <= 2e-3));
+                        if (!ok) {
+                            ++g_fail;
+                            std::printf("FAIL nvfp4 draft %s rot=%d w=%d mask=%d: finite=%d gate_bit=%d xq=%d pdl=%d null=%d unstable=%zu e_new=%.3g e_old=%.3g e_gate=%.3g h_rel=%.3g l2=%.3g\n",
+                                        cfg.name, rot, w, masked, finite, gate_bit_ok, xq_ok, pdl_ok, null_ok, unstable, e_new, e_old, e_gate, max_h_rel, rel_l2);
+                        } else if (rot == 1 && (w == 32768 || w == 1250 || w == 0 || masked >= 2)) {
+                            std::printf("nvfp4 draft %-6s rot=%d w=%5d mask=%d: max|ref| %.3g | cpu %.3g (l2 %.2g) | pred %.3g | gate_d %.3g (gate+q8 bitwise)  ok\n",
+                                        cfg.name, rot, w, masked, max_ref, e_new, rel_l2, e_old, e_gate);
+                        }
+                    }
+                }
+            // Dispatch isolation & boundary checks
+            up(p.table, table);
+            if (cfg.idx == q4::kFlashShape) {
+                // draft_window=false at cap=32768 n_q=1 MUST stay bitwise identical to qsa_decode_attn_batch (target isolation)
+                std::vector<int32_t> hs(k::kStepCount);
+                k::qsa_step_fill(hs.data(), 1249, scfg); hs[k::kStepWidth] = 1250;
+                for (int c = 0; c < 1250; ++c) hid[c] = c;
+                up(ids, hid); up(steps, hs);
+                k::qsa_decode_attn_batch(q, a, ids, steps, dcap, scfg, scr, out_ref, 1, st);
+                k::fwht256_inplace_cuda(out_ref, cfg.nh, st);
+                k::qsa_dec_attn(q, a, ids, steps, dcap, scfg, scr, out_new, 1, st, nullptr, nullptr, nullptr, nullptr, true, false);
+                ck(cudaStreamSynchronize(st), "sync iso");
+                const auto r0 = down(out_ref, nhd), r1 = down(out_new, nhd);
+                const bool iso_ok = std::memcmp(r0.data(), r1.data(), nhd * 4) == 0;
+                // n_q=2 at cap=32768 draft_window=true MUST NOT take single-row draft kernel
+                const size_t sf2 = k::qsa_decode_attn_scratch_floats(dcap, scfg) * 2;
+                float* scr2 = dalloc<float>(sf2);
+                int32_t* ids2 = dalloc<int32_t>((size_t) dcap * 2);
+                std::vector<int32_t> hid2((size_t) dcap * 2, 0);
+                for (int r = 0; r < 2; ++r) for (int c = 0; c < 1250; ++c) hid2[(size_t) r * dcap + c] = c;
+                std::vector<int32_t> hs2(k::kStepCount * 2);
+                for (int r = 0; r < 2; ++r) { k::qsa_step_fill(&hs2[r * k::kStepCount], 1249, scfg); hs2[r * k::kStepCount + k::kStepWidth] = 1250; }
+                up(ids2, hid2); up(steps, hs2);
+                k::qsa_decode_attn_batch(q, a, ids2, steps, dcap, scfg, scr2, out_ref, 2, st);
+                k::fwht256_inplace_cuda(out_ref, cfg.nh * 2, st);
+                k::qsa_dec_attn(q, a, ids2, steps, dcap, scfg, scr2, out_new, 2, st, nullptr, nullptr, nullptr, nullptr, true, true);
+                ck(cudaStreamSynchronize(st), "sync nq2");
+                const auto m0 = down(out_ref, nhd * 2), m1 = down(out_new, nhd * 2);
+                const bool nq2_ok = std::memcmp(m0.data(), m1.data(), nhd * 2 * 4) == 0;
+                cudaFree(ids2); cudaFree(scr2);
+                if (!iso_ok || !nq2_ok) ++g_fail;
+                std::printf("nvfp4 draft kFlash isolation (draft=0: %s, n_q=2: %s)\n", iso_ok ? "ok (bitwise)" : "FAIL", nq2_ok ? "ok (bitwise)" : "FAIL");
+            } else {
+                // kA3b (G=8): cap=8192 with draft_window=true stays on verify_attn_nvfp4 (bitwise == draft_window=false);
+                // cap=32768 draft_attn_chunk_nvfp4 stays close to verify_attn_nvfp4 (direct predecessor parity!)
+                std::vector<int32_t> hs(k::kStepCount);
+                k::qsa_step_fill(hs.data(), 8191, scfg); hs[k::kStepWidth] = 8192;
+                for (int c = 0; c < 8192; ++c) hid[c] = c;
+                up(ids, hid); up(steps, hs);
+                k::qsa_dec_attn(q, a, ids, steps, 8192, scfg, scr, out_ref, 1, st, qfull, gated_ref, nullptr, nullptr, true, false);
+                k::qsa_dec_attn(q, a, ids, steps, 8192, scfg, scr, out_new, 1, st, qfull, gated_new, nullptr, nullptr, true, true);
+                k::qsa_dec_attn(q, a, ids, steps, dcap, scfg, scr, out_fm,  1, st, qfull, gated_fm,  nullptr, nullptr, true, true);
+                ck(cudaStreamSynchronize(st), "sync a3b pred");
+                const auto v0 = down(out_ref, nhd), v1 = down(out_new, nhd), vd = down(out_fm, nhd);
+                const bool cap8k_ok = std::memcmp(v0.data(), v1.data(), nhd * 4) == 0;
+                double vmax = 0, vdiff = 0;
+                for (size_t i = 0; i < nhd; ++i) { vmax = std::max(vmax, (double) std::fabs(v0[i])); vdiff = std::max(vdiff, (double) std::fabs(v0[i] - vd[i])); }
+                const bool pred_ok = vdiff <= 4e-3 * std::max(vmax, 1e-6);
+                if (!cap8k_ok || !pred_ok) ++g_fail;
+                std::printf("nvfp4 draft kA3b   cap=8192 stays verify: %s | vs verify_attn_nvfp4 w=8192 err %.3g (%.2g of max) %s\n",
+                            cap8k_ok ? "ok (bitwise)" : "FAIL", vdiff, vdiff / std::max(vmax, 1e-30), pred_ok ? "ok" : "FAIL");
+            }
+            // Multi-width CUDA graph capture + dynamic replay (1250 -> 20000 -> 0 -> 6081 -> 1250, exercises grow/empty/shrink & TPC 1/4/0/2/1)
+            std::vector<int32_t> hs(k::kStepCount);
+            k::qsa_step_fill(hs.data(), 1249, scfg); hs[k::kStepWidth] = 1250;
+            for (int c = 0; c < 1250; ++c) hid[c] = c;
+            up(ids, hid); up(steps, hs);
+            cudaGraph_t gr = nullptr; cudaGraphExec_t ge = nullptr;
+            ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal), "begin cap");
+            {
+                k::PdlScope pdl_on(true);
+                k::qsa_dec_attn(q, a, ids, steps, dcap, scfg, scr, out_new, 1, st, qfull, gated_new, xq_fm, nullptr, true, true);
+            }
+            ck(cudaStreamEndCapture(st, &gr), "end cap");
+            ck(cudaGraphInstantiate(&ge, gr, nullptr, nullptr, 0), "inst cap");
+            bool gok = true;
+            for (const int rw : {1250, 20000, 0, 6081, 1250}) {
+                k::qsa_step_fill(hs.data(), rw > 0 ? rw - 1 : 0, scfg); hs[k::kStepWidth] = rw;
+                for (int c = 0; c < rw; ++c) hid[c] = c;
+                up(ids, hid); up(steps, hs);
+                ck(cudaGraphLaunch(ge, st), "launch cap");
+                k::qsa_dec_attn(q, a, ids, steps, dcap, scfg, scr, out_ref, 1, st, qfull, gated_ref, xq_ref, nullptr, true, true);
+                ck(cudaStreamSynchronize(st), "sync cap");
+                const auto go = down(out_new, nhd), eo = down(out_ref, nhd);
+                const auto gg = down(gated_new, nhd), eg = down(gated_ref, nhd);
+                const auto gq = down(xq_fm, q8_bytes), eq = down(xq_ref, q8_bytes);
+                gok = gok && std::memcmp(go.data(), eo.data(), nhd * 4) == 0 &&
+                      std::memcmp(gg.data(), eg.data(), nhd * 4) == 0 &&
+                      std::memcmp(gq.data(), eq.data(), q8_bytes) == 0;
+            }
+            if (!gok) ++g_fail;
+            std::printf("nvfp4 draft %-6s graph replay 1250->20000->0->6081->1250: %s\n", cfg.name, gok ? "ok (bitwise)" : "FAIL");
+            cudaGraphExecDestroy(ge); cudaGraphDestroy(gr);
+        }
+        // A poison-only control must disagree. Capture the producer fork separately so a missing
+        // merge_after wait leaves an unjoined stream, independent of device speed or copy timing.
+        {
+            q4::active_shape_index_ref() = q4::kFlashShape;
+            const size_t nhd = (size_t) NH * D;
+            std::vector<int32_t> hs(k::kStepCount);
+            k::qsa_step_fill(hs.data(), 1249, s); hs[k::kStepWidth] = 1250;
+            for (int c = 0; c < 1250; ++c) hid[c] = c;
+            up(p.table, table); up(ids, hid); up(steps, hs);
+            ck(cudaMemcpyAsync(qfull_cand, hqf_poison.data(), hqf.size() * 4, cudaMemcpyHostToDevice, st), "neg poison");
+            k::qsa_dec_attn(q, a, ids, steps, dcap, s, scr, out_new, 1, st, qfull_cand, gated_new, nullptr, nullptr, true, true);
+            k::native_qsa_gate_apply(out_new, qfull, gated_fm, NH, D, st);
+            ck(cudaStreamSynchronize(st), "neg sync st");
+            const auto g_nowait = down(gated_new, nhd), g_stable = down(gated_fm, nhd);
+            const bool poison_differs = std::memcmp(g_nowait.data(), g_stable.data(), nhd * 4) != 0;
+            cudaGraph_t joined = nullptr;
+            ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal), "gate capture");
+            ck(cudaEventRecord(ev_poison, st), "gate fork");
+            ck(cudaStreamWaitEvent(st_prod, ev_poison, 0), "gate producer");
+            ck(cudaMemcpyAsync(qfull_cand, qfull, hqf.size() * 4, cudaMemcpyDeviceToDevice, st_prod), "gate copy");
+            ck(cudaEventRecord(ev_gate, st_prod), "gate ready");
+            k::qsa_dec_attn(q, a, ids, steps, dcap, s, scr, out_new, 1, st, qfull_cand, gated_new, nullptr, ev_gate, true, true);
+            ck(cudaStreamEndCapture(st, &joined), "merge_after must join producer");
+            ck(cudaGraphDestroy(joined), "gate graph");
+            if (!poison_differs) ++g_fail;
+            std::printf("nvfp4 draft merge_after producer join and poison control: %s\n", poison_differs ? "ok" : "FAIL");
+        }
+        // Large-capacity test (cap=65600, w=65537 -> 257 active chunks > THREADS=256 in draft_merge) + extreme E4M3/E2M1 values
+        {
+            q4::active_shape_index_ref() = q4::kFlashShape;
+            const int lcap = 65600, lw = 65537, lpages = lcap / P;
+            std::vector<int32_t> ltb(lpages);
+            for (int i = 0; i < lpages; ++i) ltb[i] = table[i % pages];   // valid remapped pages
+            int32_t* dltb = dalloc<int32_t>(lpages); up(dltb, ltb);
+            int32_t* lids = dalloc<int32_t>(lcap);
+            std::vector<int32_t> hlid(lcap);
+            for (int c = 0; c < lw; ++c) hlid[c] = c;
+            up(lids, hlid);
+            std::vector<int32_t> lhs(k::kStepCount);
+            k::qsa_step_fill(lhs.data(), lw - 1, s); lhs[k::kStepWidth] = lw;
+            up(steps, lhs);
+            float* lscr = dalloc<float>(k::qsa_decode_attn_scratch_floats(lcap, s));
+            k::QsaAttnPools la = a; la.page_table = dltb;
+            k::qsa_decode_attn_batch(q, la, lids, steps, lcap, s, lscr, out_ref, 1, st);
+            k::fwht256_inplace_cuda(out_ref, NH, st);
+            k::qsa_dec_attn(q, la, lids, steps, lcap, s, lscr, out_new, 1, st, qfull, gated_new, xq_fm, nullptr, true, true);
+            k::native_qsa_gate_apply(out_new, qfull, gated_fm, NH, D, st);
+            ck(cudaStreamSynchronize(st), "sync 65537");
+            const auto o0 = down(out_ref, (size_t) NH * D), o1 = down(out_new, (size_t) NH * D);
+            const auto g0 = down(gated_fm, (size_t) NH * D), g1 = down(gated_new, (size_t) NH * D);
+            double lmax = 0, lerr = 0; bool fin = true;
+            for (size_t i = 0; i < o0.size(); ++i) { fin = fin && std::isfinite(o1[i]); lmax = std::max(lmax, (double) std::fabs(o0[i])); lerr = std::max(lerr, (double) std::fabs(o0[i] - o1[i])); }
+            const bool lok = fin && std::memcmp(g0.data(), g1.data(), g0.size() * 4) == 0 && lerr <= 4e-3 * std::max(lmax, 1e-6);
+            if (!lok) ++g_fail;
+            std::printf("nvfp4 draft kFlash cap=%d w=%d (257 chunks): err %.3g (%.2g of max) %s\n", lcap, lw, lerr, lerr / std::max(lmax, 1e-30), lok ? "ok" : "FAIL");
+            cudaFree(lscr); cudaFree(lids); cudaFree(dltb);
+        }
+        {   // Synthetic extreme finite E4M3 scales (max 448.0 = 0x7e, min subnormal 2^-9 = 0x01) + signed-zero E2M1 (0x8)
+            q4::active_shape_index_ref() = q4::kFlashShape;
+            const int epages = 256, erows = epages * H * P;
+            std::vector<k::block_q4_0> ek((size_t) erows * (D / k::QK4_0)), ev((size_t) erows * (D / k::QK4_0));
+            for (size_t i = 0; i < ek.size(); ++i) {
+                ek[i].d = (uint16_t) ((i % 3 == 0 ? 0x01u : (i % 3 == 1 ? 0x38u : 0x58u)) | ((i % 2 ? 0x38u : 0x01u) << 8));
+                ev[i].d = (uint16_t) ((i % 4 == 0 ? 0x7eu : 0x01u) | ((i % 4 == 1 ? 0x7eu : 0x38u) << 8));
+                for (int j = 0; j < 16; ++j) {
+                    ek[i].qs[j] = (uint8_t) (i % 5 == 0 ? 0x88u : (0x01u | (0x09u << 4)));
+                    ev[i].qs[j] = (uint8_t) (i % 5 == 0 ? 0x88u : (0x07u | (0x0fu << 4)));
+                }
+            }
+            auto* dek = dalloc<k::block_q4_0>(ek.size()); up(dek, ek);
+            auto* dev = dalloc<k::block_q4_0>(ev.size()); up(dev, ev);
+            std::vector<int32_t> etb(epages); for (int i = 0; i < epages; ++i) etb[i] = i;
+            int32_t* detb = dalloc<int32_t>(epages); up(detb, etb);
+            k::QsaAttnPools ea{}; ea.k_q4 = reinterpret_cast<uint8_t*>(dek); ea.v_q4 = reinterpret_cast<uint8_t*>(dev); ea.kv_fp4 = true; ea.page_table = detb;
+            const int ew = 256;
+            std::vector<int32_t> ehs(k::kStepCount); k::qsa_step_fill(ehs.data(), ew - 1, s); ehs[k::kStepWidth] = ew;
+            for (int c = 0; c < ew; ++c) hid[c] = c;
+            up(ids, hid); up(steps, ehs);
+            k::qsa_decode_attn_batch(q, ea, ids, steps, dcap, s, scr, out_ref, 1, st);
+            k::fwht256_inplace_cuda(out_ref, NH, st);
+            k::qsa_dec_attn(q, ea, ids, steps, dcap, s, scr, out_new, 1, st, nullptr, nullptr, nullptr, nullptr, true, true);
+            ck(cudaStreamSynchronize(st), "sync extreme");
+            const auto o0 = down(out_ref, (size_t) NH * D), o1 = down(out_new, (size_t) NH * D);
+            double emax = 0, eerr = 0; bool fin = true;
+            for (size_t i = 0; i < o0.size(); ++i) { fin = fin && std::isfinite(o1[i]); emax = std::max(emax, (double) std::fabs(o0[i])); eerr = std::max(eerr, (double) std::fabs(o0[i] - o1[i])); }
+            const bool eok = fin && eerr <= 4e-3 * std::max(emax, 1e-6);
+            if (!eok) ++g_fail;
+            std::printf("nvfp4 draft kFlash extreme E4M3/E2M1 scales: max %.3g | err %.3g (%.2g of max) %s\n", emax, eerr, eerr / std::max(emax, 1e-30), eok ? "ok" : "FAIL");
+            cudaFree(detb); cudaFree(dev); cudaFree(dek);
+        }
+        q4::active_shape_index_ref() = saved_shape;
+        // microbench NVFP4 draft window 32768 and 1250 (warm and cold L2) on kFlash and kA3b against previous fused dispatch
+        up(p.table, table);
+        for (const auto& cfg : cfgs) {
+            q4::active_shape_index_ref() = cfg.idx;
+            k::QsaShapes scfg = s;
+            scfg.n_head = cfg.nh;
+            for (const int w : {32768, 1250}) {
+                std::vector<int32_t> hs(k::kStepCount);
+                k::qsa_step_fill(hs.data(), w - 1, scfg);
+                hs[k::kStepWidth] = w;
+                for (int c = 0; c < w; ++c) hid[c] = c;
+                up(ids, hid);
+                up(steps, hs);
+                const char* labels[3] = {"prev fused dispatch", "unfused reference", "new draft tc"};
+                for (int mode = 0; mode < 3; ++mode) {
+                    for (int cold = 0; cold < 2; ++cold) {
+                        double tot = 0;
+                        const int it_n = cold ? 50 : iters;
+                        auto call = [&] {
+                            if (mode == 2) k::qsa_dec_attn(q, a, ids, steps, dcap, scfg, scr, out_new, 1, st, qfull, gated_new, nullptr, nullptr, true, true);
+                            else if (mode == 0) k::qsa_dec_attn(q, a, ids, steps, dcap, scfg, scr, out_new, 1, st, qfull, gated_new, nullptr, nullptr, true, false);
+                            else {
+                                k::qsa_decode_attn_batch(q, a, ids, steps, dcap, scfg, scr, out_ref, 1, st);
+                                k::fwht256_inplace_cuda(out_ref, cfg.nh, st);
+                                k::native_qsa_gate_apply(out_ref, qfull, gated_ref, cfg.nh, D, st);
+                            }
+                        };
+                        for (int i = 0; i < 5; ++i) call();
+                        ck(cudaStreamSynchronize(st), "warmup");
+                        if (!cold) cudaEventRecord(e0, st);
+                        for (int it = 0; it < it_n; ++it) {
+                            if (cold) {
+                                cudaMemsetAsync(flush, it, fn, st);
+                                cudaEventRecord(e0, st);
+                            }
+                            call();
+                            if (cold) {
+                                cudaEventRecord(e1, st);
+                                cudaEventSynchronize(e1);
+                                float ms = 0;
+                                cudaEventElapsedTime(&ms, e0, e1);
+                                tot += ms;
+                            }
+                        }
+                        if (!cold) {
+                            cudaEventRecord(e1, st);
+                            cudaEventSynchronize(e1);
+                            float ms = 0;
+                            cudaEventElapsedTime(&ms, e0, e1);
+                            tot = ms;
+                        }
+                        std::printf("   bench %-6s %5d, %-19s %s: %7.2f us/call\n", cfg.name, w, labels[mode],
+                                    cold ? "cold (L2 flushed)" : "warm (back-to-back)", tot / it_n * 1000.0);
+                    }
+                }
+            }
+        }
+        q4::active_shape_index_ref() = saved_shape;
+        ck(cudaStreamSynchronize(st_prod), "final sync prod");
+        cudaFree(flush);
+        cudaFree(qfull_cand);
+        cudaEventDestroy(ev_poison);
+        cudaEventDestroy(ev_gate);
+        cudaEventDestroy(e0);
+        cudaEventDestroy(e1);
+        cudaStreamDestroy(st_prod);
+        cudaFree(scr);
+        cudaFree(ids);
+    }
     {   // microbench: the verify window at long context - 3 rows each selecting cap cells as random 4-cell blocks out of
         // the pools (a block's rows are contiguous), the pools' lines evicted before every call
         up(p.table, table);
@@ -478,6 +915,6 @@ int main(int argc, char** argv) {
             }
         }
     }
-    std::printf("%s\n", g_fail ? "qsa_dec_attn_parity: FAIL" : "qsa_dec_attn_parity: OK (bitwise)");
+    std::printf("%s\n", g_fail ? "qsa_dec_attn_parity: FAIL" : "qsa_dec_attn_parity: OK");
     return g_fail ? 1 : 0;
 }

@@ -214,7 +214,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         if (qsa_dec_attn_supported(pools, s)) {   // the merge un-rotates rotated pools, then gates and writes q8_1
             aq_done = true;
             qsa_dec_attn(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, T, cs, qfull_, attn32_, (void*) xq_,
-                         nullptr, st_.kv_rot);
+                         nullptr, st_.kv_rot, /*draft_window=*/true);
         } else {
             qsa_decode_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, T, cs);
             if (st_.kv_rot) fwht256_inplace_cuda(attn_, (int64_t) T * NH, cs);
