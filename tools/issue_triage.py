@@ -308,7 +308,7 @@ def parse_batch_reply(raw: str, expected_numbers: set[int]) -> dict[int, dict[st
 
 
 def gh_json(args: list[str]) -> object:
-    out = subprocess.check_output(["gh", *args], text=True)
+    out = subprocess.check_output(["gh", *args], text=True, encoding="utf-8")
     data = json.loads(out)
     if isinstance(data, dict) and data.get("errors"):
         msgs = "; ".join(str(e.get("message") or e) for e in data["errors"][:3] if isinstance(e, dict))
