@@ -1,0 +1,39 @@
+{
+  "submitter": "KoliaNik",
+  "date": "2027-01-02",
+  "commit": "92f363924e",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Muse-Glimmer-1.5-30B",
+  "gpus": [
+    {
+      "name": "RTX 5070",
+      "vram_gib": 12,
+      "power_w": 250,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 57.8,
+      "sm_mhz": 2977,
+      "mem_mhz": 16801
+    }
+  ],
+  "ram_gib": 31,
+  "cpu": "AMD Ryzen 7 7700, 8 cores",
+  "ram_gbps": 61.8,
+  "os": "Windows",
+  "quant": "STQ_PAIR1",
+  "kv": "int8",
+  "prefill_16k_tps": 3264.8,
+  "prefill_64k_tps": 2862.2,
+  "decode_tps": 341.9,
+  "decode_conv_tps": 162.0,
+  "decode_struct_tps": 758.9,
+  "decode_prose_tps": 114.7,
+  "accept_conv_pct": 19.8,
+  "accept_struct_pct": 94.3,
+  "accept_prose_pct": 12.3,
+  "draft_len_conv": 15.0,
+  "draft_len_struct": 24.0,
+  "draft_len_prose": 15.0,
+  "engine_args": "--gpu 0 --max-context 65742 --kv int8",
+  "notes": "Muse-Glimmer-1.5-30B-STQ-2.00bpw-Attn2.50-STQDrafter.basalt; 10 cold runs 2027-01-02, row is the most typical (decode median 343.1, range 337.9-364.4 tok/s); desktop idle, stock 250 W"
+}
