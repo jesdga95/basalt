@@ -1,0 +1,47 @@
+{
+  "submitter": "Genevera",
+  "date": "2026-12-28",
+  "commit": "4e57c772e4",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 400,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 56.9,
+      "sm_mhz": 2917,
+      "mem_mhz": 13801
+    },
+    {
+      "name": "RTX PRO 6000 Blackwell Workstation Edition",
+      "vram_gib": 96,
+      "power_w": 500,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 57.4,
+      "sm_mhz": 2790,
+      "mem_mhz": 13365
+    }
+  ],
+  "ram_gib": 188,
+  "cpu": "AMD Ryzen Threadripper 7960X, 24 cores",
+  "ram_gbps": 171.2,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 20748.6,
+  "prefill_64k_tps": 21419.1,
+  "decode_tps": 1368.8,
+  "decode_conv_tps": 555.0,
+  "decode_struct_tps": 2494.3,
+  "decode_prose_tps": 574.5,
+  "accept_conv_pct": 45.5,
+  "accept_struct_pct": 96.7,
+  "accept_prose_pct": 47.8,
+  "draft_len_conv": 2.0,
+  "draft_len_struct": 16.2,
+  "draft_len_prose": 1.9,
+  "engine_args": "--gpu 0,1 --gpu-mode tensor --max-context 59375 --kv int8"
+}

@@ -31,6 +31,11 @@ struct Win {
 
 namespace {
 
+// A batch may have room for several rows when a single session can only decode one.
+int check_rows(const ModelSession& session, int index) {
+    return std::min(1 + index % 3, std::max(1, session.max_window()));
+}
+
 struct WinRec {
     std::vector<int32_t> tokens, picks;   ///< the window's rows and the pick after each
     uint64_t sum = 0;                     ///< FNV-1a of the window's logits buffer, bit for bit
@@ -65,7 +70,7 @@ Result check_batch(ModelSession* const* ss, int n, const std::vector<int32_t>& p
     // A session's state moves with every window it runs (history a drafter or a recurrent layer keeps), so a window can only
     // be compared with one that had the same history: each session's windows are fixed by its own index, run alone from a
     // fresh start (a prompt read from position 0, as a request starts) and then again in company from a fresh start.
-    const auto rows_of = [&](int i, int k) { return 1 + (k + i) % 3; };
+    const auto rows_of = [&](int i, int k) { return check_rows(*ss[i], k + i); };
     std::vector<std::vector<int>> orders;   // which sessions batch, the leader first
     std::vector<int> all((size_t) n);
     for (int i = 0; i < n; ++i) all[(size_t) i] = i;
@@ -438,7 +443,7 @@ Result check_mixed(ModelSession* const* ss, int n, const std::vector<int32_t>& p
         std::vector<ModelSession*> peers;
         int sum = 0;
         for (int i = 1; i < n; ++i) {
-            const int rows = std::min(1 + (round + i) % 3, cap - sum - (n - 1 - i));
+            const int rows = std::min(check_rows(*ss[i], round + i), cap - sum - (n - 1 - i));
             if (rows < 1) break;
             sum += rows;
             const std::vector<int32_t>& s = seq[(size_t) i];

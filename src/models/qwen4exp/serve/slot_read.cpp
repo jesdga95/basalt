@@ -57,7 +57,7 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
     // is open, and a failure on the way down rolls the claim back (the Guard leaves it to read_finish on success)
     const bool claimed = reading_claims.claim(b);
     ReadingClaims::Guard claim_guard{reading_claims, b, claimed};
-    if (!finish_loan_return(true, e)) return 1;   // the new read may reuse the same slots
+    if (!finish_loan_return(true, e, /*allow_reloan=*/true)) return 1;   // the new read may reuse the same slots
     if (const auto pr = privatize_slot(b, r.pos); !pr.ok()) {
         e = pr.message;
         return pr.status == basalt::model::Status::Refused ? 2 : 1;

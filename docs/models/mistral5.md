@@ -77,12 +77,16 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   With every off-card expert in RAM on one card, a read of at most one chunk (also a tail that joins no pass) can be a
   routed read. Each layer's choices come back to the host first. The experts with the most rows are copied in and the CPU
   pool computes the others from RAM, as it does for a decode window, split by the measured link and pool times so that
-  both end together. The expert copies on the card stay where they are. The engine reads a prompt this way when the times
+  both end together. While the card works towards a layer's choices the link already brings the experts that layer most likely
+  needs, by the reads before, as many as fit into the time the link was free there. The mixer beside the experts reads the same
+  input, so it runs while they arrive.
+  The expert copies on the card stay where they are. The engine reads a prompt this way when the times
   it measured (the link, the pool, the card) and the experts its earlier reads chose put it below the time to copy every
   off-card expert in. A pass's copies have their own measured time, as they run back to back, and what the last pass borrowed from the
   card's copies counts among them. A slow link makes that true for most reads, a fast one for short reads only. Until a read was routed
-  the engine has only a pass's time to go by, which holds the copies too: reads that are all of one length can stay passes.
-  A length the estimate refuses is tried again now and then. The choices, the rows and the pool's results need about 160 MiB of
+  the engine has only a pass's time to go by, which holds the copies too: so the first read of up to 2,048 rows is tried as one,
+  once the pool has computed anything, which the first reply after a start sees to. A length the estimate refuses is tried again now
+  and then. The choices, the rows and the pool's results need about 160 MiB of
   RAM, which the start takes once from what the experts leave above the reserve, and `--gpu-plan` counts there. No expert gives up
   its place for it: with less left the log says so and every read copies the off-card experts in. So does every read of a start
   that held all experts on the card, also when the KV later takes some of their places, and of a card that shares the host's memory.
@@ -124,8 +128,8 @@ If the startup log shows expert homes on the main card and long prompts fall bac
 - **Experts in the file:** on one card with its own memory, the window that needs such an expert reads it into RAM, in
   place of the expert of that layer the CPU was asked for longest ago. A layer's reads run side by side while the CPU pool
   computes its experts already in RAM; each late one is computed as it lands. If a read fails, the request ends with an
-  error. On Linux these reads go around the OS file cache, unless `--resident-budget-gib` leaves enough free RAM to cache
-  every expert left in the file. A start with the free RAM to keep the whole file
+  error. These reads go around the OS file cache, unless `--resident-budget-gib` leaves enough free RAM to cache every
+  expert left in the file ([on Windows](../platforms.md#windows-limitations)). A start with the free RAM to keep the whole file
   cached computes these experts from there instead.
 - **Prompt:** a chunk reads every expert on the card. Each layer's off-card experts are copied to staging on the card
   two layers ahead of the products. Experts on a second card travel directly when peer access and a test copy succeed,
@@ -174,8 +178,9 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   a conversation needs it (a peer primary only when its card supports lazy VMM backing for the KV array). The
   engine checks that the full context fits at startup. Fixed placements and expert homes still reserve the full amount.
   Extra copies can speed up decode, but reclaiming their space for a long prompt can delay the first token.
-- **Host KV (`--kv-resident host`):** keeps the small indexer keys in VRAM and backs the larger SDSA KV rows in pinned host
-  RAM mapped via NVIDIA host NUMA VMM, staging them incrementally during prompt prefill. At `--max-context 1048576` with
+- **Host KV (`--kv-resident host`):** keeps the small indexer keys and a per-slot 16,384-slot 4-way set-associative VRAM
+  row cache (~`67 MiB` without MTP, ~`83 MiB` with MTP) in VRAM, and backs the larger SDSA KV rows in pinned host RAM
+  mapped via NVIDIA host NUMA VMM, staging them incrementally during prompt prefill. At `--max-context 1048576` with
   `--kv fp8`, this shrinks the KV pool from `5,581` to `1,361 MiB` (`-4.12 GiB`), freeing VRAM for more resident expert homes
   (e.g., `133` -> `185` experts/layer on a 32 GiB card). Tradeoff: reads over PCIe add latency during long-context prefill
   and decode (~`10%` prefill and ~`14–31%` decode slower depending on placement and context length), so use it when you need

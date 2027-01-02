@@ -17,6 +17,7 @@ import struct
 import sys
 import warnings
 from collections import deque
+from concurrent.futures import ProcessPoolExecutor
 from uuid import uuid4
 
 import numpy as np
@@ -702,15 +703,29 @@ def read_safetensors_header(path):
     return head, 8 + n
 
 
+def worker_pool(workers: int, *, mp_context=None):
+    """The workers a conversion's chunk jobs run in.
+
+    A worker that dies abruptly (a native crash, an OOM kill, a DLL that fails to load) leaves a
+    multiprocessing.Pool waiting for its lost job's result for ever; the executor fails the pending
+    results with BrokenProcessPool instead.
+
+    On Windows the executor waits on its workers with WaitForMultipleObjects, which takes at most 63
+    objects (two of them its own queues), so the worker count is capped at 61 there."""
+    if sys.platform == "win32":
+        workers = min(workers, 61)
+    return ProcessPoolExecutor(max_workers=workers, mp_context=mp_context)
+
+
 def bounded_imap(pool, fn, jobs, depth: int):
-    """pool.imap with at most `depth` results waiting, so a slow writer never piles them up in memory."""
+    """pool.submit/result with at most `depth` results waiting, so a slow writer never piles them up in memory."""
     q = deque()
     for j in jobs:
-        q.append(pool.apply_async(fn, (j,)))
+        q.append(pool.submit(fn, j))
         if len(q) >= depth:
-            yield q.popleft().get()
+            yield q.popleft().result()
     while q:
-        yield q.popleft().get()
+        yield q.popleft().result()
 
 
 class PleFp8:

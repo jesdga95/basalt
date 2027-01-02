@@ -1,0 +1,39 @@
+{
+  "submitter": "crisc2000",
+  "date": "2027-01-02",
+  "commit": "09a63c2896",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Muse-Glimmer-1.5-30B",
+  "gpus": [
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "4.0 x8",
+      "h2d_gbps": 13.0,
+      "sm_mhz": 2775,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 32,
+  "cpu": "13th Gen Intel Core i7-13700F, 16 cores",
+  "ram_gbps": 39.9,
+  "os": "Windows",
+  "quant": "STQ_PAIR1",
+  "kv": "int8",
+  "prefill_16k_tps": 1816.8,
+  "prefill_64k_tps": 1560.4,
+  "decode_tps": 223.8,
+  "decode_conv_tps": 102.4,
+  "decode_struct_tps": 488.0,
+  "decode_prose_tps": 72.5,
+  "accept_conv_pct": 21.3,
+  "accept_struct_pct": 95.9,
+  "accept_prose_pct": 13.3,
+  "draft_len_conv": 15.0,
+  "draft_len_struct": 25.0,
+  "draft_len_prose": 15.0,
+  "engine_args": "--gpu 0 --max-context 65742 --kv int8",
+  "notes": "Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50.basalt"
+}

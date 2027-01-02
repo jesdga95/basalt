@@ -24,6 +24,7 @@
 using basalt::platform::DirectFile;
 using basalt::platform::Completion;
 using basalt::platform::FileCache;
+using basalt::platform::ReadScheduling;
 
 static void check(bool ok, const char* why) { if (!ok) throw std::runtime_error(why); }
 struct FileCloser { void operator()(std::FILE* f) const { std::fclose(f); } };
@@ -229,6 +230,52 @@ static void test_mapped_elsewhere() {
     check(view->data()[file_bytes - 1] == 'z', "the view changed under the reads");
 }
 
+/// Reads of many pages beside a touched view, with every open: one whole, one short at an end of the file inside a page.
+/// Only Windows asks for such reads, and only around the cache.
+static void test_long_reads_beside_a_view() {
+    using namespace basalt::platform;
+    const uint32_t page = DirectFile::alignment();
+    constexpr uint32_t span = 4u << 20;
+    const uint64_t file_bytes = (uint64_t) span + 3 * page + 1234;
+    Fixture fx(2 * span / page, 0);
+    std::string bytes((size_t) file_bytes, 0);
+    for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = (char) (i * 31 + i / page);
+    {
+        std::ofstream output(fx.name, std::ios::binary | std::ios::trunc);
+        output.write(bytes.data(), (std::streamsize) bytes.size());
+        check((bool) output, "cannot write the test contents");
+    }
+    std::string why;
+    std::optional<MappedFile> view = MappedFile::open_ro(fx.name, &why);
+    check(view.has_value() && view->size() == file_bytes, "cannot map the test file");
+    check(std::memcmp(view->data(), bytes.data(), bytes.size()) == 0, "the view differs from the file");
+    for (const FileCache cache : {FileCache::Bypass, FileCache::BypassOnLinux, FileCache::Use}) {
+        DirectFile f;
+        std::string error;
+        call_ok(f.open(fx.name, error, 2, cache), error, "open for long reads");
+#if defined(_WIN32)
+        check(f.prefers_large_reads() == f.bypasses_cache(), "an unbuffered open must prefer large reads");
+        if (cache != FileCache::Bypass) check(!f.prefers_large_reads(), "a buffered open prefers large reads");
+#else
+        check(!f.prefers_large_reads(), "large reads preferred where small ones run side by side");
+#endif
+        std::memset(fx.memory, 0, 2 * (size_t) span);
+        for (unsigned i = 0; i < 2; ++i)
+            call_ok(f.submit((uint64_t) i * span, fx.at((size_t) i * (span / page)), span, i, error), error, "submit a long read");
+        bool seen[2]{};
+        for (unsigned got = 0; got < 2; ++got) {
+            Completion c;
+            check(f.wait(&c, 1, 5000) == 1 && c.ok, "a long read failed");
+            check(c.tag < 2 && !seen[c.tag], "a long read repeated or wrong");
+            seen[c.tag] = true;
+            check(c.bytes == (c.tag == 0 ? span : (uint32_t) (file_bytes - span)), "a long read has the wrong length");
+        }
+        check(std::memcmp(fx.memory, bytes.data(), bytes.size()) == 0, "a long read's data mismatch");
+        f.close();
+        check(!f.prefers_large_reads(), "a closed file prefers large reads");
+    }
+}
+
 #if defined(_WIN32)
 // ----------------------------------------------------------------------------------- Windows stress tests
 
@@ -381,41 +428,44 @@ static void test_unbuffered_descriptor() {
 #endif
 
 /// `close` must not return while a read can still write: a caller that abandons a prefill releases its buffers as
-/// soon as close returns. No read here is ever waited on, so all of them are still queued or in flight when close
-/// runs.
-static void test_close_with_reads_in_flight() {
-    const uint32_t page = DirectFile::alignment();
-    const unsigned pages = 128;   // more than the issuers can have finished by the time close runs
-    Fixture fx(pages, 'x');
+/// soon as close returns. The caller closes the file before collecting any completions.
+static void test_close_with_reads_in_flight(ReadScheduling scheduling, uint32_t read_size) {
+    constexpr unsigned reads = 128;
+    const unsigned pages_per_read = read_size / DirectFile::alignment();
+    Fixture fx(reads * pages_per_read, 'x');
     DirectFile f;
     std::string error;
-    call_ok(f.open(fx.name, error), error, "open");
-    for (unsigned i = 0; i < pages; ++i)
-        call_ok(f.submit((uint64_t) i * page, fx.at(i), page, i, error), error, "submit");
+    call_ok(f.open(fx.name, error, 0, FileCache::Bypass, -1, scheduling), error, "open");
+    for (unsigned i = 0; i < reads; ++i)
+        call_ok(f.submit((uint64_t) i * read_size, fx.at(i * pages_per_read), read_size, i, error), error, "submit");
     f.close();
     check(!f.is_open(), "close left the file open");
     // No write, late completion or otherwise, may land in the caller's buffer once close has returned.
-    std::memset(fx.memory, 0, (size_t) pages * page);
+    std::memset(fx.memory, 0, (size_t) reads * read_size);
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    for (unsigned i = 0; i < pages; ++i)
-        check(fx.at(i)[0] == 0 && fx.at(i)[page - 1] == 0, "a read wrote into the buffer after close");
+    for (unsigned i = 0; i < reads; ++i) {
+        const char* data = fx.at(i * pages_per_read);
+        check(data[0] == 0 && data[read_size - 1] == 0, "a read wrote into the buffer after close");
+    }
     // close() reaped the requests back into the free list, so these cycles reuse them: a request handed out
     // twice would put two reads on one slot and lose or repeat a completion.
     for (int cycle = 0; cycle < 3; ++cycle) {
         call_ok(f.open(fx.name, error), error, "reopen");
-        for (unsigned i = 0; i < pages; ++i)
-            call_ok(f.submit((uint64_t) i * page, fx.at(i), page, i, error), error, "submit after reopen");
-        std::vector<bool> seen(pages, false);
+        for (unsigned i = 0; i < reads; ++i)
+            call_ok(f.submit((uint64_t) i * read_size, fx.at(i * pages_per_read), read_size, i, error), error,
+                    "submit after reopen");
+        std::vector<bool> seen(reads, false);
         unsigned got = 0;
-        while (got < pages) {
+        while (got < reads) {
             Completion c[16];
             const int n = f.wait(c, 16, 5000);
             check(n > 0, "completion timeout after reopen");
             for (int i = 0; i < n; ++i) {
-                check(c[i].tag < pages && !seen[c[i].tag], "wrong or repeated completion after reopen");
+                check(c[i].tag < reads && !seen[c[i].tag], "wrong or repeated completion after reopen");
                 seen[c[i].tag] = true; ++got;
-                check(c[i].ok && c[i].bytes == page, "incorrect completion after reopen");
-                check(fx.at(c[i].tag)[0] == 'x' && fx.at(c[i].tag)[page - 1] == 'x', "read data mismatch after reopen");
+                check(c[i].ok && c[i].bytes == read_size, "incorrect completion after reopen");
+                const char* data = fx.at(c[i].tag * pages_per_read);
+                check(data[0] == 'x' && data[read_size - 1] == 'x', "read data mismatch after reopen");
             }
         }
         f.close();
@@ -631,7 +681,7 @@ static void test_submit_batch_and_overflow() {
 }
 
 /// Large reads are handed out although small ones submitted after them keep completing.
-static void test_large_reads_beside_small_ones() {
+static void test_large_reads_beside_small_ones(ReadScheduling scheduling) {
     using basalt::platform::ReadRequest;
     const uint32_t page = DirectFile::alignment();
     constexpr unsigned batch = 4, singles = 4;
@@ -645,7 +695,7 @@ static void test_large_reads_beside_small_ones() {
     }
     DirectFile f;
     std::string error;
-    call_ok(f.open(fx.name, error), error, "open for mixed reads");
+    call_ok(f.open(fx.name, error, 0, FileCache::Bypass, -1, scheduling), error, "open for mixed reads");
     std::vector<ReadRequest> reqs(batch);
     for (unsigned i = 0; i < batch; ++i)
         reqs[i] = ReadRequest{(uint64_t) i * span * page, fx.at(i * span), span * page, i};
@@ -658,13 +708,22 @@ static void test_large_reads_beside_small_ones() {
     for (unsigned i = 0; i < singles; ++i) single(batch + i);
     std::this_thread::sleep_for(std::chrono::milliseconds(20));   // and so do these
     unsigned landed = 0, open = singles;
+    bool seen_large[batch] = {};
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
     while (landed < batch || open > 0) {
         check(std::chrono::steady_clock::now() < deadline, "a landed read was held back by later ones");
         Completion c;
         check(f.wait(&c, 1, 5000) == 1 && c.ok, "mixed read failed");
+        check(c.tag < batch + singles, "mixed read has the wrong tag");
         check(c.bytes == (c.tag < batch ? span * page : page), "mixed read has the wrong length");
-        if (c.tag < batch) { ++landed; continue; }
+        if (c.tag < batch) {
+            check(!seen_large[c.tag], "large read completed twice");
+            seen_large[c.tag] = true;
+            const char* data = fx.at(c.tag * span);
+            check(data[0] == 'x' && data[c.bytes - 1] == 'x', "large read data mismatch");
+            ++landed;
+            continue;
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));   // the other single reads land meanwhile
         if (landed < batch) single(c.tag);
         else --open;

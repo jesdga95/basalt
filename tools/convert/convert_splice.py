@@ -24,7 +24,6 @@ from convert_job import Job, die, source_record  # noqa: E402
 def add_dense_i8(a) -> None:
     """--dense-i8 both with --into: the int8 copy of the dense projections joins a qwen4exp pack built from --checkpoint,
     beside the Q6_K / Q8_0 copies; no other section moves, and --roll-back restores the pack bit for bit."""
-    import multiprocessing
     import checkpoint as C
     pack = Path(a.into)
     if not pack.is_file():
@@ -41,7 +40,7 @@ def add_dense_i8(a) -> None:
         t, rec = meta.get("tensors", {}).get(name), di8.tensors[name]
         if t is None or [int(d) for d in t["shape"]] != [rec["in"], rec["out"]]:
             die(f"{pack}: {name} is {t and t['shape']} in the pack, [{rec['in']}, {rec['out']}] in {a.checkpoint}")
-    with tempfile.TemporaryDirectory(dir=pack.parent) as tmp, multiprocessing.Pool(a.workers) as pool:
+    with tempfile.TemporaryDirectory(dir=pack.parent) as tmp, S.worker_pool(a.workers) as pool:
         sec = Path(tmp) / "dense_i8.bin"
         with open(sec, "wb") as f:
             for b in di8.chunks(pool):
@@ -64,7 +63,6 @@ def splice_dense_i8(a) -> None:
     """--dense-i8 only --splice BASE --checkpoint DIR --out PACK: BASE (a qwen4exp pack built from DIR) with the int8 copy
     as the only copy of the projections it stands in for. Those leave gguf, whose other tensors keep their bytes and are
     packed again; dense_i8 joins; meta.tensors follows the new gguf; every other section is copied byte for byte."""
-    import multiprocessing
     import checkpoint as C
     src, out = Path(a.splice), Path(a.out)
     if not src.is_file():
@@ -99,7 +97,7 @@ def splice_dense_i8(a) -> None:
     job = Job(w)
     ok = False
     try:
-        with multiprocessing.Pool(a.workers) as pool:
+        with S.worker_pool(a.workers) as pool:
             print("writing sections:", flush=True)
             moved = {}
             for name in base.names():
@@ -146,7 +144,6 @@ def _splice_head_i8(a, stack: contextlib.ExitStack) -> None:
     --drafter DIR: BASE (a qwen4exp pack, built from DIR) with the head_i8 section added (the output head as int8 rows
     rounded once from DIR's BF16 lm_head), the hc_fp8 section added (checkpoint.HcFp8) and the dflash2 section in place of BASE's (dflash2_attach.py's rounding of the
     drafter's BF16 tensors). Every other section is copied byte for byte; BASE is never touched."""
-    import multiprocessing
     import checkpoint as C
     src, out = Path(a.splice), Path(a.out)
     if not src.is_file():
@@ -192,7 +189,7 @@ def _splice_head_i8(a, stack: contextlib.ExitStack) -> None:
     job = Job(w)
     ok = False
     try:
-        with multiprocessing.Pool(a.workers) as pool:
+        with S.worker_pool(a.workers) as pool:
             print("writing sections:", flush=True)
             for name in base.names():
                 if name == "meta" or (drafter is not None and name == "dflash2"):
@@ -229,7 +226,6 @@ def _splice_head_i8(a, stack: contextlib.ExitStack) -> None:
 
 def splice_ple(a) -> None:
     """Replace the table from stored rows or round it from the matching checkpoint."""
-    import multiprocessing
     import checkpoint as C
     from ple_donor import TABLE, pack_meta, read_donor
 
@@ -272,7 +268,7 @@ def splice_ple(a) -> None:
             if a.ple is not None:
                 chunks = ple.chunks()
             else:
-                chunks = ple.chunks(stack.enter_context(multiprocessing.Pool(a.workers)))
+                chunks = ple.chunks(stack.enter_context(S.worker_pool(a.workers)))
             print("writing sections:", flush=True)
             for sec in base.names():
                 if sec == "meta":
@@ -332,7 +328,6 @@ def splice_experts_mxfp8(a) -> None:
     checkpoint) with the routed experts of LAYERS rounded once from DIR's weights to MXFP8. The other layers' experts
     keep BASE's bytes; experts, experts.layout and meta.checkpoint.experts follow; every other section is copied byte
     for byte."""
-    import multiprocessing
     import checkpoint as C
     import checkpoint_gemma4 as G4
     src, out = Path(a.splice), Path(a.out)
@@ -363,7 +358,7 @@ def splice_experts_mxfp8(a) -> None:
     job = Job(w)
     ok = False
     try:
-        with multiprocessing.Pool(a.workers) as pool:
+        with S.worker_pool(a.workers) as pool:
             print("writing sections:", flush=True)
             for sec in base.names():
                 if sec == "meta":
@@ -404,7 +399,6 @@ def splice_mtp(a) -> None:
     same tensors at the same shapes (config.json and the shards with mtp.* tensors suffice), so every section keeps its
     place and size. meta.sources follows DIR's shards; every other section, and every other tensor of hc_fp8, is copied
     byte for byte."""
-    import multiprocessing
     import checkpoint as C
     src, out = Path(a.splice), Path(a.out)
     if not src.is_file():
@@ -447,7 +441,7 @@ def splice_mtp(a) -> None:
     job = Job(w)
     ok = False
     try:
-        with multiprocessing.Pool(a.workers) as pool:
+        with S.worker_pool(a.workers) as pool:
             print("writing sections:", flush=True)
             for name in base.names():
                 if name == "meta":
@@ -659,7 +653,8 @@ def add_dspark(a) -> None:
         if draft not in sources:
             sources.append(draft)
         meta["dspark"] = dspark_record(draft["size"])
-        append_section(str(pack), "dspark/gguf", str(dspark), json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), a.undo_dir)
+        new_meta = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        append_section(str(pack), "dspark/gguf", str(dspark), new_meta, a.undo_dir, expected_digest=digest)
     except (S.ConvertError, ValueError, KeyError, OSError, struct.error) as e:
         die(f"cannot add DSpark to {pack}: {e}")
     m = ModelFile(str(pack))

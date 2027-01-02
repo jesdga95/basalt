@@ -137,12 +137,13 @@ static size_t word_bytes(const TpSync& s) {
 const char* tp_link_name(TpLink link) { return link == TpLink::P2P ? "P2P" : "host memory"; }
 
 // The pair's buffers.  Both links: the abort and timeout words in mapped host memory, each rank's counters
-// (my_epoch, arrive_cnt, local_ready, head_epoch, head_arrive, rank 0's head scratch) in its own VRAM.  The mailboxes
-// and flags a rank's peer writes (my_sig, head_sig, my_recv_f32, my_recv_sl, rank 0's my_head_topk): with P2P in the rank's own
-// VRAM, the peer writing through peer access; with host memory in one mapped pinned region both cards address.
+// (my_epoch, line_epoch, arrive_cnt, local_ready, head_epoch, head_arrive, rank 0's head scratch) in its own VRAM.  The
+// mailboxes and flags a rank's peer writes (my_sig, head_sig, my_recv_f32, my_recv_sl, rank 0's my_head_topk): with P2P in
+// the rank's own VRAM, the peer writing through peer access; with host memory in one mapped pinned region both cards
+// address, which also holds my_lines.
 // dev0 == dev1 puts both ranks on one card (the parity test runs the P2P layout that way on a pair without peer access).
 bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_t sliced_elems, TpLink link,
-                   std::string& err, bool sliced_f32, bool packed, bool words) {
+                   std::string& err, bool sliced_f32, bool packed, bool words, bool lines) {
     pair[0] = TpSync{};
     pair[1] = TpSync{};
     if (max_f32_elems < 0 || (max_f32_elems & 3) != 0) {
@@ -166,11 +167,12 @@ bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_
     const size_t ag_f32_bytes = prompt && !packed && sliced_f32 ? up(sl_half_elems * sizeof(float)) : 0;
     const size_t topk_bytes = head ? up((size_t) TpSync::kSlots * TpSync::kHeadMaxT * TpSync::kHeadSub * TpSync::kHeadMaxK *
                                         sizeof(uint64_t)) : 0;
+    const size_t line_bytes = host && lines ? up(TpSync::line_ring(TpSync::kLineRows + 1) * sizeof(uint64_t)) : 0;
     // [abort][timeout][sig0][sig1][hsig0][hsig1] 256 B each; with host memory then inbox 0, inbox 1, rank 0's top-k,
-    // sliced areas 0, 1, gathered areas 0, 1 (BF16, or FP32 with `sliced_f32`)
+    // sliced areas 0, 1, gathered areas 0, 1 (BF16, or FP32 with `sliced_f32`), rings of tagged words 0, 1
     const size_t flag_bytes = 6 * 256;
     const size_t total =
-        flag_bytes + (host ? 2 * f32_bytes + topk_bytes + 2 * sl_bytes + 2 * ag_bytes + 2 * ag_f32_bytes : 0);
+        flag_bytes + (host ? 2 * f32_bytes + topk_bytes + 2 * sl_bytes + 2 * ag_bytes + 2 * ag_f32_bytes + 2 * line_bytes : 0);
     uint8_t* h = nullptr;
     {
         const basalt::core::OnDevice on(dev0);
@@ -186,6 +188,7 @@ bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_
     uint8_t* const sl_h[2] = {topk_h + topk_bytes, topk_h + topk_bytes + sl_bytes};
     uint8_t* const ag_h[2] = {sl_h[1] + sl_bytes, sl_h[1] + sl_bytes + ag_bytes};
     uint8_t* const ag32_h[2] = {ag_h[1] + ag_bytes, ag_h[1] + ag_bytes + ag_f32_bytes};
+    uint8_t* const lines_h[2] = {ag32_h[1] + ag_f32_bytes, ag32_h[1] + ag_f32_bytes + line_bytes};
 
     const int devs[2] = {dev0, dev1};
     bool ok = true;
@@ -229,6 +232,11 @@ bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_
             // latency, a copy holds none
             if (prompt) ok = ok && cudaMalloc(&s.sl_stage, sl_bytes) == cudaSuccess;
             if (head && r == 0) s.my_head_topk = static_cast<uint64_t*>(dp(topk_h));
+            if (line_bytes > 0) {
+                s.my_lines = static_cast<uint64_t*>(dp(lines_h[r]));
+                ok = ok && cudaMalloc(&s.line_epoch, TpSync::kLineRows * TpSync::kLineBlocks * sizeof(uint64_t)) == cudaSuccess &&
+                     cudaMemset(s.line_epoch, 0, TpSync::kLineRows * TpSync::kLineBlocks * sizeof(uint64_t)) == cudaSuccess;
+            }
         } else {
             ok = ok && cudaMalloc(&s.my_sig, sizeof(uint64_t)) == cudaSuccess &&
                  cudaMalloc(&s.head_sig, sizeof(uint64_t)) == cudaSuccess &&
@@ -311,6 +319,7 @@ bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_
         pair[r].peer_sig = pair[1 - r].my_sig;
         pair[r].peer_recv_f32 = pair[1 - r].my_recv_f32;
         pair[r].peer_words = pair[1 - r].my_words;
+        pair[r].peer_lines = pair[1 - r].my_lines;
         pair[r].peer_recv_sl = pair[1 - r].my_recv_sl;
         pair[r].peer_recv_ag = pair[1 - r].my_recv_ag;
         pair[r].peer_recv_ag_f32 = pair[1 - r].my_recv_ag_f32;
@@ -358,6 +367,7 @@ void tp_sync_free(TpSync pair[2]) {
             if (pair[r].my_epoch) cudaFree(pair[r].my_epoch);
             if (pair[r].arrive_cnt) cudaFree(pair[r].arrive_cnt);
             if (pair[r].local_ready) cudaFree(pair[r].local_ready);
+            if (pair[r].line_epoch) cudaFree(pair[r].line_epoch);
             if (pair[r].head_epoch) cudaFree(pair[r].head_epoch);
             if (pair[r].head_arrive) cudaFree(pair[r].head_arrive);
             if (pair[r].head_r0_arg) cudaFree(pair[r].head_r0_arg);
@@ -435,6 +445,8 @@ bool tp_sync_recover(TpSync pair[2], int wait_ms, std::string& err) {
                                        sizeof(uint64_t) : 0);
         zero(s.my_sig, sizeof(uint64_t));
         zero(s.head_sig, sizeof(uint64_t));
+        zero(s.my_lines, TpSync::line_ring(TpSync::kLineRows + 1) * sizeof(uint64_t));
+        zero(s.line_epoch, TpSync::kLineRows * TpSync::kLineBlocks * sizeof(uint64_t));
         if (s.my_words != nullptr) ok = ok && cudaMemset(s.my_words, 0xff, word_bytes(s)) == cudaSuccess;
         ok = ok && cudaDeviceSynchronize() == cudaSuccess;
         s.sl_epoch = 0;
@@ -470,7 +482,13 @@ void tp_allreduce_f32(const float* in_local, float* out, int n_elems, const TpSy
         return;
     }
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
-    if (n_elems <= 16384) {
+    if (sync.my_lines != nullptr && n_elems <= TpSync::kLineRows * TpSync::kLineWidth && n_elems % TpSync::kLineWidth == 0) {
+        const int rows = n_elems / TpSync::kLineWidth;
+        const size_t ring = TpSync::line_ring(rows);
+        launch_pdl(tp_allreduce_f32_lines_kernel, dim3(TpSync::kLineBlocks), dim3(512), 0, cs, in_local, out, sync.my_lines + ring,
+                   sync.peer_lines + ring, n_elems / 2, sync.rank, sync.line_epoch + TpSync::kLineBlocks * (rows - 1), sync.d_abort,
+                   sync.d_timeout);
+    } else if (n_elems <= 16384) {
         launch_pdl(tp_allreduce_f32_1blk_kernel<512>, dim3(1), dim3(512), 0, cs,
                    in_local, out, sync.my_recv_f32, sync.peer_recv_f32,
                    n_elems, sync.max_f32_elems, sync.rank,

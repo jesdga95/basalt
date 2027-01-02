@@ -18,6 +18,8 @@ using namespace basalt::program::serve;
 namespace {
 
 int g_fail = 0;
+int g_bad_row = -1;       // the row whose scores are all g_bad_score (-1: none)
+float g_bad_score = NAN;
 
 void check(bool cond, const char* msg, int line) {
     if (!cond) {
@@ -147,8 +149,8 @@ struct FakeSlotSession final : basalt::model::ModelSession {
             return {basalt::model::Status::Error, err};
         return {};
     }
-    basalt::model::Result copy_logits(int, float* out) override {
-        for (int i = 0; i < kVocabSize; ++i) out[i] = 0.0f;
+    basalt::model::Result copy_logits(int row, float* out) override {
+        for (int i = 0; i < kVocabSize; ++i) out[i] = row == g_bad_row ? g_bad_score : -(float) i;
         return {};
     }
 };
@@ -246,8 +248,8 @@ struct SoloTestRequest final : Request {
                           std::string& err) {
             return oracle.draw(row, allow_mask, bias, tok, err);
         }
-        bool copy_logits(int, float* out) {
-            for (int i = 0; i < kVocabSize; ++i) out[i] = 0.0f;
+        bool copy_logits(int row, float* out) {
+            for (int i = 0; i < kVocabSize; ++i) out[i] = row == g_bad_row ? g_bad_score : -(float) i;
             return true;
         }
         bool row_logprobs(int, int, const int32_t*, int, float*) { return true; }
@@ -772,6 +774,38 @@ void test_thinking_block_script_resample(VocabFixture& vf) {
     }
 }
 
+// 7. The samplers answer token 0 (here `"`) for a row without scores (all NaN, or all equal): the request ends with an
+//    error at that row, on its own or behind an accepted draft, and a pick of 0 that is the likeliest token stays.
+void test_row_without_scores(VocabFixture& vf) {
+    CHECK(row_without_scores({1.0f, NAN, 2.0f}) && !row_without_scores({1.0f, -INFINITY, 2.0f}));
+    const ScriptGuard ban_cjk = make_guard(*vf.sv, CommonOptions::ScriptFilter::ban_cjk);
+    const std::vector<WindowScript> wins = {{{}, {kLBrace}}, {{kQuote}, {kQuote, kOk}}};
+    const auto run = [&](const std::vector<WindowScript>& w, int bad, bool want_ok, size_t n_ok = 3, size_t n_bad = 1,
+                         const std::vector<ResampleStep>& plan = {}, const ScriptGuard& sg = {}) {
+        g_bad_row = bad;
+        const auto solo = run_solo_script(vf, sg, kJsonObject, w, plan);
+        const auto slot = run_slot_script(vf, sg, kJsonObject, w, plan);
+        g_bad_row = -1;
+        CHECK((solo.flow == Flow::proceed) == want_ok && slot.ok == want_ok);
+        const size_t want = want_ok ? n_ok : n_bad;
+        CHECK(solo.emitted.size() == want && slot.emitted.size() == want);
+    };
+    run(wins, -1, true);
+    run({{{}, {kLBrace}}, {{kQuote, kOk, kQuote}, {kQuote, kOk, kQuote, kColon}}}, -1, true, 5);
+    // the grammar redraws row 0 to the next draft, and the accepted rows go on behind it
+    const std::vector<WindowScript> resumed = {{{}, {kLBrace}}, {{}, {kQuote}}, {{kOk, kQuote}, {kNewline, kQuote, kColon}}};
+    run(resumed, -1, true, 5, 2, {{kOk, true}});
+    for (const float score : {NAN, 0.0f, -INFINITY}) {
+        g_bad_score = score;
+        run(wins, 0, false);
+        // {"ok": the closing quote, behind two accepted drafts
+        run({{{}, {kLBrace}}, {{kQuote, kOk, kQuote}, {kQuote, kOk, kQuote, kColon}}}, 2, false);
+        run(resumed, 1, false, 5, 2, {{kOk, true}});
+        run({{{}, {kLBrace}}, {{}, {kColon}}}, 0, false, 2, 1, {{kQuote, true}});   // the redraw itself answers 0
+        run({{{}, {kLBrace}}, {{kQuote}, {kQuote, kCjk}}}, 1, false, 3, 1, {{kQuote, false}}, ban_cjk);   // the script filter's
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -782,6 +816,7 @@ int main() {
     test_resumed_speculative_suffix(vf);
     test_discarded_tail_does_not_unlock(vf);
     test_thinking_block_script_resample(vf);
+    test_row_without_scores(vf);
     if (g_fail == 0) std::printf("script_guard_grammar_test: all passed\n");
     return g_fail == 0 ? 0 : 1;
 }

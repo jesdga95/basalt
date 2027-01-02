@@ -229,7 +229,8 @@ bool ConversationStore::writing_here() const {
 }
 
 bool ConversationStore::write(const ConversationSource& src, std::string& error,
-                              const std::function<void()>& progress) try {
+                              const std::function<void()>& progress, DiskBlocks* blocks_out) try {
+    if (blocks_out) *blocks_out = {};
     if (!open_ || !src.ids || !src.imgs) { error = "conversation store: nothing to write"; return false; }
     // from its own progress it would wait for write_mu_, which it holds or will take next
     if (writing_here()) { error = "conversation store: a write is in progress on this thread"; return false; }
@@ -253,6 +254,8 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
         img.ids = &ids;
         img.imgs = &imgs;
         img.live = {};
+        const size_t max_blocks = end / (size_t) kBlockCells;
+        if (img.known_blocks.size() > max_blocks) img.known_blocks.resize(max_blocks);
     }
     Job job;
     job.key = key_of(*img.ids, *img.imgs, img.adapter);
@@ -400,11 +403,21 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
         } catch (const std::bad_alloc&) {
         }
         ok = std::any_of(entries_.begin(), entries_.end(), [&](const auto& k) { return k->id == entry_id; });
+        if (ok && blocks_out) {
+            try {
+                blocks_out->keys = e.blocks;
+                blocks_out->stored_tokens = (int64_t) img.ids->size();
+            } catch (const std::bad_alloc&) {
+                // The entry is already published. Only the next re-park loses its prefix shortcut.
+                *blocks_out = {};
+            }
+        }
         if (!ok) why = "the budget did not hold it: evicted as it was written";
     }
     if (!ok) error = "conversation store: " + why;
     return ok;
 } catch (const std::bad_alloc&) {
+    if (blocks_out) *blocks_out = {};
     error = "conversation store: allocation failed";
     return false;
 }
@@ -635,18 +648,27 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
         }
         key = content_key(table_of(srcs), hashes, h.prefix_key);
         const std::string name = part_name(identity_, kind, key);
+        const std::string path = dir_ + "/" + name, tmp = temp_path(path);
+        bool existing = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
             auto it = parts_.find(name);
             job.held.push_back(name);
-            if (it != parts_.end()) {   // there (or being written by this job): one more reference
+            if (it != parts_.end()) {   // there (or being written by this job): verify still on disk before reusing
+                uint64_t disk_bytes = 0;
+                if (it->second.bytes > 0 && basalt::platform::file_size(path, disk_bytes) &&
+                    disk_bytes == it->second.bytes) {
+                    ++it->second.refs;
+                    whole += it->second.bytes;
+                    return true;
+                }
                 ++it->second.refs;
-                whole += it->second.bytes;
-                return true;
+                existing = true;
+            } else {
+                PartFile& p = parts_[name];
+                p.refs = 1;
+                p.mtime = basalt::platform::file_time_now();
             }
-            PartFile& p = parts_[name];
-            p.refs = 1;
-            p.mtime = basalt::platform::file_time_now();
         }
         h.identity = identity_;
         h.key = key;
@@ -654,10 +676,13 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
         h.layer_lo = img.layer_lo;
         h.layer_hi = img.layer_hi;
         uint64_t file_bytes = 0;
-        const std::string path = dir_ + "/" + name, tmp = temp_path(path);
-        auto unnamed = [&] {   // not written: the name goes, or a later write takes the file for there
+        auto unnamed = [&] {   // not written: undo only this job's ref so other entries keep theirs
             std::lock_guard<std::mutex> lk(mu_);
-            parts_.erase(name);
+            if (existing) {
+                if (auto it = parts_.find(name); it != parts_.end() && it->second.refs > 0) --it->second.refs;
+            } else {
+                parts_.erase(name);
+            }
             job.held.pop_back();
         };
         bool placed = false;
@@ -674,7 +699,25 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
         wrote += file_bytes;
         whole += file_bytes;
         std::lock_guard<std::mutex> lk(mu_);
-        parts_[name].bytes = file_bytes;
+        PartFile& p = parts_[name];
+        p.bytes = file_bytes;
+        p.mtime = basalt::platform::file_time_now();
+        return true;
+    };
+    // Reuse an already-verified unchanged prefix block without reading or hashing its source bytes.
+    // Fail closed to part() whenever the file is missing or differs in expected container size.
+    auto reuse_block = [&](const Srcs& srcs, uint64_t known_key, uint64_t& key_out) -> bool {
+        const std::string name = part_name(identity_, 'b', known_key);
+        const uint64_t expect = container_bytes(srcs);
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = parts_.find(name);
+        if (it == parts_.end() || it->second.bytes != expect) return false;
+        uint64_t disk_bytes = 0;
+        if (!basalt::platform::file_size(dir_ + "/" + name, disk_bytes) || disk_bytes != expect) return false;
+        job.held.push_back(name);
+        ++it->second.refs;
+        whole += it->second.bytes;
+        key_out = known_key;
         return true;
     };
     // the K/V blocks below the tail
@@ -694,6 +737,13 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
                 add(srcs, kK + k, (uint32_t) i, n, kv.parts[(size_t) k], base);
             }
         }
+        uint64_t key = 0;
+        if ((size_t) b < img.known_blocks.size() && img.known_blocks[(size_t) b] != 0 &&
+            reuse_block(srcs, img.known_blocks[(size_t) b], key)) {
+            if (progress) progress();
+            job.blocks.push_back(key);
+            continue;
+        }
         Header h;
         std::memset(&h, 0, sizeof h);
         h.file_kind = kBlockFile;
@@ -701,7 +751,6 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
         h.n_kv = (int64_t) img.kv.size();
         h.block_cells = kBlockCells;
         h.position = b;
-        uint64_t key = 0;
         if (!part('b', srcs, h, key)) return false;
         job.blocks.push_back(key);
     }

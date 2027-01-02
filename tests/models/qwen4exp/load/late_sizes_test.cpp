@@ -156,6 +156,29 @@ int main() {
     la.slot0_is_solo = true;
     la.prompt_reads = true;
     {
+        core::NativeHead::Form head;
+        head.i8 = true;
+        auto solo = la;
+        solo.head = &head;
+        solo.solo = true;
+        const auto saved = [&](int rows, int64_t cells) {
+            solo.max_cells = cells;
+            return core::Verifier::arena_bytes(g, &head, la.n_vocab, la.k, cells, rows) -
+                   generate::late_bytes(solo, rows, 0, false).windows;
+        };
+        // A3B: 34 chunks per head, each with a vector, maximum and sum, plus the row pad.
+        constexpr uint64_t scratch = (34 * 16 * (256 + 2) + 64) * sizeof(float);
+        for (int rows : {8, 12, 16, 24, 32})
+            check(saved(rows, 66661) == rows * scratch, "solo int8 logits cover scores and attention");
+        const uint64_t scores = (8 * (524288 / 4 + 2) * sizeof(float) + 255) & ~255ull;
+        check(saved(8, 524288) == 8 * la.n_vocab * sizeof(float) - scores,
+              "scores and attention stay disjoint when their sum exceeds the logits");
+        check(saved(8, 1048576) == 0, "scores alone can exceed the logits");
+        head.i8 = false;
+        head.vproxy_bytes = 1;
+        check(saved(8, 66661) == 0, "screened Q6_K keeps separate attention scratch");
+    }
+    {
         kernels::cpu::NativeFmt f;
         std::string err;
         check(kernels::cpu::native_fmt(GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, g.n_embd, g.n_ff, f, err), "NVFP4 expert layout");
@@ -190,6 +213,23 @@ int main() {
                       "only a complete device window drops staging and hit rows");
             }
             check(!generate::late_bytes(solo, 0, 0, false).windows, "no arena for zero rows");
+            o.gpus.mode = program::GpuMode::One;
+            o.expert_cache = -1;
+            check(generate::dflash_series(o, g, 8), "automatic single-slot DFlash can take a full series");
+            o.spec_given = true;
+            check(!generate::dflash_series(o, g, 8), "explicit width is respected");
+            o.spec_given = false;
+            o.expert_cache = 6000;
+            check(!generate::dflash_series(o, g, 8), "fixed cache keeps its original arena");
+            o.expert_cache = -1;
+            solo.window_slots = 1;
+            const auto narrow = generate::late_bytes(solo, 8, 0, false);
+            solo.series_bytes = generate::series_bytes(solo, 8);
+            const auto wide = generate::late_bytes(solo, generate::kDflashSeriesRows, 0, false);
+            check(wide.windows > narrow.windows && wide.held() == narrow.held() &&
+                      wide.solo_graphs >= models::qwen4exp::serve::kSoloGraphBytes + core::Verifier::kBatchGraphBytes,
+                  "series preserves the cache budget and leaves room for the new graph");
+            check(!generate::series_bytes(solo, 4), "other draft widths stay narrow");
             check(core::Verifier::arena_bytes(g, nullptr, la.n_vocab, 9, la.max_cells, 29, true) ==
                       core::Verifier::arena_bytes(g, nullptr, la.n_vocab, 9, la.max_cells, 29),
                   "a window over the device plan entry limit keeps host storage");
@@ -197,6 +237,7 @@ int main() {
         layout.fmt.back().d_type = GGML_TYPE_Q5_K;
         kernels::cpu::ExpertLayoutScope mixed(layout);
         check(generate::window_bytes(la, 8) == bytes(8), "one non-NVFP4 layer keeps the host path");
+        check(!generate::dflash_series(o, g, 8), "mixed layouts keep ordinary windows");
     }
     la.window_slots = 4;
     la.checkpoint_layers = g.n_layers;

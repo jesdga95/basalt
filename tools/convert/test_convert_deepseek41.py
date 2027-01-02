@@ -376,6 +376,22 @@ class DeepSeek41Test(unittest.TestCase):
         d.update(kw)
         return type("A", (), d)()
 
+    def test_changed_dspark_during_append_preserves_pack(self):
+        draft = self.drafter()
+        convert.convert(self.args())
+        pack = self.t / "out.basalt"
+        before = pack.read_bytes()
+        append = convert_splice.append_section
+
+        def replace_before_copy(*args, **kwargs):
+            draft.write_bytes(b"changed after preflight")
+            return append(*args, **kwargs)
+
+        with patch.object(convert_splice, "append_section", replace_before_copy):
+            with self.assertRaisesRegex(SystemExit, "input changed while appending dspark/gguf"):
+                convert.add_dspark(self.into_args(dspark=str(draft)))
+        self.assertEqual(pack.read_bytes(), before)
+
     def test_adding_to_a_pack_leaves_every_other_section_alone(self):
         d = self.drafter()
         convert.convert(self.args(dspark=str(d), out=str(self.t / "whole.basalt")))
