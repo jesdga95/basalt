@@ -28,6 +28,11 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         return;
     }
     Pack pack = read.pack;
+    const Geometry& g = pack.geo;
+    if (g.native && (req.sessions > 1 || ask.cards.size() > 1 || req.vision)) {
+        p.reason = "native Muse Glimmer requires a single text slot and one card";
+        return;
+    }
     adapter::Cost adapters;
     if (!req.adapters.empty()) {
         std::string why = no_adapters(pack, req) != nullptr ? no_adapters(pack, req) : "";
@@ -38,7 +43,6 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         }
         pack.geo.adapter_rank = std::max(1, adapters.rank);
     }
-    const Geometry& g = pack.geo;
     const int64_t want = ask.context > 0 ? ask.context : kDefaultContext;
     const KvType kv = kv_type_of(ask.kv);
     p.kv = ask.kv;

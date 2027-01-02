@@ -94,7 +94,7 @@ __device__ __forceinline__ void tail_scale(float (&s)[NC], float sc) {
 // entry is a kernel template for each CUDA architecture of the build, hence two lists rather than one.
 #define GU_FMTS(X) X(16) X(17) X(18) X(19) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(14) X(6) X(8) X(39) X(40) X(46)
 #define D_FMTS(X) X(10) X(11) X(12) X(13) X(14) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(7) X(6) X(8) X(39) X(40) X(46)
-#define MMVQ_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(7) X(6) X(8) X(39) X(40) X(46)
+#define MMVQ_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(14) X(7) X(6) X(8) X(39) X(40) X(46)
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -117,7 +117,7 @@ __device__ __forceinline__ float row_dot(const uint8_t* row, const block_q8_1* x
 template<int TY>
 __global__ void __launch_bounds__(128) mmvq_kernel(const uint8_t* __restrict__ w, size_t row_bytes,
                                                    const block_q8_1* __restrict__ x, float* __restrict__ y, int n_in,
-                                                   int n_out, int ncols) {
+                                                   int n_out, int ncols, int ld_y) {
     pdl_wait();
     const int row = blockIdx.x * 4 + threadIdx.y;
     if (row >= n_out) return;
@@ -126,7 +126,7 @@ __global__ void __launch_bounds__(128) mmvq_kernel(const uint8_t* __restrict__ w
     const uint8_t* wr = w + (size_t) row * row_bytes;
     for (int c = 0; c < ncols; ++c) {
         const float s = row_dot<TY>(wr, x + (size_t) c * (n_in / 32), nb, lane);
-        if (lane == 0) y[(size_t) c * n_out + row] = s;
+        if (lane == 0) y[(size_t) c * ld_y + row] = s;
     }
 }
 

@@ -49,6 +49,7 @@ void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::
 
 // Why this pack or this start takes no adapter; null: it does.
 const char* no_adapters(const Pack& pack, const model::LoadRequest& req) {
+    if (pack.geo.native) return "--adapter: native GGUF packs do not support adapters";
     if (pack.mx8) return "--adapter: this pack's 8-bit projections take no adapter, the NVFP4 or STQ pack does";
     if (req.gpus.mode == program::GpuMode::Split && req.gpus.cards.size() > 1) return "--adapter: this model's layer split takes no adapter";
     if (mlp_formats_mixed(pack))
@@ -146,34 +147,6 @@ void* MuseGlimmerModel::device_buf(uint64_t bytes) {
     return p;
 }
 
-// A norm's BF16 weights as the fp32 factors the kernels read: 1 + w for a layer's centered norms, w for the final one.
-float* MuseGlimmerModel::norm(const std::string& name, bool centered, std::string& err) {
-    const int64_t E = pack_.geo.n_embd;
-    const TensorRef* t = pack_.find(name);
-    if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) E * 2) {
-        err = name + (t ? " is not BF16 [n_embd]" : " is missing");
-        return nullptr;
-    }
-    std::vector<uint16_t> raw((size_t) E);
-    if (!platform::pread_all(fd_, raw.data(), t->bytes, t->offset)) {
-        err = "cannot read " + name;
-        return nullptr;
-    }
-    std::vector<float> f((size_t) E);
-    for (int64_t i = 0; i < E; ++i) {
-        uint32_t u = (uint32_t) raw[(size_t) i] << 16;
-        float w;
-        std::memcpy(&w, &u, 4);
-        f[(size_t) i] = centered ? 1.0f + w : w;
-    }
-    float* p = (float*) device_buf((uint64_t) E * 4);
-    if (!p || core::device_copy(p, f.data(), f.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
-        err = "out of device memory loading " + name;
-        return nullptr;
-    }
-    return p;
-}
-
 float* MuseGlimmerModel::small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err) {
     const TensorRef* t = pack_.find(name);
     if (!t || t->type != kTypeF32 || t->bytes != 4) {
@@ -232,6 +205,7 @@ const uint8_t* MuseGlimmerModel::matrix_data(const TensorRef& t, core::LoadPlan&
 
 bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m,
                            std::string& err, bool host) {
+    if (pack_.geo.native) return native_mat(name, rows, K, reads, file, m, err);
     namespace nvfp4p = basalt::kernels::nvfp4p;
     const TensorRef* t = pack_.find(name + ".weight");
     if (!t || t->type != kTypeNvfp4Planes || t->bytes != (uint64_t) nvfp4p::bytes(rows, K) || t->shape.size() != 2 ||
@@ -371,6 +345,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                           req.kv_host_vmm_auto ? "auto" : "host");
     const Geometry& g = pack_.geo;
     const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
+    if (const auto result = g.native ? allocate_native(req) : model::Result{}; !result.ok())
+        return result;
     // [split] the cut before the weights: each layer's weights and cells on its card
     cut_ = CardCut{};
     cut_.n_layers = g.n_layers;
@@ -396,14 +372,14 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     if (fd_ < 0) return {model::Status::Error, "museglimmer: cannot open " + path};
     const int file = reads.file_fd(fd_);
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "museglimmer: " + e}; };
-    const int64_t E = g.n_embd, Vr = g.vocab_rows();
+    const int64_t E = g.n_embd, Vr = g.native ? g.n_vocab : g.vocab_rows();
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
 
     // Keep token_embd in mapped pinned host RAM on single-card loads whose weights + workspace + one conversation exceed free VRAM.
     SingleCardPlacement placement;
     bool defer_embd = false;
     std::optional<uint64_t> host_pinnable;
-    if (!cut_.split()) {
+    if (!cut_.split() && !g.native) {
         size_t free_b0 = 0, total_b0 = 0;
         const cudaError_t mem_err = basalt::core::gpu_mem_info(&free_b0, &total_b0);
         if (mem_err != cudaSuccess) {
@@ -431,7 +407,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     if (!load_vocab("output", head_reads, head_file, head_, false)) return fail(err);
     // [split] the final norm runs in the last layer's ffn_end: on that layer's card
     load_dev_ = device_of(card_of(g.n_layers - 1));
-    if (!(output_norm_ = norm("output_norm.weight", false, err))) return fail(err);
+    if (!(output_norm_ = load_factors("output_norm.weight", E, err))) return fail(err);
     load_dev_ = device_;
     if (req.draft && g.draft.layers > 0 && !load_drafter(head_reads, head_file, err)) return fail(err);
     // the window layers' rotary tables for the longest context the model takes (a global layer rotates nothing), on
@@ -525,6 +501,10 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             w.rope = w.sh.window > 0 ? rope_swa_[(size_t) card_of(l)] : rope_full_;
             const uint64_t before = weight_bytes_;
             LayerSlab slab;
+            if (g.native) {
+                if (!native_layer(b, w, layer_reads, layer_file, err)) return false;
+            }
+            if (!g.native) {
             const bool packed = make_layer_slab(pack_, l, slab);
             if (pack_.mx8 && !packed) {
                 err = b + "invalid MXFP8 projection layout";
@@ -556,6 +536,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                 !proj_mat(b + "ffn_up", g.n_ff, E, layer_reads, layer_file, w.up, w.stq_up, err) ||
                 !proj_mat(b + "ffn_down", E, g.n_ff, layer_reads, layer_file, w.down, w.stq_down, err))
                 return false;
+            }
             const bool g_stq = w.stq_gate.blob != nullptr, u_stq = w.stq_up.blob != nullptr, d_stq = w.stq_down.blob != nullptr;
             if (g_stq != u_stq || g_stq != d_stq) {
                 err = b + "ffn: mixed STQ_PAIR1 and NVFP4 within one layer's MLP is not supported";
@@ -565,12 +546,12 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             // [split] a layer's attention norm runs in the layer before's ffn_end (layer 0's in the embedding's step): on that
             // layer's card
             load_dev_ = device_of(card_of(std::max(l - 1, 0)));
-            w.attn_norm = norm(b + "attn_norm.weight", true, err);
+            w.attn_norm = load_factors(b + "attn_norm.weight", E, err, true);
             load_dev_ = device_of(card_of(l));
-            if (!w.attn_norm || !(w.post_attn = norm(b + "post_attention_norm.weight", true, err)) ||
-                !(w.ffn_norm = norm(b + "ffn_norm.weight", true, err)) || !(w.post_ffw = norm(b + "post_ffw_norm.weight", true, err)))
+            if (!w.attn_norm || !(w.post_attn = load_factors(b + "post_attention_norm.weight", E, err, true)) ||
+                !(w.ffn_norm = load_factors(b + "ffn_norm.weight", E, err, true)) || !(w.post_ffw = load_factors(b + "post_ffw_norm.weight", E, err, true)))
                 return false;
-            if (pack_.mx8) continue;   // no static activation scales: the prompt path rounds an 8-bit pack's rows per block
+            if (g.native || pack_.mx8) continue;   // no static activation scales
             const bool need_gu_scale = !w.stq_gate.blob || !w.stq_up.blob;
             const bool need_down_scale = !w.stq_down.blob;
             if (need_gu_scale || pack_.find(b + "ffn_gate.input_scale")) {
@@ -721,7 +702,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                            least_spare(asked, req.vision, vision_extra), req.kv_floor, kv_host_vmm_, req.kv_host_vmm_auto,
                            host_vmm_layer_, floor_shape_, floor_shapes_, floor_extras_[0], mix_err);
     if (!mix_err.empty()) return {model::Status::Error, mix_err};
-    const char* fmt = pack_.stq_trunk() ? "STQ_PAIR1 + NVFP4" : pack_.mx8 ? "MXFP8" : "NVFP4";
+    const char* fmt = g.native ? "GGUF" : pack_.stq_trunk() ? "STQ_PAIR1 + NVFP4" : pack_.mx8 ? "MXFP8" : "NVFP4";
     const int globals = global_layers(g), spilled = host_vmm_layers();
     if (kv_auto && !kv_host_vmm_)
         basalt::log::info("basalt museglimmer", "host-VMM auto: the whole KV fits, all %d global layers in VRAM", globals);

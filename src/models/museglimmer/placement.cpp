@@ -158,6 +158,15 @@ uint64_t drafter_card_bytes(const Pack& pack) {
 uint64_t packed_card_weight_bytes(const Pack& pack, const model::LoadRequest& req, int64_t want) {
     const Geometry& g = pack.geo;
     uint64_t w = 0;
+    if (g.native) {
+        w = core::cuda_malloc_bytes((uint64_t) rope_lo_floats(g.hd) * 4) + core::cuda_malloc_bytes((uint64_t) rope_hi_floats(g.hd, want) * 4);
+        w += core::cuda_malloc_bytes(native_bytes(pack, req.draft)) +
+             core::cuda_malloc_bytes(5ull * kRows * g.n_ff * sizeof(float));
+        for (const auto& [name, t] : pack.tensors)
+            if ((req.draft || !name.starts_with("dflash.")) && (t.type == 0 || t.type == kTypeBF16))
+                w += core::cuda_malloc_bytes(t.bytes);
+        return w;
+    }
     for (const uint64_t lb : packed_layer_weight_bytes(pack)) w += lb;
     for (const auto& [name, t] : pack.tensors) {
         if (name.starts_with("dflash.") || name.starts_with("v.")) continue;   // drafter below; vision staged in RAM

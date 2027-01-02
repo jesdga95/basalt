@@ -27,6 +27,7 @@
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "iq_multi_reference.hpp"
 
 #include <cuda_runtime.h>
 
@@ -63,25 +64,32 @@ T* dalloc(size_t n) {
 
 const char* name_of(int t) {
     switch (t) {
+        case 5: return "Q4_0";
+        case 6: return "Q5_0";
+        case 10: return "Q2_K";
+        case 11: return "Q3_K";
         case 16: return "IQ2_XXS";
         case 17: return "IQ2_XS";
         case 18: return "IQ3_XXS";
         case 20: return "IQ4_NL";
         case 21: return "IQ3_S";
         case 22: return "IQ2_S";
+        case 19: return "IQ1_S";
         case 23: return "IQ4_XS";
         case 29: return "IQ1_M";
+        case 30: return "Q2_K";
         case 42: return "Q2_0";
         case 40: return "NVFP4";
         case 39: return "MXFP4";
         case 12: return "Q4_K";
         case 13: return "Q5_K";
+        case 14: return "Q6_K";
         case 7: return "Q5_1";
         case 8: return "Q8_0";
         default: return "?";
     }
 }
-int block_values(int t) { return t == 20 || t == 7 || t == 8 || t == 39 ? 32 : t == 42 || t == 40 ? 64 : 256; }
+int block_values(int t) { return t == 5 || t == 6 || t == 20 || t == 7 || t == 8 || t == 39 ? 32 : t == 42 || t == 40 ? 64 : 256; }
 // A UE4M3 sub-block scale byte.  Profile 0: exponent 1..4 (small blocks).  Profile 1: exponent 6..14, block values in
 // the hundreds as the packs' are (their tails are 1e-5..1e-4).  Profile 2: profile 1 with the odd bytes mixed in: 0x7F
 // (the NaN code, decoded as 0), the sign bit set (ignored), zero and subnormals.
@@ -131,12 +139,26 @@ std::vector<uint8_t> random_rows(int t, int64_t rows, int64_t n, std::mt19937& r
             // sign and the exponent's top bits: 0x1 / 0x2 (or 0x9 / 0xA) keeps it in 2^-11 .. 2^-3
             const uint8_t nib = (uint8_t) ((sgn(rng) == 0 ? 0x8 : 0x0) | (1 + (byte(rng) & 1)));
             w[o + 55] = (uint8_t) ((w[o + 55] & 0x0F) | (nib << 4));
+        } else if (t == 10) {
+            // Q2_K: the fp16 {d, dmin} pair is the LAST four bytes of the 84-byte block
+            for (int j = 0; j < 2; ++j) {
+                const uint16_t h = (uint16_t) ((sgn(rng) == 0 ? 0x8000 : 0) | ((2 + byte(rng) % 4) << 10) | man(rng));
+                std::memcpy(&w[o + bs - 4 + 2 * j], &h, 2);
+            }
+        } else if (t == 11) {
+            // Q3_K: the fp16 d is the LAST two bytes of the 110-byte block
+            const uint16_t h = (uint16_t) ((sgn(rng) == 0 ? 0x8000 : 0) | ((2 + byte(rng) % 4) << 10) | man(rng));
+            std::memcpy(&w[o + bs - 2], &h, 2);
         } else if (t == 12 || t == 13 || t == 7) {
             // K-quants and Q5_1: two fp16 scales {d, dmin} / {d, m}, small so SwiGLU keeps a finite fp16 q8_1 scale
             for (int j = 0; j < 2; ++j) {
                 const uint16_t h = (uint16_t) ((sgn(rng) == 0 ? 0x8000 : 0) | ((2 + byte(rng) % 4) << 10) | man(rng));
                 std::memcpy(&w[o + 2 * j], &h, 2);
             }
+        } else if (t == 14) {
+            // Q6_K: the fp16 scale d is the LAST two bytes of the 210-byte block (bytes 0..1 are ql data)
+            const uint16_t h = (uint16_t) ((sgn(rng) == 0 ? 0x8000 : 0) | ((2 + byte(rng) % 4) << 10) | man(rng));
+            std::memcpy(&w[o + bs - 2], &h, 2);
         } else {
             const uint16_t h = (uint16_t) ((sgn(rng) == 0 ? 0x8000 : 0) | (ex(rng) << 10) | man(rng));   // 2^-13 .. 2^-6
             std::memcpy(&w[o], &h, 2);
@@ -283,6 +305,169 @@ float time_ms(cudaStream_t s, int it, const auto& fn) {
     cudaEventDestroy(e1);
     return ms / it;
 }
+
+// ------------------------------------------------------------------------------------------------ --diag-residency
+// Cache-residency A/B at a FIXED shape: same m, n, cols, launch geometry. One weight buffer fits in the 48 MB L2;
+// rotating through nbuf buffers whose combined footprint exceeds L2 forces DRAM streaming. If the rotating run
+// drops toward the large-K numbers, the K=4096-vs-large-K gap is cache residency, not loop length or decode.
+void diag_residency(cudaStream_t s, std::mt19937& rng) {
+    const int cols = 16, it = 24;
+    for (int ty : {12, 21}) {   // Q4_K, IQ3_S
+        const int m = 6656, n = 4096, nbuf = 8;
+        const auto w0 = random_rows(ty, m, n, rng);
+        std::vector<uint8_t*> dw(nbuf);
+        for (int b = 0; b < nbuf; ++b) {
+            const auto w = random_rows(ty, m, n, rng);
+            dw[b] = dalloc<uint8_t>(w.size());
+            ck(cudaMemcpy(dw[b], w.data(), w.size(), cudaMemcpyHostToDevice), "residency weights");
+        }
+        auto x = random_x((size_t) cols * n, rng);
+        for (float& v : x) v *= 0.125f;
+        auto* dx = dalloc<float>(x.size());
+        ck(cudaMemcpy(dx, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice), "residency activations");
+        const size_t stride = (size_t) (n / 32) * 36;
+        auto* q = dalloc<uint8_t>(cols * stride);
+        k::quantize_q8_1_rows(dx, cols, n, q, s);
+        auto* out = dalloc<float>((size_t) m * cols);
+        auto single = [&] { k::iq_mmvq(ty, dw[0], q, out, n, m, cols, s, true); };
+        int idx = 0;
+        auto rotate = [&] { k::iq_mmvq(ty, dw[idx++ % nbuf], q, out, n, m, cols, s, true); };
+        const float s1 = time_ms(s, it, single), s2 = time_ms(s, it, single);
+        const float r1 = time_ms(s, it, rotate), r2 = time_ms(s, it, rotate);
+        std::printf("residency %s M=%d K=%d nbuf=%d (%.1f MiB each): single %.4f/%.4f ms -> %.0f GB/s | rotate %.4f/%.4f ms -> %.0f GB/s\n",
+                    name_of(ty), m, n, nbuf, (double) w0.size() / 1048576.0, s1, s2, (double) w0.size() / (0.5f * (s1 + s2) * 1e6),
+                    r1, r2, (double) w0.size() / (0.5f * (r1 + r2) * 1e6));
+        for (auto* p : dw) cudaFree(p);
+        cudaFree(out); cudaFree(q); cudaFree(dx);
+    }
+    // Clean large-K re-measure on an idle GPU (the numbers behind the L2-vs-DRAM comparison).
+    for (int ty : {12, 21}) {
+        const int m = 6656, n = 19968;
+        const auto w = random_rows(ty, m, n, rng);
+        auto* dw = dalloc<uint8_t>(w.size());
+        ck(cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice), "large-K weights");
+        auto x = random_x((size_t) cols * n, rng);
+        for (float& v : x) v *= 0.125f;
+        auto* dx = dalloc<float>(x.size());
+        ck(cudaMemcpy(dx, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice), "large-K activations");
+        const size_t stride = (size_t) (n / 32) * 36;
+        auto* q = dalloc<uint8_t>(cols * stride);
+        k::quantize_q8_1_rows(dx, cols, n, q, s);
+        auto* out = dalloc<float>((size_t) m * cols);
+        auto mma = [&] { k::iq_mmvq(ty, dw, q, out, n, m, cols, s, true); };
+        const float b1 = time_ms(s, it, mma), b2 = time_ms(s, it, mma);
+        std::printf("large-K %s M=%d K=%d (%.1f MiB): %.4f/%.4f ms -> %.0f GB/s\n", name_of(ty), m, n,
+                    (double) w.size() / 1048576.0, b1, b2, (double) w.size() / (0.5f * (b1 + b2) * 1e6));
+        cudaFree(dw); cudaFree(out); cudaFree(q); cudaFree(dx);
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ --diag-ncu
+// NCU target: ONLY the Large-K 16-column MMA calls (M=6656, K=19968), warmup + 4 launches each,
+// no graph capture, so --launch-count captures the real spec shape. No parity checks. Types:
+// Q4_K (control), IQ3_S, IQ3_XXS, IQ2_XS, IQ2_S, IQ2_XXS, IQ1_S, IQ1_M.
+void diag_ncu(cudaStream_t s, std::mt19937& rng) {
+    const int cols = 16;
+    for (int ty : {12, 21, 18, 17, 22, 16, 19, 29}) {
+        const int m = 6656, n = 19968;
+        const auto w = random_rows(ty, m, n, rng);
+        auto* dw = dalloc<uint8_t>(w.size());
+        ck(cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice), "ncu weights");
+        auto x = random_x((size_t) cols * n, rng);
+        for (float& v : x) v *= 0.125f;
+        auto* dx = dalloc<float>(x.size());
+        ck(cudaMemcpy(dx, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice), "ncu activations");
+        const size_t stride = (size_t) (n / 32) * 36;
+        auto* q = dalloc<uint8_t>(cols * stride);
+        k::quantize_q8_1_rows(dx, cols, n, q, s);
+        auto* out = dalloc<float>((size_t) m * cols);
+        auto mma = [&] { k::iq_mmvq(ty, dw, q, out, n, m, cols, s, true); };
+        mma();  // warmup
+        for (int i = 0; i < 4; ++i) mma();
+        ck(cudaStreamSynchronize(s), "ncu synchronize");
+        std::printf("diag-ncu %s M=%d K=%d done\n", name_of(ty), m, n);
+        cudaFree(dw); cudaFree(out); cudaFree(q); cudaFree(dx);
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ --diag-ablate
+// Decode-cost ablation at the Large-K 16-column shape for every grid-LUT type (plus Q4_K as a non-grid
+// control). Run the same binary built WITHOUT -DBASALT_ABLATE_DECODE (baseline) and WITH it (every decode
+// function's loads stubbed with address-derived dummy values, outputs preserved): the GB/s ratio measures
+// what the decode loads cost each type. Requires an idle GPU; prints ms + GB/s per type.
+void diag_ablate(cudaStream_t s, std::mt19937& rng) {
+    const int cols = 16, it = 24;
+    for (int ty : {12, 21, 18, 17, 22, 16, 19, 29}) {
+        const int m = 6656, n = 19968;
+        const auto w = random_rows(ty, m, n, rng);
+        auto* dw = dalloc<uint8_t>(w.size());
+        ck(cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice), "ablate weights");
+        auto x = random_x((size_t) cols * n, rng);
+        for (float& v : x) v *= 0.125f;
+        auto* dx = dalloc<float>(x.size());
+        ck(cudaMemcpy(dx, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice), "ablate activations");
+        const size_t stride = (size_t) (n / 32) * 36;
+        auto* q = dalloc<uint8_t>(cols * stride);
+        k::quantize_q8_1_rows(dx, cols, n, q, s);
+        auto* out = dalloc<float>((size_t) m * cols);
+        auto mma = [&] { k::iq_mmvq(ty, dw, q, out, n, m, cols, s, true); };
+        const float b1 = time_ms(s, it, mma), b2 = time_ms(s, it, mma);
+        std::printf("ablate %s M=%d K=%d (%.1f MiB): %.4f/%.4f ms -> %.0f GB/s\n", name_of(ty), m, n,
+                    (double) w.size() / 1048576.0, b1, b2, (double) w.size() / (0.5f * (b1 + b2) * 1e6));
+        cudaFree(dw); cudaFree(out); cudaFree(q); cudaFree(dx);
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ --diag-mt2
+// All-rows double-reference check for IQ3_S at M=2560 K=1024, ncols=16 (MT=2, NT=2): the prefetch
+// path (m3_decode_complete on mt == 1, h == 0, rows 16..23 of each 32-row tile) is invisible to
+// check_muse_mma's 8-row sample, so verify every row here.
+void diag_mt2(cudaStream_t s, std::mt19937& rng) {
+    const int ty = 21, m = 2560, n = 1024, cols = 16;
+    const auto w = random_rows(ty, m, n, rng);
+    auto* dw = dalloc<uint8_t>(w.size());
+    ck(cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice), "mt2 weights");
+    auto x = random_x((size_t) cols * n, rng);
+    for (float& v : x) v *= 0.125f;
+    auto* dx = dalloc<float>(x.size());
+    ck(cudaMemcpy(dx, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice), "mt2 activations");
+    const size_t stride = (size_t) (n / 32) * 36;
+    auto* q = dalloc<uint8_t>(cols * stride);
+    k::quantize_q8_1_rows(dx, cols, n, q, s);
+    auto* out = dalloc<float>((size_t) m * cols);
+    const auto before = k::iq_mmvq_mma_launches();
+    k::iq_mmvq(ty, dw, q, out, n, m, cols, s, true);
+    ck(cudaStreamSynchronize(s), "mt2 synchronize");
+    std::printf("mt2 dispatched=%d (launches +%ld)\n", k::iq_mmvq_mma_launches() == before + 1,
+                (long) (k::iq_mmvq_mma_launches() - before));
+    auto* deq = dalloc<float>((size_t) m * n);
+    k::iq_dequant_f32(ty, dw, (int64_t) m * n, deq, s);
+    std::vector<float> weights((size_t) m * n);
+    std::vector<uint8_t> activations(cols * stride);
+    std::vector<float> got((size_t) m * cols);
+    ck(cudaMemcpyAsync(weights.data(), deq, weights.size() * sizeof(float), cudaMemcpyDeviceToHost, s), "mt2 dequant");
+    ck(cudaMemcpyAsync(activations.data(), q, activations.size(), cudaMemcpyDeviceToHost, s), "mt2 q8");
+    ck(cudaMemcpyAsync(got.data(), out, got.size() * sizeof(float), cudaMemcpyDeviceToHost, s), "mt2 output");
+    ck(cudaStreamSynchronize(s), "mt2 readback");
+    const auto xq = dequant_q8_1(activations, (size_t) cols * n);
+    double cpu_abs = 0.0, cpu_rel = 0.0, peak = 0.0;
+    for (float v : got) peak = std::max(peak, std::abs((double) v));
+    for (int c = 0; c < cols; ++c)
+        for (int r = 0; r < m; ++r) {
+            double sum = 0.0;
+            for (int i = 0; i < n; ++i) sum += weights[(size_t) r * n + i] * xq[(size_t) c * n + i];
+            const double err = std::abs(sum - got[(size_t) c * m + r]);
+            cpu_abs = std::max(cpu_abs, err);
+            cpu_rel = std::max(cpu_rel, err / std::max(0.01, std::abs(sum)));
+        }
+    const bool ok = cpu_abs < std::max(0.002, peak * 0.004);
+    std::printf("diag-mt2 IQ3_S M=%d K=%d n=%d all-rows double_abs=%.7g double_rel=%.7g peak=%.4g %s\n",
+                m, n, cols, cpu_abs, cpu_rel, peak, ok ? "PASS" : "FAIL");
+    if (!ok) ++g_fail;
+    cudaFree(deq); cudaFree(out); cudaFree(q); cudaFree(dx); cudaFree(dw);
+}
+
+#include "iq_multi_muse.hpp"
 
 void bench(cudaStream_t s, std::mt19937& rng) {
     std::printf("\n--bench: microseconds per call, old (per-column decode) / new (decode once), idle GPU assumed\n");
@@ -610,7 +795,44 @@ int main(int argc, char** argv) {
     cudaStream_t s;
     ck(cudaStreamCreate(&s), "stream");
     std::mt19937 rng(18);
-    for (int t : {16, 17, 18, 20, 21, 22, 23, 29, 42, 39, 40, 12, 13, 7, 8}) {
+    if (argc > 1 && std::string(argv[1]) == "--diag-residency") {
+        diag_residency(s, rng);
+        cudaStreamDestroy(s);
+        return 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "--diag-ncu") {
+        diag_ncu(s, rng);
+        cudaStreamDestroy(s);
+        return 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "--diag-ablate") {
+        diag_ablate(s, rng);
+        cudaStreamDestroy(s);
+        return 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "--diag-mt2") {
+        diag_mt2(s, rng);
+        cudaStreamDestroy(s);
+        return g_fail ? 1 : 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "--muse") {
+        for (int t : {12, 13, 18, 21, 23, 14, 17, 22, 8, 6, 7, 20, 39, 42, 16, 19, 29, 10, 11, 40}) {
+            check_muse_mma(t, 6656, 19968, s, rng, true);
+            check_muse_mma(t, 19968, 6656, s, rng, true);
+            check_muse_mma(t, 4096, 6656, s, rng, true);
+            check_muse_mma(t, 256, 6656, s, rng, true);
+            check_muse_mma(t, 6656, 4096, s, rng, true);
+        }
+        cudaStreamDestroy(s);
+        return g_fail ? 1 : 0;
+    }
+    for (int t : {12, 13, 18, 21, 23, 14, 17, 22, 16, 19, 29, 10, 11, 40, 6, 7, 8, 20, 39, 42}) {
+        check_muse_mma(t, 67, 1024, s, rng, false);        // (67+31)/32 = 3 < sms: MT=1, NT=2
+        check_muse_mma(t, 2560, 1024, s, rng, false);      // aligned tile 32: MT=2, NT=2, FAST_CP16=true
+        check_muse_mma(t, 2565, 1024, s, rng, false);      // n_out tail: MT=2, NT=2, FAST_CP16=false fallback
+        check_muse_mma(t, 2560, 1024, s, rng, false, 4);   // unaligned W: MT=2, NT=2, FAST_CP16=false fallback
+    }
+    for (int t : {16, 17, 18, 20, 21, 22, 23, 29, 42, 39, 40, 12, 13, 7, 8, 6, 19, 10, 11}) {
         check_mmvq(t, 2560, 67, s, rng);   // the model's n_embd; 67 rows: a partial block of 4 rows
         check_mmvq(t, 1024, 5, s, rng);
     }
