@@ -708,7 +708,12 @@ def worker_pool(workers: int, *, mp_context=None):
 
     A worker that dies abruptly (a native crash, an OOM kill, a DLL that fails to load) leaves a
     multiprocessing.Pool waiting for its lost job's result for ever; the executor fails the pending
-    results with BrokenProcessPool instead."""
+    results with BrokenProcessPool instead.
+
+    On Windows the executor waits on its workers with WaitForMultipleObjects, which takes at most 63
+    objects (two of them its own queues), so the worker count is capped at 61 there."""
+    if sys.platform == "win32":
+        workers = min(workers, 61)
     return ProcessPoolExecutor(max_workers=workers, mp_context=mp_context)
 
 
