@@ -25,6 +25,7 @@ from serve.api._office_sheets import _numbers, _sheet
 from serve.api.pdf_fonts import add_character_maps
 from serve.api.pdf_png import stored_png
 from serve.api.symbol_fonts import named, signs, used, word_fonts
+from serve.api.word_math import M as _M, written as equation
 from serve.api.word_numbers import write_numbers
 from serve.engine.image_source import _WS, IMAGE_MAX_BYTES, ImageRefused, ImageSources, load_image
 from serve.engine.vision import IMAGE_MAX_PIXELS
@@ -494,7 +495,6 @@ _S = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 _R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 _PR = "{http://schemas.openxmlformats.org/package/2006/relationships}"
 _MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
-_M = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
 # Match CDATA as a whole so examples of Strict Open XML inside it stay literal. Only group 1 is a tag to rewrite.
 _STRICT_TAG = re.compile(rb"<!\[CDATA\[.*?\]\]>|(<[^<>]*http://purl\.oclc\.org/ooxml/[^<>]*>)", re.DOTALL)
 _STRICT = re.compile(rb"""(xmlns(?::[\w.-]+)?\s*=\s*["'])http://purl\.oclc\.org/ooxml/(\w+)/""")
@@ -761,12 +761,18 @@ def _docx(root, notes: dict, counted: bool = True) -> str:
         number = f" {marks[mark.tag]}" if counted and not typed and kind != "comment" else ""
         return f" [{kind}{f' by {author}' if author else number}: {text}]" if text else ""
 
+    runs = (f"{_W}r", f"{_M}r")
+    texts = (f"{_W}t", f"{_M}t")                                            # built once: words() runs for every element
     symbols = root is not None and used(name for font in root.iter(f"{_W}rFonts") for name in font.attrib.values())
 
+    def read(node) -> str:
+        words(node, out := [])
+        return "".join(out)
+
     def words(node, out: list[str]) -> None:
-        low, high = word_fonts(node) if symbols and node.tag == f"{_W}r" else (None, None)
+        low, high = word_fonts(node) if symbols and node.tag in runs else (None, None)
         for child in node:
-            if child.tag == f"{_W}t":
+            if child.tag in texts:
                 out.append(signs(child.text or "", low, high, high) if low or high else child.text or "")
             elif child.tag in (f"{_W}tab", f"{_W}ptab"):
                 out.append("\t")
@@ -784,7 +790,8 @@ def _docx(root, notes: dict, counted: bool = True) -> str:
                 words(child, out)
                 out.append("\n")
             elif child.tag not in unread:
-                words(child, out)
+                text = equation(child, read) if child.tag.startswith(_M) else None
+                words(child, out) if text is None else out.append(text)
 
     def lines(node, in_cell: bool = False) -> list[str]:
         """A line for each paragraph and table row. A table in a cell is one line without ` | `: its cells are not the row's."""
@@ -797,6 +804,9 @@ def _docx(root, notes: dict, counted: bool = True) -> str:
             elif child.tag == f"{_W}tbl":
                 rows = [[" ".join(lines(cell, True)).strip() for cell in inside(row, f"{_W}tc")] for row in inside(child, f"{_W}tr")]
                 found += ["; ".join(" ".join(row) for row in rows)] if in_cell else [" | ".join(row) for row in rows]
+            elif child.tag in (f"{_M}oMathPara", f"{_M}oMath"):      # an equation between the paragraphs
+                if text := (equation(child, read) or read(child)).strip("\n"):      # a deleted one leaves no line
+                    found.append(text)
             elif child.tag in around:
                 found += lines(child, in_cell)
         return found
