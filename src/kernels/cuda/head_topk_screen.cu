@@ -180,7 +180,8 @@ __global__ void __launch_bounds__(128) head_topk_screen_score_kernel(const uint4
                 wn[j] = __ldcs(wq + base + (size_t) j * 32);
                 sn[j] = __ldcs(sc + base + (size_t) j * 32);
             }
-        } else {
+        } else if constexpr (kGroups < 4) {
+            // The 32-column variant spills registers with this early trigger on CUDA 13.0.
             pdl_launch_dependents();
         }
         float acc[kGroups][2][2][2];
