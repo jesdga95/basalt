@@ -14,6 +14,7 @@
    "properties": {
     "mock-engine": {"type": "boolean", "description": "Run a scripted engine instead of a model, for clients and tests; `model` is not needed."},
     "pool-spread": {"type": "boolean", "description": "In request pools, route requests without a session ID by load first (a replica with room and no prompt read first), with prompt-prefix matching as the tie-break."},
+    "config-reload": {"type": "boolean", "description": "Watch the `config` file and apply changes without restarting the server: live serving settings apply at once, engine settings apply when each model is idle, and server-level or model-list changes are reported as needing a restart. Off by default."},
     "image-url-host": {"anyOf": [{"type": ["string", "number"]}, {"type": "array", "items": {"type": ["string", "number"]}}], "description": "Allow `http(s)` image URLs on this host from other machines. [image sources](image-sources.md)"},
     "image-dir": {"anyOf": [{"type": ["string", "number"]}, {"type": "array", "items": {"type": ["string", "number"]}}], "description": "Allow image files under this directory from other machines. [image sources](image-sources.md)"},
     "image-remote-only": {"type": "boolean", "description": "Treat this machine's requests as remote too. [image sources](image-sources.md)"},
