@@ -611,6 +611,50 @@ int check_sparse_down(int H, int FF) {
             }
         }
         bad_sp += batch_bits != 0;
+        {   // Correlated and identical column support across tokens exercises the shared multi-token paths (NT=2..4)
+            // at real geometries (independent 18% masks above trigger the single-token split heuristic instead).
+            size_t shared_bits = 0;
+            for (float ov : {0.5f, 1.0f}) {
+                std::vector<uint8_t> support((size_t) FF, 0);
+                for (int c = 0; c < FF; ++c) support[(size_t) c] = ud(rng) < 0.25f ? 1 : 0;
+                std::vector<std::vector<float>> cf(T, std::vector<float>(FF, 0.f));
+                const float* cfp[T];
+                for (int t = 0; t < T; ++t) {
+                    for (int c = 0; c < FF; ++c) {
+                        const bool on = ud(rng) < ov ? (support[(size_t) c] != 0) : (ud(rng) < 0.25f);
+                        if (on) {
+                            float v = nd(rng);   // signed values, plus occasional subnormal
+                            if (ud(rng) < 0.02f) v = std::ldexp(1.f, -140);
+                            cf[t][c] = v;
+                        } else if (ud(rng) < 0.1f) {
+                            cf[t][c] = -0.f;
+                        }
+                    }
+                    cfp[t] = cf[t].data();
+                }
+                std::vector<std::vector<float>> cref(T, std::vector<float>(H)), cgot(T, std::vector<float>(H));
+                float* cop[T];
+                for (int t = 0; t < T; ++t) {
+                    const float* f1[1] = {cfp[t]};
+                    float* o1[1] = {cref[t].data()};
+                    sparse(w_perm.data(), H, FF, f1, 1, o1, 0, H);
+                    cop[t] = cgot[t].data();
+                }
+                for (int nt = 2; nt <= 6; ++nt) {
+                    sparse(w_perm.data(), H, FF, cfp, nt, cop, 0, H);
+                    for (int t = 0; t < nt; ++t)
+                        for (int r = 0; r < H; ++r) shared_bits += std::memcmp(&cgot[t][r], &cref[t][r], 4) != 0;
+                    if (H > 64) {
+                        for (int t = 0; t < nt; ++t) std::fill(cgot[t].begin(), cgot[t].end(), -99.f);
+                        sparse(w_perm.data(), H, FF, cfp, nt, cop, 0, 64);
+                        sparse(w_perm.data(), H, FF, cfp, nt, cop, 64, H);
+                        for (int t = 0; t < nt; ++t)
+                            for (int r = 0; r < H; ++r) shared_bits += std::memcmp(&cgot[t][r], &cref[t][r], 4) != 0;
+                    }
+                }
+            }
+            bad_sp += shared_bits != 0;
+        }
         {   // a NaN h propagates as it would through the dense rows
             std::vector<float> fn(ff[0]), on(H);
             fn[FF / 2 + 1] = std::nanf("");
