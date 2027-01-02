@@ -211,6 +211,10 @@ static int check_ram_places(const std::string& path) {
             std::vector<uint8_t> back((size_t) wide);
             int reads[kCycles] = {};
             for (int t = 0; t < kCycles * kCycle; ++t) {
+                if (t > 0 && t % kCycle == 0) {
+                    tier.settle();
+                    tier.forget_use(true);   // a continuation retains the pooled tier's victim counts
+                }
                 tier.begin_token(1);
                 for (int l = 0; l < kLayers; ++l) {
                     int32_t ids[4];

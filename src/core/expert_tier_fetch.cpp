@@ -400,7 +400,8 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         if (nf == 0 && np >= 2 && left >= np && (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & 31u) == 0) left = np - 1;
         // Beside file reads the usual split leaves the CPU's first batch short. Occasionally measure the ready misses alone.
         if (spilling && nf > 0) {
-            observe = np >= 2 && n_read == nf && (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & 7u) == 0;
+            observe = ram_pool_.on() && np >= 2 && n_read == nf &&
+                      (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & 7u) == 0;
             if (observe) left = core::policy::ready_bus_count(np, share);
         }
     }

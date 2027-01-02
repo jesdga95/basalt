@@ -546,15 +546,13 @@ void Session::settle_tier() {
     }
 }
 
-// A prompt starts at `pos`. At 0 it starts a conversation, which may change the topic: the lookup counts that pick each
-// tier's victims start again (core::ExpertTier::forget_use; the slots keep their experts). A later turn keeps the counts.
+// Keep pooled victim counts across turns, but reset prompt and peer state for every prompt.
 void Session::forget_tier_use(int64_t pos) {
     if (prefill_) prefill_->forget_rows();
-    if (pos > 0) return;
     std::string e;
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
-        if (core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr) t->forget_use();
+        if (core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr) t->forget_use(pos > 0);
     }
 }
 

@@ -196,8 +196,8 @@ public:
 
     /// Age the counters before a token or window. Queued copies land before their layer's next lookup.
     void begin_token(int n_tokens = 1);
-    /// A new conversation starts: reset lookup counts for both tiers while keeping placements and recency stamps.
-    void forget_use();
+    /// Reset prompt and peer state. A continuing prompt may retain the pooled tier's victim counts.
+    void forget_use(bool continuation = false);
     /// Land queued copies, stamp and count picks, and start file reads unless visit_reads(). A dropped id
     /// (-1 with route_tail_skip) has no source or stamp and skips fetch, promotion and CPU work.
     bool lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err);
