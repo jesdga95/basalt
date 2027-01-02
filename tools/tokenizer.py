@@ -347,7 +347,10 @@ class Tokenizer:
         best, upto = None, 0
         for kept in self.__dict__.get("_kept", ()):
             old, old_pat, old_spans, old_cuts, marks, _ = kept
-            if old_pat is not pat or marks[-1][0] <= upto or text[:marks[0][0]] != old[:marks[0][0]]:
+            if old_pat is not pat or marks[-1][0] <= upto:
+                continue
+            end = marks[bisect.bisect_left(marks, (upto + 1,))][0] + self._longest_special
+            if text[upto:end] != old[upto:end]:  # it does not reach a mark past the best one
                 continue
             lo, hi = 0, min(len(text), len(old))
             if text.startswith(old):
