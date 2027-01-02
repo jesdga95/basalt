@@ -118,6 +118,29 @@ class PieceMemo(unittest.TestCase):
         first = memo.encode(conv, parse_special=True)
         self.assertEqual(memo.encode(conv + "more", parse_special=True)[:len(first) - 1], first[:-1])
 
+    def test_goes_on_from_the_last_encoding(self):
+        memo, plain = make(*self.data), make(*self.data)
+        plain.KEPT_MIN = 1 << 40                             # never kept
+        mark = max(memo.special_tokens, key=len)
+        turn = mark + "hello world " * 12
+        conv = turn * 40
+        n = len(conv)
+        memo.encode(conv, parse_special=True).append(-1)     # the caller's list is its own
+        for text, plains, cuts in ((conv + turn, (), ()),
+                                   (conv[:n // 2] + "x" + conv[n // 2:], (), ()),                     # an edit
+                                   (conv[:20 * len(turn) + len(mark) - 1] + "x" + turn, (), ()),      # cut inside a literal
+                                   (conv + turn, [(10 * len(turn), 10 * len(turn) + 3)], ()),         # a literal is text now
+                                   (conv + turn, (), [5 * len(turn) + len(mark) + 2]), (conv, (), ())):
+            self.assertEqual(memo.encode(text, parse_special=True, plain=plains, cuts=cuts),
+                             plain.encode(text, parse_special=True, plain=plains, cuts=cuts))
+        for k in range(1, 4):
+            memo.encode(conv + turn * k, parse_special=True)
+        self.assertEqual(len(memo._resume(conv + turn * 4, memo._special_re, [], [])[1]), 43)
+        self.assertEqual(sum(e[0].startswith(conv) for e in memo._kept), 1)     # a growing chat holds one place
+        for i in range(20):
+            memo.encode(str(i) + conv, parse_special=True)
+        self.assertEqual(len(memo._kept), memo.KEPT_TEXTS)
+
     def test_bounded(self):
         memo = make(*self.data, cap=5)
         plain = make(*self.data, cap=0)
@@ -154,9 +177,9 @@ class Threads(unittest.TestCase):
             self.seen.append(concurrent)
             return self.pattern.findall(text, concurrent=concurrent)
 
-        def finditer(self, text, concurrent=None):
+        def finditer(self, text, pos=0, concurrent=None):
             self.seen.append(concurrent)
-            return self.pattern.finditer(text, concurrent=concurrent)
+            return self.pattern.finditer(text, pos, concurrent=concurrent)
 
     def test_every_scan_holds_the_gil(self):
         tokens, merges, types = synthetic(CORPUS)
