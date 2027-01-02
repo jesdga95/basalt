@@ -75,7 +75,7 @@ function drawList() {
     const c = counts(r), right = r.state === "completed" ? esc(sec(wall(r))) : `<span class="state" data-s="${esc(r.state)}">${r.state === "error" ? esc(BTI18N.t('monitor.index.errorStatus', { status: r.http_status ?? "" })) : esc(BTI18N.stateLabel(r.state))}</span>`;
     return `<button type="button" class="mon-row" role="option" data-id="${r.id}" aria-selected="${r.id === selected}">
       <span class="ep">${esc(r.path)}</span><span class="r">${right}</span>
-      <span class="meta">${[clock(r.started_at), many ? esc(r.model) : "", r.state === "error" ? `HTTP ${r.http_status ?? "–"}` : c.rate ? `${Math.round(c.rate)} tok/s` : ""].filter(Boolean).join(" · ")}</span></button>`;
+      <span class="meta">${[clock(r.started_at), many ? esc(r.model) : "", r.priority ? esc(BTI18N.t('monitor.index.priority', { n: r.priority })) : "", r.state === "error" ? `HTTP ${r.http_status ?? "–"}` : c.rate ? `${Math.round(c.rate)} tok/s` : ""].filter(Boolean).join(" · ")}</span></button>`;
   }).join(""));
 }
 

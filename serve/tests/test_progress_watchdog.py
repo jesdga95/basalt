@@ -427,8 +427,13 @@ class ControlReaderTest(unittest.TestCase):
 class FakeAdmission:
     """The admission queue the batch path asks for room: always grants it here."""
 
-    def arrive(self):
+    waiters = room = ()
+
+    def arrive(self, reply):
         return 1
+
+    def kept_slots(self, priority, gen):
+        return set()
 
     def leave(self, ticket):
         pass
@@ -439,10 +444,10 @@ class FakeAdmission:
     def room_may_ask(self, *args):
         return True
 
-    def join(self, session, blocked=None):
+    def join(self, session, blocked=None, priority=0, goes_on=False):
         return 1
 
-    def may_go(self, ticket, busy):
+    def may_go(self, ticket, busy, kept):
         return True
 
     def room_refused(self, *args):
@@ -488,7 +493,7 @@ class BatchReaderTest(unittest.TestCase):
         e.prompt_progress = lambda: {}
         e.sampling_keys = lambda s: ""
 
-        def take(cancel, prompt_size, after_epoch=None):
+        def take(cancel, prompt_size, after_epoch=None, **_kw):
             if False:
                 yield None
             return True
@@ -500,7 +505,7 @@ class BatchReaderTest(unittest.TestCase):
 
         e._take_control = take
         e._control = control
-        e.pick_slot = lambda meet, size, session=None, pin_session=False, turns=None, prefer=None: 0
+        e.pick_slot = lambda meet, size, session=None, pin_session=False, turns=None, prefer=None, **_kw: 0
         e._may_go_solo = lambda *a, **k: False
         e._release_control = lambda: None
         e._hold = lambda slot, size, **k: None

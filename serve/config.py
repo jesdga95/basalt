@@ -602,11 +602,13 @@ def start_items(file_words: list[str], cli_words: list[str], grammar: tuple[bool
     return items
 
 
-def slots_text(slots: int, per_slot: int, kv_pool: str, requested: int | None = None) -> str:
+def slots_text(slots: int, per_slot: int, kv_pool: str, requested: int | None = None, held: int = 0) -> str:
     """The startup slot line: the slots and the context each one can reach (the KV pool) or holds (--kv-pool full)."""
     line = f"slots {slots} \u00d7 {'' if kv_pool == 'full' else 'up to '}{per_slot} ctx"
     if requested and requested > slots:
         line += f" (requested --max-running {requested}, check KV capacity with --kv-pool {kv_pool})"
+    if held:
+        line += f", {held} of them kept for requests with a priority below 0"
     return line
 
 

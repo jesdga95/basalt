@@ -24,8 +24,9 @@ Unloading discards live engine state.
 
 A model of several slots runs one request at a time unless `--max-running N` (config `"max-running"`) asks for more, up to its most
 slots (64): vLLM's `max_num_seqs`. `--max-running 1` is the same as leaving it out. It makes the N slots from its KV pool while the pool still holds one conversation of the whole
-`--max-context`, on one card or several alike, and admits a request when the pool backs its prompt; further requests wait in arrival
-order. A start pays for the N it is given: the batch windows and the slots' shared buffers are sized for N slots' rows, so 8 slots
+`--max-context`, on one card or several alike, and admits a request when the pool backs its prompt; further requests wait by
+[priority](#request-priority), then in arrival order.
+A start pays for the N it is given: the batch windows and the slots' shared buffers are sized for N slots' rows, so 8 slots
 reserve less than 64 and one slot reserves least (the start log's expert cache or KV pool line is larger by what that leaves). One long agent session can hold most of the pool while short requests run beside it, and a
 lone request reaches the whole context as a single slot does; the start log's `KV pool` line states the pool's size and the positions
 it holds. When the pool runs short, idle conversations move to the conversation cache first (the longest idle first), then a new request
@@ -114,6 +115,35 @@ while the slots keep decoding. A short request that arrives meanwhile goes first
 When the card has free memory for the read's buffers, the read keeps them outside the expert cache, which leaves the
 decoding slots' experts where they are, so it does not change their replies. On a card without that room the read
 borrows the cache's last slots, and a reply decoding beside it can then differ by near-ties.
+
+### Request priority
+
+`priority` in the request body decides who goes first when requests wait. It is an integer, 0 by default. The lower number goes
+first, as in vLLM, and requests with the same number go in arrival order. Every generating endpoint takes it. The order holds in
+the server's queue, for a slot, for KV room and for the turn to read a prompt. A much shorter prompt can still be read before a
+longer one with the same number. The next engine pass of a reply that has already started goes before new requests with the same
+number.
+
+- Priority does not stop a request that generates. When the KV pool is full, the engine can still pause the newest running
+  requests, whatever their priority.
+- Pictures and videos are encoded as if `priority` were 0.
+- A long prompt read gives way to a request with a lower number once that request has a free slot. The model and its placement
+  must [read in chunks](architecture/continuous.md#reading-beside-decode-windows): some models with part of the experts in RAM
+  read a prompt to its end when no slot generates.
+- A reply can take several engine passes, for example when its thinking budget ends the first one. Between two passes, no new
+  request takes its slot unless that request has a lower number. If the client stops reading the stream there, the slot is free
+  again after 10 seconds.
+- Under a constant stream of requests with a lower number, the others can wait without limit. `--queue-timeout` (off by default)
+  can limit the wait.
+
+`--priority-slots N` (config `"priority-slots"`, 0 by default) keeps the last N slots for requests with a priority below 0. N must
+be smaller than `--max-running`.
+
+- A request with a priority below 0 takes a free kept slot first. When all of those are busy, it takes one of the others.
+- Every other request uses only the remaining slots, even when a kept slot is free or holds its conversation. So at most
+  `--max-running` minus N of them run at once.
+- If the start gets fewer slots than asked, at least one slot still takes every request.
+- With a replica on each card, both numbers count per card. N must be smaller than the smallest `--max-running`.
 
 ## The console log
 
@@ -205,13 +235,16 @@ the page always shows:
 
 Under it, the tabs (the number keys in order, `L` for the logs, or `#tab=req|stats|slots|hw|logs` in the address):
 
-- Requests: the queue (each waiting request's API, prompt tokens and wait) and the recent requests, one row each: time, id,
+- Requests: the queue (each waiting request's API, its [priority](#request-priority) when not 0, prompt tokens and wait; each
+  engine's most urgent first) and the recent requests. When requests wait only because the free slots are kept by
+  `--priority-slots`, the queue says how many are free. A recent request has one row: time, id,
   the model (several loaded) and slot (several slots), endpoint, duration, prompt tokens, the share from cache, prefill rate,
   time to first token, output tokens and rate, and with a drafter or routed experts, drafting and where the experts were served.
 - Stats: tokens per request, the last request, the best since the server started, the conversation cache (`conversation`:
   `parked`, `bytes`, `evictions`, `refused`, `restored`, `restored_ms`) and the totals (`totals`), including when counting began. Saved totals can span previous runs.
-- Slots: a card per slot with its current request, or for an idle slot its last one, its context and its drafting; past four
-  slots, compact rows. In `gpu-mode pool` a row per replica above them gives its GPU, live state, slots busy and decode rate.
+- Slots: a card per slot with its current request and its priority when not 0, or for an idle slot its last one, its context and
+  its drafting; past four slots, compact rows with the priority in the tooltip. A free slot kept by `--priority-slots` reads
+  `Reserved`. In `gpu-mode pool` a row per replica above them gives its GPU, live state, slots busy and decode rate.
   With no model loaded the cards stay, empty.
 - Hardware: each card's load, power, temperature, VRAM and PCIe traffic, and the CPU, RAM, disk reads, experts in VRAM, driver and
   uptime.
@@ -222,9 +255,9 @@ The engine's own figures, which the server asks for with `STATS` once the engine
 
 - `/metrics` `experts_map`: `total` experts, and for each sampled one `tier` (0 VRAM, 1 peer card, 2 RAM, 3 file),
   `routed` (decode lookups a second, 0 once nothing runs) and `recent` (its lookups, fading by 0.85 a second).
-- `/slots` per slot: `started` (epoch seconds), `path` (the endpoint) and `prompt_ms` (the read time) of the running request;
-  for its current or last request `accept_pos` (drafts accepted over offered by draft position) and `accept_hist` (tokens per
-  decode window, a sample a second over 60 s); for a model with routed experts `hit`: its windows' lookups split `vram`, `peer`
+- `/slots` per slot: `reserved` (kept by `--priority-slots`); `priority`, `started` (epoch seconds), `path` (the endpoint) and `prompt_ms`
+  (the read time) of the running request; for its current or last request `accept_pos` (drafts accepted over offered by draft
+  position) and `accept_hist` (tokens per decode window, a sample a second over 60 s); for a model with routed experts `hit`: its windows' lookups split `vram`, `peer`
   (experts a second card holds), `bus` (experts copied over a bus into a card) and `cpu`, with `lookups_s`, `peer_s`, `bus_s` and
   `ram_s` a second. `/metrics` counts the same split as `basalt_expert_lookups_total{tier=}` (`vram`, `peer`, `bus`, `ram`, `ssd`). A batch window several slots share
   counts its lookups for each of them; a model whose slots run through the stages of `gpu-mode split` counts none per slot.

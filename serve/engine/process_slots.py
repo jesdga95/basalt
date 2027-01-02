@@ -4,16 +4,35 @@ from __future__ import annotations
 import queue
 import threading
 import time
+from contextlib import contextmanager
 
 from serve.engine.errors import EngineDied, EngineError
 from serve.prompt import PromptText
 from serve.engine.process_lines import request_err
+from serve.engine.slots import Reply, held_slots
 
 
 # A prompt that shares at least this many tokens with an idle slot's conversation (up to a checkpoint, as a common
 # system prompt) goes to that slot rather than an empty one, though it does not continue all the slot holds - unless
 # that conversation is more than twice as long as the shared start (`pick_slot`).
 SHARED_HEAD_MIN = 1024
+
+
+class ReadWaiter:
+    """A request waiting for the control lines: the tokens it has `left` to read of `size`, its key in held_tokens,
+    whether its read gave way, whether it holds its slot already, whether its reply `goes_on` after an earlier pass,
+    and the tokens that `passed` it (_count_passed)."""
+    __slots__ = ("left", "gave_way", "key", "size", "priority", "seated", "goes_on", "passed")
+
+    def __init__(self, size: int, gave_way: bool = False, key=None, priority: int = 0, seated: bool = False,
+                 goes_on: bool = False):
+        self.left, self.size, self.passed = max(1, size), size, 0
+        self.gave_way, self.key, self.priority, self.seated, self.goes_on = gave_way, key, priority, seated, goes_on
+
+    def passes(self, left: int, priority: int) -> bool:
+        """Whether it goes before a request of `priority` with `left` tokens to read. A more urgent one always does. One of
+        the same priority does when it has at most half as much to read."""
+        return self.priority < priority or (self.priority == priority and self.left * 2 <= left)
 
 
 class EngineSlots:
@@ -312,34 +331,38 @@ class EngineSlots:
                 return
             known[(born, handle)] = count
             for e in self.wait_lens:
-                if e[2] == (born, handle):
-                    e[0] = max(1, e[3] - count)
+                if e.key == (born, handle):
+                    e.left = max(1, e.size - count)
             for f in getattr(self, "prefix_flights", ()):
                 if (f.born, f.handle) == (born, handle):
                     f.available = max(f.available, count)
             self.slot_cv.notify_all()
 
-    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, asked=None):
+    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, asked=None, priority: int = 0,
+                      seated: bool = False, goes_on: bool = False):
         """Wait for the control lines, yielding None heartbeats; False when cancelled. `plen`: the tokens left to read, the
         whole prompt while the engine has not answered (`asked`, its key in held_tokens). `after_epoch`: this read gave way.
-        Requests of at most half its length pass it until those that came after it add up to its own length (to PASS_MIN when its
-        read gave way); then it is next. Longer ones wait for it, so long reads do not take turns."""
-        entry = [max(1, plen), int(after_epoch is not None), asked, plen, 0]    # the last: the tokens that passed it (_count_passed)
+        A request goes before it when `passes` says so. One of its priority does until those that came after it add up to its
+        own length (to PASS_MIN when its read gave way); then it is next of its priority. Longer ones of its priority wait for
+        it, so long reads do not take turns. `seated`: the request has its slot already. `goes_on`: see `_free_slots`."""
+        entry = ReadWaiter(plen, after_epoch is not None, asked, priority, seated, goes_on)
 
-        def due(e) -> bool:         # enough has passed it, and no read that gave way goes before it (slot_cv held)
-            return e[4] >= self.PASS_MIN if e[1] else e[4] >= e[0] and not self._behind_read(e[0])
+        def due(e) -> bool:         # enough has passed it, and nothing it may not pass goes before it (slot_cv held)
+            if e.gave_way:
+                return e.passed >= self.PASS_MIN and not any(o.priority < e.priority for o in self.wait_lens)
+            return e.passed >= e.left and not self._behind_read(e.left, e.priority)
 
-        def shorter() -> bool:      # a much shorter request waits, or one that is next (slot_cv held)
-            return any(e is not entry and (e[0] * 2 <= entry[0] or due(e)) for e in self.wait_lens)
+        def passed() -> bool:       # a request that goes first waits (slot_cv held)
+            return any(e is not entry and (e.passes(entry.left, priority) or due(e)) for e in self.wait_lens)
 
         def gave_way() -> bool:     # a read this request may not pass waits (slot_cv held)
-            return not entry[1] and self._behind_read(entry[0])
+            return not entry.gave_way and self._behind_read(entry.left, priority)
         with self.slot_cv:
             self.waiting += 1
             if asked is not None:
-                entry[0] = max(1, plen - (getattr(self, "held_tokens", {}).get(asked) or 0))
+                entry.left = max(1, plen - (getattr(self, "held_tokens", {}).get(asked) or 0))
             self.wait_lens.append(entry)
-            if entry[1]:            # a shorter request may now pass the longer ones in the slot line
+            if entry.gave_way:      # a shorter request may now pass the longer ones in the slot line
                 self.slot_cv.notify_all()
         beat = time.monotonic()
         acquired = False
@@ -349,11 +372,12 @@ class EngineSlots:
                     # engine gone and not restarting: end now rather than wait for lines nobody will answer
                     raise EngineDied("the engine stopped while this request waited; it was not sent")
                 with self.slot_cv:
-                    turn = after_epoch is None or self.ctl_epoch > after_epoch or not shorter()
+                    turn = after_epoch is None or self.ctl_epoch > after_epoch or not passed()
                 if turn and self.ctl.acquire(timeout=0.5):
-                    # a much shorter waiting request goes first: a decoder asking again is not held behind long reads
+                    # a more urgent or much shorter request goes first:
+                    # a decoder asking again waits for no long read of its own priority
                     with self.slot_cv:
-                        behind = not due(entry) and (shorter() or gave_way())
+                        behind = not due(entry) and (passed() or gave_way())
                     if self.alive() and not getattr(self, "starting", False) and not behind:
                         acquired = True
                         break
@@ -373,25 +397,28 @@ class EngineSlots:
                 at = next((i for i, e in enumerate(self.wait_lens) if e is entry), len(self.wait_lens))
                 del self.wait_lens[at:at + 1]
                 if acquired:
-                    if not entry[1]:                    # (one that goes on was counted when it began)
-                        self._count_passed(entry[0], self.wait_lens[:at])
+                    if not entry.gave_way:              # (one that goes on was counted when it began)
+                        self._count_passed(entry.left, priority, self.wait_lens[:at])
                     self.admitting = getattr(self, "admitting", 0) + 1
                     self.ctl_epoch += 1
-                    self.slot_cv.notify_all()
+                    self.ctl_priority = priority
+                self.slot_cv.notify_all()           # requests held back by this one look again, also when it left
         return True
 
-    def _count_passed(self, tokens: int, before: list) -> None:
-        """A request of `tokens` takes the control lines and passes those of `before` that are twice as long (slot_cv held). It
-        counts for the one that would go first of them, so for none that waits for a read that gave way: counted for all, a few
-        short ones would make every long one next."""
-        passed = [e for e in before if tokens * 2 <= e[0] and (e[1] or not self._behind_read(e[0]))]
+    def _count_passed(self, tokens: int, priority: int, before: list) -> None:
+        """A request of `tokens` takes the control lines and passes those of `before` that have its `priority` and are twice as
+        long (slot_cv held). It counts for the one that would go first of them, so for none that waits for a read that gave way:
+        counted for all, a few short ones would make every long one next."""
+        passed = [e for e in before if e.priority == priority and tokens * 2 <= e.left
+                  and (e.gave_way or not self._behind_read(e.left, priority))]
         if passed:
-            least = min(e[0] for e in passed)
-            next(e for e in passed if e[0] < least * 2)[4] += max(tokens, self.WAIT_MIN)
+            least = min(e.left for e in passed)
+            next(e for e in passed if e.left < least * 2).passed += max(tokens, self.WAIT_MIN)
 
     def _release_control(self):
         with self.slot_cv:
             self.admitting = max(0, getattr(self, "admitting", 0) - 1)
+            self.ctl_priority = None
             self.slot_cv.notify_all()
         self.ctl.release()
 
@@ -412,9 +439,13 @@ class EngineSlots:
                     and getattr(self, "admitting", 0) == 0 and len(self.admission) == 0
                     and not getattr(self.admission, "room", None))
 
-    def _behind_read(self, plen: int) -> bool:
-        """Whether a prompt of this length waits for a read that gave way (slot_cv held)."""
-        return any(e[1] and e[0] < plen * 2 for e in self.wait_lens)
+    def _behind_read(self, plen: int, priority: int = 0, replying: bool = False) -> bool:
+        """Whether a prompt of this length waits for a read that gave way, or for a more urgent request that holds the control
+        lines or waits for them. A request already `replying` does not wait for more urgent ones. Caller holds slot_cv."""
+        if any(e.priority == priority and e.gave_way and e.left < plen * 2 for e in self.wait_lens):
+            return True
+        holder = getattr(self, "ctl_priority", None)
+        return not replying and ((holder is not None and holder < priority) or any(e.priority < priority for e in self.wait_lens))
 
     def _unread(self, plen: int) -> int:
         """What the read of `plen` tokens under way still has to go, by its last progress line (a resumed one's own, not the
@@ -428,16 +459,52 @@ class EngineSlots:
         at = self.progress
         return at is not None and 0 <= at[1] - at[0] <= min(2 * self.PASS_MIN, plen // 2)
 
-    def _shorter_waiting(self, plen: int, room: int | None = None, free: int = 1) -> int:
-        """The shortest waiting read when it is worth giving way to, else 0: under half this length, `free` slots free (the
-        one it will run in, and the one the read waits in if it holds none yet), and, once others have passed this read,
-        within the `room` left (PASS_MIN)."""
+    def _slots_for(self, priority: int) -> list[int]:
+        """The slots a request of `priority` may take: all below 0, else all but the last `priority_slots`."""
+        held = held_slots(self.priority_slots, len(self.slot_order))
+        return self.slot_order if priority < 0 or not held else self.slot_order[:-held]
+
+    def _between_passes(self, priority: int, goes_on: bool = False) -> set[int]:
+        """The slots a new request of `priority` may not take because a reply there waits for its next pass. Empty for a
+        request that `goes_on`: it is such a reply itself. Caller holds slot_cv."""
+        return set() if goes_on else self.admission.kept_slots(priority, self.gen)
+
+    def _free_slots(self, priority: int, goes_on: bool = False) -> list[int]:
+        """The free slots a request of `priority` may take (caller holds slot_cv)."""
+        kept = self._between_passes(priority, goes_on)
+        return [b for b in self._slots_for(priority) if not self.slot_busy[b] and b not in kept]
+
+    @contextmanager
+    def reply_place(self, stamps: dict, priority: int):
+        """The engine passes of one reply; each pass gets `stamps`. Between two passes a new request may take
+        the slot only if it is more urgent, and the next pass goes before new requests of the same priority."""
+        reply = stamps["reply"] = Reply(priority)
         with self.slot_cv:
-            least = min((e[0] for e in self.wait_lens), default=0)
-            if (0 < least * 2 <= plen and sum(1 for b in self.slot_busy if not b) >= free and
-                    (room is None or max(least, self.PASS_MIN) <= room)):
-                return least
-            return 0
+            self.admission.replies.append(reply)
+        try:
+            yield
+        finally:
+            with self.slot_cv:
+                self.admission.replies.remove(reply)
+            self._release_prompt(reply)
+
+    def _shorter_waiting(self, plen: int, room: int | None = None, free: int = 1, priority: int = 0) -> int:
+        """The tokens of the waiting read this one gives way to, else 0: a more urgent read of any length, or one of the same
+        priority with at most half this length that fits `room` (None: no limit yet). `free` slots must be free: one for that
+        read, and one for this read if it has none. A more urgent read that holds its slot needs one less."""
+        def idle(p: int, goes_on: bool = False) -> int:
+            return len(self._free_slots(p, goes_on))
+
+        with self.slot_cv:
+            def worth(e) -> bool:
+                if free > 1 and not idle(priority):
+                    return False
+                if e.priority < priority:
+                    return idle(e.priority, e.goes_on) >= free - e.seated
+                return (e.passes(plen, priority) and idle(priority, e.goes_on) >= free
+                        and (room is None or max(e.left, self.PASS_MIN) <= room))
+            first = min((e for e in self.wait_lens if worth(e)), key=lambda e: (e.priority, e.left), default=None)
+            return first.left if first else 0
 
     def _hold(self, slot: int, count: int, *, cancelled: bool = False) -> None:
         """`slot` now holds `count` tokens (the epoch moves: what a prompt's held prefix said of it is stale)."""
@@ -536,7 +603,7 @@ class EngineSlots:
                     + len(self.admission))
 
     def pick_slot(self, meet: list[int], size: int, session: str | None = None, pin_session: bool = False,
-                  turns=(), prefer: int | None = None) -> int | None:
+                  turns=(), prefer: int | None = None, priority: int = 0, goes_on: bool = False) -> int | None:
         """A free slot for a prompt of `size` tokens (caller holds slot_cv; `meet`: the tokens of it each slot's idle
         conversation covers, as the engine matched them): one of this session's own slots whose conversation this
         prompt continues first (the longest held prefix - a conversation stays where its K/V sits), then an unowned
@@ -557,13 +624,23 @@ class EngineSlots:
         `prefer` (see `slot_hint`): the slot this request's last pass ended in. Where no free slot holds a start of the
         prompt, it is taken instead of the least recently used one (that would wipe another conversation), when it covers
         some of the prompt and is this session's or unowned.
+        Only the slots a request of `priority` may take count. One below 0 takes a free slot kept for it, unless its last
+        pass ended in another or its session is pinned to another. `goes_on`: see `_free_slots`.
         Read-only: `claim_slot` records the choice."""
         if pin_session and session is not None:
-            if any(self.slot_busy[b] and self.slot_owner.get(b) == session for b in self.slot_order):
+            kept = self._between_passes(priority, goes_on)
+            if any((self.slot_busy[b] or b in kept) and self.slot_owner.get(b) == session for b in self.slot_order):
                 return None
-        free = [b for b in self.slot_order if not self.slot_busy[b]]
+        order = self._slots_for(priority)
+        free = self._free_slots(priority, goes_on)
         if not free:
             return None
+        if priority < 0:
+            shared = self._slots_for(0)
+            kept = [b for b in free if b not in shared]
+            pinned = pin_session and session is not None and any(self.slot_owner.get(b) == session for b in free)
+            if kept and not pinned and (prefer is None or prefer in kept):
+                free = kept
 
         cancelled = getattr(self, "slot_cancelled", None)
 
@@ -667,7 +744,7 @@ class EngineSlots:
                                   if self.slot_held[b] + head < self.slot_held[top]]
                     if candidates:
                         return min(candidates, key=lambda b: self.slot_used[b])
-        new_session = session is not None and not mine and len(free) == len(self.slot_order)
+        new_session = session is not None and not mine and not any(self.slot_busy[b] for b in order)
         return place(mine or free, new_session=new_session)
 
     def stamp_slot(self, stamps, slot: int) -> None:
@@ -688,7 +765,7 @@ class EngineSlots:
         return b
 
     def slot_choice_note(self, slot: int, meet: list[int], size: int, session: str | None = None,
-                         turns=()) -> str | None:
+                         turns=(), priority: int = 0) -> str | None:
         """Why a prompt of `size` tokens went to `slot` while another slot of this session (or one no session owns) holds
         a longer start of it (at least SHARED_HEAD_MIN tokens), else None. Moving off that slot reads the start again unless the engine can copy it
         from there, so the server log says which rule moved it."""
@@ -704,6 +781,12 @@ class EngineSlots:
         held = self.slot_held[best]
         if self.slot_busy[best]:
             why = "it is busy"
+        elif best not in self._slots_for(priority):
+            why = "it is kept for requests with a priority below 0"
+        elif best in self._between_passes(priority):
+            why = "the reply that ran in it goes on"
+        elif slot not in self._slots_for(0) and best in self._slots_for(0):
+            why = "a free slot kept for requests with a priority below 0 ranks first"
         elif m < held and best not in turns:
             why = f"the prompt parts from it at token {m} of {held} and no turn checkpoint of it ends there"
         else:
@@ -711,8 +794,9 @@ class EngineSlots:
         return (f"slot {slot} takes a prompt of {size} tokens (holds {meet[slot]} of it); slot {best} holds {m} of "
                 f"them ({held} held) but is not continued: {why}")
 
-    def note_slot_choice(self, slot: int, meet: list[int], size: int, session: str | None = None, turns=()) -> None:
-        line = self.slot_choice_note(slot, meet, size, session, turns)
+    def note_slot_choice(self, slot: int, meet: list[int], size: int, session: str | None = None, turns=(),
+                         priority: int = 0) -> None:
+        line = self.slot_choice_note(slot, meet, size, session, turns, priority)
         if line is not None:
             print(f"[server] {line}", flush=True)
 

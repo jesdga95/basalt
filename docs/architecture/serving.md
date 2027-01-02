@@ -33,6 +33,11 @@ Each launch gets an `EngineRun` with its own pipes, write lock, reply queues and
 Readers and outstanding solo requests stay attached to that run through shutdown. If a pipe
 is still blocked when shutdown stops waiting, the last reader closes the streams when it exits.
 
+Every line a request waits in is ordered by its `priority`, then by arrival. In the line for prompt reads, a much shorter read
+of the same priority can go first. Pictures and videos are encoded as if `priority` were 0.
+A reply can need another engine pass. That pass goes before the other requests of its priority. Until it runs, no new
+request takes the reply's slot unless it is more urgent. If the client stops reading the stream between two passes, the slot is
+free again after `Reply.KEEP_S` seconds. A pass that already waits for the engine keeps the slot until it runs or its request ends.
 A request waiting for a free batch slot keeps its place while sending a heartbeat every ten seconds.
 It holds neither the slot lock nor the control channel during a heartbeat. Client cancellation wakes the
 waiter without waiting for another request to finish.
@@ -184,7 +189,7 @@ With batch slots a model says when other conversations may go on while a request
 | `InsideImage` | every few layers of the encoder, in a video too | Muse Glimmer on one card |
 
 Unless it is `None` (`INFO encode_yields=1`), an encode also gives way as a long prompt read does. The server weighs it in
-tokens, and sends `EYIELD` when a request under half of that waits. The engine ends the encode with the pictures or video
+tokens, and sends `EYIELD` when a request under half of that, or one with a priority below 0, waits. The engine ends the encode with the pictures or video
 groups under way and answers `ENC YIELDED <n>`; the server admits the other request and then sends the rest. A video's
 frames stay in RAM until its encode goes on.
 

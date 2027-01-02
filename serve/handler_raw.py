@@ -11,6 +11,7 @@ from contextlib import closing
 from serve.api.grammar import GBNF_MAX_GROUP_DEPTH, REQUEST_KEY as GRAMMAR_KEY, gbnf_group_depth
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
 from serve.config import PENALTY_WINDOW_MAX, _num, checked_sampling
+from serve.engine.slots import priority_of
 from serve.frontend import anthropic_to_messages, media_of
 from serve.api.openai import checked_n, finish_reason
 from serve.api.structured import anthropic_format, check_format
@@ -140,14 +141,14 @@ class RawRoutes:
         self.svc.require_more_samplers(s)
 
     def _sampling_from_raw(self, req, kobold: bool) -> dict:
-        """The raw APIs' sampling fields into the engine's sampling dict; checked_sampling validates it.
+        """The raw APIs' sampling fields and `priority` into the engine's sampling dict; checked_sampling validates it.
         `kobold` adds the KoboldCpp/Horde field names (rep_pen, max_length as max_tokens elsewhere...)."""
         s = {}
         g = req.get
         for k in ("temperature", "top_p", "min_p", "top_k", "presence_penalty", "frequency_penalty",
                   "repetition_penalty", "penalty_last_n", "seed", "tfs", "typical", "top_a",
                   "xtc_threshold", "xtc_probability", "dynatemp_min", "dynatemp_max", "dynatemp_exponent",
-                  "smoothing_factor", "smoothing_curve", "thinking_temperature"):
+                  "smoothing_factor", "smoothing_curve", "thinking_temperature", "priority"):
             v = g(k)
             if v is not None:
                 s[k] = v
@@ -209,7 +210,7 @@ class RawRoutes:
             sampling["stop"] = stop
         sampling[BIAS_KEY] = checked_bias(req, self.svc.engine)
         self._open_live("cmpl-" + uuid.uuid4().hex[:24], req)
-        self._take_turn(bool(req.get("stream")), prompt=prompt)
+        self._take_turn(bool(req.get("stream")), prompt=prompt, priority=priority_of(sampling))
         self.svc.load()
         ctx = self.svc.engine.max_context
         if ctx <= 0:
@@ -285,7 +286,7 @@ class RawRoutes:
         sampling[BIAS_KEY] = checked_bias(req, self.svc.engine)
         stream = bool(req.get("stream", True))
         self._open_live("strm-" + uuid.uuid4().hex[:24], req)
-        self._take_turn(stream, prompt="")
+        self._take_turn(stream, prompt="", priority=priority_of(sampling))
         self.svc.load()
         cancel = self._client_cancel()
 
@@ -397,7 +398,7 @@ class RawRoutes:
         if trim_stop is not None and not isinstance(trim_stop, bool):
             raise ValueError("trim_stop: true or false")
         self._open_live("kcpp-" + uuid.uuid4().hex[:24], req)
-        self._take_turn(kobold_stream, prompt=prompt)
+        self._take_turn(kobold_stream, prompt=prompt, priority=priority_of(sampling))
         self.svc.load()
         ctx = self.svc.engine.max_context
         if ctx <= 0:

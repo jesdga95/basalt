@@ -10,6 +10,7 @@ from serve.api import responses as responses_api
 from serve.api.responses import error_body as responses_error_body
 from serve.api.anthropic import anthropic_collect, anthropic_events
 from serve.engine.errors import EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy
+from serve.engine.slots import priority_of
 from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, checked as checked_logprobs
@@ -55,7 +56,7 @@ class ChatRoutes:
         stop_strings(req)                                 # likewise a bad stop
         self._open_live("chatcmpl-" + uuid.uuid4().hex[:24], req, session)
         req[LOGPROBS_KEY] = checked_logprobs(req)         # and a bad logprobs / top_logprobs
-        self._take_turn(bool(req.get("stream")), messages=messages, forced=bool(force))
+        self._take_turn(bool(req.get("stream")), messages=messages, forced=bool(force), priority=priority_of(req))
         self.svc.load()
         req[BIAS_KEY] = checked_bias(req, self.svc.engine)     # a bad logit_bias is a 400 before streaming
         kw, commit_date = self._session_date_kw(kw, req, session)
@@ -265,7 +266,7 @@ class ChatRoutes:
         except ValueError as e:
             raise ResponsesError(str(e), "stop") from None
         self._open_live(responses_api.new_id("resp"), req, session)
-        self._take_turn(bool(req.get("stream")), messages=messages, forced=bool(force))
+        self._take_turn(bool(req.get("stream")), messages=messages, forced=bool(force), priority=priority_of(req))
         self.svc.load()
         kw, commit = self._session_date_kw(kw, req, session)
         try:
@@ -303,7 +304,7 @@ class ChatRoutes:
         req[LOGPROBS_KEY] = checked_logprobs(req)         # Basalt's logprobs, as Chat Completions takes them
         stop_strings(req)                                 # likewise a bad stop
         self._open_live("msg_" + uuid.uuid4().hex[:24], req, session)
-        self._take_turn(bool(req.get("stream")), messages=messages, forced=bool(force))
+        self._take_turn(bool(req.get("stream")), messages=messages, forced=bool(force), priority=priority_of(req))
         self.svc.load()
         kw, commit_date = self._session_date_kw(kw, req, session)
         ids, thinking, max_new = self.svc.prepare(messages, prompt_tools, kw, max_new, force=force,

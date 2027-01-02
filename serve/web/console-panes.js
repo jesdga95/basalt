@@ -8,7 +8,9 @@ const bar = f => `<div class="bar4"><i style="width:${(clamp(f || 0, 0, 1) * 100
 const kc = n => n >= 1e6 ? `${n / 1048576 >= 10 ? Math.round(n / 1048576) : +(n / 1048576).toFixed(1)}M` : kt(n).replace("k", "K");
 const kn = n => n >= 1e6 ? kc(n) : kt(n);   // a slot's context: 262k, 1M from a million up
 const pctOf = (a, b) => b ? Math.round(a / b * 100) : 0;
-const slotWord = s => !s.is_processing ? BTI18N.t('slots.idle') : s.state === "prefill" ? BTI18N.t('slots.reading') : BTI18N.t('slots.decoding');
+const slotWord = s => !s.is_processing ? BTI18N.t(s.reserved ? 'slots.reserved' : 'slots.idle') : s.state === "prefill" ? BTI18N.t('slots.reading') : BTI18N.t('slots.decoding');
+const prioText = p => p ? BTI18N.t('monitor.index.priority', { n: p }) : "";
+const slotTitle = s => [BTI18N.t(!s.is_processing && s.reserved ? 'slots.reservedTitle' : 'slots.slotTitle', { n: s.id + 1, state: slotWord(s) }), prioText(s.priority)].filter(Boolean).join(" · ");
 
 const accept = s => s.drafts_offered > 20 ? Math.round(s.drafts_accepted / s.drafts_offered * 100) : null;
 const prefixHit = s => num(s.reused) && s.prompt_tokens > 0 ? Math.round(s.reused / s.prompt_tokens * 100) : null;
@@ -26,12 +28,12 @@ function slotRows(rows, series, all = rows) {
     const a = series[s.id], st = busyStats(a), api = API[s.api] || s.api || "", acc = accept(s), hit = prefixHit(s);
     const pre = s.state === "prefill", run = s.is_processing;
     const rate = !run ? "-" : pre ? (num(s.prefill_done) && s.prompt_tokens ? `${Math.min(100, Math.round(s.prefill_done / s.prompt_tokens * 100))}%` : "…") : fmt(s.tok_s);
-    h += `<div class="rw${run ? "" : " idle"}"><span class="p nm" style="grid-column:1" title="${esc(BTI18N.t('slots.slotTitle', { n: s.id + 1, state: slotWord(s) }))}">${esc(BTI18N.t('slots.slotNamed', { n: s.id + 1 }))}${dense ? `<span class="u"> · </span><span class="${run ? "api hot" : "api"}">${esc(api)}</span>` : ""}</span>`
+    h += `<div class="rw${run ? "" : " idle"}"><span class="p nm" style="grid-column:1" title="${esc(slotTitle(s))}">${esc(BTI18N.t('slots.slotNamed', { n: s.id + 1 }))}${dense ? `<span class="u"> · </span><span class="${run ? "api hot" : "api"}">${esc(!run && s.reserved ? slotWord(s) : api)}</span>` : ""}</span>`
       + `<span class="p rate e" style="grid-column:2">${rate}</span>${spark(a, max)}`
       + `<span class="p e" style="grid-column:4">${run ? `${fmt(s.generated)}${num(s.max_tokens) ? `<span class="u">/${lim(s.max_tokens)}</span>${bar(s.generated / s.max_tokens)}` : ""}` : "-"}</span>`
       + `<span class="p e cx" style="grid-column:5">${kn(s.ctx_used || 0)}<span class="u">/${kn(s.n_ctx || 0)}</span>${bar(s.n_ctx ? s.ctx_used / s.n_ctx : 0)}</span>`
       + `<span class="p e" style="grid-column:6">${acc != null ? `${acc}<span class="u">%</span>` : "-"}</span>`
-      + (dense ? "" : `<span class="s" style="grid-column:1">${run ? esc(api) : esc(BTI18N.t('slots.idle'))}</span>`
+      + (dense ? "" : `<span class="s" style="grid-column:1">${run ? esc(api) : esc(slotWord(s))}</span>`
         + `<span class="s e" style="grid-column:2">${pre ? esc(BTI18N.t('slots.read')) : st ? esc(BTI18N.t('slots.avgRate', { n: Math.round(st.avg) })) : ""}</span>`
         + `<span class="s e" style="grid-column:4">${num(s.ttft_s) ? esc(BTI18N.t('slots.ttft', { n: s.ttft_s.toFixed(1) })) : ""}</span>`
         + `<span class="s e cx" style="grid-column:5">${hit != null ? esc(BTI18N.t('slots.hitPct', { pct: hit })) : ""}</span>`
@@ -122,8 +124,8 @@ function slotStrip(s, series, max) {
 function slotCard(s, series, reqs, max, size, want) {
   const run = s.is_processing, X = slotSections(s, series, reqs, size, want.pool), gap = "<section></section>";
   // "Slot 1 · OpenAI · chat", the API name in orange while the slot runs, then the request's endpoint; the state word is the tooltip
-  const head = `<header title="${esc(BTI18N.t('slots.slotTitle', { n: s.id + 1, state: slotWord(s) }))}"><b>${esc(BTI18N.t('slots.slotNamed', { n: s.id + 1 }))}</b><span class="sep">·</span><span class="${run ? "hot" : ""}">${esc(API[s.api] || s.api || slotWord(s))}</span>`
-    + `${X.where ? `<span class="sep">·</span><span>${esc(ep(X.where))}</span>` : ""}</header>`;
+  const head = `<header title="${esc(slotTitle(s))}"><b>${esc(BTI18N.t('slots.slotNamed', { n: s.id + 1 }))}</b><span class="sep">·</span><span class="${run ? "hot" : ""}">${esc(API[s.api] || s.api || slotWord(s))}</span>`
+    + `${[X.where && ep(X.where), prioText(s.priority)].filter(Boolean).map(w => `<span class="sep">·</span><span>${esc(w)}</span>`).join("")}</header>`;
   // a section another slot shows and this one lacks keeps its column, empty, so the cards line up
   const body = X.request + X.context + (want.draft ? X.drafting || gap : "") + (want.hit ? X.experts || gap : "") + (size === "full" ? X.history : "");
   return `<article class="scard ${size}${run ? "" : " idle"}">${head}<div class="secs" style="--secs:${want.cols}">${body}</div>${size === "quarter" ? "" : slotStrip(s, series, max)}</article>`;
@@ -149,10 +151,11 @@ function replicaRows(replicas) {
       + `<span class="rt">${num(r.tok_s) ? `${fmt(r.tok_s, 1)} ${esc(BTI18N.t('slots.tokS'))}` : "-"}</span></div>`;
   }).join("")}</div>`;
 }
-// with many slots only the busy ones and those that ran in the last 60 s are listed, the rest being idle capacity
+// with many slots only the busy ones, those that ran in the last 60 s and the reserved ones are listed, the rest being idle capacity
 function drawSlots(all, allSeries, reqs, total, pool, replicas = []) {
   const reps = replicaRows(replicas), pane = body => html($("#p-slots"), reps ? `<div class="slp">${reps}${body}</div>` : body);
-  const slots = all.filter((s, k) => total <= 4 || s.is_processing || allSeries[k].some(x => x > 0)), series = [];
+  const active = all.map((s, k) => total <= 4 || s.is_processing || allSeries[k].some(x => x > 0));
+  const slots = all.filter((s, k) => active[k] || s.reserved && active.includes(true)), series = [];
   all.forEach((s, k) => { series[s.id] = allSeries[k]; });
   const n = slots.length;
   if (!all.length) return pane(slotsDown(total));
@@ -207,13 +210,19 @@ function requestsPane(live, reqs, multi) {
     }).join("") + `</tbody></table>`;
 }
 const mss = s => `${Math.floor(s / 60)}:${p2(Math.floor(s % 60))}`;
-function queuePane(live) {
+// how many reserved slots are free, when they are why a request waits: every other slot is busy, and a request for this model
+// may not take them. The engine's own rows name an API; the router's may be for another model
+function reservedFree(q, slots) {
+  const loaded = r => r.api || slots.some(s => s.is_processing && s.model === r.model);
+  return slots.every(s => s.reserved || s.is_processing) && q.some(r => !(r.priority < 0) && loaded(r)) ? slots.filter(s => s.reserved && !s.is_processing).length : 0;
+}
+function queuePane(live, slots = []) {
   const q = live.queue || [], n = live.queued || 0;
   if (!n && !q.length) return `<div class="qnone">${esc(BTI18N.t('requests.queueEmpty'))}</div>`;
-  const toks = q.reduce((t, r) => t + (num(r.prompt_tokens) ? r.prompt_tokens : 0), 0);
-  return `<div class="qsum"><span>${esc(BTI18N.t('requests.promptWaiting', { n: fmt(Math.max(n, q.length)) }))}</span><span>${esc(BTI18N.t('requests.tokToRead', { n: fmt(toks) }))}</span></div>`
+  const free = reservedFree(q, slots), toks = q.reduce((t, r) => t + (num(r.prompt_tokens) ? r.prompt_tokens : 0), 0);
+  return `<div class="qsum"><span>${esc(BTI18N.t('requests.promptWaiting', { n: fmt(Math.max(n, q.length)) }))}</span><span>${esc(BTI18N.t('requests.tokToRead', { n: fmt(toks) }))}</span>${free ? `<span>${esc(BTI18N.t('requests.reservedFree', { n: free }))}</span>` : ""}</div>`
     + `<table><thead><tr><th>${esc(BTI18N.t('requests.thApi'))}</th><th class="r">${esc(BTI18N.t('requests.thPromptTok'))}</th><th class="r">${esc(BTI18N.t('requests.thWaiting'))}</th></tr></thead><tbody>`
-    + q.map(r => `<tr><td>${esc(API[r.api] || r.api || "-")}</td><td class="r">${num(r.prompt_tokens) ? fmt(r.prompt_tokens) : "-"}</td><td class="r">${mss(r.waited_s || 0)}</td></tr>`).join("")
+    + q.map(r => `<tr><td>${esc([API[r.api] || r.api, prioText(r.priority)].filter(Boolean).join(" · ") || "-")}</td><td class="r">${num(r.prompt_tokens) ? fmt(r.prompt_tokens) : "-"}</td><td class="r">${mss(r.waited_s || 0)}</td></tr>`).join("")
     + `</tbody></table>`;
 }
 // stacked columns, one per recent request, oldest first: prompt read (the uncached part) / generated, scaled to the largest
@@ -300,7 +309,7 @@ function cacheList(conv, live) {
 // the pane's skeleton is built once and the queue and the table below it are patched in place, so a running request
 // updates its own row instead of rebuilding the whole pane every poll. A DOM that does not parse innerHTML (the tests')
 // never finds the skeleton's holes and falls back to drawing the whole pane, as before.
-function drawReq(live, reqs, total) {
+function drawReq(live, reqs, total, slots) {
   const el = $("#p-req");
   let q = el.querySelector(".req-q"), t = el.querySelector(".req-t");
   if (!q) {
@@ -309,11 +318,11 @@ function drawReq(live, reqs, total) {
     q = el.querySelector(".req-q"); t = el.querySelector(".req-t");
   }
   if (!q || !t) {
-    el.innerHTML = `<div class="rq"><div class="rq-main"><h3>${esc(BTI18N.t('requests.queue'))}</h3>${queuePane(live)}`
+    el.innerHTML = `<div class="rq"><div class="rq-main"><h3>${esc(BTI18N.t('requests.queue'))}</h3>${queuePane(live, slots)}`
       + `<h3>${esc(BTI18N.t('requests.recentRequests'))}</h3>${requestsPane(live, reqs, total > 1)}</div></div>`;
     return;
   }
-  html(q, queuePane(live));
+  html(q, queuePane(live, slots));
   reqTable(t, live, reqs, total > 1);
 }
 // a row's key: the request's id, with a #n suffix when the same id repeats (the Running rows carry no id of their own)

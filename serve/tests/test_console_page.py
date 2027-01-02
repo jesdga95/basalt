@@ -114,6 +114,24 @@ vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("a
     split: splitCells([["VRAM", "", 0.9, "t0"], ["CPU", "", 0.1, "t2"]], 10),
     empty: splitCells([["VRAM", "", null, "t0"], ["CPU", "", null, "t2"]], 4),
     down: slotsDown(2),
+    kept: [false, true].map(reserved => ({ id: 1, reserved, is_processing: false, api: null })).map(s =>
+      slotCard(s, [], [], 100, "half", { cols: "1fr" }) + slotRows(Array(5).fill(s), [[], []])),
+    keptBusy: slotCard({ id: 1, reserved: true, is_processing: true, state: "generation" }, [], [], 100, "half", { cols: "1fr" }),
+    urgent: [slotCard, (s, a) => slotRows(Array(5).fill(s), [a, a])].map(draw =>
+      draw({ id: 1, priority: -1, is_processing: true, state: "generation", path: "/v1/messages" }, [], [], 100, "half", { cols: "1fr" })),
+    queues: [
+      [[1, 0], [0, -1]], [[1, 0], [0, 0], 1], [[1, 0, 0], [0]], [[1, 1], [0]], [[1, 0], [-1]], [[1, 0], []], [[1, 0], [0], 2],
+    ].map(([busy, waits, other]) => queuePane(
+      { queued: waits.length, queue: waits.map(priority => ({ api: other === 1 ? null : "openai", model: other ? "b" : "a", priority, prompt_tokens: 5, waited_s: 1 })) },
+      busy.map((run, id) => ({ id, reserved: id === busy.length - 1, is_processing: !!run, model: run ? "a" : null })))),
+    many: [4, 0].map(busy => {
+      const slots = Array.from({ length: 6 }, (_, id) => ({ id, reserved: id > 3, is_processing: id < busy, state: "generation", api: null }));
+      const find = document.querySelector, pane = {};
+      document.querySelector = () => pane;
+      drawSlots(slots, slots.map(() => []), [], 6);
+      document.querySelector = find;
+      return pane.innerHTML;
+    }),
     idle: Object.values(slotSections({ id: 0, n_ctx: 262144, is_processing: false, state: "idle", api: null, tok_s: 0, generated: 0,
       prompt_tokens: 0, reused: null, ttft_s: null, draft_len: null, ctx_used: 18173, drafts_offered: 154, drafts_accepted: 108 }, [],
       [{ id: "r_0007", slot: 0, prompt_tokens: 18005, reused: 18000, output_tokens: 169, decode_tok_s: 209.7, duration_s: 0.9,
@@ -159,6 +177,39 @@ class MissingFieldsHide(unittest.TestCase):
         self.assertIn("Traffic in", out["gpu"])
         for gone in ("SM clock", "Memory clock", "Host → GPU", "Experts held", "Throttling"):
             self.assertNotIn(gone, out["gpu"])
+
+    def test_an_idle_kept_slot_reads_reserved(self):
+        plain, kept = self.draw(self.slot, self.gpu)["kept"]
+        self.assertNotIn("Reserved", plain)
+        self.assertIn('title="Slot 2 · Idle"', plain)
+        self.assertEqual(kept.count(">Reserved<"), 6)                   # the card and the five rows
+        self.assertIn('title="Slot 2 is kept for requests with a priority below 0"', kept)
+
+    def test_a_running_kept_slot_keeps_its_state_word(self):
+        self.assertIn('title="Slot 2 · Decoding"', self.draw(self.slot, self.gpu)["keptBusy"])
+
+    def test_a_running_slot_shows_a_priority(self):
+        card, rows = self.draw(self.slot, self.gpu)["urgent"]
+        self.assertIn("<span>messages</span><span class=\"sep\">·</span><span>priority -1</span></header>", card)
+        self.assertEqual(rows.count('title="Slot 2 · Decoding · priority -1"'), 5)
+
+    def test_the_queue_says_when_only_kept_slots_are_free(self):
+        blocked, another, plain_free, all_busy, urgent, empty, adapter = self.draw(self.slot, self.gpu)["queues"]
+        for pane in (blocked, adapter):                                 # an adapter's request has its own model name
+            self.assertIn("Reserved slots free: 1 (priority below 0 only)", pane)
+        for reason, pane in {"a model that is not loaded": another, "an ordinary slot is free": plain_free, "all busy": all_busy,
+                             "only urgent ones wait": urgent, "none wait": empty}.items():
+            with self.subTest(reason):
+                self.assertNotIn("Reserved slots free", pane)
+        self.assertEqual(blocked.count("priority -1<"), 1)
+        self.assertIn("<td>OpenAI · priority -1</td>", blocked)
+        self.assertIn("<td>OpenAI</td>", blocked)
+        self.assertIn("<td>-</td>", another)                            # the router's own rows name no API
+
+    def test_past_four_slots_the_kept_ones_are_listed_beside_the_busy(self):
+        busy, idle = self.draw(self.slot, self.gpu)["many"]
+        self.assertEqual((busy.count(">Reserved<"), idle.count(">Reserved<")), (2, 0))
+        self.assertIn("No slots in use", idle)
 
     def test_each_lights_up_when_its_field_arrives(self):
         slot = {**self.slot, "started": 1, "path": "/v1/messages", "prompt_ms": 310.0, "accept_pos": [0.9, 0.5],

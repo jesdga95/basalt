@@ -102,7 +102,7 @@ from serve.engine.process_lines import AUTO_FLAGS, PreemptClock, conversation_fa
 from serve.engine.process_control import slot_progress  # noqa: F401
 from serve.engine.process_control import EngineControl
 from serve.engine.process_control import WakeEvent, _WAKE, _attach_wake  # noqa: F401
-from serve.engine.process_slots import EngineSlots
+from serve.engine.process_slots import EngineSlots, ReadWaiter
 from serve.engine.process_batch import EngineBatch
 from serve.engine.process_prefix import EnginePrefixes
 from serve.engine.process_progress import EngineProgress
@@ -148,6 +148,7 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
     silence_s = ENGINE_SILENCE_S         # kept across restart()
     slot_drafts = {}                     # batch slot -> (accepted, offered, time) of its last BDONE, counts None when absent
     batch = 0                            # --batch: the engine's batch slots (0: one request at a time)
+    priority_slots = 0                   # how many of the last slots are kept for priorities below 0
     ran_slots = 0                        # the requests it ran at once at its last READY; kept across restart()
     takes_text = True                    # generate() accepts a PromptText (sent as GENT when the engine can tokenize)
     stderr_sink = None                   # callable(line): engine stderr when there is no log file
@@ -196,9 +197,10 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
         self.starting = self.loading = False
         self.waiting = 0                            # requests waiting for ctl
         self.admitting = 0
-        self.wait_lens: list[list[int]] = []        # the tokens each has left to read
+        self.wait_lens: list[ReadWaiter] = []       # the requests waiting for ctl
         self.ctl_epoch = 0                          # times ctl was taken
         self.ctl = threading.Lock()                 # one admission or solo request at a time
+        self.ctl_priority: int | None = None        # the priority of the request that holds ctl
         self.admission = AdmissionQueue()           # requests waiting for a free slot
         self.prompt_lock = threading.Lock()         # one held prompt asked at a time: its answers come in order
         self.trace_lock = threading.Lock()          # one TRACE command at a time, across a restart

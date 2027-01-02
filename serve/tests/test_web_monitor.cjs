@@ -277,6 +277,17 @@ const reqRecord = (id, extra = {}) => ({
     m.view.stop();
   }
 
+  /* ---- a row names a priority other than 0 ---- */
+  {
+    const listData = { requests: [reqRecord("r1", { priority: -1 }), reqRecord("r2", { priority: 0 }), reqRecord("r3")], capacity: 50, in_flight: 0 };
+    const m = bootMonitor({ fetchImpl: async url => okJson(url === "api/monitor" ? listData : listData.requests[0]) });
+    m.view.start();
+    await flush();
+    const rows = m.getEl("#rows").innerHTML;
+    assert.equal(rows.split("priority").length, 2, "only the first row names its priority");
+    assert.ok(rows.split('data-id="r2"')[0].includes("· priority -1"), rows);
+  }
+
   /* ---- 1. Bug 2: onKey guards inputs, textareas, selects, contenteditable, topbar, chat drawer, dialogs ---- */
   {
     const listData = { requests: [reqRecord("r1"), reqRecord("r2")], capacity: 50, in_flight: 0 };
