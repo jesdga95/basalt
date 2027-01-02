@@ -34,7 +34,12 @@ bool Verifier::dm_begin(std::string& err, DecodeGaps* gm) {
     std::atomic_thread_fence(std::memory_order_seq_cst);
     // The combine's WAITC gate compares cseen by equality against `ring`, which restarts at 1 every window: reset it so
     // a stale word from the previous window cannot pass a block before the pool has written this window's ymiss.
-    (void) cudaMemsetAsync(dm_->cseen, 0, 4, cs_);
+    const cudaError_t mz = cudaMemsetAsync(dm_->cseen, 0, 4, cs_);
+    if (mz != cudaSuccess) {
+        err = std::string("verify: the seen word reset failed: ") + cudaGetErrorString(mz);
+        (void) cudaGetLastError();
+        return false;
+    }
     if (dm_->pdev >= 0) {
         const OnDevice on(dm_->pdev);
         basalt::kernels::DmPeerArgs pa;
