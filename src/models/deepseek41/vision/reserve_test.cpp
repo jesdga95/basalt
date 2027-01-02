@@ -11,6 +11,7 @@
 // failed before such a stop.
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/deepseek41/vision.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <cuda_runtime.h>
 

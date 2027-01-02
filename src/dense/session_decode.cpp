@@ -5,6 +5,22 @@
 
 namespace basalt::dense {
 
+// The penalties' tokens for each node of a tree window: its parent's, moved on by the node's own.  Empty without any.
+static std::vector<int32_t> history_by_ancestor(const kernels::DraftTree& tree, const model::DecodeRequest& r, int T) {
+    std::vector<int32_t> out;
+    if (!r.history || r.history_len <= 0) return out;
+    const int h = r.history_len;
+    out.resize((size_t) T * h);
+    std::copy_n(r.history, h, out.data());
+    for (int t = 1; t < T; ++t) {
+        const int32_t* parent = out.data() + (size_t) tree.parent[t] * h;
+        int32_t* row = out.data() + (size_t) t * h;
+        std::copy_n(parent + 1, h - 1, row);
+        row[h - 1] = tree.tokens[t];
+    }
+    return out;
+}
+
 Result Session::decode_window(const model::DecodeRequest& r) {
     if (r.n_tokens < 1 || r.n_tokens > kWindow) return fail(m_.o.arch + ": a decode window of " + std::to_string(r.n_tokens) + " rows");
     if (r.pos < 0 || r.pos > m_.o.max_context - r.n_tokens) return fail(m_.o.arch + ": the window passes the context");
@@ -31,18 +47,8 @@ Result Session::decode_window(const model::DecodeRequest& r) {
     std::vector<int32_t> tree_history;
     if (use_tree) {
         r_draw.drawn_drafts = false;
-        if (r.history && r.history_len > 0) {
-            const int h = r.history_len;
-            tree_history.resize((size_t) T * h);
-            std::copy_n(r.history, h, tree_history.data());
-            for (int t = 1; t < T; ++t) {
-                const int32_t* parent = tree_history.data() + (size_t) h_dtree_.parent[t] * h;
-                int32_t* row = tree_history.data() + (size_t) t * h;
-                std::copy_n(parent + 1, h - 1, row);
-                row[h - 1] = h_dtree_.tokens[t];
-            }
-            r_draw.history = tree_history.data();
-        }
+        tree_history = history_by_ancestor(h_dtree_, r, T);
+        if (!tree_history.empty()) r_draw.history = tree_history.data();
     }
     if (!prepare_draw(r_draw, err)) return fail(err);
     if (use_tree) sampling_.row_offsets = st_.dtree->depth;
@@ -63,14 +69,6 @@ Result Session::decode_window(const model::DecodeRequest& r) {
     // A tree whose every node extends its predecessor is the ordinary causal window.
     if (!forward_window(m_, st_, r.tokens, T, r.pos, pos3, err, branch_tree || check_tree ? st_.dtree : nullptr)) return fail(err);
     draw(T);
-    const bool spec_tree = use_tree && !sampling_.greedy && sampling_.temperature > 0.0f &&
-                           sampling_.draw_drafts && st_.dtree_out != nullptr;
-    kernels::TreeVerifyOut h_tv{};
-    if (spec_tree) {
-        kernels::tree_verify_sample(st_.logits, (int) g_.n_vocab, T, st_.dtree, st_.picks,
-                                    sampling_.temperature, sampling_.seed, sampling_.counter, st_.dtree_out, st_.stream);
-        cudaMemcpyAsync(&h_tv, st_.dtree_out, sizeof(h_tv), cudaMemcpyDeviceToHost, st_.stream);
-    }
     if (r.logits && !use_tree) cudaMemcpyAsync(r.logits, st_.logits + (size_t) (T - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4,
                                   cudaMemcpyDeviceToHost, st_.stream);
     cudaMemcpyAsync(h_picks_, st_.picks, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost, st_.stream);
@@ -78,30 +76,21 @@ Result Session::decode_window(const model::DecodeRequest& r) {
     if (use_tree) {
         int path[kWindow];
         int32_t out_tok[kWindow];
-        int L = 0;
-        if (spec_tree) {
-            L = std::clamp((int) h_tv.len, 1, T);
-            for (int k = 0; k < L; ++k) {
-                path[k] = h_tv.path[k];
-                out_tok[k] = h_tv.tokens[k];
-            }
-        } else {
-            int cur = 0;
-            while (L < T) {
-                path[L] = cur;
-                const int32_t tok = h_picks_[cur];
-                out_tok[L] = tok;
-                ++L;
-                int child = -1;
-                for (int c = cur + 1; c < T; ++c) {
-                    if (h_dtree_.parent[c] == cur && h_dtree_.tokens[c] == tok) {
-                        child = c;
-                        break;
-                    }
+        int L = 0, cur = 0;
+        while (L < T) {   // the sampler's own pick at each node, so its limits, bias and penalties hold here too
+            path[L] = cur;
+            const int32_t tok = h_picks_[cur];
+            out_tok[L] = tok;
+            ++L;
+            int child = -1;
+            for (int c = cur + 1; c < T; ++c) {
+                if (h_dtree_.parent[c] == cur && h_dtree_.tokens[c] == tok) {
+                    child = c;
+                    break;
                 }
-                if (child < 0) break;
-                cur = child;
             }
+            if (child < 0) break;
+            cur = child;
         }
         // Compact accepted tree path slots (path[k] -> k) for k = 1..L-1 so settle() commits cleanly.
         bool need_compact = false;
@@ -203,7 +192,12 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
                       r.n_tokens <= h_dtree_.n_nodes && r.tokens[0] == h_dtree_.tokens[0];
     has_tree_ = false;
     model::DecodeRequest r_draw = r;
-    if (batch_use_tree_) r_draw.drawn_drafts = false;
+    std::vector<int32_t> tree_history;
+    if (batch_use_tree_) {
+        r_draw.drawn_drafts = false;
+        tree_history = history_by_ancestor(h_dtree_, r, r.n_tokens);
+        if (!tree_history.empty()) r_draw.history = tree_history.data();
+    }
     if (!prepare_draw(r_draw, err)) return false;
     if (batch_use_tree_) sampling_.row_offsets = st_.dtree->depth;
     return true;
@@ -599,8 +593,9 @@ bool Session::prepare_draw(const model::DecodeRequest& r, std::string& err) {
     // Speculative sampling: the block drafter draws its drafts from its own distribution and a window of them keeps
     // each by min(1, p / q), else draws the residual (sampler.hpp): the tokens are distributed as the model's, and a
     // drafter that spreads its guesses like the model keeps more of them than its best guesses would.  Greedy requests
-    // and a request with its own seed keep the drafter's best candidates and the plain draws.
-    st_.dtemp = block_ && sampled && sampling_.draw_drafts ? sampling_.temperature : 0.0f;
+    // and a request with its own seed keep the drafter's best candidates and the plain draws, and so does a UBTree
+    // drafter, whose tree holds its best nodes.
+    st_.dtemp = block_ && !st_.dgreedy ? sampling_.temperature : 0.0f;
     st_.dseed = sampling_.seed;
     if (r.drawn_drafts && st_.dtemp > 0.0f && r.n_tokens > 1) {
         sampling_.drafts = st_.dids;

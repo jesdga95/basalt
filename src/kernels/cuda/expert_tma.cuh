@@ -144,12 +144,25 @@ __device__ __forceinline__ void consume(uint8_t* smem, uint64_t* full, uint64_t*
 template<bool GU, class C, class F>
 __device__ __forceinline__ int produce_item(uint8_t* smem, uint64_t* full, uint64_t* empty, const Plan& P,
                                             const NativeExpertLayout& L, const void* __restrict__ X, int tile, int rblk,
-                                            int& s, uint32_t& ph, int* t3, F&& before_act) {
+                                            int ng_one, int& s, uint32_t& ph, int* t3, F&& before_act) {
     const int lane = threadIdx.x & 31, pw = (int) (threadIdx.x >> 5) - C::CW;
-    find_tile<C::TT>(P, tile, t3);
-    __syncwarp();
-    const int gi = t3[0], e0 = t3[1], n = t3[2];
-    __syncwarp();
+    int gi, e0 = 0, n = 0;
+    if (P.one_tile) {
+        if (tile < ng_one) {
+            gi = tile;
+            e0 = P.start[gi];
+            n = P.start[gi + 1] - e0;
+        } else {
+            gi = -1;
+        }
+    } else {
+        find_tile<C::TT>(P, tile, t3);
+        __syncwarp();
+        gi = t3[0];
+        e0 = t3[1];
+        n = t3[2];
+        __syncwarp();
+    }
     if (gi < 0) {   // past the call's tiles: the end mark, a header of group -1 for the consumers
         bar_wait(empty + s, ph ^ 1u);
         if (pw == 0 && lane == 0) {
@@ -248,9 +261,11 @@ __device__ __forceinline__ void produce(uint8_t* smem, uint64_t* full, uint64_t*
     int s = 0;
     uint32_t ph = 0;
     __shared__ int t3[C::PW][3];
+    const int ng_one = P.one_tile ? *P.n_groups : 0;
     bool waited = !pre || !pdl;
     for (int item = blockIdx.x;; item += gridDim.x)
-        if (produce_item<GU, C>(smem, full, empty, P, L, X, item / nblk, item % nblk, s, ph, t3[(int) (threadIdx.x >> 5) - C::CW],
+        if (produce_item<GU, C>(smem, full, empty, P, L, X, item / nblk, item % nblk, ng_one, s, ph,
+                                t3[(int) (threadIdx.x >> 5) - C::CW],
                                 [&](int) {
                                     if (!waited) {   // the first activations come from the previous kernel
                                         pdl_wait();

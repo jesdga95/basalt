@@ -2,12 +2,12 @@
 // the T rows of a window in one launch each, with the arithmetic of the separate kernels bit for bit:
 //
 //   qsa_dec_kv_post   K: RMS norm + RoPE (native_qsa_rms_norm_weighted, native_rope_apply); K and V of every row into
-//                     the INT8 cache and its host copy (kv_append_q8_step); the indexer tail snapshot, then the rows'
+//                     the INT8 cache and its host copy or the resident FP16 cache; the indexer tail snapshot, then the rows'
 //                     indexer keys in order (native_qsa_indexer_append)
 //   qsa_dec_q_post    the query heads out of q_full with norm + RoPE, the indexer query heads with norm + RoPE
 //   qsa_dec_idx_post  the indexer query heads and the indexer snapshot + appends (both posts' part 2) in one launch
 //
-// INT8 K/V without rotation, or resident FP16 K/V in a batch window. Resident NVFP4 K/V
+// INT8 K/V without rotation, or resident FP16 K/V. Resident NVFP4 K/V
 // also runs in a batch window: the 4-bit pools come from each row's slot in the segment table, not the launch args.
 #pragma once
 
@@ -33,7 +33,7 @@ struct QsaDecKvPost {
     uint8_t *k_q4 = nullptr, *v_q4 = nullptr;
     bool kv_fp4 = false;                ///< when k_q4/v_q4 are non-null: NVFP4 (E2M1 + E4M3/16)
     uint8_t *k_q80 = nullptr, *v_q51 = nullptr;     ///< K8V5 (`--kv k8v5`): rotated Q8_0 K + rotated Q5_1 V
-    uint16_t *k_pool = nullptr, *v_pool = nullptr;  ///< FP16 pools when k_q is null (a resident FP16 batch window)
+    uint16_t *k_pool = nullptr, *v_pool = nullptr;  ///< resident FP16 pools
     const int32_t* page_table = nullptr;
     KvHostPools host;                   ///< the host copy, when the cache streams
     const float* idx_raw = nullptr;     ///< [n][idx_dim] raw indexer keys; null: no indexer (a dense layer)

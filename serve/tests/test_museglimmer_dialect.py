@@ -39,6 +39,32 @@ def parse_written(text, chunk=None, tools=None, thinking=True, stream_tools=True
     return events + p.finish()
 
 
+class LongValueAccumulation(unittest.TestCase):
+    TOOLS = [{"name": "f", "parameters": {"type": "object", "properties": {
+        "s": {"type": "string"}, "o": {"type": "object"}}}}]
+
+    def test_values_and_argument_bytes_survive_chunking(self):
+        body = 'é 漢 🙂\r\nline\rend "q" \\ </atem:paramX> <|eot|> ' * 3
+        value = body + EOM                      # a framing token is spelled out
+        head = written(" to=f" + MESSAGE) + CALLS + '<atem:invoke name="f"><atem:parameter name="s">'
+        reply = (head + body + MARK[EOM] + '</atem:parameter>'
+                 '<atem:parameter name="o">{"k": "🙂é", "n": [1, 2]}</atem:parameter></atem:invoke>'
+                 '<atem:invoke name="f"><atem:parameter name="s"></atem:parameter></atem:invoke>'
+                 '<atem:invoke name="f"><atem:parameter name="s">ok</atem:parameter></atem:invoke>'
+                 + CALLS_END + written(EOT))
+        expected = [{"s": value, "o": {"k": "🙂é", "n": [1, 2]}}, {"s": ""}, {"s": "ok"}]
+        wire = "".join(json.dumps(a, ensure_ascii=False, separators=(",", ":")) for a in expected)
+        for chunk in (None, *range(1, len(reply) + 1)):
+            events = parse_written(reply, chunk, self.TOOLS)
+            self.assertEqual([e.call.arguments for e in events if e.kind == "tool_call"], expected, chunk)
+            self.assertEqual("".join(e.text for e in events if e.kind == "tool_args").encode(),
+                             wire.encode(), chunk)
+        for chunk in (None, 1, 3, 7):
+            events = parse_written(head + "abc </atem:para", chunk, self.TOOLS)
+            self.assertFalse([e for e in events if e.kind == "tool_call"], chunk)
+            self.assertEqual("".join(e.text for e in events if e.kind == "tool_args"), '{"s":"abc ', chunk)
+
+
 class Template(unittest.TestCase):
     def render(self, messages, tools=None, **kwargs):
         d = MuseGlimmer()
@@ -130,6 +156,26 @@ class Controls(unittest.TestCase):
 
 
 class Parse(unittest.TestCase):
+    def test_headerless_text_after_eom_stays_in_the_previous_channel(self):
+        plan = " to=self" + MESSAGE + "Plan." + EOM
+        answer = START + "assistant to=user" + MESSAGE + "Done." + EOT
+        for reply, want in (
+            (plan + "More." + EOM + answer, [("reasoning", "Plan.More."), ("content", "Done.")]),
+            (" to=user" + MESSAGE + "First." + EOM + "More." + answer, [("content", "First.More.Done.")]),
+            (plan + "More." + EOT, [("reasoning", "Plan.More.")]),
+            (plan + "More.", [("reasoning", "Plan.More.")]),
+            (plan + " to=user" + MESSAGE + "Done.", [("reasoning", "Plan."), ("content", "Done.")]),
+            (" to=user" + MESSAGE + "First." + EOM + "More." + EOT, [("content", "First.More.")]),
+        ):
+            text = written(reply)
+            for tools in (None, WEATHER):
+                for chunk in (None, 1, 3, 7):
+                    self.assertEqual(merged(parse(reply, chunk, tools)), want, (reply, bool(tools), chunk))
+                for cut in range(len(text) + 1):
+                    parser = GlimmerParser(True, tools)
+                    events = parser.feed(text[:cut]) + parser.feed(text[cut:]) + parser.finish()
+                    self.assertEqual(merged(events), want, (reply, bool(tools), cut))
+
     def test_reasoning_then_content(self):
         reply = " to=self" + MESSAGE + "Let me see." + EOM + START + "assistant to=user" + MESSAGE + "Four." + EOT
         for chunk in (None, 1, 2, 5, 11):

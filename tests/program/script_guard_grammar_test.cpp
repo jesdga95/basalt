@@ -171,7 +171,7 @@ struct TestRuntime final : Runtime {
     int64_t slot_context(int) const override { return 4096; }
     bool copy_to_slot(int, const std::vector<int32_t>&, std::string&) override { return false; }
     bool slot0_solo() const override { return false; }
-    void enc_command(const std::string&) override {}
+    bool enc_command(const std::string&) override { return true; }
     size_t spill_to_disk(bool, size_t) override { return 0; }
     bool park_idle_engine(std::string&) override { return false; }
     int64_t disk_min_tokens() const override { return 0; }
@@ -199,6 +199,7 @@ struct SoloTestRequest final : Request {
         void seed_tiers() {}
         int max_verify_window() const { return 8; }
         int max_lookup_window() const { return 8; }
+        int max_greedy_lookup_window() const { return max_lookup_window(); }
         void decode_state_begin() {}
         void decode_stats_begin() {}
         int draft_window() const {

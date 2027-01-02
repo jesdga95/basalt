@@ -168,9 +168,10 @@ cudaError_t register_ram(void* base, size_t bytes, unsigned flags, const uint8_t
     (void) cudaHostUnregister(base);
     return mapped == cudaSuccess ? cudaErrorInvalidValue : mapped;
 }
+}  // namespace
 
 RamPin pin_ram_bounded(void* base, uint64_t bytes, uint64_t lock_bytes, const std::vector<uint64_t>& bounds,
-                        bool mapped, const uint8_t** device, uint64_t remaining = ~uint64_t(0)) {
+                        bool mapped, const uint8_t** device, uint64_t remaining) {
     RamPin p;
     if (device) *device = nullptr;
     uint64_t allowance = 0;
@@ -201,10 +202,11 @@ RamPin pin_ram_bounded(void* base, uint64_t bytes, uint64_t lock_bytes, const st
     } else if (bytes && bounds.size() >= 2) {
         p.sliced = true;
         const uint64_t page = platform::system_page_size();
-        for (size_t i = 0; i + 1 < bounds.size(); ++i) {
+        // A refused whole range registers what the budget pays for, slice by slice, and leaves the rest pageable.
+        const size_t fits = p.capped ? ram_pin_capped_slices(bounds, bytes, page, p.cap) : bounds.size() - 1;
+        for (size_t i = 0; i < fits; ++i) {
             const uint64_t off = bounds[i], end = bounds[i + 1];
-            if (off != p.registered_bytes || end <= off || end > bytes || !page || off % page || end % page ||
-                (p.capped && end > p.cap)) break;
+            if (off != p.registered_bytes || end <= off || end > bytes || !page || off % page || end % page) break;
             alias = nullptr;
             if (!register_range(off, end - off, alias)) break;
             p.slice_starts.push_back(off);
@@ -230,7 +232,6 @@ RamPin pin_ram_bounded(void* base, uint64_t bytes, uint64_t lock_bytes, const st
     }
     return p;
 }
-}  // namespace
 
 RamPin pin_ram(void* base, uint64_t register_bytes, uint64_t lock_bytes, const std::vector<uint64_t>& bounds, bool mapped,
                const uint8_t** device) {
@@ -560,7 +561,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
             const auto track_name = [&]() -> std::string {
                 return shared ? "shared" : ("CUDA" + std::to_string(cur_dev));
             };
-            if (track.pinned == 0) {
+            if (track.pinned == 0 && !track.budget_known) {   // once a tier: what a rollback leaves stands until it is freed
                 track.initial_host_cap = host_cap;
                 track.initial_why = why;
                 track.initial_vram_cap = ~uint64_t(0);
@@ -603,7 +604,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                     bool post_ok = true;
                     if constexpr (platform::kBoundHostRegistration) {
                         MappedVram after;
-                        post_ok = min_mapped_vram(after);
+                        post_ok = min_mapped_vram(after) && after.has_headroom();
                     }
                     if (!post_ok) {
                         vmm::free_host(data_, capacity_, at == nullptr);

@@ -16,6 +16,7 @@ a string value written as it is, any other as JSON. The template takes `reasonin
 """
 from __future__ import annotations
 
+import io
 import json
 import re
 from datetime import date, datetime
@@ -239,6 +240,7 @@ class GlimmerParser:
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = True):
         self.state = "header"
+        self._after_eom: str | None = None
         self.buf = ""
         self.stream_tools = stream_tools
         self.tools = {t.get("name"): t for t in tools or [] if isinstance(t, dict) and t.get("name")}
@@ -270,7 +272,7 @@ class GlimmerParser:
         self.key = ""
         self.schema = None
         self.text_value = False
-        self.raw = ""
+        self.raw = io.StringIO()
         self.block_called = False
         self.after_calls = False
         self.started = False
@@ -283,6 +285,12 @@ class GlimmerParser:
         return (self.state == "call" and self.forced_tool is not None
                 and self.recipient != self.forced_tool and self.call is None
                 and not self.block_called and not self.buf.strip())
+
+    def continues_reasoning(self) -> bool:
+        """True when held text without a header follows a reasoning message, so ending here would leave no answer."""
+        text = self.buf.strip()
+        return (self.state == "header" and self._after_eom == "reasoning" and bool(text)
+                and not text.startswith(("to=", ROLE)))
 
     def _bare_call(self, out: list) -> bool:
         """An empty message with an explicit `to=TOOL` header whose schema clearly permits `{}`: emit a `{}` call."""
@@ -316,14 +324,14 @@ class GlimmerParser:
         self._calls_emitted += 1
         self.call = None
         self.sub = "between"
-        self.raw = ""
+        self.raw = io.StringIO()
         self.started = False
 
     def _drop_call(self) -> None:
         """The open call was cut off: its streamed arguments stay open and no "tool_call" follows."""
         if self.started:
             self._calls_emitted += 1
-        self.call, self.sub, self.raw, self.started = None, "between", "", False
+        self.call, self.sub, self.raw, self.started = None, "between", io.StringIO(), False
 
     def _end_message(self, out: list) -> bool:
         i, n = self._end()
@@ -346,16 +354,22 @@ class GlimmerParser:
         b = self.buf
         if b.startswith(M_START):
             self.header_prefix = ROLE
+            self._after_eom = None
             self.buf = b[1:]
             return True
-        at = b.find(M_MESSAGE)
-        if at < 0:
-            # a header that cannot be one (an end, or too long): the text is the answer's
-            stray = min((i for i in (b.find(M_EOM), b.find(M_EOT)) if i >= 0), default=-1)
-            if stray >= 0 or len(b) > 512:
+        at = b.find(M_MESSAGE, 0, _BARE_HEADER_MAX + 1)
+        # A later message's header cannot name the text before an intervening boundary.
+        end = at if at >= 0 else len(b)
+        if end > _BARE_HEADER_MAX or any(b.find(mark, 0, end) >= 0 for mark in (M_EOM, M_EOT, M_START)):
+            if self._after_eom:
+                self.state = self._after_eom
+            else:
                 self.state, self.recipient = "content", "user"
-                return True
+            self._after_eom = None
+            return True
+        if at < 0:
             return False
+        self._after_eom = None
         head = _unmark(b[:at]).strip()
         m_explicit = _EXPLICIT_TO_HEADER.fullmatch(head)
         if head.startswith(ROLE):
@@ -394,6 +408,8 @@ class GlimmerParser:
         i, n = self._end()
         kind = self.state
         if i >= 0:
+            # Headerless text following a message end continues the same text channel.
+            self._after_eom = kind if self.buf.startswith(M_EOM, i) else None
             if i:
                 out.append(Event(kind, self.buf[:i].replace(M_MESSAGE, MESSAGE)))
             self.buf, self.state, self._prev_word = self.buf[i + n:], "header", False
@@ -443,20 +459,20 @@ class GlimmerParser:
                 keep = frontend.hold_back(self.buf, (PARAM_END,))
                 text, self.buf = self.buf[:len(self.buf) - keep], self.buf[len(self.buf) - keep:]
                 text = _unmark(text)
-                self.raw += text
+                self.raw.write(text)
                 if self.text_value:
                     self._args(out, json.dumps(text, ensure_ascii=False)[1:-1])
                 return False
             chunk = _unmark(self.buf[:end])
-            self.raw += chunk
-            self.args[self.key] = frontend._decode_param(self.raw, self.schema)
+            self.raw.write(chunk)
+            self.args[self.key] = frontend._decode_param(self.raw.getvalue(), self.schema)
             if self.text_value:
                 self._args(out, json.dumps(chunk, ensure_ascii=False)[1:-1] + '"')
             else:
                 self._args(out, _json(self.args[self.key]))
             self.buf = self.buf[end + len(PARAM_END):]
             self.sub = "invoke"
-            self.raw = ""
+            self.raw = io.StringIO()
             return True
 
         if self.after_calls:
@@ -513,7 +529,7 @@ class GlimmerParser:
             self.schema = frontend._tool_properties(self.tools.get(self.call.name)).get(self.key)
             text, null = frontend._text_kinds(self.schema)
             self.text_value = text and not null
-            self.raw = ""
+            self.raw = io.StringIO()
             if not self.started:
                 out.append(Event("tool_start", call=self.call))
                 self._args(out, "{")
@@ -573,7 +589,7 @@ class GlimmerParser:
             if text.startswith(M_START):
                 text = text[1:]
             if text.strip() and not text.strip().startswith(("to=", ROLE)):
-                out.append(Event("content", _unmark(text)))
+                out.append(Event(self._after_eom or "content", _unmark(text)))
         self.buf = ""
         return out
 
