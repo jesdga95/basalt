@@ -450,6 +450,9 @@ class ConfigFile(unittest.TestCase):
         with self.assertRaises(ValueError):
             load_config_file("/nonexistent/config.json", ap)
 
+    def test_schema_ignored(self):
+        load_config_file(conf({"$schema": "path/to/basalt_config.schema.json", "models": [{"model": "m.basalt"}]}), build_parser())
+
     def test_unknown_engine_key(self):
         known = {"--spec", "--kv"}
         engine = load_config_file(conf({"engine": {"spc": 1}, "models": [{"model": "m"}]}), build_parser()).models[0].shared_words
