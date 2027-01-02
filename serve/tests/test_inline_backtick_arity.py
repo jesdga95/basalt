@@ -40,6 +40,7 @@ class InlineBacktickRunLengths(unittest.TestCase):
                 evs = _feed_chunks(p, HEAD + body, width)
                 self.assertEqual(_calls(evs), want_calls, (width, stream_tools, body))
                 if not want_calls:
+                    self.assertFalse(any(e.kind in ("tool_start", "tool_args") for e in evs))
                     self.assertEqual(_content(evs), body)
 
     def test_mismatched_commonmark_run_lengths_keep_tool_call(self):
@@ -63,6 +64,12 @@ class InlineBacktickRunLengths(unittest.TestCase):
         self.assert_parsed("See `foo`1 and `" + CALL + "`", [])
         for prefix in ("Example`1<BR> ", "See`2<x,y> ", "System.Action`3<T1,T2,T3> "):
             self.assert_parsed(prefix + CALL + "`", [])
+
+    def test_stray_backtick_does_not_change_next_line_delimiters(self):
+        prefix = "Type System.Action`3<T>\nSee ``a ` b``"
+        self.assert_parsed(prefix + "\n" + CALL, [("write", {"path": "file.txt"})])
+        self.assert_parsed(prefix + " and `\n" + CALL + "\n`", [])
+        self.assert_parsed("Type System.Action`3<T>\nExample ``\na ` b\n" + CALL + "\n``", [])
 
     def test_multiline_inline_code_spans(self):
         """Multiline spans opened at EOL stay open until matched by an equal-length run."""

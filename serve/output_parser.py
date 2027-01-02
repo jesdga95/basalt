@@ -239,7 +239,14 @@ class CodeTracker:
                 # CommonMark inline code spans match closing backtick runs strictly by length (e.g. ``a ` b``). A span
                 # stays open across lines only while the run that opened it ENDED its line ("wrapped `example"); a
                 # stray backtick with text after it does not hide a later call.
-                self.par_open_len, self.par_open = self._scan_backticks(line, self.par_open_len, self.par_open)
+                start_len = self.par_open_len
+                if start_len and not self.par_open:
+                    # A possible stray can pair with the next run on a later line, but must not
+                    # absorb the opener of a different-length span on that line.
+                    first = _BACKTICK_RUN.search(line)
+                    if first.end() - first.start() != start_len:
+                        start_len = 0
+                self.par_open_len, self.par_open = self._scan_backticks(line, start_len, self.par_open)
             if self.fence_inherited and s:
                 # a line of the block the answer picked up, or a line of the answer's own prose: only the first
                 # lets a bare marker behind it close the thinking's block
