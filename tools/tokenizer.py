@@ -127,12 +127,12 @@ def _one_character(spelled: str) -> bool:
 
 class Tokenizer:
     def __init__(self, tokens: list[str], merges: list[str], token_types: list[int] | None = None,
-                 pre: str = "qwen35", special_ids: dict[str, int] | None = None):
+                 pre: str = "qwen35", special_ids: dict[str, int] | None = None, *, vocab_ids=None):
         self.tokens = tokens
         self.pre = pre
         self.token_types = token_types
         self.special_ids = special_ids or {}
-        self.ids = {t: i for i, t in enumerate(tokens)}
+        self.ids = {t: i for i, t in enumerate(tokens)} if vocab_ids is None else vocab_ids
         if len(self.ids) != len(tokens):
             raise ValueError("vocabulary has duplicate tokens: %d entries, %d unique"
                              % (len(tokens), len(self.ids)))

@@ -138,13 +138,19 @@ def tokenizer_of(files: dict):
     if "vocab.json" not in files:
         return ByteTokenizer()
     import tokenizer as ST
+    types = json.loads(files["token_type.json"])
+    pre = json.loads(files["tokenizer.json"].decode("utf-8")).get("pre", "qwen35") if "tokenizer.json" in files else "qwen35"
+    if pre == "qwen4":
+        from serve.compact_tokenizer import try_packed
+        compact = try_packed(files, types, pre)
+        if compact is not None:
+            print("[server] tokenizer: compact Rust BPE loaded (packed vocabulary)", file=sys.stderr)
+            return compact
     vocab = json.loads(files["vocab.json"].decode("utf-8"))
     tokens = [None] * len(vocab)
     for t, i in vocab.items():
         tokens[i] = t
     del vocab
-    types = json.loads(files["token_type.json"])
-    pre = json.loads(files["tokenizer.json"].decode("utf-8")).get("pre", "qwen35") if "tokenizer.json" in files else "qwen35"
     if pre == "qwen4":
         from serve.compact_tokenizer import try_build
         compact = try_build(tokens, files["merges.txt"], types, pre)

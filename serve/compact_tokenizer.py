@@ -3,11 +3,51 @@ from __future__ import annotations
 
 import sys
 from functools import lru_cache, partial
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from operator import index
 
 import regex
 
 from tokenizer import BYTE_TO_UNICODE, Tokenizer
+
+
+class Spellings(Sequence):
+    def __init__(self, vocabulary):
+        self.vocabulary = vocabulary
+
+    def __len__(self):
+        return len(self.vocabulary)
+
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            return [self.vocabulary.spelling(k) for k in range(*i.indices(len(self)))]
+        i = index(i)
+        if i < 0:
+            i += len(self)
+        if not 0 <= i < len(self):
+            raise IndexError(i)
+        return self.vocabulary.spelling(i)
+
+
+class TokenIds(Mapping):
+    def __init__(self, tokens):
+        self.tokens = tokens
+
+    def __len__(self):
+        return len(self.tokens)
+
+    def __iter__(self):
+        return iter(self.tokens)
+
+    def __getitem__(self, token):
+        if isinstance(token, str):
+            try:
+                i = self.tokens.vocabulary.lookup(token)
+            except UnicodeEncodeError:
+                i = None
+            if i is not None:
+                return i
+        raise KeyError(token)
 
 
 class MergeRanks(Mapping):
@@ -62,18 +102,31 @@ def _qwen_splitter(native):
 class CompactTokenizer(Tokenizer):
     backend = "rust"
 
-    def __init__(self, tokens, raw, types, pre, native):
-        super().__init__(tokens, [], types, pre)
+    def __init__(self, tokens, raw, types, pre, native, vocab=None):
         alphabet = "".join(BYTE_TO_UNICODE[i] for i in range(256))
-        table = native.Table(self.ids, raw, alphabet, max(map(len, tokens), default=0))
-        if table.complete:
-            # Keep the vocabulary's integer objects shared by the piece cache.
-            self._piece_encoder = partial(table.piece, self.ids, self.special_tokens, tuple(self.ids.values()))
+        if vocab is not None:
+            super().__init__(tokens, [], types, pre, vocab_ids=TokenIds(tokens))
+            table = native.Table(vocab, raw, alphabet, vocab.longest)
+            if not table.complete:
+                raise ValueError("incomplete byte alphabet")
+            self.vocabulary = vocab
+            self._piece_encoder = partial(table.packed_piece, vocab, [None] * len(vocab))
+            self.token_bytes = vocab.token_bytes
+        else:
+            super().__init__(tokens, [], types, pre)
+            table = native.Table(self.ids, raw, alphabet, max(map(len, tokens), default=0))
+            if table.complete:
+                self._piece_encoder = partial(table.piece, self.ids, self.special_tokens, tuple(self.ids.values()))
         self.ranks = MergeRanks(table, tokens, self.ids)
         self._merge = table.encode
         self._run_plan = table.run_plan
         self._digits = tuple((self.ids[str(i)],) for i in range(10)) if table.complete else None
         self._splitter = _qwen_splitter(native) if pre == "qwen4" else None
+
+    def decode(self, ids, errors="replace"):
+        if hasattr(self, "vocabulary") and isinstance(ids, (list, tuple)):
+            return self.vocabulary.join(ids).decode("utf-8", errors=errors)
+        return super().decode(ids, errors=errors)
 
     def _split(self, text: str) -> list[str]:
         if self._splitter is not None:
@@ -129,3 +182,16 @@ def try_build(tokens, raw, types, pre):
     except (ImportError, OSError, AttributeError, ValueError, TypeError, OverflowError, RuntimeError) as e:
         print(f"[server] warning: compact BPE unavailable ({type(e).__name__}), using Python", file=sys.stderr)
     return None
+
+
+def try_packed(files, types, pre):
+    """Use one byte store for whole-piece lookup, ranks and decoding if every spelling is reversible."""
+    try:
+        import _basalt_compact_bpe as native
+        if native.API_VERSION != 4 or not hasattr(native, "Vocabulary") or not isinstance(types, list):
+            return None
+        alphabet = "".join(BYTE_TO_UNICODE[i] for i in range(256))
+        vocab = native.Vocabulary(files["vocab.json"], bytes(types), alphabet)
+        return CompactTokenizer(Spellings(vocab), files["merges.txt"], types, pre, native, vocab)
+    except (ImportError, OSError, AttributeError, ValueError, TypeError, OverflowError, RuntimeError):
+        return None

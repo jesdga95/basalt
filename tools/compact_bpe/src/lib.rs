@@ -2,6 +2,8 @@
 //! retained, so long pieces can be merged without holding the interpreter lock.
 #![forbid(unsafe_code)]
 mod metadata;
+mod vocabulary;
+use vocabulary::Vocabulary;
 mod runs;
 use pyo3::exceptions::{PyIndexError, PyMemoryError, PyValueError};
 use pyo3::prelude::*;
@@ -250,33 +252,43 @@ fn memory_error() -> PyErr {
 #[pymethods]
 impl Table {
     #[new]
-    fn new(ids: &Bound<'_, PyDict>, raw: &[u8], alphabet: &str, longest: usize) -> PyResult<Self> {
+    fn new(ids: &Bound<'_, PyAny>, raw: &[u8], alphabet: &str, longest: usize) -> PyResult<Self> {
         // Parse the existing merges.txt bytes without building a Python list of lines.
         let text = std::str::from_utf8(raw)
             .map_err(|_| PyValueError::new_err("invalid merge encoding"))?;
         let count = text.split('\n').count();
-        if count > MAX_RULES || ids.len() > MAX_RULES {
+        let packed = ids.cast::<Vocabulary>().ok().map(|v| v.get());
+        let index = if packed.is_some() {
+            None
+        } else {
+            Some(ids.cast::<PyDict>()?)
+        };
+        let size = ids.len()?;
+        if count > MAX_RULES || size > MAX_RULES {
             return Err(PyValueError::new_err("unsupported table size"));
         }
-        let mut chars = [NONE; CHAR_COUNT];
-        let get = |s: &str| -> PyResult<u32> {
-            let item = ids
-                .get_item(s)?
-                .ok_or_else(|| PyValueError::new_err("incomplete merge vocabulary"))?;
-            let id = item.extract::<u32>()?;
-            if id as usize >= ids.len() {
+        let lookup = |s: &str| -> PyResult<Option<u32>> {
+            let result = if let Some(v) = packed {
+                v.lookup(s)
+            } else if let Some(index) = index {
+                index.get_item(s)?.map(|x| x.extract::<u32>()).transpose()?
+            } else {
+                None
+            };
+            if result.is_some_and(|id| id as usize >= size) {
                 return Err(PyValueError::new_err("invalid vocabulary id"));
             }
-            Ok(id)
+            Ok(result)
         };
+        let get = |s: &str| -> PyResult<u32> {
+            lookup(s)?.ok_or_else(|| PyValueError::new_err("incomplete merge vocabulary"))
+        };
+        let mut chars = [NONE; CHAR_COUNT];
         for (c, id) in chars.iter_mut().enumerate() {
             if let Some(ch) = char::from_u32(c as u32)
-                && let Some(item) = ids.get_item(ch.to_string())?
+                && let Some(i) = lookup(&ch.to_string())?
             {
-                *id = item.extract::<u32>()?;
-                if *id as usize >= ids.len() {
-                    return Err(PyValueError::new_err("invalid character id"));
-                }
+                *id = i
             }
         }
         let alphabet: [char; 256] = alphabet
@@ -379,6 +391,45 @@ impl Table {
         !self.byte_ids.contains(&NONE)
     }
 
+    fn packed_piece<'py>(
+        &self,
+        py: Python<'py>,
+        vocab: &Vocabulary,
+        canonical: &Bound<'py, PyList>,
+        raw: &[u8],
+    ) -> PyResult<Bound<'py, PyList>> {
+        if raw.len() >= u32::MAX as usize {
+            return Err(PyValueError::new_err("piece too long"));
+        }
+        // The bounded piece cache can retain millions of references. Materialize
+        // a Python integer only when an ID first occurs, then share it.
+        let out = PyList::empty(py);
+        let push = |id: u32| -> PyResult<()> {
+            let item = canonical.get_item(id as usize)?;
+            if item.is_none() {
+                let new_id = id.into_pyobject(py)?;
+                canonical.set_item(id as usize, &new_id)?;
+                out.append(new_id)
+            } else {
+                out.append(item)
+            }
+        };
+        if let Some(id) = vocab.ordinary(raw) {
+            push(id)?;
+            return Ok(out);
+        }
+        let work = || self.merge_bytes(raw);
+        let tokens = if raw.len() >= RELEASE_AT {
+            py.detach(work)
+        } else {
+            work()
+        }
+        .map_err(|_| memory_error())?;
+        for id in tokens {
+            push(id)?;
+        }
+        Ok(out)
+    }
     fn piece<'py>(
         &self,
         py: Python<'py>,
@@ -431,5 +482,6 @@ fn _basalt_compact_bpe(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(metadata::serving_meta, m)?)?;
     m.add_function(wrap_pyfunction!(split::unicode_plane, m)?)?;
     m.add_class::<split::QwenSplitter>()?;
+    m.add_class::<Vocabulary>()?;
     m.add_class::<Table>()
 }

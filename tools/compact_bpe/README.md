@@ -1,6 +1,6 @@
 # Compact Qwen4 BPE for the Python server
 
-The server can use this optional extension for the `qwen4` pre-tokenizer. It handles the Qwen4 split, byte mapping, merge table and word-level merges. The Python tokenizer still handles special tokens, templates, cuts, incremental prefixes, piece caching and decoding. The native inference engine and model files are unchanged.
+The server can use this optional extension for the `qwen4` pre-tokenizer. It handles the Qwen4 split, byte mapping, merge table and word-level merges. The Python tokenizer still handles special tokens, templates, cuts, incremental prefixes, piece caching and UTF-8 error handling. The native inference engine and model files are unchanged.
 
 ## Build and check
 
@@ -11,7 +11,7 @@ cd tools/compact_bpe
 PYO3_BUILD_EXTENSION_MODULE=1 PYO3_PYTHON="$(command -v python3)" cargo build --release --locked
 cp target/release/lib_basalt_compact_bpe.so ../_basalt_compact_bpe.abi3.so
 cd ../..
-PYTHONPATH=tools:. python3 -m unittest serve.tests.test_compact_bpe serve.tests.test_compact_split serve.tests.test_compact_rows
+PYTHONPATH=tools:. python3 -m unittest serve.tests.test_compact_bpe serve.tests.test_compact_split serve.tests.test_compact_rows serve.tests.test_compact_vocabulary
 ```
 
 The Python server uses the ordinary implementation without the extension. It also falls back on a loader error, an API version mismatch, an incomplete merge vocabulary or an unsupported table size. Invalid inputs still go through the ordinary validation. Memory exhaustion is propagated. A successful construction logs `compact Rust BPE loaded` when the tokenizer is first needed. To roll back, omit the extension from the next installation and restart the server.
@@ -30,3 +30,10 @@ Within a plain run, each ASCII digit is an independent piece. Repeated literals 
 ## Model settings
 
 The optional `serving_meta` function projects large Qwen4 metadata onto the settings used by the server before Python parses them. If all tokenizer sections are present, it can omit the three GGUF arrays for tokens, types and merges. It preserves the other fields, including sampling defaults and the vision configuration. It never writes to the model file. The ordinary JSON loader handles small metadata, incomplete layouts, other models, older modules and parsing errors.
+
+
+## Packed vocabulary
+
+For a complete Qwen4 byte alphabet the server reads the vocabulary JSON directly into a byte pool. Each ID selects a range. A separate index resolves the full byte string to the original ID. The same bytes back the merge loader, whole-piece lookup and detokenizer. An ordinary piece cannot select a control or user-defined token by direct lookup. The server exposes spellings and IDs through read-only sequence and mapping views in ID order. The converter keeps the original Python data structures.
+
+The pool accepts reversible byte-alphabet spellings up to 256 bytes with unique contiguous IDs and a matching type array. Other inputs take the existing loading path. Batch decoding joins raw bytes before applying the Python UTF-8 error policy, so a character can span multiple tokens. Cached pieces refer to shared integer objects created on demand, with one slot per vocabulary entry. The native vocabulary contains no prompt text.
