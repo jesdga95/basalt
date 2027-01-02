@@ -195,7 +195,8 @@ static void prediction_recovery() {
         using Blob = int;
         bool attempted = false, pending = false, landed = false;
         ~Reader() { CHECK(!pending); }
-        bool open(const std::string&, int fd, std::string& err) {
+        bool open(const std::string&, int fd, std::string& err, basalt::platform::FileCache cache) {
+            CHECK(cache == (fd == 2 ? basalt::platform::FileCache::BypassOnLinux : basalt::platform::FileCache::Bypass));
             CHECK(!attempted);   // a failed open leaves resources owned by this instance
             attempted = true;
             if (fd >= 0) return true;
@@ -221,7 +222,7 @@ static void prediction_recovery() {
     // Predictions can open a fresh reader before the first demand read.
     {
         PromptFileReads<Reader> fresh;
-        CHECK(fresh.prime(2, "", 1, {1}, [](std::string&) { return true; }, err));
+        CHECK(fresh.prime(2, "", 2, {1}, [](std::string&) { return true; }, err, basalt::platform::FileCache::BypassOnLinux));
         CHECK(fresh.finish(2));
     }
     // No disk access required yet. A failed prediction setup must leave demand free to retry.

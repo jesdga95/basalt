@@ -1,6 +1,7 @@
-// tests/models/qwen4exp/phase_sampler_test.cpp - the per-phase sampler's state machine (host only, no GPU).
+// tests/models/qwen4exp/phase_sampler_test.cpp - phase transitions and the verifier's sampling policy (host only).
 #include "basalt/models/qwen4exp/decode/phase_sampler.hpp"
 #include "basalt/models/qwen4exp/decode/slot_draws.hpp"
+#include "models/qwen4exp/decode/verify/common.hpp"
 
 #include <cstdio>
 #include <vector>
@@ -88,6 +89,26 @@ int main() {
         set_slot_params(slots, 2, thinking);
         set_slot_params(slots, -1, thinking);
         check(is_greedy(slots[(size_t) g]), "a slot outside the window changes nothing");
+    }
+
+    // A Q6_K head's shortlist is chosen before penalties. Even a greedy pick can move outside it.
+    using basalt::core::verify_detail::needs_exact_head;
+    for (const bool sampled : {false, true}) {
+        SamplerParams row;
+        row.greedy = !sampled;
+        row.top_k = 64;
+        row.penalty_last_n = 32;
+        check(!needs_exact_head(row, 128, sampled), "a history alone leaves the shortlist usable");
+        row.penalty_repeat = 1.1f;
+        check(needs_exact_head(row, 128, sampled), "a repetition penalty needs exact scores");
+        row.penalty_repeat = 1.0f;
+        row.penalty_freq = 0.5f;
+        check(needs_exact_head(row, 128, sampled), "a frequency penalty needs exact scores");
+        row.penalty_freq = 0.0f;
+        row.penalty_present = -0.5f;
+        check(needs_exact_head(row, 128, sampled), "a presence bonus needs exact scores");
+        row.penalty_last_n = 0;
+        check(!needs_exact_head(row, 128, sampled), "disabling the history disables the penalty");
     }
 
     if (failures) {

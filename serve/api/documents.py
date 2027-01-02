@@ -2,8 +2,8 @@
 parts become the text and image items every API's content is made of. A PDF gives its text layer page by page; a page
 with little or no text gives its main embedded image (a scan, a slide's picture) to the vision encoder too, what a form's
 fields are filled in with follows their page, and text typed onto a page is in its text. Plain-text documents give their
-text, and so do Anthropic `search_result` blocks. Reading the same bytes again is a cache hit, so a document resent on
-every turn of a conversation renders the same prompt and costs no second parse."""
+text, and so do Anthropic `search_result` blocks. The cache keeps PDF pages and short Office text across turns. Each request
+supplies its own document name and context."""
 from __future__ import annotations
 
 import base64
@@ -36,6 +36,7 @@ MIN_SCAN_PIXELS = 64 * 64           # a smaller image on a page without text is 
 SPARSE_TEXT = 200                   # a page with less text is read with its main image too (a stamped scan, a slide)
 MIN_PICTURE_PIXELS = 512 * 512      # the main image of a page that has some text must be this large
 _CACHE_ENTRIES = 32
+_OFFICE_CACHE_CHARS = 256 << 10     # at most 1 MiB of character data per entry, even with four-byte characters
 
 _cache: OrderedDict[str, tuple] = OrderedDict()
 _cache_lock = threading.Lock()
@@ -231,6 +232,22 @@ def _b64(value, what: str) -> bytes:
 
 
 # ------------------------------------------------------------------------------------------------ reading
+def _cache_get(key: str) -> tuple | None:
+    with _cache_lock:
+        hit = _cache.get(key)
+        if hit is not None:
+            _cache.move_to_end(key)
+        return hit
+
+
+def _cache_put(key: str, value: tuple) -> None:
+    with _cache_lock:
+        _cache[key] = value
+        _cache.move_to_end(key)
+        while len(_cache) > _CACHE_ENTRIES:
+            _cache.popitem(last=False)
+
+
 def _read(data: bytes, media: str, name: str, context: str | None, want=None) -> tuple:
     """A document's items; `want` (a Basalt extension: "1-5,8") names the PDF pages to read, None all of them."""
     if not isinstance(media, str):
@@ -241,25 +258,26 @@ def _read(data: bytes, media: str, name: str, context: str | None, want=None) ->
         if not pdf:
             raise ValueError(f"document {name!r} is not a PDF (it does not start with %PDF-)")
         key = f"pdf:{hashlib.sha256(data).hexdigest()}:{want!r}"
-        with _cache_lock:
-            hit = _cache.get(key)
-            if hit is not None:
-                _cache.move_to_end(key)
+        hit = _cache_get(key)
         if hit is None:
             with _parses:
                 hit = _read_pdf(data, name, want)
-            with _cache_lock:
-                _cache[key] = hit
-                while len(_cache) > _CACHE_ENTRIES:
-                    _cache.popitem(last=False)
+            _cache_put(key, hit)
         pages, read, items = hit
         return _framed(name, pages, read, context, items)
     if want is not None:
         raise ValueError(f"document {name!r}: pages are named in PDF documents only")
-    office = _office_kind(data) if media in _OFFICE_TYPES or media in ("", "application/octet-stream") else None
-    if office:
-        body, count = _read_office(data, name, *office)
-        return (_text_item(_wrap(name, None, context, body, count)),)
+    if (media in _OFFICE_TYPES or media in ("", "application/octet-stream")) and data.startswith(b"PK\x03\x04"):
+        key = (f"office:{hashlib.sha256(data).hexdigest()}:"
+               f"{MAX_PART_BYTES}:{MAX_OFFICE_BYTES}:{MAX_OFFICE_ENTRIES}:{MAX_OFFICE_PARTS}")
+        hit = _cache_get(key)
+        if hit is None and (office := _office_kind(data)):
+            hit = _read_office(data, name, *office)
+            if len(hit[0]) <= _OFFICE_CACHE_CHARS:
+                _cache_put(key, hit)
+        if hit is not None:
+            body, count = hit
+            return (_text_item(_wrap(name, None, context, body, count)),)
     if media in _OFFICE_TYPES:
         raise ValueError(f"document {name!r} is not a {_OFFICE_TYPES[media]} file")
     if media.startswith("text/") or media in _TEXT_TYPES or (media in ("", "application/octet-stream") and not pdf):
@@ -499,8 +517,6 @@ def _names(z: zipfile.ZipFile) -> dict[str, str]:
 def _office_kind(data: bytes) -> tuple[str, str] | None:
     """An Office file's kind and its main part: the one its list of parts names, word/document2.xml in some files of Word for the web,
     or else the one with the usual name."""
-    if not data.startswith(b"PK\x03\x04"):
-        return None
     try:
         with _archive(data) as z:
             names, main = _names(z), ["word/document.xml", "ppt/presentation.xml", "xl/workbook.xml"]
