@@ -161,6 +161,13 @@ inline bool dense_exl3_is_qgkv(const std::string& name) {
     const size_t n = sizeof(kSuffix) - 1;
     return name.size() > n && name.compare(name.size() - n, n, kSuffix) == 0;
 }
+/// Whether the pack holds a dense EXL3 `attn_qgkv` with n_parts == 4: the only matrix that needs four prompt
+/// activation slots (q, attn-gate, k, v). False for PAIR1 packs and for dense EXL3 trunks without it.
+inline bool dense_attn4(const Pack& p) {
+    for (const auto& [name, t] : p.tensors)
+        if (basalt::kernels::cpu::dense_exl3_k2(t.type) > 0 && dense_exl3_is_qgkv(name) && t.n_parts == 4) return true;
+    return false;
+}
 /// Dense EXL3 part boundaries must be multiples of 256 rows: the MXFP8 prompt path's TMA tile is 256 rows and picks one
 /// activation slot per tile from its first row (mx_slot_of), so a part boundary at 128 mod 256 could not be served by a
 /// 256-row tile. qd and kd are multiples of 128 (head dim), so this excludes odd n_head / n_kv geometries for attn_qgkv.

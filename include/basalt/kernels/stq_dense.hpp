@@ -52,7 +52,8 @@ struct StqDecodeScratch {
 /// Carved device scratch for dense STQ prompt calls of up to C rows (kChunk).
 struct StqPromptScratch {
     static constexpr int kStripRows = 3328;   ///< most rows of an FFN gate/up strip (multiple of 128)
-    uint16_t* hi_in = nullptr;     ///< [slots:2, or 4 when max_e covers n_parts=4][C][max(E, qd)] fp16 (also base of MXFP8 aliased pool)
+    uint16_t* hi_in = nullptr;     ///< [slots][C][max(E, qd)] fp16 (also base of MXFP8 aliased pool); slots is the carve's
+                                   ///< parameter: default 2, museglimmer passes 4 only for a dense EXL3 n_parts=4 attn_qgkv
     float* inv_in = nullptr;       ///< [slots][C][max(E, qd) / 128] fp32
     uint16_t* hi_down = nullptr;   ///< [C][F] fp16 (SwiGLU transformed down activations)
     float* inv_down = nullptr;     ///< [C][F / 128] fp32
@@ -86,10 +87,11 @@ size_t stq_decode_scratch_bytes(int rows, int64_t max_k, int64_t max_out);
 /// Carves `s` out of a 256-byte-aligned device buffer `base` of at least stq_decode_scratch_bytes().
 void stq_decode_scratch_init(StqDecodeScratch& s, void* base, int rows, int64_t max_k, int64_t max_out);
 
-/// Bytes of StqPromptScratch for up to `rows` rows, `max_e` = max(E, qd), and `max_f` = F.
-size_t stq_prompt_scratch_bytes(int rows, int64_t max_e, int64_t max_f);
+/// Bytes of StqPromptScratch for up to `rows` rows, `max_e` = max(E, qd), and `max_f` = F; `slots` activation slots
+/// (default 2: the single-input layout; 4 for a dense EXL3 attn_qgkv with n_parts 4).
+size_t stq_prompt_scratch_bytes(int rows, int64_t max_e, int64_t max_f, int slots = 2);
 /// Carves `s` out of a 256-byte-aligned device buffer `base` of at least stq_prompt_scratch_bytes().
-void stq_prompt_scratch_init(StqPromptScratch& s, void* base, int rows, int64_t max_e, int64_t max_f);
+void stq_prompt_scratch_init(StqPromptScratch& s, void* base, int rows, int64_t max_e, int64_t max_f, int slots = 2);
 
 /// Configures kernel attributes on the current CUDA device ahead of any CUDA graph capture. Safe to call repeatedly.
 void stq_dense_prepare_device();

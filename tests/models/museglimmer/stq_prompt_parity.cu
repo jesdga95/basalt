@@ -926,11 +926,12 @@ int main(int argc, char** argv) {
     cudaStream_t st = nullptr;
     need_cuda(cudaStreamCreate(&st), "create stream");
 
-    const size_t sc_bytes = sk::stq_prompt_scratch_bytes(2048, 6656, 19968);
+    // 4 slots: test_prompt_exl3 drives a dense EXL3 attn_qgkv with n_parts=4 (q, attn-gate, k, v) through this scratch.
+    const size_t sc_bytes = sk::stq_prompt_scratch_bytes(2048, 6656, 19968, 4);
     void* sc_buf = nullptr;
     need_cuda(cudaMalloc(&sc_buf, sc_bytes), "malloc scratch");
     sk::StqPromptScratch sc;
-    sk::stq_prompt_scratch_init(sc, sc_buf, 2048, 6656, 19968);
+    sk::stq_prompt_scratch_init(sc, sc_buf, 2048, 6656, 19968, 4);
     sc.async_dequant = true;
 
     test_all_rates(sc, st, sk::StqPromptMode::Fp16, "fp16->f32", 1e-3);

@@ -206,9 +206,11 @@ other non-PAIR1 type in the 226..240 block when the pack opens; ids 224..227 are
   a dense output head reads through the same kernels.
 - **Prompt:** PAIR1 keeps the packed short-read GEMM path; dense EXL3 always dequantizes its weights to MXFP8 scratch
   and runs the TMA strip GEMM, with the strip limited by the weight pool so a matrix dequantizes whole in one launch
-  when the pool holds it. The prompt activation scratch is guarded for four activation slots: STQ buffers alias the
-  dead attention projection buffer only when all four slots fit there and the down projection's buffer fits the
-  attention pool, else the layout takes the standalone STQ carve.
+  when the pool holds it. An ordinary trunk (PAIR1, or dense EXL3 without a four-part `attn_qgkv`) keeps the
+  single-input prompt layout: STQ buffers alias the dead attention projection buffer when one activation slot fits
+  there and two slots plus the down projection fit the attention pool, else the layout takes the standalone STQ carve
+  (two slots). Only a dense EXL3 `attn_qgkv` with `n_parts` 4 needs four activation slots: the alias guard then asks
+  for all four in the projection buffer and the layout takes a four-slot standalone carve when they do not fit.
 
 Measured on a hybrid pack (EXL3 attention 6.0 bpw, EXL3 MLP 4.0 bpw) at a 575 W power limit, one candidate run (not
 paired): `basalt-bench --kv nvfp4 --max-context 1048576 --spec 16 --seed 1 -r 2`, tok/s:

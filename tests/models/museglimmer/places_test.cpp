@@ -38,9 +38,9 @@ int main() {
     const auto& embed = p.list[(size_t) embed_place(g)];
     check(stream.kind == basalt::adapter::Place::Kind::Residual && stream.in == stream.out && embed.layer == -1 && embed.in == g.n_vocab,
           "the residual stream and the embedding");
-    const uint64_t without = PromptPath::bytes(g, false, false, 0);
+    const uint64_t without = PromptPath::bytes(g, false, false, false, 0);
     g.adapter_rank = 16;
-    check(PromptPath::bytes(g, false, false, 0) > without, "only an adapter adds to the scratch");
+    check(PromptPath::bytes(g, false, false, false, 0) > without, "only an adapter adds to the scratch");
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

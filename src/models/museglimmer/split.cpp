@@ -75,8 +75,8 @@ uint64_t main_fixed_bytes(const Pack& pack, KvType kv, int sessions, bool vision
     n += core::cuda_malloc_bytes((uint64_t) g.n_embd * 4);   // the final norm's factors
     const size_t kv_stage = kv_host_vmm ? (size_t) stage_cells * (size_t) kv_cell_bytes(kv, g.n_kv, g.hd) : 0;
     const uint64_t all = attach_bytes(pack, stage_cells, kv, sessions, draft, rows, kv_host_vmm, kv_stage_slots, !vision, true);
-    const uint64_t later = later_card_bytes(g, sessions, draft, pack.stq_trunk(), pack.mx8, rows, stage_cells, kv_stage,
-                                            kv_stage_slots, pack.stq_drafter(), pack.drafter_blas);
+    const uint64_t later = later_card_bytes(g, sessions, draft, dense_attn4(pack), pack.stq_trunk(), pack.mx8, rows,
+                                            stage_cells, kv_stage, kv_stage_slots, pack.stq_drafter(), pack.drafter_blas);
     n += all > later ? all - later : 0;
     if (pipe) n += split_pipe_bytes(g, sessions, draft, pack.mx8, pack.stq_drafter());
     n += core::kv_pages(pool_fixed_bytes(g, draft, rows), gran);
@@ -85,11 +85,11 @@ uint64_t main_fixed_bytes(const Pack& pack, KvType kv, int sessions, bool vision
 
 // What every card holds whatever its layers: its scratch, prompt path, rotary tables, cuBLAS, each slot's graphs and
 // VMM page rounding for its full and ring KV ranges.
-uint64_t card_fixed_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool draft, bool has_stq, bool mx8,
-                          uint64_t gran, int rows, int64_t stage_cells, bool kv_host_vmm, int kv_stage_slots,
-                          bool has_stq_drafter, bool drafter_blas) {
+uint64_t card_fixed_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool draft, bool stq_attn4,
+                          bool has_stq, bool mx8, uint64_t gran, int rows, int64_t stage_cells, bool kv_host_vmm,
+                          int kv_stage_slots, bool has_stq_drafter, bool drafter_blas) {
     const size_t kv_stage = kv_host_vmm ? (size_t) context * (size_t) kv_cell_bytes(kv, g.n_kv, g.hd) : 0;
-    return later_card_bytes(g, sessions, draft, has_stq, mx8, rows, stage_cells, kv_stage, kv_stage_slots,
+    return later_card_bytes(g, sessions, draft, stq_attn4, has_stq, mx8, rows, stage_cells, kv_stage, kv_stage_slots,
                             has_stq_drafter, drafter_blas) +
            core::cuda_malloc_bytes((uint64_t) rope_lo_floats(g.hd) * 4) +
            core::cuda_malloc_bytes((uint64_t) rope_hi_floats(g.hd, context) * 4) + split_runtime(sessions) + 2 * gran;
@@ -105,8 +105,8 @@ model::SplitSpec split_space(const Pack& pack, const model::LoadRequest& req, in
     const int slots = host ? 1 : 0;
     const bool pipe = cards.cards.size() == 2 && !cards.diag_same;
     const uint64_t main = main_fixed_bytes(pack, kv, n, req.vision, draft, gran, rows, cells, host, slots, pipe);
-    const uint64_t card = card_fixed_bytes(pack.geo, want, kv, n, draft, pack.stq_trunk(), pack.mx8, gran, rows, cells,
-                                           host, slots, pack.stq_drafter(), pack.drafter_blas);
+    const uint64_t card = card_fixed_bytes(pack.geo, want, kv, n, draft, dense_attn4(pack), pack.stq_trunk(), pack.mx8, gran,
+                                           rows, cells, host, slots, pack.stq_drafter(), pack.drafter_blas);
     return split_spec_of(pack, want, kv, cards, main, card, split_main_reserve(req), host);
 }
 
@@ -191,21 +191,23 @@ model::Result MuseGlimmerModel::split_fit(int64_t want, uint64_t vision_extra, u
         for (int k = 0; k < c; ++k)
             if (device_of(k) == device_of(c))
                 taken += floor_shapes_[(size_t) k].plan.conv(want) +
-                         (k == 0 ? shared_bytes(g, stage_cells, kv_, n_sess, has_drafter(), pack_.stq_trunk(), pack_.mx8,
-                                                dense_head(pack_), rows, kv_host_vmm_, stage_slots, !flags_.vision, true,
-                                                pack_.stq_drafter(), pack_.drafter_blas) +
+                         (k == 0 ? shared_bytes(g, stage_cells, kv_, n_sess, has_drafter(), dense_attn4(pack_),
+                                                pack_.stq_trunk(), pack_.mx8, dense_head(pack_), rows, kv_host_vmm_, stage_slots,
+                                                !flags_.vision, true, pack_.stq_drafter(), pack_.drafter_blas) +
                                        pipe
-                                 : later_card_bytes(g, n_sess, has_drafter(), pack_.stq_trunk(), pack_.mx8, rows, stage_cells,
-                                                    kv_stage, stage_slots, pack_.stq_drafter(), pack_.drafter_blas));
+                                 : later_card_bytes(g, n_sess, has_drafter(), dense_attn4(pack_), pack_.stq_trunk(), pack_.mx8,
+                                                    rows, stage_cells, kv_stage, stage_slots, pack_.stq_drafter(),
+                                                    pack_.drafter_blas));
         core::KvFloorShape shape = kv_floor_shape(pack_, kv_, want, n_sess, has_drafter(), rows, gran, cut_.begin(c),
                                                   cut_.end(c), c == 0, kv_host_vmm_);
         shape.label = "CUDA" + std::to_string(device_of(c));
         const uint64_t own =
-            c == 0 ? shared_bytes(g, stage_cells, kv_, n_sess, has_drafter(), pack_.stq_trunk(), pack_.mx8, dense_head(pack_), rows,
-                                  kv_host_vmm_, stage_slots, !flags_.vision, true, pack_.stq_drafter(), pack_.drafter_blas) +
+            c == 0 ? shared_bytes(g, stage_cells, kv_, n_sess, has_drafter(), dense_attn4(pack_), pack_.stq_trunk(), pack_.mx8,
+                                  dense_head(pack_), rows, kv_host_vmm_, stage_slots, !flags_.vision, true,
+                                  pack_.stq_drafter(), pack_.drafter_blas) +
                          pipe
-                   : later_card_bytes(g, n_sess, has_drafter(), pack_.stq_trunk(), pack_.mx8, rows, stage_cells, kv_stage,
-                                      stage_slots, pack_.stq_drafter(), pack_.drafter_blas) +
+                   : later_card_bytes(g, n_sess, has_drafter(), dense_attn4(pack_), pack_.stq_trunk(), pack_.mx8, rows,
+                                      stage_cells, kv_stage, stage_slots, pack_.stq_drafter(), pack_.drafter_blas) +
                          kCardSlack;
         const uint64_t need = own + spare + shape.plan.conv(want) + taken;
         if (need > free_b) {
@@ -273,8 +275,9 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t wa
         m.reserve = i == 0 ? reserve + vision_room(pack, ask.req.vision, draft, stage_cells, true) : kSplitMargin;
         const uint64_t ws = i == 0 ? attach_bytes(pack, stage_cells, kv, n, draft, rows, kv_host_vmm, stage_slots,
                                                   !ask.req.vision, true) + pipe
-                                   : later_card_bytes(g, n, draft, pack.stq_trunk(), pack.mx8, rows, stage_cells, kv_stage,
-                                                      stage_slots, pack.stq_drafter(), pack.drafter_blas);
+                                   : later_card_bytes(g, n, draft, dense_attn4(pack), pack.stq_trunk(), pack.mx8, rows,
+                                                      stage_cells, kv_stage, stage_slots, pack.stq_drafter(),
+                                                      pack.drafter_blas);
         m.workspace = std::min(ws, m.weights);
         m.weights -= m.workspace;
     }

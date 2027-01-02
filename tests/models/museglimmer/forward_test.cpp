@@ -75,17 +75,17 @@ int main(int argc, char** argv) {
         synthetic.has_stq = false, synthetic.mx8 = true;
         check(mg::verify_rows(synthetic, one, false) == mg::kRows, "an 8-bit pack keeps the block width");
         synthetic.mx8 = false;
-        const uint64_t pp_off = mg::PromptPath::bytes(g, false);
-        const uint64_t pp_on = mg::PromptPath::bytes(g, true);
-        const uint64_t pp_split = mg::PromptPath::bytes(g, true, false, 0, false, 0, true);
+        const uint64_t pp_off = mg::PromptPath::bytes(g, false, false);
+        const uint64_t pp_on = mg::PromptPath::bytes(g, true, false);
+        const uint64_t pp_split = mg::PromptPath::bytes(g, true, false, false, 0, false, 0, true);
         const uint64_t att_off = mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, false);
         const uint64_t att_on = mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, true, wide);
         const uint64_t att_short = mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, true);
         std::printf("attach MiB, plain %.2f, short %.2f, full %.2f\n", att_off / 1048576., att_short / 1048576., att_on / 1048576.);
         check(att_on > att_short && att_short - att_off > pp_on - pp_off && att_short > att_off,
               "the drafter has scratch beyond its prompt buffers and wide lookup reserves more rows");
-        const uint64_t lat_off = mg::later_card_bytes(g, 1, false);
-        const uint64_t lat_on = mg::later_card_bytes(g, 1, true);
+        const uint64_t lat_off = mg::later_card_bytes(g, 1, false, false);
+        const uint64_t lat_on = mg::later_card_bytes(g, 1, true, false);
         check(pp_off < pp_split && (pp_split - pp_off) > (190ull << 20),
               "PromptPath::bytes skips drafter and cuBLAS buffers when drafting is off");
         check(pp_off < pp_on && pp_on + (100ull << 20) < pp_split,
@@ -118,12 +118,12 @@ int main(int argc, char** argv) {
                   "STQ drafter costs zero extra attach_bytes when drafting is off");
             check(mg::split_pipe_bytes(g, 2, true, false, true) > mg::split_pipe_bytes(g, 2, true, false, false),
                   "split_pipe_bytes accounts for head_stq when drafter uses STQ");
-            check(mg::later_card_bytes(g, 1, true, false, false, mg::kRows, 0, 0, 2, true, false) ==
-                      mg::later_card_bytes(g, 1, true, false, false, mg::kRows, 0, 0, 2, false, false),
+            check(mg::later_card_bytes(g, 1, true, false, false, false, mg::kRows, 0, 0, 2, true, false) ==
+                      mg::later_card_bytes(g, 1, true, false, false, false, mg::kRows, 0, 0, 2, false, false),
                   "later_card_bytes skips drafter STQ prompt scratch on later split cards");
         }
         g.draft.layers = 0;
-        check(mg::PromptPath::bytes(g, false) == mg::PromptPath::bytes(g, true) &&
+        check(mg::PromptPath::bytes(g, false, false) == mg::PromptPath::bytes(g, true, false) &&
                   mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, false) ==
                       mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, true),
               "packs without a drafter match regardless of the drafter flag");

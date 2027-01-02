@@ -39,18 +39,14 @@ void check_stq_sizing(const basalt::model::GpuCards& c) {
         const basalt::model::SplitSpec ss = split_spec_of(ps, 8192, KvType::I8, c, 0, 0, kSplitMargin);
         const uint64_t gcell = ((uint64_t) kv_cell_bytes(KvType::I8, 2, 128) + 15) & ~(uint64_t) 15;
         check(ss.layer[3] == expected_layer + 2 * gcell * 8192, "STQ global layer bytes match packed STQ slab + KV");
-        const uint64_t pp_nv = PromptPath::bytes(ps.geo, false, false), pp_stq = PromptPath::bytes(ps.geo, false, true);
-        const uint64_t delta = pp_stq > pp_nv ? pp_stq - pp_nv : 0;
-        // The 4-slot STQ prompt scratch (hi_in[4] for dense EXL3 attn_qgkv n_parts=4 + inv_in[4] + u_gu) takes the
-        // fallback STQ carve: a permanent cost of the dense-EXL3 prompt path.
-        const uint64_t kCap = 448 * (1ull << 20);
-        const std::string msg = "PromptPath::bytes counts the 4-slot STQ prompt scratch (< 448 MiB delta vs NVFP4; got " +
-                                std::to_string(delta) + " bytes = " + std::to_string(delta / (1024 * 1024)) +
-                                " MiB, limit 448)";
-        check(pp_stq > pp_nv && delta < kCap, msg.c_str());
-        check(PromptPath::bytes(ps.geo, false, true, 106496) == pp_stq,
+        const uint64_t pp_nv = PromptPath::bytes(ps.geo, false, dense_attn4(ps), false);
+        const uint64_t pp_stq = PromptPath::bytes(ps.geo, false, dense_attn4(ps), true);
+        check(pp_stq > pp_nv && (pp_stq - pp_nv) < (uint64_t) kChunk * 20 * 1024,
+              "PromptPath::bytes aliases STQ activation scratch (< 20 KiB a row beside NVFP4)");
+        check(PromptPath::bytes(ps.geo, false, dense_attn4(ps), true, 106496) == pp_stq,
               "the existing projection buffers cover 106496 INT8 cells");
-        check(PromptPath::bytes(ps.geo, false, true, 262144) == pp_stq + 2 * ((128ull << 20) - (uint64_t) kChunk * 6656 * 4),
+        check(PromptPath::bytes(ps.geo, false, dense_attn4(ps), true, 262144) ==
+                  pp_stq + 2 * ((128ull << 20) - (uint64_t) kChunk * 6656 * 4),
               "host staging reserves the excess of both FP16 planes at 256K");
         // plan_split_memory queries window-GEMM residency, so run this check only when a CUDA device is present.
         int ndev = 0;
@@ -109,7 +105,7 @@ void check_stq_sizing(const basalt::model::GpuCards& c) {
             const uint64_t full = attach_bytes(nv, 0, KvType::I8, 1, true, 64, false, 0, false, true);
             const uint64_t text = full - basalt::core::cuda_malloc_bytes(64 * g.vocab_rows() * sizeof(float));
             check(wide.cards.size() == 2 && wide.cards[0].workspace == text &&
-                      wide.cards[1].workspace == later_card_bytes(g, 1, true, false, false, 64),
+                      wide.cards[1].workspace == later_card_bytes(g, 1, true, false, false, false, 64),
                   "a roomy cut counts the wide scratch on both cards");
             ask.req.vision = true;
             const auto vision = plan();
@@ -117,7 +113,8 @@ void check_stq_sizing(const basalt::model::GpuCards& c) {
                   "the image encoder can borrow the prompt plane, so the head stays separate");
             ask.req.vision = false;
             const auto scratch = [](const Geometry& geo, int sessions, int rows, bool split) {
-                return shared_bytes(geo, 0, KvType::I8, sessions, true, false, false, false, rows, false, -1, split, true);
+                return shared_bytes(geo, 0, KvType::I8, sessions, true, false, false, false, false, rows, false, -1, split,
+                                    true);
             };
             Geometry big = g;
             big.n_vocab = kChunk * g.n_embd / 64 + 1;
@@ -147,7 +144,7 @@ void check_stq_sizing(const basalt::model::GpuCards& c) {
                 ask.cards[i].free = w.used() + w.reserve - 1;
                 const auto narrow = plan();
                 check(narrow.cards.size() == 2 && narrow.cards[0].workspace == attach_bytes(nv, 0, KvType::I8, 1, true, kRows, false, 0, false, true) &&
-                          narrow.cards[1].workspace == later_card_bytes(g, 1, true) &&
+                          narrow.cards[1].workspace == later_card_bytes(g, 1, true, false) &&
                           wide.cards[0].kv - narrow.cards[0].kv == (uint64_t) 48 * g.n_vocab * 4,
                       "one tight card retains the original cut with 16-row scratch and logits");
                 if (!i) {
@@ -216,7 +213,7 @@ void check_mx8_sizing(const basalt::model::GpuCards& c) {
         const uint64_t gcell = ((uint64_t) kv_cell_bytes(KvType::I8, 2, 128) + 15) & ~(uint64_t) 15;
         check(s8.layer[3] == expected_layer + 2 * gcell * 8192, "an 8-bit global layer: its four MXFP8 matrices and its cells");
         const auto mx_prompt = [](const Geometry& g, bool split) {
-            return PromptPath::bytes(g, false, false, 0, true, 0, split);
+            return PromptPath::bytes(g, false, false, false, 0, true, 0, split);
         };
         check(mx_prompt(p8.geo, true) - mx_prompt(p8.geo, false) == (uint64_t) kChunk * 19968 * sizeof(uint16_t),
               "the MXFP8 SwiGLU rows borrow attention storage on one card");
@@ -360,7 +357,8 @@ void check_mx8_sizing(const basalt::model::GpuCards& c) {
                 basalt::model::MemoryPlan plan;
                 plan_memory(ask, plan);
                 return plan.why.empty() && plan.host.pinned == pinned && plan.cards[0].kv_per_token == 2 * gcell &&
-                       plan.cards[0].workspace == shared_bytes(p.geo, ctx, kv, 1, false, false, true, false, kRows, false, 0);
+                       plan.cards[0].workspace == shared_bytes(p.geo, ctx, kv, 1, false, false, false, true, false, kRows,
+                                                               false, 0);
             };
             check(dry(te_bytes - 1, 0, small), "an embedding that cannot leave the card costs the larger prompt chunk, not a global layer");
             check(dry(te_bytes, te_bytes, p8), "the embedding leaves the card before the larger prompt chunk does");
@@ -368,7 +366,8 @@ void check_mx8_sizing(const basalt::model::GpuCards& c) {
 
         // Uncounted runtime slack in shared_bytes: 96 MiB for a lone single-card session, 256 MiB for multi-slot or split.
         const auto slack = [&](int sessions, bool split) {
-            return shared_bytes(p8.geo, ctx, kv, sessions, false, false, true, false, kRows, false, -1, false, split) -
+            return shared_bytes(p8.geo, ctx, kv, sessions, false, false, false, true, false, kRows, false, -1, false,
+                                split) -
                    attach_bytes(p8, ctx, kv, sessions, false, kRows, false, -1, false, split);
         };
         check(slack(1, false) == 96 * kMiB, "a lone single-card session reserves 96 MiB of uncounted runtime slack");

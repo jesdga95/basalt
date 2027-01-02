@@ -303,9 +303,9 @@ bool MuseGlimmerModel::proj_mat(const std::string& name, int64_t rows, int64_t K
     return mat(name, rows, K, reads, file, nv, err);
 }
 
-uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter, bool has_stq, bool mx8,
-                      bool head_dense, int rows, bool kv_host_vmm, int kv_stage_slots, bool text_split, bool split,
-                      bool has_stq_drafter, bool drafter_blas) {
+uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter, bool stq_attn4, bool has_stq,
+                      bool mx8, bool head_dense, int rows, bool kv_host_vmm, int kv_stage_slots, bool text_split,
+                      bool split, bool has_stq_drafter, bool drafter_blas) {
     Pack p;
     p.geo = g;
     p.has_stq = has_stq || has_stq_drafter;
@@ -314,6 +314,15 @@ uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int session
     p.drafter_blas = drafter_blas;
     p.mx8 = mx8;
     if (head_dense) add_dense_head(p);   // a dense head (EXL3 or PAIR1) makes attach_bytes cover vocab_rows in the scratch
+    if (stq_attn4) {
+        // A dense EXL3 attn_qgkv with n_parts 4 takes the four-slot prompt carve: a placeholder tensor makes
+        // dense_attn4(p) true inside attach_bytes (as add_dense_head does for a dense head).
+        TensorRef q;
+        q.name = "blk.0.attn_qgkv.weight";
+        q.type = basalt::kernels::cpu::kDenseExl3TypeBase + 12;
+        q.n_parts = 4;
+        p.tensors.emplace(q.name, std::move(q));
+    }
     // Beside them: kernel modules, cuBLAS, stream resources, and with several slots what the others hold before their first
     // cells (logits, rings, window graphs), which no plan counts. A lone session on one card used under 64 MiB of it at 256K
     // tokens with a 4096-token picture.
@@ -541,8 +550,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                           (double) vis_.weights_bytes() / (double) kGiB, vis_.weights_pinned() ? "page-locked" : "pageable",
                           (double) vision_modules / (double) kMiB,
                           (double) vis_.region_bytes() / (double) kGiB,
-                          (double) PromptPath::bytes(g, has_drafter(), pack_.stq_trunk(), stage_cells, pack_.mx8, 0, cut_.split(),
-                                                     pack_.stq_drafter(), pack_.drafter_blas) /
+                          (double) PromptPath::bytes(g, has_drafter(), dense_attn4(pack_), pack_.stq_trunk(), stage_cells,
+                                                     pack_.mx8, 0, cut_.split(), pack_.stq_drafter(), pack_.drafter_blas) /
                               (double) kGiB);
     }
 
@@ -675,8 +684,9 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     card_spare_ = spare;
     pool_spares_ = {spare + vision_extra};
     const auto one_conv_with = [&](int alloc_slots) {
-        return shared_bytes(g, want, kv_, (int) n_sess, has_drafter(), pack_.stq_trunk(), pack_.mx8, dense_head(pack_),
-                            verify_rows(), kv_host_vmm_, alloc_slots, false, false, pack_.stq_drafter(), pack_.drafter_blas) +
+        return shared_bytes(g, want, kv_, (int) n_sess, has_drafter(), dense_attn4(pack_), pack_.stq_trunk(), pack_.mx8,
+                            dense_head(pack_), verify_rows(), kv_host_vmm_, alloc_slots, false, false, pack_.stq_drafter(),
+                            pack_.drafter_blas) +
                spare + vision_extra + kSessionOwn + conv_bytes(g, want, kv_, has_drafter(), verify_rows(), kv_host_vmm_);
     };
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
@@ -691,9 +701,9 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         // Whether every cell fits in VRAM with `free` bytes there, beside the chunk's buffers and rings.
         const auto all_fit = [&](uint64_t free) {
             return device_kv_fits(kv_floor_shape(pack_, kv_, want, (int) n_sess, has_drafter(), verify_rows(), gran), kv_floor_,
-                                  shared_bytes(g, want, kv_, (int) n_sess, has_drafter(), pack_.stq_trunk(), pack_.mx8,
-                                               dense_head(pack_), verify_rows(), false, 0, false, false, pack_.stq_drafter(),
-                                               pack_.drafter_blas),
+                                  shared_bytes(g, want, kv_, (int) n_sess, has_drafter(), dense_attn4(pack_), pack_.stq_trunk(),
+                                               pack_.mx8, dense_head(pack_), verify_rows(), false, 0, false, false,
+                                               pack_.stq_drafter(), pack_.drafter_blas),
                                   spare + vision_extra, kSessionOwn + conv_bytes(g, want, kv_, has_drafter(), verify_rows()), free);
         };
         pick_chunk();
@@ -899,8 +909,8 @@ uint64_t vision_room(const Pack& pack, bool vision, bool drafter, int64_t stage_
     const core::Json* kv = pack.file.meta().get("gguf_kv");
     if (!kv || !vision::read_geometry(*kv, pack.geo.n_embd, pack.geo.rms_eps, vg, err)) return 0;
     const uint64_t region = vision::region_bytes(vg);
-    const uint64_t lent = PromptPath::bytes(pack.geo, drafter, pack.stq_trunk(), stage_cells, pack.mx8, 0, split,
-                                            pack.stq_drafter(), pack.drafter_blas);
+    const uint64_t lent = PromptPath::bytes(pack.geo, drafter, dense_attn4(pack), pack.stq_trunk(), stage_cells, pack.mx8, 0,
+                                            split, pack.stq_drafter(), pack.drafter_blas);
     return region > lent ? region - lent : 0;
 }
 

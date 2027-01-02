@@ -142,8 +142,9 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
     }
     const int64_t stage_cells = kv_host_vmm ? context : 0;
     const size_t min_stage_bytes = (kv_host_vmm && sessions == 1) ? host_vmm_alias_bytes(g, context, kv) : 0;
-    sum += core::cuda_malloc_bytes(PromptPath::bytes(g, use_draft, pack.stq_trunk(), stage_cells, pack.mx8, min_stage_bytes,
-                                                     split, pack.stq_drafter(), pack.drafter_blas));
+    sum += core::cuda_malloc_bytes(PromptPath::bytes(g, use_draft, dense_attn4(pack), pack.stq_trunk(), stage_cells,
+                                                     pack.mx8, min_stage_bytes, split, pack.stq_drafter(),
+                                                     pack.drafter_blas));
     int32_t* pick = nullptr;
     float* lp = nullptr;
     DraftState ds;
@@ -151,8 +152,9 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
     return sum;
 }
 
-uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool has_stq, bool mx8, int rows, int64_t stage_cells,
-                          size_t kv_stage_bytes, int kv_stage_slots, bool has_stq_drafter, bool drafter_blas) {
+uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool stq_attn4, bool has_stq, bool mx8, int rows,
+                          int64_t stage_cells, size_t kv_stage_bytes, int kv_stage_slots, bool has_stq_drafter,
+                          bool drafter_blas) {
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];
     const auto count = [&](size_t bytes) -> void* {
@@ -164,7 +166,8 @@ uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool ha
                kv_stage_bytes, kv_stage_slots);
     (void) has_stq_drafter;   // later split cards never project drafter taps or context
     return sum + core::cuda_malloc_bytes(
-                     PromptPath::bytes(g, drafter && g.draft.layers > 0, has_stq, stage_cells, mx8, 0, true, false, drafter_blas));
+                     PromptPath::bytes(g, drafter && g.draft.layers > 0, stq_attn4, has_stq, stage_cells, mx8, 0, true, false,
+                                       drafter_blas));
 }
 
 bool Shared::init(const MuseGlimmerModel& m, int rows, Role role, std::string& err) {

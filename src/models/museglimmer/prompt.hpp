@@ -38,10 +38,16 @@ public:
     ~PromptPath();
     bool init(const MuseGlimmerModel& m, std::string& err);
     /// The device bytes init takes for a model of geometry `g` (with `drafter` when the drafter runs, plus STQ prompt scratch
-    /// when `has_stq`; with `mx8` an 8-bit pack's MXFP8 planes in place of the FP4 ones; `split`: the model spans cards).
-    static uint64_t bytes(const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false,
-                          size_t min_stage_bytes = 0, bool split = false, bool has_stq_drafter = false,
+    /// when `has_stq`; `stq_attn4`: the pack holds a dense EXL3 attn_qgkv with n_parts 4, so the STQ carve takes four
+    /// activation slots (else the single-input layout, two pool slots); with `mx8` an 8-bit pack's MXFP8 planes in place
+    /// of the FP4 ones; `split`: the model spans cards).
+    static uint64_t bytes(const Geometry& g, bool drafter, bool stq_attn4, bool has_stq = false, int64_t stage_cells = 0,
+                          bool mx8 = false, size_t min_stage_bytes = 0, bool split = false, bool has_stq_drafter = false,
                           bool drafter_blas = true);
+    /// Test seam: lays the prompt path out over a caller's host buffer `base` (at least bytes(...) bytes; nothing is
+    /// written) and returns the STQ scratch pointers, so tests can check the alias arithmetic without a device allocation.
+    static StqPromptScratch layout_probe(uint8_t* base, const Geometry& g, bool drafter, bool stq_attn4,
+                                         bool has_stq = false);
     /// One chunk: `rows` (at most kChunk) tokens at positions pos0.. through every layer, their keys and values written to
     /// `caches` ([layer]); no head. Queued on `st`; `tokens` are host memory, staged before the call returns. `paced`: decode
     /// windows run beside it (PrefillRequest::beside): its layers go out a slice at a time against the step budget
@@ -114,8 +120,9 @@ private:
     void* saved_tap(int j) const;
     size_t stage_bytes_ = 0;
     struct Carve;
-    void layout(Carve& c, const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false,
-                size_t min_stage_bytes = 0, bool split = false, bool has_stq_drafter = false, bool drafter_blas = true);
+    void layout(Carve& c, const Geometry& g, bool drafter, bool stq_attn4, bool has_stq = false, int64_t stage_cells = 0,
+                bool mx8 = false, size_t min_stage_bytes = 0, bool split = false, bool has_stq_drafter = false,
+                bool drafter_blas = true);
     /// [drafter] y [rows][ld] = act (bf16 [rows][w.K]) times w (NVFP4, its values written out as bf16), on the BF16 tensor
     /// cores.
     void product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st);

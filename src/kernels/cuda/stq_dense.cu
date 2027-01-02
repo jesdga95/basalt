@@ -50,19 +50,23 @@ void carve_decode(Carve& c, StqDecodeScratch& s, int rows, int64_t max_k, int64_
     s.inner_u = c.take<float>(2u * (size_t) rows * (size_t) max_out);
 }
 
-void carve_prompt(Carve& c, StqPromptScratch& s, int rows, int64_t max_e, int64_t max_f) {
+void carve_prompt(Carve& c, StqPromptScratch& s, int rows, int64_t max_e, int64_t max_f, int slots) {
     s.max_rows = rows;
     s.max_e = max_e;
     s.max_f = max_f;
     s.async_dequant = false;
     const auto al256 = [](size_t n) { return (n + 255u) & ~(size_t) 255u; };
-    // hi_in mirrors up to 4 activation slots (n_parts=4 attn_qgkv: q, attn-gate, k, v); inv_in one scale per slot.
-    const size_t hi_in_bytes = 4u * (size_t) rows * (size_t) max_e * sizeof(uint16_t);
+    // hi_in mirrors `slots` activation slots (2: the single-input layout; 4 for a dense EXL3 attn_qgkv with n_parts 4:
+    // q, attn-gate, k, v); inv_in one scale per slot.
+    const size_t hi_in_bytes = (size_t) slots * (size_t) rows * (size_t) max_e * sizeof(uint16_t);
     const size_t hi_down_off = al256(hi_in_bytes);
     const size_t hi_down_bytes = (size_t) rows * (size_t) max_f * sizeof(uint16_t);
     const size_t fp16_pool = hi_down_off + hi_down_bytes;
-    // Ensure standalone scratch (unit tests with small rows) also fits MXFP8 activations + >= 128-row weight strip.
-    const size_t min_mx_attn = al256(4u * (size_t) rows * (size_t) max_e) + al256(4u * (size_t) rows * (size_t) (max_e >> 5)) +
+    // Ensure standalone scratch (unit tests with small rows) also fits MXFP8 activations + >= 128-row weight strip. The
+    // attention floor covers `slots` activation slots; the MLP floor keeps the two gate/up slots. At production rows the
+    // fp16 pool dominates both floors.
+    const size_t min_mx_attn = al256((size_t) slots * (size_t) rows * (size_t) max_e) +
+                               al256((size_t) slots * (size_t) rows * (size_t) (max_e >> 5)) +
                                al256(128u * (size_t) max_e) + al256(128u * (size_t) (max_e >> 5)) + 1024u;
     const size_t min_strip_k = std::max(2u * (size_t) max_e, (size_t) max_f);
     const size_t min_mx_mlp = al256(2u * (size_t) rows * (size_t) max_e) + al256(2u * (size_t) rows * (size_t) (max_e >> 5)) +
@@ -74,7 +78,7 @@ void carve_prompt(Carve& c, StqPromptScratch& s, int rows, int64_t max_e, int64_
     s.hi_down = pool ? reinterpret_cast<uint16_t*>(pool + hi_down_off) : nullptr;
     s.attn_pool_bytes = pool_bytes;
     s.mlp_pool_bytes = pool_bytes;
-    s.inv_in = c.take<float>(4u * (size_t) rows * (size_t) (max_e / kHad));
+    s.inv_in = c.take<float>((size_t) slots * (size_t) rows * (size_t) (max_e / kHad));
     s.inv_down = c.take<float>((size_t) rows * (size_t) (max_f / kHad));
     s.u_gu = c.take<float>(2u * (size_t) rows * (size_t) StqPromptScratch::kStripRows);
 }
@@ -453,16 +457,16 @@ void stq_decode_scratch_init(StqDecodeScratch& s, void* base, int rows, int64_t 
     carve_decode(c, s, rows, max_k, max_out);
 }
 
-size_t stq_prompt_scratch_bytes(int rows, int64_t max_e, int64_t max_f) {
+size_t stq_prompt_scratch_bytes(int rows, int64_t max_e, int64_t max_f, int slots) {
     Carve c;
     StqPromptScratch s;
-    carve_prompt(c, s, rows, max_e, max_f);
+    carve_prompt(c, s, rows, max_e, max_f, slots);
     return c.at;
 }
 
-void stq_prompt_scratch_init(StqPromptScratch& s, void* base, int rows, int64_t max_e, int64_t max_f) {
+void stq_prompt_scratch_init(StqPromptScratch& s, void* base, int rows, int64_t max_e, int64_t max_f, int slots) {
     Carve c{reinterpret_cast<uintptr_t>(base), 0};
-    carve_prompt(c, s, rows, max_e, max_f);
+    carve_prompt(c, s, rows, max_e, max_f, slots);
 }
 
 void stq_dense_prepare_device() {

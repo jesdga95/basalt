@@ -450,14 +450,16 @@ std::unique_ptr<model::ModelSession> make_session(MuseGlimmerModel& model, std::
 constexpr uint64_t kSessionOwn = 16ull << 20;
 /// The device bytes a running slot's window graphs take, counted in the pool beside its pages.
 constexpr uint64_t kSessionGraphs = 48ull << 20;
-/// The device bytes every session shares once on the card: the forward's scratch and the prompt path's. `head_dense`:
+/// The device bytes every session shares once on the card: the forward's scratch and the prompt path's. `stq_attn4`:
+/// the pack holds a dense EXL3 attn_qgkv with n_parts 4 (dense_attn4), so the STQ prompt carve takes four activation
+/// slots. `head_dense`:
 /// the lm head is any dense trellis matrix (dense EXL3 or dense STQ_PAIR1); the decode scratch then covers vocab_rows.
 /// A text-only split can use a prompt projection plane for the wide head between prompts. The main card of a `split` keeps
 /// its attention scratches and head rows apart.
-uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter, bool has_stq = false,
-                      bool mx8 = false, bool head_dense = false, int rows = kRows, bool kv_host_vmm = false,
-                      int kv_stage_slots = -1, bool text_split = false, bool split = false, bool has_stq_drafter = false,
-                      bool drafter_blas = true);
+uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter, bool stq_attn4,
+                      bool has_stq = false, bool mx8 = false, bool head_dense = false, int rows = kRows,
+                      bool kv_host_vmm = false, int kv_stage_slots = -1, bool text_split = false, bool split = false,
+                      bool has_stq_drafter = false, bool drafter_blas = true);
 /// A window layer's ring: the window and a chunk, rounded up to whole tiles of the prompt attention's keys (32 and 48), so
 /// a tile's cells never wrap.
 inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + g.chunk + 95) / 96 * 96; }
@@ -505,9 +507,9 @@ core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, 
                                   int resident_globals = -1);
 /// [split] A later card's device bytes beside its layers and pool: its forward scratch (no head) and its prompt path's
 /// buffers (session.cpp).
-uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool has_stq = false, bool mx8 = false,
-                          int rows = kRows, int64_t stage_cells = 0, size_t kv_stage_bytes = 0, int kv_stage_slots = 2,
-                          bool has_stq_drafter = false, bool drafter_blas = true);
+uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool stq_attn4, bool has_stq = false,
+                          bool mx8 = false, int rows = kRows, int64_t stage_cells = 0, size_t kv_stage_bytes = 0,
+                          int kv_stage_slots = 2, bool has_stq_drafter = false, bool drafter_blas = true);
 /// Allow wider verification only if both cards have room at the original cut. For explicit shares,
 /// keep that cut in the caller's local copy of the placement request.
 int split_verify_rows(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, model::GpuCards& cards);

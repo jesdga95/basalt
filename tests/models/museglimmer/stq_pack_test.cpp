@@ -377,15 +377,15 @@ int main(int argc, char** argv) {
             check(mg::make_draft_slab(p, slab) && slab.offsets.size() == 14 && slab.slab_bytes > 0,
                   "make_draft_slab packs all 14 STQ drafter tensors into one slab");
             // Drafter off (--spec 0): zero extra PromptPath bytes vs non-STQ pack
-            check(mg::PromptPath::bytes(p.geo, false, false, 0, false, 0, false, true, false) ==
-                      mg::PromptPath::bytes(p.geo, false, false, 0, false, 0, false, false, true),
+            check(mg::PromptPath::bytes(p.geo, false, false, false, 0, false, 0, false, true, false) ==
+                      mg::PromptPath::bytes(p.geo, false, false, false, 0, false, 0, false, false, true),
                   "STQ drafter costs zero extra PromptPath bytes when drafting is disabled");
             // Pure STQ drafter on split PromptPath skips wb_ and blas_ws_ (saves VRAM vs NVFP4 drafter)
-            const uint64_t pp_nv_split = mg::PromptPath::bytes(p.geo, true, false, 0, false, 0, true, false, true);
-            const uint64_t pp_stq_split = mg::PromptPath::bytes(p.geo, true, false, 0, false, 0, true, true, false);
+            const uint64_t pp_nv_split = mg::PromptPath::bytes(p.geo, true, false, false, 0, false, 0, true, false, true);
+            const uint64_t pp_stq_split = mg::PromptPath::bytes(p.geo, true, false, false, 0, false, 0, true, true, false);
             check(pp_stq_split < pp_nv_split, "pure STQ drafter PromptPath skips cuBLAS workspace and wb_ on split cards");
             // Single-card STQ drafter keeps dact_ outside qp_at so stq_.hi_in never aliases dact_, while still skipping wb_/blas_ws_
-            const uint64_t pp_stq_single = mg::PromptPath::bytes(p.geo, true, false, 0, false, 0, false, true, false);
+            const uint64_t pp_stq_single = mg::PromptPath::bytes(p.geo, true, false, false, 0, false, 0, false, true, false);
             check(pp_stq_single == pp_stq_split && pp_stq_single < pp_nv_split,
                   "pure STQ drafter skips wb_/blas_ws_ and keeps dact_ separate from STQ prompt scratch");
             // DraftSlab accounting matches exact slab + non-STQ sum, and saves 2 MiB rounding on >1 MiB matrices

@@ -87,8 +87,8 @@ void check_split_pipeline(void (*check)(bool, const char*)) {
                     p1_non_kv +
                     (attach_bytes(pb, 0, KvType::I8, n_sess, false, kRows, false, 0, true, true) -
                      attach_bytes(pb, 0, KvType::I8, 1, false, kRows, false, 0, true, true)) +
-                    (later_card_bytes(pb.geo, n_sess, false, false, false, kRows, 0, 0, 0) -
-                     later_card_bytes(pb.geo, 1, false, false, false, kRows, 0, 0, 0)) +
+                    (later_card_bytes(pb.geo, n_sess, false, false, false, false, kRows, 0, 0, 0) -
+                     later_card_bytes(pb.geo, 1, false, false, false, false, kRows, 0, 0, 0)) +
                     split_pipe_bytes(pb.geo, n_sess, false, false) + 2 * (uint64_t) (n_sess - 1) * kSessionGraphs;
                 check(mp.cards.size() == 2 && kv_sum == expected_kv && non_kv_total(mp) == expected_non_kv, label);
             };
