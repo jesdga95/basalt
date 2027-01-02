@@ -2,7 +2,6 @@
 import contextlib
 import io
 import json
-import multiprocessing
 import sys
 import tempfile
 import types
@@ -163,7 +162,7 @@ class FromExl3Test(unittest.TestCase):
             for obj, attr, val in ((E, "Exl3Checkpoint", FakeCheckpoint), (E, "Exl3Experts", FakeExperts),
                                    (E, "Exl3Dense", FakeDense), (E, "check_config", lambda ck, kv: None),
                                    (E, "check_vocabulary", lambda d, kv: None), (S, "Dense", FakeDensePool),
-                                   (multiprocessing, "Pool", lambda n: contextlib.nullcontext()),
+                                   (S, "worker_pool", lambda n: contextlib.nullcontext()),
                                    (convert.Job, "hc8", lambda self: self.w.add_bytes("hc8", b"h"))):
                 st.enter_context(mock.patch.object(obj, attr, val))
             with contextlib.redirect_stdout(io.StringIO()) as log:

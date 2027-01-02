@@ -466,10 +466,9 @@ def convert(a) -> None:
                 if dry:
                     job.chunks("mtp/experts", iter(()), mtp.expert_bytes)
                 else:
-                    import multiprocessing
                     workers = max(1, min(getattr(a, "workers", 16), S.MTP_NE))
                     if workers > 1:
-                        with multiprocessing.Pool(workers) as pool:
+                        with S.worker_pool(workers) as pool:
                             job.chunks("mtp/experts", mtp.expert_chunks(pool), mtp.expert_bytes)
                     else:
                         job.chunks("mtp/experts", mtp.expert_chunks(), mtp.expert_bytes)
