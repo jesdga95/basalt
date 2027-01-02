@@ -66,7 +66,7 @@ public:
         return {pretokenizer(), t};
     }
     // one card, the experts' blocks of layers on up to kMaxSecondCards peer cards, or two cards in tensor parallel
-    program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 0, 2, true}; }   // peer_ada: an older peer in a -DPEER_ADA / -DPEER_AMPERE build
+    program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 0, kMaxSecondCards + 1, true}; }   // peer_ada: an older peer in a -DPEER_ADA / -DPEER_AMPERE build
     void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { mistral5::plan_memory(ask, out); }
     int max_slots() const override { return basalt::kernels::kWindowSegsMax; }   // segments of one batch window; a round of more rows runs several windows
     // every slot's cells and state come from the model's KV pool (session_state.cpp)
