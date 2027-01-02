@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -51,6 +52,33 @@ class Migrate(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def test_source_can_have_the_old_staging_name(self):
+        out = self.t / "new.basalt"
+        src = self.v1.rename(self.t / "new.basalt.partial")
+        original = src.read_bytes()
+        M.migrate(src, out)
+        self.assertEqual(src.read_bytes(), original)
+        self.assertEqual(ModelFile(str(out)).version, 2)
+
+    def test_other_writer_finishes_before_publication(self):
+        out = self.t / "new.basalt"
+        partial = self.t / "new.basalt.partial"
+        partial.write_bytes(b"other work")
+        close = ModelWriter.close
+
+        def finish(writer):
+            close(writer)
+            out.write_bytes(b"other result")
+
+        with mock.patch.object(ModelWriter, "close", finish), self.assertRaisesRegex(SystemExit, "exists"):
+            M.migrate(self.v1, out)
+        self.assertEqual(out.read_bytes(), b"other result")
+        self.assertEqual(set(self.t.glob("*.partial")), {partial})
+        with mock.patch.object(sys, "argv", ["migrate", str(self.v1), str(out), "--force"]):
+            M.main()
+        self.assertEqual(ModelFile(str(out)).version, 2)
+        self.assertEqual(partial.read_bytes(), b"other work")
 
     def test_migrate(self):
         out = self.t / "new.basalt"

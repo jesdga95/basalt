@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 import time
 from pathlib import Path
@@ -20,7 +19,8 @@ TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
 sys.path.insert(0, str(TOOLS / "convert"))
 import hc8 as H  # noqa: E402
-from model_file import ModelFile, ModelWriter  # noqa: E402
+from model_file import ModelFile  # noqa: E402
+from model_sections import publish_pack, stage_pack  # noqa: E402
 
 DROPPED = ("profile", "hc8", "meta")
 # meta.sampling key -> GGUF key
@@ -49,7 +49,9 @@ def new_meta(meta: dict) -> dict:
     return meta
 
 
-def migrate(src: Path, out: Path) -> None:
+def migrate(src: Path, out: Path, *, force: bool = False) -> None:
+    if out.resolve() == src.resolve():
+        die("NEW must be another file than OLD")
     try:
         old = ModelFile(str(src), versions=(1, 2, 3))
     except ValueError as e:
@@ -57,9 +59,7 @@ def migrate(src: Path, out: Path) -> None:
     if old.version != 1:
         die(f"{src} is .basalt version {old.version}; this script reads version 1")
     meta = json.loads(old.read("meta"))
-    partial = Path(str(out) + ".partial")
-    partial.unlink(missing_ok=True)
-    w = ModelWriter(str(partial))
+    partial, w = stage_pack(out)
     t0 = time.time()
     ok = False
     try:
@@ -99,7 +99,7 @@ def migrate(src: Path, out: Path) -> None:
         if not ok:
             w.f.close()
             partial.unlink(missing_ok=True)
-    os.replace(partial, out)
+    publish_pack(partial, out, force)
     print(f"done: {len(w.entries)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - t0:.1f} s -> {out}")
 
 
@@ -114,9 +114,7 @@ def main():
         die(f"missing input: {src}")
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
-    if out.exists() and out.resolve() == src.resolve():
-        die("NEW must be another file than OLD")
-    migrate(src, out)
+    migrate(src, out, force=a.force)
 
 
 if __name__ == "__main__":
