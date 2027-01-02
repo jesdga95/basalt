@@ -195,6 +195,9 @@ modes it runs.
   other slots' windows between chunks, or continues after a picture, is back at the limit of 64. The count follows the
   machine's times, the output does not depend on it. The buffer (128 expert blobs) is taken last, only when it fits beside the margin a prompt leaves free:
   then the log says `copies ahead`, and `no copies ahead` when it did not fit. Not with a peer card, and not while the pack's experts are read from the file.
+- On an all-STQ/EXL3 pack the routed Phase-2 staging ring is 4 stages of one expert each (`kStqStageRing`), so blob
+  copies run ahead of the products. It adds about 21 MiB of device memory (counted in `fixed_bytes`) and about
+  21 MiB of pinned host twins; a pack falls back to 2 stages when an extra stage does not fit.
 - Short prompts and chunk tails under 48 tokens run through batched decode windows beside the hot VRAM expert tier without
   lending it (`lends=0`), avoiding tier eviction and refill overhead on short multi-turn or agentic follow-ups.
 - The engine reads experts that neither a card nor the RAM tier holds from the pack file. On Linux it bypasses the OS

@@ -218,6 +218,42 @@ bool PrefillFfnImpl::init(std::string& err, bool peer_windows) {
             stq_peers_[c] = std::move(sp);
         }
     }
+    // Only routed_stq uses the extra stages. Allocate them last so a shortfall cannot starve required buffers.
+    if (all_stq_) {
+        const size_t mark = dev_.size();
+        for (int i = 2; i < prefillp::kStqStageRing; ++i) {
+            Stage& b = stage_[i];
+            b.host = host.stage[i];
+            if (b.host && dev(b.blobs, slot_) &&
+                cudaEventCreateWithFlags(&b.copied, cudaEventDisableTiming) == cudaSuccess &&
+                cudaEventCreateWithFlags(&b.done, cudaEventDisableTiming) == cudaSuccess) {
+                ++stq_ring_;
+                continue;
+            }
+            if (b.host) {
+                const cudaError_t status = cudaGetLastError();
+                if (status != cudaErrorMemoryAllocation) {
+                    err = "deepseek41: cannot initialize the STQ staging ring";
+                    return false;
+                }
+            }
+            for (int j = 2; j <= i; ++j) {
+                Stage& extra = stage_[j];
+                if (extra.copied) cudaEventDestroy(extra.copied);
+                if (extra.done) cudaEventDestroy(extra.done);
+                extra = {};
+            }
+            while (dev_.size() > mark) {
+                cudaFree(dev_.back());
+                dev_.pop_back();
+            }
+            stq_ring_ = 2;
+            basalt::log::warn("basalt deepseek41", "STQ staging ring: stage %d unavailable, using two stages", i);
+            break;
+        }
+        basalt::log::info("basalt deepseek41", "STQ staging ring: %d stages (%d extra, %llu MiB dev)",
+                          stq_ring_, stq_ring_ - 2, (unsigned long long) ((uint64_t) (stq_ring_ - 2) * slot_ >> 20));
+    }
     return true;
 }
 

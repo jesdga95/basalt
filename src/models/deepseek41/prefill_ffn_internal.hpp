@@ -274,7 +274,8 @@ private:
         cudaEvent_t copied = nullptr, done = nullptr;
         int64_t blob_lo = 0, blob_hi = 0;
     };
-    Stage stage_[2];
+    Stage stage_[prefillp::kStqStageRing];   ///< [0,2) the two-launch ring (MMQ paths); an all-STQ/EXL3 pack uses [0, stq_ring_) as the STQ routed Phase-2 ring
+    int stq_ring_ = 2;                      ///< STQ routed Phase-2 staging ring in use (all-STQ/EXL3 pack: kStqStageRing, 2 after a fallback)
     // Copies ahead (all-STQ/EXL3 pack, one card, memory reads): the next layer's experts that only RAM holds, queued
     // behind this layer's own copies so that they cross the bus while the next layer's attention runs
     uint8_t* nx_buf_ = nullptr;                       // prefillp::kStqAhead slots; null: no copies ahead

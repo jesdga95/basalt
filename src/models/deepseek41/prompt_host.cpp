@@ -58,7 +58,9 @@ bool PromptHost::read_cpu_inputs(const float* x, size_t n, const std::vector<int
 }
 
 PromptHost::~PromptHost() {
-    for (void* p : {(void*) ring, (void*) stage[0], (void*) stage[1], (void*) hrows, (void*) engram_rows})
+    for (uint8_t* p : stage)
+        if (p) cudaFreeHost(p);
+    for (void* p : {(void*) ring, (void*) hrows, (void*) engram_rows})
         if (p) cudaFreeHost(p);
     platform::free_aligned(act);
 }
@@ -136,6 +138,24 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
     // a picture's decode and patch rows grow in its slot's vectors while it is read and are freed with images_done: standing
     // buffers sized for the largest picture would take RAM from the experts' homes at rest
     if (vision) images_.resize((size_t) slots);
+    // Pin optional STQ stages only after the CPU and Engram inputs have their required buffers.
+    if (all_stq) {
+        const uint64_t before = pinned_;
+        for (int i = 2; i < prefillp::kStqStageRing; ++i) {
+            if (pin(stage[i], slot, kPortable)) continue;
+            if (cudaGetLastError() != cudaErrorMemoryAllocation) {
+                err = "deepseek41: cannot pin the STQ staging ring";
+                return false;
+            }
+            for (int j = 2; j < i; ++j) {
+                cudaFreeHost(stage[j]);
+                stage[j] = nullptr;
+            }
+            pinned_ = before;
+            break;
+        }
+        bytes_ += pinned_ - before;
+    }
     return true;
 }
 
