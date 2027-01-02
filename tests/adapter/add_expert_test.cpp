@@ -67,7 +67,8 @@ void add_expert_baseline(const ad::Factors& f, const ad::Place& p, int expert, c
             std::memcpy(v + i, &w, 4);
         }
     };
-    std::vector<float> row(std::max(in, out));
+    thread_local std::vector<float> row;
+    row.resize(std::max(in, out));
     for (size_t r = 0; r < R; ++r) {
         widened(f.a, r, in, row.data());
         float lane[16] = {};
@@ -313,7 +314,7 @@ void run_bench() {
 
     std::mt19937 rng(42u);
     std::printf("\nadapter::add_expert() microbenchmark:\n");
-    std::printf("%-30s %12s %12s %10s\n", "Shape", "Scalar (us)", "SIMD+MT (us)", "Speedup");
+    std::printf("%-30s %12s %12s %10s\n", "Shape", "Scalar (us)", "SIMD (us)", "Speedup");
     for (const Shape& s : shapes) {
         ad::Place p;
         p.in = s.in;

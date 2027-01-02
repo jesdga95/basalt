@@ -1,22 +1,14 @@
-// src/adapter/add_expert.cpp - vectorized and parallelized CPU expert LoRA application.
+// src/adapter/add_expert.cpp - vectorized CPU expert LoRA application.
 #include "add_expert_internal.hpp"
 #include "steps.hpp"
 
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/platform/compiler.hpp"
-#include "basalt/platform/process.hpp"
 
 #include <algorithm>
-#include <array>
-#include <atomic>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <exception>
-#include <memory>
-#include <mutex>
-#include <thread>
 #include <vector>
 
 #if defined(BASALT_ARCH_ARM64)
@@ -205,221 +197,8 @@ void axpy_cols_neon_impl(const uint8_t* b_expert, size_t R, size_t out,
 
 #endif  // BASALT_ARCH_ARM64
 
-// ---- Persistent lightweight worker pool for large MoE LoRA expert applications ----
-constexpr int kMaxPoolThreads = 8;
-constexpr int kWorkerPauseSpins = 400;
-constexpr int kWorkerYieldSpins = 4;
-constexpr int kCallerPauseSpins = 256;
-
-// Minimum elements per thread to amortize spin-wakeup (~1-2 us) and keep tiny shapes inline.
-constexpr size_t kMinDotWorkPerThread = 32768;
-constexpr size_t kMinAxpyWorkPerThread = 32768;
-// Column block alignment (64 floats = 256 bytes = 4 cache lines) prevents false sharing on y[].
-constexpr size_t kColBlockSize = 64;
-
-// Set in a forked child via platform::register_atfork_child so it falls back to inline execution instead of deadlocking
-// on inherited worker_count_ whose threads no longer exist in the child process.
-std::atomic<bool> g_forked_child{false};
-
-void on_fork_child() {
-    g_forked_child.store(true, std::memory_order_release);
-}
-
-struct WorkerSlot {
-    std::atomic<uint64_t> work_epoch{0};
-    std::atomic<bool> sleeping{false};
-    std::mutex mu;
-    std::condition_variable cv;
-};
-
-struct PoolJob {
-    void (*fn)(void*, size_t, size_t) = nullptr;
-    void* ctx = nullptr;
-    size_t units = 0;
-    int n_shards = 1;
-};
-
-class AdapterPool {
-public:
-    AdapterPool() {
-        platform::register_atfork_child(on_fork_child);
-    }
-    AdapterPool(const AdapterPool&) = delete;
-    AdapterPool& operator=(const AdapterPool&) = delete;
-
-    void run(size_t units, int threads, void (*fn)(void*, size_t, size_t), void* ctx) {
-        const int n = std::min<int>(threads, kMaxPoolThreads);
-        if (n <= 1 || units <= 1) {
-            fn(ctx, 0, units);
-            return;
-        }
-        bool expected = false;
-        if (!busy_.compare_exchange_strong(expected, true, std::memory_order_acquire, std::memory_order_relaxed)) {
-            // Concurrent caller: execute inline without blocking or deadlocking.
-            fn(ctx, 0, units);
-            return;
-        }
-        struct BusyGuard {
-            std::atomic<bool>& flag;
-            ~BusyGuard() { flag.store(false, std::memory_order_release); }
-        } guard{busy_};
-
-        const int need = n - 1;
-        const int have = ensure_workers(need);
-        const int active_workers = std::min(need, have);
-        if (active_workers <= 0) {
-            fn(ctx, 0, units);
-            return;
-        }
-        const int actual_shards = active_workers + 1;
-
-        job_.fn = fn;
-        job_.ctx = ctx;
-        job_.units = units;
-        job_.n_shards = actual_shards;
-        remaining_.store(active_workers, std::memory_order_release);
-
-        for (int i = 0; i < active_workers; ++i) {
-            WorkerSlot& slot = *slots_[static_cast<size_t>(i)];
-            slot.work_epoch.fetch_add(1, std::memory_order_seq_cst);
-            if (slot.sleeping.load(std::memory_order_seq_cst)) {
-                std::lock_guard<std::mutex> lk(slot.mu);
-                slot.cv.notify_one();
-            }
-        }
-
-        // Caller executes shard 0 directly.
-        const size_t hi0 = units / static_cast<size_t>(actual_shards);
-        fn(ctx, 0, hi0);
-
-        int spins = 0;
-        while (remaining_.load(std::memory_order_acquire) != 0) {
-            if (spins < kCallerPauseSpins) {
-                platform::cpu_relax();
-                ++spins;
-            } else {
-                std::this_thread::yield();
-            }
-        }
-    }
-
-private:
-    int ensure_workers(int need) {
-        while (worker_count_ < need) {
-            const int id = worker_count_;
-            try {
-                slots_[static_cast<size_t>(id)] = std::make_unique<WorkerSlot>();
-                workers_[static_cast<size_t>(id)] = std::thread([this, id] { worker_loop(id); });
-                ++worker_count_;
-            } catch (const std::exception&) {
-                slots_[static_cast<size_t>(id)].reset();
-                break;
-            }
-        }
-        return worker_count_;
-    }
-
-    void worker_loop(int id) {
-        WorkerSlot& slot = *slots_[static_cast<size_t>(id)];
-        uint64_t seen = 0;
-        for (;;) {
-            uint64_t cur = slot.work_epoch.load(std::memory_order_acquire);
-            if (cur == seen) {
-                for (int s = 0; s < kWorkerPauseSpins; ++s) {
-                    platform::cpu_relax();
-                    cur = slot.work_epoch.load(std::memory_order_acquire);
-                    if (cur != seen) break;
-                }
-            }
-            if (cur == seen) {
-                for (int y = 0; y < kWorkerYieldSpins; ++y) {
-                    std::this_thread::yield();
-                    cur = slot.work_epoch.load(std::memory_order_acquire);
-                    if (cur != seen) break;
-                }
-            }
-            if (cur == seen) {
-                std::unique_lock<std::mutex> lk(slot.mu);
-                slot.sleeping.store(true, std::memory_order_seq_cst);
-                slot.cv.wait(lk, [&] {
-                    cur = slot.work_epoch.load(std::memory_order_seq_cst);
-                    return cur != seen;
-                });
-                slot.sleeping.store(false, std::memory_order_relaxed);
-            }
-            if (cur == seen) continue;
-            seen = cur;
-
-            const size_t shard = static_cast<size_t>(id + 1);
-            const size_t n = static_cast<size_t>(job_.n_shards);
-            const size_t lo = (job_.units * shard) / n;
-            const size_t hi = (job_.units * (shard + 1)) / n;
-            if (lo < hi) {
-                job_.fn(job_.ctx, lo, hi);
-            }
-            remaining_.fetch_sub(1, std::memory_order_acq_rel);
-        }
-    }
-
-    std::atomic<bool> busy_{false};
-    int worker_count_ = 0;
-    PoolJob job_;
-    std::array<std::thread, kMaxPoolThreads - 1> workers_{};
-    std::atomic<int> remaining_{0};
-    std::array<std::unique_ptr<WorkerSlot>, kMaxPoolThreads - 1> slots_{};
-};
-
-// Leaked on purpose and never destroyed (matching src/core/trace_recorder.cpp): avoids joining threads
-// during static destruction / std::exit teardown where the OS ends worker threads with the process.
-AdapterPool& pool() {
-    static AdapterPool* const p = new AdapterPool();
-    return *p;
-}
-
-int max_pool_threads() {
-    static const int hw = [] {
-        const unsigned c = std::thread::hardware_concurrency();
-        return std::max(1, std::min<int>(c > 0 ? static_cast<int>(c) : 1, kMaxPoolThreads));
-    }();
-    return hw;
-}
-
 using DotFn = void (*)(const uint8_t*, Num, size_t, float, const float*, size_t, size_t, float*);
 using AxpyFn = void (*)(const uint8_t*, Num, size_t, size_t, const float*, size_t, size_t, float*);
-
-struct DotCtx {
-    DotFn fn;
-    const uint8_t* a_expert;
-    Num type;
-    size_t in;
-    float scale;
-    const float* h;
-    float* z;
-};
-
-void dot_thunk(void* raw, size_t r0, size_t r1) {
-    auto* c = static_cast<DotCtx*>(raw);
-    c->fn(c->a_expert, c->type, c->in, c->scale, c->h, r0, r1, c->z);
-}
-
-struct AxpyCtx {
-    AxpyFn fn;
-    const uint8_t* b_expert;
-    Num type;
-    size_t R;
-    size_t out;
-    const float* z;
-    float* y;
-};
-
-void axpy_thunk(void* raw, size_t b0, size_t b1) {
-    auto* c = static_cast<AxpyCtx*>(raw);
-    const size_t j0 = b0 * kColBlockSize;
-    const size_t j1 = std::min(b1 * kColBlockSize, c->out);
-    if (j0 < j1) {
-        c->fn(c->b_expert, c->type, c->R, c->out, c->z, j0, j1, c->y);
-    }
-}
 
 }  // namespace
 
@@ -503,29 +282,11 @@ void add_expert(const Factors& f, const Place& p, int expert, const float* h, fl
         z = z_heap.data();
     }
 
-    const int max_t = detail::max_pool_threads();
-    const bool pool_live = max_t > 1 && !detail::g_forked_child.load(std::memory_order_acquire);
-
     // Phase 1: z[r] = scale * dot(A_e[r], h) for r in 0..R-1.
-    const size_t dot_work = R * in;
-    if (pool_live && R >= 4 && dot_work >= 2 * detail::kMinDotWorkPerThread) {
-        const int n_t = std::min<int>(max_t, static_cast<int>(std::min<size_t>(R, dot_work / detail::kMinDotWorkPerThread)));
-        detail::DotCtx ctx{dot_fn, a_expert, f.type, in, f.scale, h, z};
-        detail::pool().run(R, n_t, detail::dot_thunk, &ctx);
-    } else {
-        dot_fn(a_expert, f.type, in, f.scale, h, 0, R, z);
-    }
+    dot_fn(a_expert, f.type, in, f.scale, h, 0, R, z);
 
     // Phase 2: y[j] += sum_r z[r] * B_e[r, j] for j in 0..out-1.
-    const size_t axpy_work = R * out;
-    const size_t n_blocks = (out + detail::kColBlockSize - 1) / detail::kColBlockSize;
-    if (pool_live && n_blocks >= 2 && axpy_work >= 2 * detail::kMinAxpyWorkPerThread) {
-        const int n_t = std::min<int>(max_t, static_cast<int>(std::min<size_t>(n_blocks, axpy_work / detail::kMinAxpyWorkPerThread)));
-        detail::AxpyCtx ctx{axpy_fn, b_expert, f.type, R, out, z, y};
-        detail::pool().run(n_blocks, n_t, detail::axpy_thunk, &ctx);
-    } else {
-        axpy_fn(b_expert, f.type, R, out, z, 0, out, y);
-    }
+    axpy_fn(b_expert, f.type, R, out, z, 0, out, y);
 }
 
 }  // namespace basalt::adapter
