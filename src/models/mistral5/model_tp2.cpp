@@ -488,6 +488,7 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     ecfg.resident_budget = req.resident_budget;
     ecfg.host_staging = TpPromptPath::host_bytes(verify_rows_);
     ecfg.diag_tier_frozen = req.diag_tier_frozen;
+    ecfg.reproducible = req.reproducible;
     // Automatic copies can use the unbacked KV tail past the default context; Session::ensure_tp2 lends segments back
     // as the conversation grows (matching one-card ExpertTier).
     uint64_t lendable = 0;

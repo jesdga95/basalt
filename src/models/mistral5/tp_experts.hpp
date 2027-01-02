@@ -69,6 +69,7 @@ public:
         uint64_t host_staging = 0;
         int diag_tier_vram = -1;
         bool diag_tier_frozen = false;
+        bool reproducible = false;
         uint64_t need_r0 = 0;    ///< non-expert fixed bytes needed on dev0 beside weights
         uint64_t need_r1 = 0;    ///< non-expert fixed bytes needed on dev1 beside weights
     };

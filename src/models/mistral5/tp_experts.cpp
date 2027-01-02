@@ -114,7 +114,7 @@ bool TpExpertStore::open(const Config& cfg, TpWorker& worker, core::LoadPlan& re
     reads.planned_ram_bytes += p.ram_total;
     const size_t tn = p.tab_n();
     p.owner.assign(tn, kCpu), p.on_gpu.assign(tn, 0), p.slot.assign(tn, -1);
-    p.looks.assign(tn, 0), p.uses.assign(tn, 0), p.stamp.assign(tn, 0);
+    p.looks.assign(tn, 0), p.uses.assign(tn, 0), p.stamp.assign(tn, 0), p.promo_busy.assign(tn, 0);
     for (int b = 0; b < 2; ++b) p.kept[b].assign((size_t) p.rows_cap, 0);
     p.quant.assign((size_t) p.rows_cap, 0);
     p.ids_snap.assign((size_t) p.pairs, -1);
@@ -153,7 +153,7 @@ bool TpExpertStore::attach(TpWorker& worker, std::string& err) {
                                                         p.down_off, p.down_bytes);
     if (!p.fill(worker, filled, err)) return false;
     const uint64_t all = p.all_layers_mask();
-    p.place(worker, all);
+    if (!p.place(worker, all, err)) return false;
     if (!p.upload(nullptr, nullptr, worker, err, all)) return false;
     bool synced[2] = {true, true};
     for (int r = 0; r < 2; ++r) p.on_rank(r, worker, [&] { synced[r] = cudaStreamSynchronize(nullptr) == cudaSuccess; });
@@ -184,6 +184,8 @@ bool TpExpertStore::begin_window(cudaStream_t st0, cudaStream_t st1, TpWorker& w
     if (failed(err)) return false;
     p.wake();
     p.close_logs();   // the windows before have run: their logs may be learned
+    p.poll_promotions(worker);
+    if (failed(err)) return false;
     return p.ready(st0, st1, worker, err, false);
 }
 
@@ -208,10 +210,12 @@ void TpExpertStore::issue_copies(TpWorker& worker) { impl_->learn(); impl_->issu
 bool TpExpertStore::prepare_behind_draft(TpWorker& worker, std::string& err) {
     Impl& p = *impl_;
     if (failed(err)) return false;
+    p.poll_promotions(worker);
+    if (failed(err)) return false;
     const uint64_t main_mask = p.NM < 64 ? ((1ull << p.NM) - 1ull) : ~0ull;
     const uint64_t mask = p.dirty_mask & main_mask;
     if (mask == 0) return true;
-    p.place(worker, mask);
+    if (!p.place(worker, mask, err)) return false;
     return p.upload(nullptr, nullptr, worker, err, mask, /*bg_copy=*/true);
 }
 
@@ -228,7 +232,7 @@ void TpExpertStore::end_window_r0(int rows, cudaStream_t st0) {
     cudaError_t ce = cudaMemcpyAsync(p.h_log[b], p.d_log, (size_t) p.NL * p.pairs * sizeof(int32_t), cudaMemcpyDeviceToHost, st0);
     if (ce == cudaSuccess) ce = record(p.log_ev[b], st0);
     if (ce == cudaSuccess) ce = record(p.win_ev, st0);
-    if (ce == cudaSuccess) p.win_armed = true;
+    if (ce == cudaSuccess) p.win_armed = true, p.win_armed_r1 = true;
     if (ce != cudaSuccess) p.fail(std::string("choice log read-back: ") + cudaGetErrorString(ce));
 }
 
@@ -242,13 +246,18 @@ void TpExpertStore::settle_rows(int row0, int kept) {
 bool TpExpertStore::prompt_begin(cudaStream_t st0, cudaStream_t st1, TpWorker& worker, std::string& err) {
     Impl& p = *impl_;
     if (failed(err)) return false;
-    p.settle(worker); p.close_logs(); p.learn(); p.issue(worker); p.settle(worker);
+    if (!p.settle(worker)) { failed(err); return false; }
+    p.close_logs();
+    p.learn();
+    p.issue(worker);
+    if (failed(err)) return false;
+    if (!p.settle(worker)) { failed(err); return false; }
     return !failed(err) && p.ready(st0, st1, worker, err, true);
 }
 
 bool TpExpertStore::lend(uint64_t need_r0, uint64_t need_r1, TpWorker& worker, bool allow_mtp) {
     Impl& p = *impl_;
-    p.settle(worker);
+    if (!p.settle(worker)) return false;
     uint64_t fr[2];
     if (!p.free_bytes(worker, fr)) return false;
     const uint64_t need[2] = {need_r0, need_r1};
@@ -286,6 +295,8 @@ bool TpExpertStore::lend(uint64_t need_r0, uint64_t need_r1, TpWorker& worker, b
     worker.run_pair(
         [&] { const core::OnDevice on(p.dev[0]); if (keep_main[0] >= 0 || keep_mtp[0] >= 0) ok0 = p.exec_compact_shrink(0, keep_main[0], keep_mtp[0], moves[0]); },
         [&] { if (keep_main[1] >= 0 || keep_mtp[1] >= 0) ok1 = p.exec_compact_shrink(1, keep_main[1], keep_mtp[1], moves[1]); });
+    for (int r = 0; r < 2; ++r)
+        if (keep_main[r] >= 0 || keep_mtp[r] >= 0) p.async[r].park_unmapped([&](int32_t s) { return p.live(r, s); });
     p.dirty_mask = p.all_layers_mask();
     ++p.gen;
     return ok0 && ok1;
@@ -293,7 +304,7 @@ bool TpExpertStore::lend(uint64_t need_r0, uint64_t need_r1, TpWorker& worker, b
 
 void TpExpertStore::lend_all(TpWorker& worker) {
     Impl& p = *impl_;
-    p.settle(worker);
+    if (!p.settle(worker)) return;
     for (size_t idx = 0; idx < p.tab_n(); ++idx) {
         if (const uint8_t o = p.owner[idx]; o != kCpu) {
             p.evicted[o].emplace_back((int) (idx / p.NE), (int) (idx % p.NE));
@@ -301,8 +312,10 @@ void TpExpertStore::lend_all(TpWorker& worker) {
         }
     }
     for (int r = 0; r < 2; ++r) {
-        if ((p.cache[r].valid() && p.cache[r].segmented()) || (p.mtp_cache[r].valid() && p.mtp_cache[r].segmented()))
+        if ((p.cache[r].valid() && p.cache[r].segmented()) || (p.mtp_cache[r].valid() && p.mtp_cache[r].segmented())) {
             p.shrink_cache(r, 0, worker);
+            p.async[r].park_unmapped([&](int32_t s) { return p.live(r, s); });
+        }
     }
     p.dirty_mask = p.all_layers_mask();
     ++p.gen;
@@ -310,7 +323,7 @@ void TpExpertStore::lend_all(TpWorker& worker) {
 
 bool TpExpertStore::reclaim(TpWorker& worker, std::string& err, bool restore) {
     Impl& p = *impl_;
-    p.settle(worker);
+    if (!p.settle(worker)) { failed(err); return false; }
     uint64_t fr[2];
     if (!p.free_bytes(worker, fr)) return refuse(err, "cannot query free device memory for reclaim");
     int64_t gained[2] = {0, 0};
@@ -347,6 +360,7 @@ bool TpExpertStore::reclaim(TpWorker& worker, std::string& err, bool restore) {
                 ok ? "" : ": ", e.c_str());
     };
     worker.run_pair([&] { const core::OnDevice on(p.dev[0]); grow_r(0); }, [&] { grow_r(1); });
+    for (int r = 0; r < 2; ++r) p.async[r].restore_live([&](int32_t s) { return p.live(r, s); });
     bool has_empty = false;
     if (restore && gained[0] + gained[1] == 0) {
         for (int r = 0; r < 2 && !has_empty; ++r)

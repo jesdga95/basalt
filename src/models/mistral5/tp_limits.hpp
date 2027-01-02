@@ -3,6 +3,7 @@
 
 #include "basalt/core/exact_slots.hpp"
 #include "basalt/core/ram_load.hpp"
+#include "basalt/core/tier_policy.hpp"
 
 namespace basalt::models::mistral5 {
 
@@ -11,6 +12,35 @@ struct TpSlotSplit {
     int64_t mtp_n[2] = {0, 0};
     int64_t short_of[2] = {-1, -1};
 };
+
+// Free VRAM staging slots reserved at the head of cache[r] per card for deferred-publication async promotions.
+constexpr int kAsyncStageSlots = 16;
+constexpr int kAsyncStageMinSlots = 8;
+
+inline int64_t tp_async_stage_slots(int64_t avail, int n_moe, int n_expert, bool mtp, int rank, bool dynamic) {
+    if (!dynamic || n_moe <= 0) return 0;
+    const int64_t mtp_est = mtp ? (rank == 0 ? n_expert / 2 : n_expert - n_expert / 2) : 0;
+    const int64_t main_est = avail - mtp_est;
+    if (main_est >= (int64_t) n_moe + 2 * kAsyncStageSlots) return kAsyncStageSlots;
+    if (main_est >= (int64_t) n_moe + 2 * kAsyncStageMinSlots) return kAsyncStageMinSlots;
+    return 0;
+}
+
+// Reserves head staging slots from `avail[2]` before slot planning when dynamic promotions are enabled.
+// Falls back to zero staging slots if an explicit `--expert-cache` count requires the unreserved total.
+inline void tp_reserve_stage_slots(const int64_t avail[2], int n_moe, int n_expert, bool mtp, bool dynamic,
+                                   int expert_cache, int64_t plan_avail[2], int64_t stage_out[2]) {
+    for (int r = 0; r < 2; ++r) {
+        stage_out[r] = tp_async_stage_slots(avail[r], n_moe, n_expert, mtp, r, dynamic);
+        plan_avail[r] = avail[r] - stage_out[r];
+    }
+    if (expert_cache > 0 && plan_avail[0] + plan_avail[1] < expert_cache) {
+        for (int r = 0; r < 2; ++r) {
+            stage_out[r] = 0;
+            plan_avail[r] = avail[r];
+        }
+    }
+}
 
 // An explicit count covers both cards and all active layers. Spread each rank's slots in layer
 // order, starting the second rank where the first left off so their remainders never stack.
@@ -65,6 +95,40 @@ inline bool tp_all_main_on_card(const std::vector<uint8_t>& owner, int n_moe, in
     for (size_t i = 0; i < total; ++i)
         if (owner[i] >= 2) return false;
     return true;
+}
+
+// Updates an exponential moving average of async promotion copy time per item (ms).
+inline double tp_ema_dma_ms(double prev_ms, double elapsed_ms, size_t items) {
+    if (items == 0 || elapsed_ms <= 0.0) return prev_ms;
+    const double per = elapsed_ms / (double) items;
+    return prev_ms > 0.0 ? 0.75 * prev_ms + 0.25 * per : per;
+}
+
+// Only wait for a blocked card to avoid evicting a hotter resident on the available one.
+inline bool tp_wait_for_victim(bool empty, uint16_t looks, uint64_t stamp,
+                               bool blocked_empty, uint16_t blocked_looks, uint64_t blocked_stamp) {
+    return !empty && (blocked_empty || core::policy::yields_before(blocked_looks, blocked_stamp, looks, stamp));
+}
+
+// Selects the destination card for a promotion when both cards have a valid victim.
+// Empty slots win first, then strictly fewer looks, then untouched profile seeds (vt == 0) over live-used
+// residents (vt > 0). On equal stamps (including both untouched), measured copy-drain time breaks ties within a
+// 15% band (falling back to shorter queue); on distinct live stamps, strict LRU recency always wins.
+inline int tp_pick_promo_rank(bool em0, bool em1, uint16_t vl0, uint64_t vt0, size_t q0, double ms0,
+                              uint16_t vl1, uint64_t vt1, size_t q1, double ms1) {
+    if (em0 != em1) return em0 ? 0 : 1;
+    if (vl0 != vl1) return vl0 < vl1 ? 0 : 1;
+    if ((vt0 == 0) != (vt1 == 0)) return vt0 == 0 ? 0 : 1;
+    if (vt0 == vt1) {
+        if (ms0 > 0.0 && ms1 > 0.0) {
+            const double e0 = (double) (q0 + 1) * ms0;
+            const double e1 = (double) (q1 + 1) * ms1;
+            if (e0 < e1 * 0.85) return 0;
+            if (e1 < e0 * 0.85) return 1;
+        }
+        return q0 <= q1 ? 0 : 1;
+    }
+    return vt0 < vt1 ? 0 : 1;
 }
 
 }  // namespace basalt::models::mistral5
