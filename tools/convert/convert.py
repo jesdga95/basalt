@@ -666,6 +666,9 @@ def main():
     if a.verify:
         if not a.gguf or a.out or a.sections_from or a.checkpoint or a.dspark or a.dflash2:
             ap.error("--verify takes --gguf and nothing else")
+        if source_architecture(Path(a.gguf[0])) == "muse-glimmer":
+            import museglimmer_gguf
+            return museglimmer_gguf.convert(a, ap)
         import verify_pack
         try:
             ok = verify_pack.verify(a.verify, a.gguf, a.workers, hf_dir=a.hf_dir)
@@ -804,6 +807,9 @@ def main():
         return
     if a.dfly or a.experts_q5k is not None:
         ap.error("--dfly requires a Hy4.1-flash BF16 GGUF or --nvfp4, --experts-q5k a Hy4.1-flash BF16 GGUF")
+    if src_arch == "muse-glimmer":
+        import museglimmer_gguf
+        return museglimmer_gguf.convert(a, ap)
     if src_arch in ("inkling2_loop", "inkling2"):
         if a.dry_run:
             ap.error("--dry-run is not supported for inkling2 GGUF conversions")
