@@ -206,7 +206,7 @@ inline PromptGridSlice plan_prompt_grid(int64_t at, int64_t text_end, bool gridd
 }
 
 /// Whether a part may be given up for a shorter request that comes while it is read: a read alone, in a part longer than the
-/// finer grid's (`first_rows`; 0: none). The request then waits for half of a wide part at most.
+/// finer grid's (`first_rows`; 0: none). The request then waits for the last fifth of a wide part at most.
 inline bool part_may_drop(const PromptGridSlice& s, int64_t at, int first_rows, bool batch_running) {
     return s.grid > 0 && !batch_running && first_rows > 0 && s.end - at > first_rows;
 }

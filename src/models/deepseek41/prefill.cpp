@@ -528,8 +528,7 @@ private:
         // a host function queued after each layer reports the layers done when the GPU gets there: no synchronization
         ticks_.resize((size_t) n_run);
         for (int il = 0; il < n_run; ++il) {
-            // Every layer streams its experts, so the layers done are the time spent: past the half it is sooner to finish.
-            if (drop_ && il > 0 && il < n_run / 2 && drop_->requested()) {
+            if (drop_ && prefillp::may_give_up(il, n_run) && drop_->requested()) {
                 drop_->dropped = true;
                 return false;
             }

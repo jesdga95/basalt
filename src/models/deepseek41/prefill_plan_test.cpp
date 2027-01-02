@@ -416,6 +416,8 @@ int main() {
     CHECK(alone_rows(kMaxChunk, false) == kMaxChunk);
     CHECK(alone_rows(kHomeChunk, false) == kHomeChunk && alone_rows(kMinChunk, false) == kHomeChunk);
     CHECK(alone_rows(0, true) == kHomeChunk);
+    // a wide part makes way for a shorter request until four fifths of its layers are done, not before the first one
+    CHECK(!may_give_up(0, 40) && may_give_up(1, 40) && may_give_up(31, 40) && !may_give_up(32, 40) && !may_give_up(39, 40));
     for (int c = kMinChunk; c <= kMaxChunk; c *= 2)
         CHECK(alone_rows(c, false) % kHomeChunk == 0 && alone_rows(c, true) == kHomeChunk);
     // dual-chunk eligibility geometry shared by tier lending and run_rows

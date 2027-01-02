@@ -83,6 +83,11 @@ inline int alone_rows(int open, bool reproducible) {
     return reproducible ? kHomeChunk : std::max(open, kHomeChunk);
 }
 
+/// Whether a wide part may still be given up for a shorter request before layer `il` of `layers`. Every layer streams its experts, so
+/// the layers done are the time spent, and a part of kHomeChunk takes about four fifths of a wide one's: up to there that request
+/// would have had its turn on the finer grid too. Past it the part is finished.
+inline bool may_give_up(int il, int layers) { return il > 0 && 5 * il < 4 * layers; }
+
 // A direct read can land in a pinned slot if both ends round out inside the expert
 // section. Otherwise FileReads handles the unaligned ends in its own scratch.
 struct FileSpan { uint64_t offset, bytes, skip; };

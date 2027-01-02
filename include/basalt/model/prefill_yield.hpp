@@ -15,7 +15,7 @@ struct PrefillYield {
 
 /// A long part that may be given up before its layers are through, because another request waits for its turn.
 struct PrefillDrop {
-    /// Asked between two layers while less than half of them are done. True: give the part up.
+    /// Asked between two layers until finishing the part is the shorter way. True: give the part up.
     std::function<bool()> requested;
     /// Set when the part was given up: the read returns Ok, and the session stands at the part's start again as before it.
     bool dropped = false;
