@@ -5,6 +5,7 @@
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/process.hpp"
 
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <cstdio>
@@ -26,6 +27,7 @@
 #include <pthread.h>
 #include <spawn.h>
 #include <linux/ioprio.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
@@ -190,6 +192,10 @@ std::string python_interpreter(const std::string& root) {
 void prefer_oom_victim() {}
 
 void ensure_thread_stack_covers_tls() {}   // Windows does not put TLS inside the thread stack
+
+bool tighten_timer_slack() { return true; }   // no timer-slack knob to tighten here
+
+bool short_sleeps_are_prompt() { return false; }   // a sub-millisecond sleep is not prompt here: it requeues or rounds to the timer tick
 
 bool keep_full_speed() {
     PROCESS_POWER_THROTTLING_STATE s{};
@@ -361,6 +367,18 @@ std::string python_interpreter(const std::string& root) {
 void prefer_oom_victim() {
     if (std::FILE* f = std::fopen("/proc/self/oom_score_adj", "w")) { std::fputs("1000", f); std::fclose(f); }
 }
+
+static std::atomic<bool> g_timer_slack_tight{false};   // whether the slack was tightened; short sleeps are prompt only then
+
+bool tighten_timer_slack() {
+    // a one-microsecond slack still lets the kernel coalesce timers while a short sleep wakes promptly; the slack
+    // is per-thread and inherited by threads created after this call, so the whole process wakes tightly - which
+    // is what the wait's sleep phase wants on whichever thread drains a window
+    g_timer_slack_tight.store(prctl(PR_SET_TIMERSLACK, 1000, 0, 0, 0) == 0, std::memory_order_relaxed);
+    return g_timer_slack_tight.load(std::memory_order_relaxed);
+}
+
+bool short_sleeps_are_prompt() { return g_timer_slack_tight.load(std::memory_order_relaxed); }
 
 bool keep_full_speed() { return true; }   // the scheduler does not slow a process for its window's state
 bool leave_background_priority() { return false; }   // a nice value is the user's to choose here

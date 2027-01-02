@@ -1,5 +1,6 @@
 // tests/platform/system_test.cpp - the host-system questions in basalt/platform/system.hpp, the DynLib loader and the
 // memory-accounting paths. CPU only. Each answer is checked for being usable; none depends on a particular machine.
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/dynlib.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
@@ -15,6 +16,11 @@
 #if defined(_WIN32)
 #include "basalt/platform/mapped_file.hpp"
 #include "basalt/platform/win.hpp"
+#else
+#include <sys/prctl.h>   // the default timer slack set back for the comparison below
+#include <algorithm>
+#include <thread>
+#include <vector>
 #endif
 #if defined(__GLIBC__) && !defined(__ANDROID__)
 #include <link.h>
@@ -27,6 +33,21 @@ void check(bool ok, const std::string& what) {
     std::printf("system %-60s -> %s\n", what.c_str(), ok ? "ok" : "FAILED   <-- WRONG");
     failures |= !ok;
 }
+
+#if !defined(_WIN32)
+// the median wall time of a 5 us sleep over n sleeps: the timer slack's rounding of a short sleep
+double median_short_sleep_us(int n) {
+    std::vector<double> us;
+    us.reserve((size_t) n);
+    for (int i = 0; i < n; ++i) {
+        const auto t0 = std::chrono::steady_clock::now();
+        std::this_thread::sleep_for(std::chrono::microseconds(5));
+        us.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
+    }
+    std::sort(us.begin(), us.end());
+    return us[(size_t) n / 2];
+}
+#endif
 
 #if defined(_WIN32)
 void trimmed_view_case() {
@@ -223,6 +244,24 @@ int main() {
                   (pt.StateMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED) == 0,
               "and the OS reports execution speed as never lowered");
     leave_background_priority_case();
+#endif
+
+    // the guarded wait sleeps only where a short sleep wakes promptly; the timer slack decides that
+    const bool slack_tightened = tighten_timer_slack();
+#if defined(_WIN32)
+    check(slack_tightened && !short_sleeps_are_prompt(),
+          "Windows has no timer-slack knob: tightening reports success and a short sleep is not prompt");
+#else
+    check(slack_tightened, "the timer slack tightened");
+    if (slack_tightened) {
+        // measure the slack's effect: with the tightened slack a 5 us sleep wakes promptly; with the default
+        // (50 us) the kernel holds it for the slack window, so the same sleep wakes measurably later
+        const double tight_us = median_short_sleep_us(200);
+        check(prctl(PR_SET_TIMERSLACK, 50000, 0, 0, 0) == 0, "the default timer slack set for the comparison");
+        const double loose_us = median_short_sleep_us(200);
+        check(tighten_timer_slack(), "the slack tightens again after the comparison");
+        check(tight_us < loose_us, "a short sleep wakes measurably sooner with the slack tightened");
+    }
 #endif
 
     const std::string os = host_os_name();

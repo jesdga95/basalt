@@ -72,7 +72,8 @@ Result Session::decode_window(const model::DecodeRequest& r) {
     if (r.logits && !use_tree) cudaMemcpyAsync(r.logits, st_.logits + (size_t) (T - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4,
                                   cudaMemcpyDeviceToHost, st_.stream);
     cudaMemcpyAsync(h_picks_, st_.picks, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost, st_.stream);
-    if (core::window_sync::host_sync(st_.stream) != cudaSuccess) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
+    if (const cudaError_t se = core::window_sync::host_sync_yield(st_.stream); se != cudaSuccess)
+        return fail(m_.o.arch + ": " + cudaGetErrorString(se));
     if (use_tree) {
         int path[kWindow];
         int32_t out_tok[kWindow];
@@ -143,7 +144,7 @@ Result Session::decode_window(const model::DecodeRequest& r) {
         for (int k = 0; k < L; ++k) output_row_[k] = path[k];
         if (r.logits && (cudaMemcpyAsync(r.logits, st_.logits + (size_t) path[L - 1] * g_.n_vocab,
                                           (size_t) g_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, st_.stream) != cudaSuccess ||
-                         cudaStreamSynchronize(st_.stream) != cudaSuccess))
+                         core::window_sync::host_sync_yield(st_.stream) != cudaSuccess))
             return fail(m_.o.arch + ": the accepted tree logits copy failed");
         *r.tree_accepted = L - 1;
         if (r.row_tokens) std::copy(out_tok, out_tok + L, r.row_tokens);
@@ -184,10 +185,10 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
         return false;
     }
     for (const SessionState* p = st_.peer.get(); p != nullptr; p = p->peer.get())
-        if (core::window_sync::host_sync(p->stream) != cudaSuccess) {
-        err = cudaGetErrorString(cudaGetLastError());
-        return false;
-    }
+        if (const cudaError_t se = core::window_sync::host_sync(p->stream); se != cudaSuccess) {
+            err = cudaGetErrorString(se);
+            return false;
+        }
     batch_use_tree_ = has_tree_ && r.tree_accepted != nullptr && r.n_tokens >= 2 &&
                       r.n_tokens <= h_dtree_.n_nodes && r.tokens[0] == h_dtree_.tokens[0];
     has_tree_ = false;
@@ -277,8 +278,8 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
     cudaMemcpyAsync(h_picks_, st_.picks, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost, v.stream);
     if (batch_use_tree_) {
         batch_use_tree_ = false;
-        if (cudaStreamSynchronize(v.stream) != cudaSuccess) {
-            err = m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError());
+        if (const cudaError_t se = core::window_sync::host_sync_yield(v.stream); se != cudaSuccess) {
+            err = m_.o.arch + ": " + cudaGetErrorString(se);
             return nullptr;
         }
         int path[kWindow];

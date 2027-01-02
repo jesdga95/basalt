@@ -7,6 +7,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/sync_yield.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
@@ -180,7 +181,7 @@ void Dflash2Drafter::gemm(const Mat* const* w, const int64_t* rows, float* const
 bool Dflash2Drafter::retire_scratch(std::string& err) {
     if (!scratch_in_flight_) return true;
     scratch_in_flight_ = solo_signalled_ = false;
-    batch_failed_ = !draft_ok(cudaStreamSynchronize(scratch_stream_), err);
+    batch_failed_ = !draft_ok(basalt::core::sync_yield::stream_sync(scratch_stream_), err);
     return !batch_failed_;
 }
 
@@ -658,7 +659,7 @@ bool Dflash2Drafter::take_batch(uint64_t gen, int i, cudaStream_t s, int32_t* id
     }
     if (!batch_synced_) {
         scratch_in_flight_ = false;
-        batch_failed_ = !draft_ok(cudaStreamSynchronize(s), err);
+        batch_failed_ = !draft_ok(basalt::core::sync_yield::stream_sync(s), err);
         if (batch_failed_) return false;
         batch_synced_ = true;
     }

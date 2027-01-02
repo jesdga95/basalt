@@ -5,6 +5,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/sync_yield.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
@@ -560,7 +561,8 @@ bool DmtpDrafter::draft_core(int sess, const float* emb, const float* h_mtp, int
 }
 
 int DmtpDrafter::take(cudaStream_t s, int32_t* ids, float* conf, int max_n) {
-    cudaStreamSynchronize(s);
+    // a failed wait leaves the case's rows unverified: take none rather than pass them on
+    if (basalt::core::sync_yield::stream_sync(s) != cudaSuccess) return 0;
     if (case_dumped_) {   // the stream is synced: the case's rows are on the host
         case_write(case_at_pos_);
         case_dumped_ = false;

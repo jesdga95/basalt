@@ -2,6 +2,7 @@
 // parts between the attention calls as graphs, else its kernels one by one; and its readback.
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
 
+#include "basalt/core/sync_yield.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
@@ -256,7 +257,7 @@ bool Dflash2Drafter::take(cudaStream_t s, int32_t* ids, float* conf, int max_n, 
             err = "dflash2: a draft ended without its number (" + std::to_string(w.seen) + ", not " + std::to_string(h_solo_->seq) + ")";
             return false;
         }
-    } else if (!draft_ok(cudaStreamSynchronize(s), err)) {
+    } else if (!draft_ok(basalt::core::sync_yield::stream_sync(s), err)) {
         return false;
     }
     const int n = std::min(drafts(), max_n);
