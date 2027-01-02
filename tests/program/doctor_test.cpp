@@ -64,6 +64,18 @@ int main() {
         check(check_wsl("Linux").text.empty() && check_wsl("Windows").text.empty(), "Linux and Windows: no line");
     }
     {
+        const Finding kho = check_kho_cma(6822002688ull, true);
+        check(!kho.problem && kho.warn && kho.id == "kho_cma" && has(kho.text, "6.4 GiB") &&
+                  has(kho.text, "if KHO scratch is enabled") && has(kho.text, "kho=off"),
+              "unaccounted MIGRATE_CMA (>= 256 MiB, CmaTotal=0): conditional warning with kho=off check");
+        check(check_kho_cma((256ull << 20) - 1, true).text.empty(),
+              "unaccounted CMA at 256 MiB - 1 B: no warning");
+        const Finding exact = check_kho_cma(256ull << 20, true);
+        check(!exact.problem && exact.warn && exact.id == "kho_cma",
+              "unaccounted CMA at exact 256 MiB boundary: warning");
+        check(check_kho_cma(16ull << 30, false).text.empty(), "normal accounted CMA (CmaTotal>0): no warning");
+    }
+    {
         const Finding f = check_video("FFmpeg 8 (libavformat 62.3.100)", "/usr/lib/libavformat.so.62", "");
         check(!f.problem && !f.warn && f.id == "video" && has(f.text, "FFmpeg 8") &&
               has(f.text, "from /usr/lib/libavformat.so.62"), "video loaded: passes, names the release and the library");

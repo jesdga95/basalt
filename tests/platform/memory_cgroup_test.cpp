@@ -138,6 +138,56 @@ int cgroup_reserve_cases() {
               host_ok && host_check.cgroup_limit == 0 &&
                   host_msg == "RAM load check: 102400 MiB available (MemAvailable), 102400 MiB on host, "
                               "204800 MiB required, 2048 MiB reserve");
+
+        // Linux KHO MIGRATE_CMA (/proc/zoneinfo fallback when CmaTotal == 0, #4885).
+        const uint64_t kho_4k_bytes = (206848ull + 1458688ull) * 4096ull;
+        check("zoneinfo parser sums per-zone cma pages and ignores nr_free_cma",
+              zoneinfo_cma_bytes_from_text("Node 0, zone DMA32\n  cma 206848\n  nr_free_cma 999\nNode 0, zone Normal\n  cma 1458688\n",
+                                           4096ull) == kho_4k_bytes &&
+                  zoneinfo_cma_bytes_from_text("Node 0, zone Normal\n  cma 0\n", 4096ull) == 0 &&
+                  zoneinfo_cma_bytes_from_text("Node 0, zone Normal\n  cma 100\n", 0ull) == 0 &&
+                  zoneinfo_cma_bytes_from_text("Node 0, zone Normal\n  cma -5\n  cma +10\n  cma 12x\n  cma 4\n",
+                                               4096ull) == 4ull * 4096ull);
+        // Scale synthetic page counts by the host's page size so the file test passes on both 4 KiB and 64 KiB kernels.
+        const std::string zi_one = (dir / "zoneinfo_one").string();
+        std::ofstream(zi_one) << "Node 0, zone Normal\n        cma      1\n";
+        const uint64_t host_page = zoneinfo_cma_bytes(zi_one);
+        std::ofstream(zi_one) << "Node 0, zone Normal\n        cma      2\n";
+        check("explicit zoneinfo is read on each sample", zoneinfo_cma_bytes(zi_one) == 2 * host_page);
+        const uint64_t dma32_pages = host_page > 0 ? gib(1) / host_page : 0;
+        const uint64_t normal_pages = host_page > 0 ? gib(5) / host_page : 0;
+        const uint64_t kho_bytes = (dma32_pages + normal_pages) * host_page;
+        const std::string zi_kho = (dir / "zoneinfo_kho").string();
+        std::ofstream(zi_kho)
+            << "Node 0, zone      DMA\n        present  3998\n        cma      0\n"
+            << "Node 0, zone    DMA32\n        present  348911\n        cma      " << dma32_pages << "\n"
+            << "Node 0, zone   Normal\n        present  49807360\n        nr_free_cma 7168\n        cma      "
+            << normal_pages << "\n"
+            << "Node 0, zone  Movable\n        present  0\n        cma      0\n";
+        // Warm page cache shrinks CmaFree to 28 MiB while CmaTotal stays 0: zoneinfo keeps pinnable stable.
+        const std::string mi_kho = (dir / "meminfo_kho").string();
+        std::ofstream(mi_kho) << "MemTotal: 47185920 kB\nMemFree: 20971520 kB\nMemAvailable: 41943040 kB\n"
+                              << "CmaTotal: 0 kB\nCmaFree: 28672 kB\n";
+        check("KHO CmaTotal=0 + small CmaFree falls back to /proc/zoneinfo and marks cma_unaccounted",
+              host_page >= 4096ull && kho_bytes == gib(6) &&
+                  host_available_memory(m, mi_kho, self, dir.string(), "", zi_kho) &&
+                  m.cma_total == kho_bytes && m.cma_free == 28ull * 1024 * 1024 && m.cma_unaccounted &&
+                  m.pinnable == gib(34) && m.host_pinnable == gib(34));
+        // Normal kernel CMA (CmaTotal > 0): meminfo wins and cma_unaccounted stays false.
+        const std::string mi_cma = (dir / "meminfo_cma").string();
+        std::ofstream(mi_cma) << "MemTotal: 47185920 kB\nMemFree: 20971520 kB\nMemAvailable: 41943040 kB\n"
+                              << "CmaTotal: 4194304 kB\nCmaFree: 1048576 kB\n";
+        check("normal CmaTotal>0 does not mark cma_unaccounted",
+              host_available_memory(m, mi_cma, self, dir.string(), "", zi_kho) &&
+                  m.cma_total == gib(4) && !m.cma_unaccounted && m.pinnable == gib(36));
+        // Zero CMA everywhere: cma_total == 0, cma_unaccounted == false.
+        const std::string zi_zero = (dir / "zoneinfo_zero").string();
+        std::ofstream(zi_zero) << "Node 0, zone Normal\n        cma      0\n";
+        const std::string mi_zero = (dir / "meminfo_zero").string();
+        std::ofstream(mi_zero) << "MemTotal: 47185920 kB\nMemAvailable: 41943040 kB\nCmaTotal: 0 kB\nCmaFree: 0 kB\n";
+        check("zero CMA in meminfo and zoneinfo stays clean",
+              host_available_memory(m, mi_zero, self, dir.string(), "", zi_zero) &&
+                  m.cma_total == 0 && !m.cma_unaccounted && m.pinnable == gib(40));
     }
     fs::remove_all(dir);
     // 128G host / 115G avail / 72G cgroup (0.5G used -> 71.5G avail) / 32G reserve

@@ -50,6 +50,58 @@ uint64_t arc_evictable_memory(const std::string& path_arg) {
     return arc_evictable_bytes(text.str());
 }
 
+uint64_t zoneinfo_cma_bytes_from_text(const std::string& zoneinfo, uint64_t page_size) {
+    if (page_size == 0) return 0;
+    const uint64_t kMax = std::numeric_limits<uint64_t>::max();
+    uint64_t total = 0;
+    std::istringstream in(zoneinfo);
+    for (std::string line; std::getline(in, line);) {
+        std::istringstream fields(line);
+        std::string key, tok, extra;
+        if (!(fields >> key >> tok) || key != "cma" || (fields >> extra)) continue;
+        uint64_t pages = 0;
+        bool ok = !tok.empty();
+        for (char c : tok) {
+            if (c < '0' || c > '9') { ok = false; break; }
+            const uint64_t d = (uint64_t) (c - '0');
+            pages = pages > (kMax - d) / 10 ? kMax : pages * 10 + d;
+        }
+        if (!ok) continue;
+        if (pages > kMax / page_size) return kMax;
+        const uint64_t bytes = pages * page_size;
+        total += std::min(bytes, kMax - total);
+    }
+    return total;
+}
+
+uint64_t zoneinfo_cma_bytes(const std::string& path_arg) {
+    // The zone totals change far less often than CmaFree. Bound repeated procfs walks during
+    // admission, but keep sampling the live free counters and always reread explicit fixtures.
+    using Clock = std::chrono::steady_clock;
+    static thread_local Clock::time_point expires = Clock::time_point::min();
+    static thread_local uint64_t cached = 0;
+    if (path_arg.empty() && Clock::now() < expires) return cached;
+    const std::string path = path_arg.empty() ? zoneinfo_path() : path_arg;
+    if (path.empty()) return 0;
+    std::ifstream in(path);
+    if (!in) return 0;
+    std::ostringstream text;
+    text << in.rdbuf();
+#if defined(_WIN32)
+    const uint64_t page = 4096;
+#else
+    const long p = sysconf(_SC_PAGE_SIZE);
+    const uint64_t page = p > 0 ? (uint64_t) p : 4096ull;
+#endif
+    if (!text || in.bad()) return 0;
+    const uint64_t bytes = zoneinfo_cma_bytes_from_text(text.str(), page);
+    if (path_arg.empty()) {
+        cached = bytes;
+        expires = Clock::now() + std::chrono::seconds(1);
+    }
+    return bytes;
+}
+
 #if defined(_WIN32)
 namespace {
 // The OS's own reading, before a container limit lowers it (available_memory). A failed query returns zeros.
@@ -80,7 +132,9 @@ uint64_t os_available_memory() {
     return avail > 0 ? avail + arc_evictable_memory() : 0;
 }
 uint64_t os_pinnable_memory() {
-    return less_cma(os_available_memory(), meminfo_bytes("CmaFree"), meminfo_bytes("CmaTotal"));
+    uint64_t cma_total = meminfo_bytes("CmaTotal");
+    if (cma_total == 0) cma_total = zoneinfo_cma_bytes();
+    return less_cma(os_available_memory(), meminfo_bytes("CmaFree"), cma_total);
 }
 HostMemory os_memory() {
     HostMemory m;
@@ -212,7 +266,8 @@ struct LoadMemorySample {
 
 bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, const std::string& self_cgroup_arg,
                                 const std::string& cgroup_root_arg, const std::string& arcstats_arg,
-                                LoadMemorySample* sample = nullptr) {
+                                const std::string& zoneinfo_arg = "", LoadMemorySample* sample = nullptr,
+                                bool need_pinnable = true) {
     m = HostMemory{};
     const std::string meminfo = meminfo_arg.empty() ? basalt::platform::meminfo_path() : meminfo_arg;
     const std::string self_cgroup = self_cgroup_arg.empty() ? basalt::platform::self_cgroup_path() : self_cgroup_arg;
@@ -248,8 +303,19 @@ bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, c
         sample->host_available = bytes;
     }
     // A long-term pin moves its pages out of CMA pageblocks, so neither their free pages nor the cache MemAvailable
-    // counts in them is pinnable: the CMA area is left out, or CmaFree where that is the larger (a CmaTotal of 0
-    // beside free CMA pages is reported too).
+    // counts in them is pinnable: the CMA area is left out, or CmaFree where that is the larger. On Linux 6.19+/7.0+
+    // with default-on KHO scratch, /proc/meminfo reports CmaTotal: 0 kB despite multi-GiB MIGRATE_CMA pageblocks;
+    // fall back to /proc/zoneinfo's static per-zone `cma` page counts so `pinnable` stays stable across page-cache state.
+    if (need_pinnable && cma_total == 0) {
+        if (meminfo_arg.empty() || !zoneinfo_arg.empty()) {
+            const uint64_t zone_cma = zoneinfo_cma_bytes(zoneinfo_arg);
+            if (zone_cma > 0) {
+                cma_total = zone_cma;
+                m.cma_unaccounted = true;
+            }
+        }
+        if (cma_total == 0 && cma_free > 0) m.cma_unaccounted = true;
+    }
     m.host_available = bytes;
     m.host_pinnable = less_cma(bytes, cma_free, cma_total);
     m.pinnable = m.host_pinnable;
@@ -355,7 +421,8 @@ bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, c
 
 HostMemory sample_memory(LoadMemorySample* sample = nullptr) {
     HostMemory m;
-    if (read_host_available_memory(m, "", "", "", "", sample)) return m;
+    // The load watchdog and available_memory only consume the available and commit readings.
+    if (read_host_available_memory(m, "", "", "", "", "", sample, false)) return m;
     m = os_memory();
     if (sample) *sample = {sample->floor, m.physical().available, "OS fallback", {}};
     return m;
@@ -367,8 +434,9 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo_arg, const 
     return read_host_available_memory(m, meminfo_arg, self_cgroup_arg, cgroup_root_arg, "");
 }
 bool host_available_memory(HostMemory& m, const std::string& meminfo_arg, const std::string& self_cgroup_arg,
-                           const std::string& cgroup_root_arg, const std::string& arcstats_arg) {
-    return read_host_available_memory(m, meminfo_arg, self_cgroup_arg, cgroup_root_arg, arcstats_arg);
+                           const std::string& cgroup_root_arg, const std::string& arcstats_arg,
+                           const std::string& zoneinfo_arg) {
+    return read_host_available_memory(m, meminfo_arg, self_cgroup_arg, cgroup_root_arg, arcstats_arg, zoneinfo_arg);
 }
 
 uint64_t available_memory() { return sample_memory().available; }
@@ -520,7 +588,7 @@ bool ram_load_check_sample(uint64_t floor_bytes, RamLoadCheck& out, const std::s
     out = RamLoadCheck{};
     LoadMemorySample sample{floor_bytes};
     HostMemory m;
-    if (!read_host_available_memory(m, meminfo, self_cgroup, cgroup_root, arcstats, &sample)) return false;
+    if (!read_host_available_memory(m, meminfo, self_cgroup, cgroup_root, arcstats, "", &sample)) return false;
     out.available = m.physical().available;
     out.host_available = sample.host_available;
     out.floor = floor_bytes;

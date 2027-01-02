@@ -215,6 +215,11 @@ bool cgroup_available_bytes(uint64_t limit, const CgroupMemoryStat& stat, uint64
 uint64_t arc_evictable_bytes(const std::string& arcstats);
 /// The same from a file, by default the system's own (platform::arcstats_path); 0 without ZFS.
 uint64_t arc_evictable_memory(const std::string& path = "");
+/// Total CMA bytes summed from `/proc/zoneinfo` `cma <pages>` lines (overflow-clamped). Used as a stable fallback when
+/// `/proc/meminfo` reports `CmaTotal: 0 kB` despite active MIGRATE_CMA pageblocks (e.g. Linux 6.19+/7.0+ KHO scratch).
+uint64_t zoneinfo_cma_bytes_from_text(const std::string& zoneinfo, uint64_t page_size);
+/// The same from a file, by default the system's own (platform::zoneinfo_path); 0 when absent or unreadable.
+uint64_t zoneinfo_cma_bytes(const std::string& path = "");
 
 /// the RAM this process can get.  `available`: MemAvailable plus what the ZFS cache gives back (arc_evictable_bytes),
 /// lowered to the room under the tightest cgroup limit;
@@ -241,6 +246,9 @@ struct HostMemory {
     // 0 and ~0 where there is no such limit.
     uint64_t physical_available = 0;
     uint64_t commit_available = ~uint64_t{0};
+    // True when /proc/meminfo reports CmaTotal == 0 alongside active MIGRATE_CMA pageblocks (from /proc/zoneinfo or
+    // CmaFree), the signature of Linux 6.19+/7.0+ default-on KHO scratch CMA.
+    bool cma_unaccounted = false;
 
     /// Whether the commit charge, not the RAM, is what bounds a new allocation.
     bool commit_short() const { return physical_available > commit_available; }
@@ -286,9 +294,11 @@ struct HostMemory {
 /// is missing or a visible v2 limit or its memory.stat is malformed.
 bool host_available_memory(HostMemory& m, const std::string& meminfo = "", const std::string& self_cgroup = "",
                            const std::string& cgroup_root = "");
-/// The same with the ZFS cache's counters from `arcstats`; "" reads none beside a given `meminfo`.
+/// The same with the ZFS cache's counters from `arcstats` and `/proc/zoneinfo` from `zoneinfo`; "" reads neither
+/// beside a given `meminfo`.
 bool host_available_memory(HostMemory& m, const std::string& meminfo, const std::string& self_cgroup,
-                           const std::string& cgroup_root, const std::string& arcstats);
+                           const std::string& cgroup_root, const std::string& arcstats,
+                           const std::string& zoneinfo = "");
 
 /// The RAM this process can get without paging, in bytes (0 when unknown): host_available_memory of the system's own
 /// files, so a container's memory limit lowers it as it does the RAM tiers' plan; the OS reading where that fails.

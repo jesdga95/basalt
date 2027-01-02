@@ -342,7 +342,22 @@ bool pin_reaches_cma(uint64_t bytes, const platform::HostMemory& m) {
 bool pin_reaches_cma(uint64_t bytes) {
     platform::HostMemory m;
     (void) platform::host_available_memory(m);   // a malformed cgroup file still leaves the meminfo figures
-    return pin_reaches_cma(bytes, m);
+    if (!pin_reaches_cma(bytes, m)) return false;
+    const double gib = (double) bytes / (double) (1ull << 30);
+    const double cma_gib = (double) std::max(m.cma_free, m.cma_total) / (double) (1ull << 30);
+    if (m.cma_unaccounted) {
+        basalt::log::warn("basalt",
+                          "RAM tier (%.2f GiB) approaches %.2f GiB of unaccounted MIGRATE_CMA (CmaTotal=0): "
+                          "disabling transparent huge pages for the pinned copy (if KHO scratch is enabled, "
+                          "check whether kho=off is appropriate for this host)",
+                          gib, cma_gib);
+    } else {
+        basalt::log::info("basalt",
+                          "RAM tier (%.2f GiB) approaches %.2f GiB of CMA: disabling transparent huge pages for "
+                          "the pinned copy",
+                          gib, cma_gib);
+    }
+    return true;
 }
 
 namespace {
