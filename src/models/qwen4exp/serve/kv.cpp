@@ -641,11 +641,8 @@ bool Engine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, c
     int64_t reserve = ((int64_t) o.vram_reserve_mib << 20) + keep_free;
     const auto read_live_free = [&](size_t& out) -> cudaError_t {
         const size_t base_res = o.vram_reserve_mib > 0 ? ((size_t) o.vram_reserve_mib << 20) : 0;
-        size_t avail = 0, tb = 0;
-        const cudaError_t me = basalt::core::gpu_mem_info_after_reserve(base_res, &avail, &tb);
-        if (me != cudaSuccess) return me;
-        if (avail > 0) { out = avail + base_res; return cudaSuccess; }
-        return basalt::core::gpu_mem_info(&out, &tb);
+        size_t tb = 0;
+        return basalt::core::gpu_mem_info_for_reserve(base_res, &out, &tb);
     };
     size_t free_b = 0;
     // a failed query is an error, not a measurement of no room
@@ -655,7 +652,7 @@ bool Engine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, c
         return false;
     }
     const bool planned = repro_budget(sd.idx).has_value();   // the side's card has a reproducible plan
-    int64_t budget_room = kv_vram_room(sd.idx, (int64_t) free_b, reserve);
+    int64_t budget_room = kv_vram_room(sd.idx, free_b, reserve);
     int64_t room = planned ? budget_room : std::max<int64_t>(0, budget_room);
     const int64_t add = (int64_t) bytes;
     if (add <= room || !xc.segmented()) return true;
@@ -691,7 +688,7 @@ bool Engine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, c
                 e = std::string(what) + ": the free VRAM recheck failed (" + cudaGetErrorString(me) + ")";
                 return false;
             }
-            budget_room = kv_vram_room(sd.idx, (int64_t) free_b, reserve);
+            budget_room = kv_vram_room(sd.idx, free_b, reserve);
             room = planned ? budget_room : std::max<int64_t>(0, budget_room);
             if (add <= room) return true;
             keep = compute_keep(room, -1);
@@ -729,7 +726,7 @@ bool Engine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, c
             regrow_due_ = true;
             return false;
         }
-        if (add > kv_vram_room(sd.idx, (int64_t) free_b, reserve)) {
+        if (add > kv_vram_room(sd.idx, free_b, reserve)) {
             e = std::string(what) + ": the cache cut did not leave enough VRAM above the reserve";
             kv_short = true;
             regrow_due_ = true;

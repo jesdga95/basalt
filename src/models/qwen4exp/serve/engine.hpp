@@ -429,7 +429,7 @@ private:
     std::optional<int64_t> repro_budget(int side) const;
     void repro_prompt_note(const basalt::core::ExpertCache* cache, uint64_t bytes);
     int64_t tracked_kv_vram(int side = 0) const;
-    int64_t kv_vram_room(int side, int64_t live_free, int64_t reserve) const;
+    int64_t kv_vram_room(int side, size_t free_bytes, int64_t reserve) const;
     int64_t read_kv_vram_room(int side, int64_t reserve) const;
     std::chrono::steady_clock::time_point kv_mapped_at{};   // last session_kv_map timestamp (paged-driver telemetry settles after)
     int64_t kv_ceiling_sent = -1;   // the elastic KV's ceiling the server was last told (INFO elastic_kv_ceiling)
