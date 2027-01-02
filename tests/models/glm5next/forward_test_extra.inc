@@ -72,6 +72,11 @@
     //     mixed VRAM + RAM staging (diag_tier_vram), and both staged and ring paths (with multi-chunk ring reuse).
     {
         const std::vector<int32_t> ptoks = {0, 1, 2, 0, 2, 1, 1, 0, 2, 2, 1, 0, 0, 2, 1, 2};
+        // EXL3 uses grouped products for every chunk. Native packs must still exercise the MMQ ring.
+        const auto& layers = model.pack().experts;
+        const bool grouped = std::any_of(layers.begin(), layers.end(), [](const auto& layer) {
+            return layer.blob_bytes && basalt::models::glm5next::is_exl3_type(layer.gu_type);
+        });
         auto run_prompt = [&](int diag_vram, bool use_ring, std::vector<float>& out, std::vector<float>& out2,
                               bool& saw_ring, bool& closed_ring) {
             basalt::models::glm5next::GlmModel pm;
@@ -92,8 +97,8 @@
             pre.total_tokens = use_ring ? 1024 : 0;
             if (!ps->prefill_chunk(pre).ok()) return false;
             auto* pf = ps->forward(perr);
-            if (!pf || !pf->prompt_moe()) return false;
-            saw_ring = pf->prompt_moe()->ring_on();
+            if (!pf || (pf->prompt_moe() == nullptr) != grouped) return false;
+            saw_ring = !grouped && pf->prompt_moe()->ring_on();
             out.assign((size_t) vocab, 0.f);
             if (!pf->copy_logits(out.data(), perr)) return false;
             if (use_ring) {
@@ -103,7 +108,7 @@
                 out2.assign((size_t) vocab, 0.f);
                 if (!pf->copy_logits(out2.data(), perr)) return false;
                 ps->end_prompt();
-                closed_ring = !pf->prompt_moe()->ring_on();
+                closed_ring = grouped || !pf->prompt_moe()->ring_on();
             } else {
                 closed_ring = true;
             }
@@ -118,27 +123,30 @@
         check(run_prompt(0, true, rg_vram, rg_vram2, sr3, cr3), "PromptMoe ring all-VRAM runs (2x16)");
         check(run_prompt(8, true, rg_mix, rg_mix2, sr4, cr4), "PromptMoe ring mixed VRAM/RAM runs (2x16)");
         check(!sr1 && !sr2 && cr1 && cr2, "short prompt stays on staged path");
-        check(sr3 && sr4 && cr3 && cr4, "long prompt opens ring for chunks and end_prompt closes it");
+        if (grouped)
+            check(!sr3 && !sr4, "EXL3 prefill stays on grouped products across chunks");
+        else
+            check(sr3 && sr4 && cr3 && cr4, "long prompt opens ring for chunks and end_prompt closes it");
         if (st_vram.size() == (size_t) vocab && st_mix.size() == (size_t) vocab &&
             rg_vram.size() == (size_t) vocab && rg_mix.size() == (size_t) vocab) {
-            check(all_finite(st_vram) && all_finite(st_mix) && all_finite(rg_vram) && all_finite(rg_mix) &&
-                      all_finite(rg_vram2) && all_finite(rg_mix2),
-                  "PromptMoe staged and ring logits are finite");
-            check(std::memcmp(st_vram.data(), st_mix.data(), (size_t) vocab * sizeof(float)) == 0,
-                  "PromptMoe staged all-VRAM and mixed VRAM/RAM match bitwise");
-            check(std::memcmp(rg_vram.data(), rg_mix.data(), (size_t) vocab * sizeof(float)) == 0,
-                  "PromptMoe ring all-VRAM and mixed VRAM/RAM match bitwise");
-            check(std::memcmp(rg_vram2.data(), rg_mix2.data(), (size_t) vocab * sizeof(float)) == 0,
-                  "PromptMoe ring chunk 2 all-VRAM and mixed VRAM/RAM match bitwise");
-            double sd = 0.0, sq = 0.0;
-            for (int i = 0; i < vocab; ++i) {
-                const double d = (double) st_vram[(size_t) i] - (double) rg_vram[(size_t) i];
-                sd += d * d;
-                sq += (double) st_vram[(size_t) i] * (double) st_vram[(size_t) i];
-            }
-            const double rel = std::sqrt(sd / std::max(sq, 1e-30));
-            check(rel < 1e-5 && argmax(st_vram) == argmax(rg_vram),
-                  "PromptMoe staged and ring paths agree on T=16 logits");
+            // MMQ stages RAM weights on the GPU. Grouped prefill also uses CPU dots, whose sums round differently.
+            auto agree = [&](const std::vector<float>& a, const std::vector<float>& b, bool exact) {
+                if (a.size() != (size_t) vocab || b.size() != a.size() || !all_finite(a) || !all_finite(b)) return false;
+                if (exact) return std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+                double sd = 0.0, sq = 0.0;
+                for (size_t i = 0; i < a.size(); ++i) {
+                    const double d = (double) a[i] - (double) b[i];
+                    sd += d * d;
+                    sq += (double) a[i] * (double) a[i];
+                }
+                const double relative = std::sqrt(sd / std::max(sq, 1e-30));
+                std::printf("  grouped prefill: relative L2 %.8g, top tokens %d and %d\n", relative, argmax(a), argmax(b));
+                return relative < 1e-5 && argmax(a) == argmax(b);
+            };
+            check(agree(st_vram, st_mix, !grouped), "short prompt agrees across placements");
+            check(agree(rg_vram, rg_mix, !grouped), "long prompt agrees across placements");
+            check(agree(rg_vram2, rg_mix2, !grouped), "second chunk agrees across placements");
+            check(agree(st_vram, rg_vram, false), "short and long prompt paths agree on T=16 logits");
         }
     }
 

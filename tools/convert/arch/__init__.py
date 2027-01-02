@@ -34,6 +34,12 @@ class Arch:
     # only the vision projector section (vision/mmproj), written when --mmproj is given
     mmproj_only = False
     projector_type = ""
+
+    def accepts_projector(self, path: Path) -> bool:
+        with path.open("rb") as f:
+            head = f.read(1 << 20)
+        return head[:4] == b"GGUF" and self.projector_type.encode() in head
+
     # needs the model's Hugging Face directory (--hf-dir) for its license text and config.json
     needs_hf_dir = False
     # takes a DSpark drafter GGUF (--dspark) as the dspark/gguf section

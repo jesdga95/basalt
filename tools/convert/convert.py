@@ -283,9 +283,7 @@ def convert(a) -> None:
     vision = arch.side_sections and not a.no_vision
     if arch.mmproj_only and a.mmproj and not a.no_vision:
         vision = True
-        with open(a.mmproj, "rb") as f:
-            head = f.read(1 << 20)
-        if head[:4] != b"GGUF" or arch.projector_type.encode() not in head:
+        if not arch.accepts_projector(Path(a.mmproj)):
             die(f"{a.mmproj} is not a {arch.projector_type} projector GGUF")
     if a.sections_from:
         base = ModelFile(a.sections_from, one_file=True) if Path(a.sections_from).is_file() else die(f"missing input: {a.sections_from}")

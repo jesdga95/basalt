@@ -545,13 +545,39 @@ class Glm5NextTest(unittest.TestCase):
 
     def test_mmproj_becomes_the_vision_section(self):
         proj = self.t / "mmproj.gguf"
-        proj.write_bytes(b"GGUF" + b"\0" * 16 + b"glm5v" + b"\1\2\3" * 100)
+        g = GGUFWriter()
+        g.add("general.architecture", "clip")
+        g.add("clip.projector_type", "glm5v")
+        g.write(proj)
         m = self.convert(mmproj=str(proj))
         meta = json.loads(m.read("meta"))
         self.assertIn("vision/mmproj", m.names())
         self.assertTrue(m.verify("vision/mmproj"))
         self.assertEqual(m.read("vision/mmproj"), proj.read_bytes())
         self.assertEqual(meta["vision"]["mmproj"], "vision/mmproj")
+
+    def test_projector_alias_in_vision_metadata(self):
+        g = GGUFWriter()
+        g.add("general.architecture", "clip")
+        g.add("clip.vision.projector_type", "glm5next")
+        proj = g.write(self.t / "alias.gguf")
+        self.assertEqual(self.convert(mmproj=str(proj)).read("vision/mmproj"), proj.read_bytes())
+
+    def test_language_model_is_not_a_projector(self):
+        g = GGUFWriter()
+        g.add("general.architecture", "glm5next")
+        proj = g.write(self.t / "language.gguf")
+        with self.assertRaisesRegex(SystemExit, "not a glm5v projector"):
+            self.convert(mmproj=str(proj))
+
+    def test_projector_name_does_not_override_type(self):
+        g = GGUFWriter()
+        g.add("general.architecture", "clip")
+        g.add("general.name", "glm5next")
+        g.add("clip.projector_type", "deepseek41v")
+        proj = g.write(self.t / "wrong.gguf")
+        with self.assertRaisesRegex(SystemExit, "not a glm5v projector"):
+            self.convert(mmproj=str(proj))
 
     def test_a_wrong_projector_is_refused(self):
         proj = self.t / "mmproj.gguf"

@@ -59,10 +59,6 @@ def from_checkpoint(a) -> None:
     import checkpoint as C
     out = Path(a.out)
     src = Path(a.sections_from) if a.sections_from else None
-    if src is not None and src.is_file() and json.loads(ModelFile(str(src)).read("meta")).get("arch") == "glm5next":
-        import checkpoint_glm5next as G
-        G.build(a, Job, source_record)
-        return
     if a.stream_shards:
         die("--stream-shards needs a DeepSeek-V4.1 --checkpoint")
     if out.exists() and not a.force:
@@ -71,6 +67,12 @@ def from_checkpoint(a) -> None:
         die(f"missing input: {src}")
     base = ModelFile(str(src), one_file=True) if src is not None else None
     base_meta = json.loads(base.read("meta")) if base is not None else {}
+    if base_meta.get("arch") == "glm5next":
+        if a.dense_q8_0 or a.mtp_dense:
+            die("GLM-5.3-Flash copies dense and drafter sections from BASE. Omit --dense-q8-0 and --mtp-dense")
+        import checkpoint_glm5next as G
+        G.build(a, Job, source_record)
+        return
     q6k = not a.dense_q8_0
     try:
         ck = C.Checkpoint(a.checkpoint)
@@ -383,6 +385,14 @@ def from_exl3(a) -> None:
         die(f"missing input: {src}")
     base = ModelFile(str(src), one_file=True) if src is not None else None
     base_meta = json.loads(base.read("meta")) if base is not None else {}
+    if base_meta.get("arch") == "glm5next":
+        if a.dense_q8_0:
+            die("GLM-5.3-Flash copies dense sections from BASE. Omit --dense-q8-0")
+        if a.ngram_from_base:
+            die("--ngram-from-base does not apply to GLM-5.3-Flash")
+        import checkpoint_glm5next as G
+        G.build_exl3(a, Job, source_record)
+        return
     q6k = not a.dense_q8_0
     try:
         ck = E.Exl3Checkpoint(a.exl3)

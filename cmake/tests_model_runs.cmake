@@ -3,6 +3,15 @@
 
 find_package(Python3 3.12 COMPONENTS Interpreter QUIET)
 
+if(TARGET glm5next_forward_test AND Python3_Interpreter_FOUND)
+  foreach(fmt IN ITEMS nvfp4 exl3)
+    basalt_gpu_test(NAME glm5next_forward_${fmt}
+                    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/models/glm5next/forward_pack.py
+                            $<TARGET_FILE:glm5next_forward_test> ${fmt})
+    set_tests_properties(glm5next_forward_${fmt} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+  endforeach()
+endif()
+
 # closing the engine's stdin mid-request stops it (runs the real engine on a model pack:
 # -DBASALT_STDIN_STOP_MODEL=<pack>, with python3)
 if(BASALT_STDIN_STOP_MODEL AND Python3_Interpreter_FOUND)
