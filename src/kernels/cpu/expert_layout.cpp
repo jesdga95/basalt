@@ -110,6 +110,16 @@ bool cpu_avx512_novbmi_ok() {
     return ok;
 }
 
+bool cpu_gfni_ok() {
+    static const bool ok = [] {
+        if (!cpu_avx2_ok()) return false;
+        unsigned r[4] = {};
+        platform::cpuid(7, 0, r);
+        return (r[2] & (1u << 8)) != 0;
+    }();
+    return ok;
+}
+
 bool cpu_avxvnni_ok() {
     static const bool ok = [] {
         if (!cpu_avx2_ok()) return false;
@@ -162,6 +172,18 @@ bool cpu_avxvnni_int8_ok() {
         if (r[0] < 1) return false;                        // leaf 7 has no sub-leaf 1
         platform::cpuid(7, 1, r);
         return ((r[3] >> 4) & 1u) != 0;                    // AVX-VNNI-INT8
+    }();
+    return ok;
+}
+
+bool cpu_avxneconvert_ok() {
+    static const bool ok = [] {
+        if (!cpu_avx2_ok()) return false;
+        unsigned r[4] = {};
+        platform::cpuid(7, 0, r);
+        if (r[0] < 1) return false;
+        platform::cpuid(7, 1, r);
+        return (r[3] & (1u << 5)) != 0;
     }();
     return ok;
 }
@@ -252,7 +274,8 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
         int64_t layer, expert, gu, d, up;
         uint64_t blob;
     };
-    std::vector<ELine> elines;
+    std::vector<std::vector<ELine>> by_layer((size_t) n_layers);
+    bool has_elines = false;
     std::string line;
     while (std::getline(in, line)) {
         if (line.empty() || line[0] == '#') {
@@ -272,7 +295,13 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
                 // the header records the expert count; a pruned model ships fewer experts than the geometry the
                 // caller passes, which is a compile-time default, so the header wins.
                 const size_t at = line.find("(n_expert ");
-                if (at != std::string::npos) L.n_expert = std::atoll(line.c_str() + at + 10);
+                if (at != std::string::npos) {
+                    if (has_elines) {
+                        err = "expert layout: (n_expert ...) header after per-expert line";
+                        return false;
+                    }
+                    L.n_expert = std::atoll(line.c_str() + at + 10);
+                }
             }
             continue;
         }
@@ -291,7 +320,8 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
                 err = "expert layout: a per-expert line out of range: " + line;
                 return false;
             }
-            elines.push_back({l, e, (int) gt, (int) dt, (int) ut, blob});
+            by_layer[(size_t) l].push_back({l, e, (int) gt, (int) dt, (int) ut, blob});
+            has_elines = true;
             continue;
         }
         long long l = -1, gt = -1, dt = -1, ut = -1;
@@ -323,9 +353,7 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
     }
     const uint64_t ne = (uint64_t) L.n_expert;
     // v8: each layer's per-expert types and sizes; a layer without e lines stays uniform
-    std::vector<uint8_t> has_e((size_t) n_layers, 0);
-    for (const ELine& x : elines) has_e[(size_t) x.layer] = 1;
-    if (!elines.empty()) {
+    if (has_elines) {
         // only a v8 pack pays for the per-layer vectors; every uniform model keeps them empty
         L.expert_off.resize((size_t) n_layers);
         L.expert_bytes.resize((size_t) n_layers);
@@ -334,7 +362,8 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
         L.expert_up_type.resize((size_t) n_layers);
     }
     for (int64_t l = 0; l < n_layers; ++l) {
-        if (!has_e[(size_t) l]) {
+        const auto& el = by_layer[(size_t) l];
+        if (el.empty()) {
             if (L.offset[(size_t) l] != ~0ull && L.fmt[(size_t) l].bytes != L.bytes[(size_t) l]) {
                 err = "expert layout: layer " + std::to_string(l) + " blob is " + std::to_string(L.bytes[(size_t) l]) +
                       " B but its formats make " + std::to_string(L.fmt[(size_t) l].bytes);
@@ -350,8 +379,12 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
         std::vector<int> gu((size_t) ne, 0), d((size_t) ne, 0), up((size_t) ne, 0);
         std::vector<uint8_t> seen((size_t) ne, 0);
         uint64_t max_seen = 0;
-        for (const ELine& x : elines) {
-            if (x.layer != l) continue;
+        for (const ELine& x : el) {
+            if (x.expert < 0 || x.expert >= L.n_expert) {
+                err = "expert layout: layer " + std::to_string(l) + " expert " + std::to_string(x.expert) +
+                      " out of range";
+                return false;
+            }
             if (seen[(size_t) x.expert]) {
                 err = "expert layout: duplicate expert " + std::to_string(x.expert) + " in layer " + std::to_string(l);
                 return false;

@@ -324,6 +324,7 @@ class ServiceCore:
         # Lazy and multi-model starts leave them for the first request.
         self._tok, self._template, self._literals, self._marks = tokenizer, template, None, None
         self.dialect = dialect or dialect_for(None)      # how this model's prompts and replies are written
+        self.max_output_tokens = 0                   # per-model ceiling, zero leaves the request in control
         self.fit_max_tokens = fit_max_tokens          # clamp the output cap instead of a 400
         self.video_max_tokens = video_max_tokens      # one video's merged tokens over all its groups
         self.grammar = grammar                        # the `grammar` option: every tool or JSON request gets one
@@ -331,10 +332,12 @@ class ServiceCore:
         self.more_samplers = more_samplers            # --more-samplers on: requests may set the MORE_SAMPLERS keys
         # a request's own grammar needs --gbnf-grammar on and an engine started with --grammar
         self.gbnf_grammar = bool(gbnf_grammar and grammar_engine)
+        self.adapter_routes = []
         self.sampling_defaults = dict(sampling_defaults or {})   # the model file's sampling defaults
         self.fifo = threading.Lock()
         self.vram_cv = threading.Condition()            # guards the queued resize; new requests wait while one is queued
         self.vram_queued: dict | None = None            # POST /v1/vram not yet applied: {"reserve_mib": N | None}
+        self.vram_inflight = False                       # a FIFO owner can outlive its queue entry
         self.vram_applied: dict | None = None           # the last one applied: {"reserve_mib": ..., "at": ...}
         self.vram_error: str | None = None              # why the last queued one was refused by the engine
         self.vram_worker: threading.Thread | None = None
@@ -391,6 +394,7 @@ class ServiceCore:
         self.min_free_vram_mib = 0
         self.before_load = None
         self.vram_reserve = None                         # last POST /v1/vram reserve (None: the start's)
+        self._vram_override_applied = False              # what the process has, independent of requests while asleep
         self.reasoning_budget_tokens = 0                 # default thinking budget (0: none)
         self.reasoning_wrap_up_mode = "model"
         self.answer_room: str | int = "auto"             # answer reserve when thinking: "auto" or a fixed token count (0: none)

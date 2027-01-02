@@ -16,8 +16,12 @@ namespace basalt::program {
 namespace {
 
 constexpr size_t kMemoMaxEntries = 200000;   // pieces remembered
-constexpr size_t kMemoMaxPiece = 64;         // longer pieces are merged each time
-static_assert(kMemoMaxPiece <= 255);
+constexpr size_t kMemoMaxPiece = 64;         // raw bytes or output ids per entry
+constexpr size_t kMaxSpaceRun = 4096;        // bound the number of distinct lengths admitted
+constexpr uint8_t kSpaceRun = 255;           // key_len tag for an inline space count
+static_assert(kMemoMaxPiece < kSpaceRun);
+
+constexpr bool inline_key(uint8_t len) { return len <= 8 || len == kSpaceRun; }
 
 // the byte-level spelling: a printable byte stands for itself, the others for U+0100 upward in byte order
 struct ByteAlphabet {
@@ -268,6 +272,8 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
     whole_.clear();
     chars_.clear();
     merges_.clear();
+    leading_ = {};
+    previous_tag_ = 0;
     memo_.clear();
     memo_used_ = 0;
     memo_keys_.clear();
@@ -285,7 +291,7 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
         if (!sc.eat(']')) {
             do {
                 int64_t t = 0;
-                if (!sc.integer(t)) { err = "token_type.json: bad entry"; return false; }
+                if (!sc.integer(t) || t < 0 || t > INT8_MAX) { err = "token_type.json: bad entry"; return false; }
                 types.push_back((int8_t) t);
             } while (sc.eat(','));
         }
@@ -310,7 +316,7 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
         if (!sc.eat('}')) {
             do {
                 int64_t id = 0;
-                if (!sc.str_view(key_sv, key_scratch) || !sc.eat(':') || !sc.integer(id)) {
+                if (!sc.str_view(key_sv, key_scratch) || !sc.eat(':') || !sc.integer(id) || id < 0 || id > INT32_MAX) {
                     raw_.clear();
                     special_.clear();
                     err = "vocab.json: bad entry";
@@ -527,7 +533,7 @@ void Tokenizer::memo_grow() {
     const size_t mask = cap - 1;
     for (const MemoEntry& e : memo_) {
         if (e.key_len == 0) continue;
-        const uint64_t h = e.key_len <= 8
+        const uint64_t h = inline_key(e.key_len)
             ? hash_inline(e.key, e.key_len)
             : hash_bytes(memo_keys_.data() + (uint32_t) e.key, e.key_len);
         size_t s = (size_t) h & mask;
@@ -563,20 +569,23 @@ bool Tokenizer::encode_plain(std::string_view text, std::vector<int32_t>& out, s
                 continue;
             }
         }
-        const bool memoable = n <= kMemoMaxPiece;
+        // A word can take the last space of a run. Key only the complete piece left by the splitter.
+        uint8_t key_len = 0;
+        if (n <= kMemoMaxPiece) key_len = (uint8_t) n;
+        else if (n <= kMaxSpaceRun && *p == ' ' && std::memcmp(p, p + 1, n - 1) == 0) key_len = kSpaceRun;
         uint64_t h = 0;
         uint64_t kw = 0;
         size_t slot = 0;
-        if (memoable) {
+        if (key_len) {
             bool hit = false;
-            if (n <= 8) {
-                kw = pack_key8(p, n);
-                h = hash_inline(kw, n);
+            if (inline_key(key_len)) {
+                kw = key_len == kSpaceRun ? n : pack_key8(p, n);
+                h = hash_inline(kw, key_len);
                 slot = (size_t) h & memo_mask;
                 for (;;) {
                     const MemoEntry& e = memo_data[slot];
                     if (e.key_len == 0) break;
-                    if (e.key_len == (uint8_t) n && e.key == kw) {
+                    if (e.key_len == key_len && e.key == kw) {
                         if (e.ids_len == 1) {
                             out.push_back(e.id_or_off);
                         } else if (e.ids_len > 0) {
@@ -595,7 +604,7 @@ bool Tokenizer::encode_plain(std::string_view text, std::vector<int32_t>& out, s
                 for (;;) {
                     const MemoEntry& e = memo_data[slot];
                     if (e.key_len == 0) break;
-                    if (e.key_len == (uint8_t) n && (uint32_t) (e.key >> 32) == tag &&
+                    if (e.key_len == key_len && (uint32_t) (e.key >> 32) == tag &&
                         std::memcmp(memo_keys_.data() + (uint32_t) e.key, p, n) == 0) {
                         if (e.ids_len == 1) {
                             out.push_back(e.id_or_off);
@@ -613,7 +622,8 @@ bool Tokenizer::encode_plain(std::string_view text, std::vector<int32_t>& out, s
         }
         const size_t before = out.size();
         if (!merge_piece((const uint8_t*) p, n, out, err)) return false;
-        if (memoable && memo_used_ < kMemoMaxEntries) {
+        const size_t ids_len = out.size() - before;
+        if (key_len && memo_used_ < kMemoMaxEntries && ids_len <= kMemoMaxPiece) {
             if ((memo_used_ + 1) * 2 > memo_.size()) {
                 memo_grow();
                 memo_mask = memo_.size() - 1;
@@ -621,9 +631,8 @@ bool Tokenizer::encode_plain(std::string_view text, std::vector<int32_t>& out, s
                 slot = (size_t) h & memo_mask;
                 while (memo_data[slot].key_len != 0) slot = (slot + 1) & memo_mask;
             }
-            const size_t ids_len = out.size() - before;
             uint64_t stored_key = kw;
-            if (n > 8) {
+            if (!inline_key(key_len)) {
                 stored_key = (uint64_t) (uint32_t) memo_keys_.size() | (h & 0xFFFFFFFF00000000ull);
                 memo_keys_.append(p, n);
             }
@@ -634,7 +643,7 @@ bool Tokenizer::encode_plain(std::string_view text, std::vector<int32_t>& out, s
                 id_or_off = (int32_t) memo_ids_.size();
                 memo_ids_.insert(memo_ids_.end(), out.begin() + (std::ptrdiff_t) before, out.end());
             }
-            memo_[slot] = {stored_key, id_or_off, (uint8_t) n, (uint8_t) ids_len, 0};
+            memo_[slot] = {stored_key, id_or_off, key_len, (uint8_t) ids_len, 0};
             ++memo_used_;
         }
     }
@@ -650,15 +659,22 @@ bool Tokenizer::encode(std::string_view text, bool parse_special, const std::vec
     const LiteralSet& set = parse_special ? all_ : always_;
     size_t pos = 0, scan = 0;
     const size_t n = text.size();
-    // text[a, b) between literals, pre-tokenized afresh at each cut inside it; runs come in text order
+    // A cut or an emitted literal already ends a complete, independently pre-tokenized run.
+    // Consider only a leading instruction; leave the last run and later turns alone.
+    auto segment = [&](size_t a, size_t b) -> bool {
+        const auto part = text.substr(a, b - a);
+        if (a <= 128 && b < n && part.size() >= 2048 && part.size() <= (1u << 20))
+            return encode_leading(part, out, err);
+        return encode_plain(part, out, err);
+    };
     size_t next_cut = 0;
     auto encode_run = [&](size_t a, size_t b) -> bool {
         while (next_cut < cuts.size() && cuts[next_cut] <= a) ++next_cut;
         for (; next_cut < cuts.size() && cuts[next_cut] < b; ++next_cut) {
-            if (!encode_plain(text.substr(a, cuts[next_cut] - a), out, err)) return false;
+            if (!segment(a, cuts[next_cut])) return false;
             a = cuts[next_cut];
         }
-        return encode_plain(text.substr(a, b - a), out, err);
+        return segment(a, b);
     };
     const Span* plain_spans = nullptr;
     size_t plain_count = 0;
@@ -740,8 +756,9 @@ bool Tokenizer::encode(std::string_view text, bool parse_special, const std::vec
         out.push_back(hit->id);
         pos = end;
     }
-    if (pos < n && !encode_run(pos, n)) return false;
-    return true;
+    if (pos == n) return true;
+    if (next_cut == cuts.size()) return encode_plain(text.substr(pos), out, err);
+    return encode_run(pos, n);
 }
 
 int32_t Tokenizer::whole_id(std::string_view bytes) const {
@@ -750,6 +767,27 @@ int32_t Tokenizer::whole_id(std::string_view bytes) const {
     if (spm_ || bytes.size() != 1 || raw_.empty()) return -1;
     const int32_t id = byte_id_[(uint8_t) bytes.front()];
     return is_special(id) ? -1 : id;
+}
+
+bool Tokenizer::encode_leading(std::string_view part, std::vector<int32_t>& out, std::string& err) {
+    // A small fixed-cost tag avoids copying one-off segments. Even if two such tags collide,
+    // a hit requires an exact byte comparison after splitting at all cuts and literals.
+    const size_t n = part.size();
+    const uint64_t tag = hash_mix(hash_bytes(part.data(), 32) + n) ^
+                         hash_mix(hash_bytes(part.data() + n / 2, 32)) ^ hash_bytes(part.data() + n - 32, 32);
+    if (leading_.tag == tag && leading_.split == pretokenize_ && leading_.ignore_merges == ignore_merges_ &&
+        leading_.spm == spm_ && part == leading_.text) {
+        out.insert(out.end(), leading_.ids.begin(), leading_.ids.end());
+        return true;
+    }
+    const size_t before = out.size();
+    if (!encode_plain(part, out, err)) return false;
+    if (previous_tag_ == tag && out.size() - before <= (1u << 18)) {
+        leading_ = {tag, pretokenize_, ignore_merges_, spm_, std::string(part),
+                    {out.begin() + (std::ptrdiff_t) before, out.end()}};
+    }
+    previous_tag_ = tag;
+    return true;
 }
 
 }  // namespace basalt::program

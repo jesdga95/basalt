@@ -183,6 +183,8 @@ small or held back (a desktop, another process).
   - **Exact:** the crossings change no bit: the same tokens and logit rows as one card (a diagnostic with both halves on one card,
     drafting on or off). A second card of another model can round differently, so greedy tokens may part: layers 12 to 23 on an
     RTX 5060 Ti score 0.00304 KLD and 97.70 % top-1 over 100 chunks, level with one card ([precision](../precision/inkling2.md)).
+  A conversation on disk belongs to the cut that saved it (one card is a cut too): under another one its rings would lie in another
+  order, so it is not used there and the prompt is read again.
 - `--diag-gpu-cut L` (diagnostic) forces the cut at layer L.
 - **Pictures and sleep:** a picture borrows its room from the first card's experts; a sleep moves both cards' state.
 

@@ -236,9 +236,11 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32, 2) block_scores_rg_kernel(co
     pdl_launch_dependents();
     pdl_wait();
     if (skip_identity) {
+        // Each warp checks a full window in parallel, including the transition to sparse rows.
         bool all = true;
-        for (int q = 0; q < nq; ++q) all = all && steps[q * kStepCount + kStepNKv] <= steps[q * kStepCount + kStepWidth];
-        if (all) return;
+        for (int q = threadIdx.x & 31; q < nq; q += 32)
+            all &= steps[q * kStepCount + kStepNKv] <= steps[q * kStepCount + kStepWidth];
+        if (__all_sync(0xffffffffu, all)) return;
     }
     {   // this CTA row's queries
         const int q0 = (int) blockIdx.y * NQ;

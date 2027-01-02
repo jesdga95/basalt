@@ -1,0 +1,39 @@
+{
+  "submitter": "zhou",
+  "date": "2026-12-30",
+  "commit": "09a63c2896",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "3.0 x8",
+      "h2d_gbps": 7.0,
+      "sm_mhz": 2820,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 121,
+  "cpu": "Intel Xeon CPU E5-2680 v4, 14 cores",
+  "ram_gbps": 57.9,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 2231.0,
+  "prefill_64k_tps": 4134.9,
+  "decode_tps": 257.0,
+  "decode_conv_tps": 108.1,
+  "decode_struct_tps": 487.0,
+  "decode_prose_tps": 115.8,
+  "accept_conv_pct": 49.8,
+  "accept_struct_pct": 97.1,
+  "accept_prose_pct": 54.6,
+  "draft_len_conv": 2.0,
+  "draft_len_struct": 18.0,
+  "draft_len_prose": 1.5,
+  "engine_args": "--gpu 0 --max-context 59375 --kv int8",
+  "notes": "Heretic abliterated MXFP4 pack, stock 0.12.0, Linux, no other service running"
+}

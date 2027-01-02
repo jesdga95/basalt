@@ -233,7 +233,13 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
         }
         ar_handoff();
         tp_peer_->ar_handoff();
-        if (!sample_rows(R, err, false)) return false;
+        if (!sample_rows(R, err, false)) {
+            // both ranks' windows are launched and running: drain them before reporting the failure, as the
+            // ple_defer failure above does, so the next window does not launch beside a finished-but-unwaited one
+            (void) cudaStreamSynchronize(cs_);
+            { const OnDevice on1(tp_peer_->device_); (void) cudaStreamSynchronize(tp_peer_->cs_); }
+            return false;
+        }
         if (taps_hook_) {
             const std::function<void()> f = std::move(taps_hook_);
             taps_hook_ = nullptr;
@@ -296,8 +302,7 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
     } fold_end{fold_ != nullptr ? this : nullptr};
     if (fold_ != nullptr) fold_launched(rows, S);
     (void) cudaStreamQuery(cs_);
-    volatile uint32_t* const seq = h_seq_;
-    volatile uint32_t* const flag = h_flag_;
+    std::atomic_ref<uint32_t> seq(*h_seq_);
     const int64_t steps = ar_on() ? 0 : le_ - lb_;   // the zero-doorbell graph rings no layer
     if (ple_defer_n_ > 0) {   // the GPU runs the window's head while the rows are gathered; the graph waits for the hand-off
         const size_t n = ple_defer_n_;
@@ -316,14 +321,14 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
         auto last_flush = a;
         uint32_t spins = 0;
         progress_at("verify batch: waiting for the GPU to reach layer", l);
-        while (*seq < want) {
+        while (seq.load(std::memory_order_acquire) < want) {
             basalt::platform::cpu_relax();
             if ((++spins & 1023u) != 0) continue;
             const auto now = Clock::now();
             if (now - last_flush > std::chrono::microseconds(2000)) {
                 last_flush = now;
                 const cudaError_t q = cudaStreamQuery(cs_);
-                if (q != cudaErrorNotReady && *seq < want) {
+                if (q != cudaErrorNotReady && seq.load(std::memory_order_acquire) < want) {
                     const cudaError_t release_status = release_gpu_waits(5000);
                     err = "verify batch: layer " + std::to_string(l) + " never rang (" +
                           (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")" +
@@ -351,29 +356,31 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
         progress_tick();
         std::atomic_thread_fence(std::memory_order_seq_cst);
         basalt::platform::store_fence();
-        if (*(volatile uint32_t*) h_flagA_ != want) {        // the pool did not publish a plan: an empty one
+        if (std::atomic_ref<uint32_t>(*h_flagA_).load(std::memory_order_acquire) < want) {        // the pool did not publish a plan: an empty one
             sink_.counts[0] = 0;
             sink_.counts[1] = 0;
             sink_.counts[2] = 0;
             sink_.start[0] = 0;
             sink_.start2[0] = 0;
             std::atomic_thread_fence(std::memory_order_seq_cst);
-            *(volatile uint32_t*) h_flagA_ = want;
+            raise_flag(h_flagA_, want);
             raise_flag(h_flagB_, want);
         }
-        *flag = want;
+        raise_flag(h_flag_, want);
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);
     }
     // the sampling is queued behind the window's graph before the host waits for it: the picks' launches overlap the graph's
     // tail instead of following its wait (the stream orders them; a window that fails is discarded whole, its picks with it)
     const bool tail_sample = le_ >= g.n_layers;
-    if (tail_sample && !sample_rows(R, err, false)) return false;
+    std::string head_err;   // even a failed head must wait for the window and its peers before the fold ends
+    const bool head_ok = !tail_sample || sample_rows(R, head_err, false);
     progress_at("verify batch: waiting for the GPU to finish the window", R);
     const cudaError_t se = cudaStreamSynchronize(cs_);
     ms_stage_run += ms_since(run0);
     const bool dm_ok = !dm || dm_end(err);
     if (!window_intact(err) || !dm_ok) return false;
+    if (!head_ok) { err = head_err; return false; }
     if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
     if (!basalt::core::cuda_drain_error("the batch window's end")) {
         err = "verify batch: an error latched at the window's end";
@@ -477,9 +484,7 @@ int Verifier::batch_head_keep(int S) const {
         const SamplerParams& sp = slot_sp_[(size_t) last_rows_[t]];
         if (sp.logit_bias != nullptr) return 0;
         if (sp.n_drawn > 0) return 0;
-        if (bh_d_ != nullptr && sp.penalty_last_n > 0 &&
-            (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f))
-            return 0;
+        if (bh_d_ != nullptr && penalized(sp)) return 0;
         const bool greedy = sp.greedy || sp.temperature <= 0.0f;
         if (greedy) {
             any_greedy = true;
@@ -511,7 +516,7 @@ bool Verifier::sample_rows(int S, std::string& err, bool sync) {
         pen_any = pen_any || pen;
         rows[(size_t) t] = sp;
     }
-    if (exact && !exact_head_rows(S, err)) return false;
+    if (exact && !exact_head_rows(err)) return false;
     const bool any = basalt::models::qwen4exp::draw_slot_rows(head_logits_, (int) n_vocab_, rows, pen_any ? bh_d_ : nullptr,
                                                               pen_any ? bh_len_ : 0, m_out_, cs_);
     if (any && sync && cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }

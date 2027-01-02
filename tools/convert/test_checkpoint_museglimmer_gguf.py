@@ -49,11 +49,14 @@ def widen(raw: bytes) -> np.ndarray:
     return (np.frombuffer(raw, "<u2").astype("<u4") << 16).view("<f4")
 
 
-def q8_embedding(tens: dict, base: str) -> bytes:
+def q8_embedding(tens: dict, base: str, reference=False) -> bytes:
     c = np.frombuffer(tens[base + ".weight"][2], np.uint8).reshape(T.V, -1)
     sc = E4M3[np.frombuffer(tens[base + ".weight_scale"][2], np.uint8)].reshape(T.V, -1)
     v = np.stack([E2M1[c & 15], E2M1[c >> 4]], 2).reshape(T.V, -1, 16) * sc[:, :, None]
     v = (v * np.frombuffer(tens[base + ".weight_scale_2"][2], "<f4")[0]).reshape(-1, 32)
+    if reference:
+        from quant_codecs import q8_0
+        return q8_0(v)
     d = (np.abs(v).max(1) / 127).astype("<f2")
     q = np.clip(np.rint(v / np.where(d > 0, d, 1).astype(np.float32)[:, None]), -127, 127).astype(np.int8)
     return b"".join(a.tobytes() + b.tobytes() for a, b in zip(d, q))
@@ -92,8 +95,13 @@ def model_gguf(rel: T.Release, d: pathlib.Path, out: pathlib.Path, change=None):
     if change == "nvfp4 embedding":
         fp4(w, rel.tens, T.TEXT + "embed_tokens", "token_embd")
     else:
-        emb = bytearray(q8_embedding(rel.tens, T.TEXT + "embed_tokens"))
-        if change == "embedding":
+        emb = bytearray(q8_embedding(rel.tens, T.TEXT + "embed_tokens", change == "reference"))
+        if change in ("max scale", "zero codes"):
+            emb[0:2] = np.array([65504], "<f2").tobytes()
+            emb[2:34] = bytes(32)
+            if change == "max scale":
+                emb[2] = 127
+        elif change == "embedding":
             emb[5 * 34 * (T.H // 32) + 9] ^= 0x40
         elif change in BAD_SCALES:
             emb[0:2] = np.array([BAD_SCALES[change]], "<f2").tobytes()
@@ -222,13 +230,32 @@ class MuseGlimmerGgufTest(unittest.TestCase):
             self.assertEqual(got, {n: t for n, t in want.items() if extra or not n.startswith("dflash.")})
 
     def test_refusals(self):
-        for change, text in (("embedding", "embedding was changed"), *((c, "not finite") for c in BAD_SCALES),
+        for change, text in (("embedding", "embedding was changed"), ("max scale", "embedding was changed"),
+                             ("zero codes", "embedding was changed"), *((c, "not finite") for c in BAD_SCALES),
                              ("norm", "not BF16"), ("extra", "blk.0.unknown.weight")):
             model_gguf(self.rel, self.d / "rel", self.d / "x.gguf", change)
             r = run("--gguf", self.d / "x.gguf", "--checkpoint", self.d / "rel", "--out", self.d / "x.basalt")
             self.assertNotEqual(r.returncode, 0)
             self.assertIn(text, r.stdout + r.stderr)
             self.assertFalse((self.d / "x.basalt").exists())
+
+    def test_reference_q8_rounding(self):
+        gguf = self.d / "reference.gguf"
+        model_gguf(self.rel, self.d / "rel", gguf, "reference")
+        r = run("--gguf", gguf, "--checkpoint", self.d / "rel", "--out", self.d / "reference.basalt")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_nonfinite_release_embedding(self):
+        bad = self.d / "bad"
+        shutil.copytree(self.d / "rel", bad)
+        tens = dict(self.rel.tens)
+        name = T.TEXT + "embed_tokens.weight_scale"
+        dtype, shape, raw = tens[name]
+        tens[name] = (dtype, shape, b"\x7f" + raw[1:])
+        T.write_safetensors(bad / "model-00001-of-00001.safetensors", tens)
+        r = run(*self.src[:3], bad, "--out", self.d / "bad.basalt")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("not finite", r.stderr)
 
     def test_a_glimmer_gguf_alone_is_refused(self):
         r = run("--gguf", self.d / "m.gguf", "--no-vision", "--out", self.d / "y.basalt")

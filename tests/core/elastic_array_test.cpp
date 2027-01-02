@@ -3,6 +3,7 @@
 // gives back what it mapped. Needs a CUDA device; skips (77) without one.
 #include "basalt/core/device.hpp"
 #include "basalt/core/elastic_array.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/kv_reservoir.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/vmm.hpp"
@@ -52,7 +53,11 @@ int main() {
     check(a.backed() == 0 && a.capacity() >= step * 12 + 12345, "nothing is backed after open");
     check(a.growth(1) == step && a.growth(step) == step && a.growth(step + 1) == 2 * step, "growth rounds up to whole steps");
     check(a.growth(a.capacity() + 1) == 0, "growth of more than the range is 0 (ensure refuses it)");
-    check(a.ensure(step / 3, 0, err) && a.backed() == step, "the first ensure backs one step");
+    check(!a.ensure(step / 3, UINT64_MAX, err) && err.find("VRAM reserve") != std::string::npos,
+          "a reserve larger than the card refuses growth");
+    check(a.backed() == 0 && a.usable() && !a.out_of_memory(), "reserve refusal leaves the array unchanged");
+    err.clear();
+    check(a.ensure(step / 3, 64ull << 20, err) && a.backed() == step, "a modest reserve allows the first step");
     check(a.growth(step / 3) == 0, "growth of what is backed is 0");
     uint8_t* const base = a.data();
     std::vector<uint8_t> want(step);
@@ -91,6 +96,18 @@ int main() {
     check(a.backed() == step * 6, "trim inside a tail extent retains that extent");
     a.trim(step * 3);
     check(a.backed() == step * 3, "trim at the grow boundary returns it");
+    if (basalt::platform::gpu_memory_pages()) {
+        // Exercise the gap between process and card budgets when present, allowing for movement between reads.
+        size_t free_b = 0, total = 0, avail = 0;
+        constexpr size_t margin = 64ull << 20;
+        check(basalt::core::gpu_mem_info(&free_b, &total) == cudaSuccess, "read free memory before growth");
+        const size_t reserve = free_b + margin;
+        check(basalt::core::gpu_mem_info_after_reserve(reserve, &avail, nullptr) == cudaSuccess, "read growth budget");
+        if (avail >= step + margin) {
+            check(a.ensure(step * 4, reserve, err) && a.backed() == step * 4, "growth uses the reported budget above the reserve");
+            a.trim(step * 3);
+        }
+    }
     {   // a large single-shot grow (e.g. a slot's first prompt of 150k+ tokens) must still trim cleanly when a shorter
         // prompt arrives, both with default step_granules and with PooledKv's step_granules=1
         ElasticArray big;
@@ -266,6 +283,19 @@ int main() {
         d.trim(0, &res);
         check(res.owned_pages() == 0, "a trim releases them");
     }
+    {   // the copy of a shared page the page source has no page for: the page stays shared, and the copy works once one comes
+        basalt::core::KvReservoir res;
+        ElasticArray src, dst;
+        check(res.open(gran, scarce) && src.open(gran, err, 1, true) && dst.open(gran, err, 1, true),
+              "open a reservoir that runs out and two arrays");
+        left = 1;
+        check(src.ensure(gran, 0, err, nullptr, &res) && dst.share_prefix_from(src, gran, err) == gran, "share the only page");
+        check(!dst.privatize_from(0, 0, err, nullptr, &res) && dst.out_of_memory() && dst.usable(),
+              "a copy past the pages the card gives is out of memory");
+        check(dst.shared_bytes() == gran, "its page stays shared");
+        left = 1;
+        check(dst.privatize_from(0, 0, err, nullptr, &res) && dst.shared_bytes() == 0, "the copy works once a page comes");
+    }
     if (int dev = 0; cudaGetDevice(&dev) == cudaSuccess && !basalt::core::device_is_integrated(dev)) {
         // a grow past what the card has is out of memory wherever the driver says so (making the pages, or giving access to
         // them): nothing stays mapped, and the array still grows
@@ -290,11 +320,18 @@ int main() {
         check(src.ensure(gran, 0, err) && dst.share_prefix_from(src, gran, err) == gran, "share one granule");
         for (uint64_t step = all; step >= gran; step = step / 2 / gran * gran)
             while (fill.backed() + step <= all && fill.ensure(fill.backed() + step, 0, err)) {}
-        check(fill.out_of_memory() && fill.usable() && fill.backed() > 0, "fill the card");
-        check(!dst.privatize_from(0, 0, err) && dst.out_of_memory() && dst.usable(), "a copy on a full card is out of memory");
-        check(dst.shared_bytes() == gran, "the page stays shared");
-        fill.trim(0);
-        check(dst.privatize_from(0, 0, err) && dst.shared_bytes() == 0, "the copy works once the card has the page");
+        // a driver that pages device memory can back more than the card has, and then has a page for the copy too
+        const bool pages = basalt::platform::gpu_memory_pages();
+        check(fill.usable() && fill.backed() > 0 && (fill.out_of_memory() || (pages && fill.backed() == all)), "fill the card");
+        if (dst.privatize_from(0, 0, err)) {
+            check(pages, "a copy on a full card is refused where the driver does not page");
+            check(dst.shared_bytes() == 0, "a copied page is no longer shared");
+        } else {
+            check(dst.out_of_memory() && dst.usable(), "a copy on a full card is out of memory");
+            check(dst.shared_bytes() == gran, "the page stays shared");
+            fill.trim(0);
+            check(dst.privatize_from(0, 0, err) && dst.shared_bytes() == 0, "the copy works once the card has the page");
+        }
     }
     {   // a session's back that maps its first cache and fails on its second gives the first one's pages back, so nothing
         // stays pinned that a trim could not reach; pages_growth counts from nothing, growth from what is backed

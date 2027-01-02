@@ -81,11 +81,12 @@ void attn_qk_prepare(const float* q_full, const float* k, const float* v, const 
                      float eps, const RopeSpec& rope, const int32_t* pos, int64_t T, int n_head, int n_kv,
                      float* q_out, uint16_t* k_cache, uint16_t* v_cache, int64_t cell0, void* stream, int hd = 256,
                      bool gated = true, int64_t cap = 0, const int32_t* cell0_dev = nullptr, KvInt8 q8 = {}, KvFar far_kv = {});
-/// attn_qk_prepare for a batch window's segments in one launch (gated, hd 256) reading segment bounds, positions and
+/// attn_qk_prepare for a batch window's segments in one launch reading segment bounds, positions and
 /// cache addresses from device memory (`meta`, `kv[k * kv_stride]`); bitwise one call per segment.
 void attn_qk_prepare_segs_dev(const float* q_full, const float* k, const float* v, const float* q_norm, const float* k_norm,
                               float eps, const RopeSpec& rope, const int32_t* pos, int rows, int n_head, int n_kv,
-                              float* q_out, const AttnBatchMeta* meta, const AttnSegKv* kv, int kv_stride, void* stream);
+                              float* q_out, const AttnBatchMeta* meta, const AttnSegKv* kv, int kv_stride, void* stream,
+                              int hd = 256, bool gated = true, int64_t cap = 0);
 /// attn_qk_prepare for a batch window's segments in one launch (gated, hd 256): rows row0[k] .. row0[k + 1] are segment k's,
 /// written to its caches (kc/vc or q8, far) from cell *cell0[k] on; the same bits as one call a segment.
 struct PrepSegs {
@@ -97,6 +98,7 @@ struct PrepSegs {
     int64_t cell_host[kWindowSegsMax] = {};   ///< a segment's first cell when it has no cell0 pointer
     KvInt8 q8[kWindowSegsMax] = {};
     KvFar far_kv[kWindowSegsMax] = {};
+    const KvRingPtrs* kv_dev = nullptr;       ///< optional device [n] fp16 K/V ring base pointers (overrides kc/vc)
 };
 void attn_qk_prepare_segs(const float* q_full, const float* k, const float* v, const float* q_norm, const float* k_norm,
                           float eps, const RopeSpec& rope, const int32_t* pos, int n_head, int n_kv, float* q_out,
@@ -141,14 +143,19 @@ void dyn_conv2_add_norm_pack(const float* x, const float* dyn, int64_t ld_dyn, c
 /// Philox's draft stream at (seed, pos0 + position).  q_ids / q_p (optional, device [n][top]): the candidates and the
 /// distribution the pick came from (one-hot at the best for an argmax pick), what speculative sampling keeps drafts by.
 struct CandidateDraw {
+    struct Alternate {
+        int32_t id;
+        float ratio;   // exp(score - best), zero when there is no other finite candidate
+    };
     float temperature = 0.0f;
     uint64_t seed = 0;
     int64_t pos0 = 0;
     int32_t* q_ids = nullptr;
     float* q_p = nullptr;
+    Alternate* alternate = nullptr;   ///< optional second choice per position on a candidate path
 };
-/// A selector's shortlisted codebooks: pred and succ hold the listed tokens' rows only, token id's at row col_of[id]; a token
-/// not listed (col_of -1) reads its row from pred_all / succ_all, the whole tables in memory the device reads (mapped host
+/// A selector's cached codebooks: pred and succ hold the listed tokens and cached context rows at col_of[id]. A token
+/// outside that cache (col_of -1) reads its row from pred_all / succ_all, the whole tables in memory the device reads (mapped host
 /// memory).  The rows are the same values either way, so the scores are the same bits.  Null col_of: pred and succ are
 /// the whole tables.
 struct SelectorRows {
@@ -171,11 +178,13 @@ void candidate_path(const float* lp_rows, int stride, int top, const float* h, c
 size_t candidate_path_pair_floats(int n, int top);
 /// candidate_path for `nslots` blocks in one launch: slot s takes lp_rows + s * lp_slot, h + s * h_slot, anchor + s *
 /// anchor_slot and writes ids / conf at s * out_slot; every slot's result is that of its own candidate_path call.
+/// Optional `c_scale` is the same device array of n pair multipliers as in candidate_path, shared across slots.
 /// When `draws` is non-null, slot s uses device array entry `draws[s]` (else default argmax draw, no q outputs).
 void candidate_path_slots(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred,
                           const uint16_t* succ, int rank, const int32_t* anchor, int n, int32_t* ids, float* conf, int nslots,
                           int64_t lp_slot, int64_t h_slot, int64_t anchor_slot, int64_t out_slot, void* stream,
-                          const SelectorRows& sel = {}, const CandidateDraw* draws = nullptr);
+                          const SelectorRows& sel = {}, const CandidateDraw* draws = nullptr,
+                          const float* c_scale = nullptr);
 
 /// Compact UBTree proposal (up to 32 nodes, node 0 = anchor) built on the GPU from depth-conditioned bigram scores.
 struct DraftTree {
@@ -213,15 +222,5 @@ struct KvCompactPlan {
     int n_planes;
 };
 void compact_tree_kv(const KvCompactPlan& plan, int64_t pos0, TreePath path, void* stream);
-
-/// Output of GPU SpecInfer multi-child tree rejection sampling.
-struct TreeVerifyOut {
-    int32_t path[32];     // accepted node indices (path[0] = 0, length = len)
-    int32_t tokens[32];   // accepted draft tokens + final bonus token (length = len)
-    int32_t len;          // 1..T (accepted = len - 1)
-};
-/// SpecInfer multi-child rejection sampling over a verified DraftTree at temperature > 0.
-void tree_verify_sample(const float* logits, int n_vocab, int T, const DraftTree* tree, const int32_t* fallback_picks,
-                        float temperature, uint64_t seed, uint64_t counter, TreeVerifyOut* out, void* stream);
 
 }  // namespace basalt::kernels

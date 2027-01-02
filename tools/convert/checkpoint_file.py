@@ -8,6 +8,7 @@ import re
 import numpy as np
 
 import model_sections as S
+from quant_codecs import _round_bf16  # noqa: F401
 
 
 NVFP4 = S.NVFP4
@@ -39,7 +40,7 @@ class Checkpoint:
         self.config = json.loads(cfg.read_text(encoding="utf-8"))
         self.text = self.config.get("text_config", self.config)
         self.files = sorted(self.dir.glob("*.safetensors")) + sorted(self.dir.glob("tensors/*.safetensors"))
-        shard = r"model\.safetensors" if single else r"model-\d+-of-\d+\.safetensors"
+        shard = r"model\.safetensors" if single else r"model(?:-q-model)?-\d+-of-\d+\.safetensors"
         self.shards = [p for p in self.files if re.fullmatch(shard, p.name)]
         if not self.shards:
             raise S.ConvertError(f"{self.dir}: no model-NNNNN-of-NNNNN.safetensors shards")

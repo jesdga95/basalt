@@ -256,12 +256,22 @@ class GgufCheckpoint(GgufTensors):
             if not np.isfinite(step).all():     # a NaN allowance would let any value pass
                 row = r0 + int(np.argwhere(~np.isfinite(step))[0, 0])
                 raise S.ConvertError(f"token_embd.weight: row {row} has a Q8_0 scale that is not finite")
-            # half a step, and what rounding the step itself to fp16 moves the largest code (127) by
-            room = 0.501 * np.abs(step) + 64 * np.abs(np.spacing(d)).astype(np.float32)
             c = self.raw_rows(base + ".weight", r0, n, half)
             v = np.stack([C.E2M1[c & 15], C.E2M1[c >> 4]], axis=2).reshape(n, K // 16, 16)
             v *= (C.E4M3[self.raw_rows(base + ".weight_scale", r0, n, K // 16)] * s2)[:, :, None]
-            off = np.abs(q[:, :, 2:].view(np.int8) * step - v.reshape(n, K // 32, 32)) > room
+            v = v.reshape(n, K // 32, 32)
+            expected = np.abs(v).max(axis=2, keepdims=True) / np.float32(127)
+            if not np.isfinite(expected).all():
+                row = r0 + int(np.argwhere(~np.isfinite(expected))[0, 0])
+                raise S.ConvertError(f"token_embd.weight: row {row} of the release is not finite")
+            # Check the scale itself before allowing half a step of error: a huge scale could hide a zeroed block.
+            # Half an FP16 ulp plus leeway for FP32 arithmetic, including at subnormal and maximum finite scales.
+            _, exponent = np.frexp(np.maximum(expected, np.float32(np.finfo(np.float16).tiny)))
+            delta = np.abs(step - expected)
+            bad_scale = delta > 0.501 * np.ldexp(np.float32(1), exponent - 11)
+            # Quantizers can round codes against either the original or the stored scale.
+            room = 0.501 * np.maximum(step, expected) + 127 * delta
+            off = bad_scale | (np.abs(q[:, :, 2:].view(np.int8) * step - v) > room)
             if off.any():
                 row = r0 + int(np.argwhere(off.any(axis=(1, 2)))[0, 0])
                 raise S.ConvertError(f"token_embd.weight: row {row} is not the release's; this model's embedding was "

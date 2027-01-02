@@ -68,6 +68,22 @@ int cgroup_reserve_cases() {
         check(v1 ? "v1 namespace root" : "v2 namespace root",
               host_available_memory(m, (dir / "meminfo").string(), (dir / "self").string(), root.string()) &&
                   ram_usable(m, gib(32)) == gib(58));
+#if defined(__linux__)
+        const auto sibling = v1 ? root / "memory-other" : dir / "v2-other";
+        fs::create_directory(sibling);
+        set_limit(sibling, 13);
+        std::ofstream(dir / "self") << (v1 ? "5:memory:/../memory-other" : "0::/../v2-other") << "\n";
+        HostMemory outside;
+        check(v1 ? "v1 outside namespace" : "v2 outside namespace",
+              host_available_memory(outside, (dir / "meminfo").string(), (dir / "self").string(), root.string()) &&
+                  ram_usable(outside, gib(32)) == gib(58));
+        // An overlong component makes stat fail with ENAMETOOLONG. The visible root still limits the process.
+        std::ofstream(dir / "self") << (v1 ? "5:memory:/" : "0::/") << std::string(4096, 'x') << "\n";
+        HostMemory fallback;
+        check(v1 ? "v1 lookup error" : "v2 lookup error",
+              host_available_memory(fallback, (dir / "meminfo").string(), (dir / "self").string(), root.string()) &&
+                  ram_usable(fallback, gib(32)) == gib(58));
+#endif
     }
     // The ZFS cache gives back its evictable buffers down to its minimum size, and MemAvailable leaves them out.
     {
@@ -98,6 +114,30 @@ int cgroup_reserve_cases() {
         std::ofstream(box / "memory.stat") << "inactive_file 0\nfile_dirty 0\nfile_writeback 0\n";
         check("ARC: a cgroup's room still caps it", host_available_memory(m, mi, (dir / "self").string(), dir.string(), at) &&
                                                         m.available == gib(40) && m.host_available == gib(114));
+        // Load-check diagnostics: include cgroup limit, current and file cache when a cgroup binds, omit when host binds.
+        const auto scope = dir / "tight.scope";
+        fs::create_directories(scope);
+        std::ofstream(dir / "self_scope") << "0::/tight.scope\n";
+        std::ofstream(scope / "memory.max") << gib(4);
+        std::ofstream(scope / "memory.current") << gib(3.5);
+        std::ofstream(scope / "memory.stat")
+            << "file " << gib(0.5) << "\nshmem " << gib(0.25) << "\ninactive_file " << gib(0.25)
+            << "\nfile_dirty 0\nfile_writeback 0\n";
+        RamLoadCheck cg_check;
+        const bool cg_ok = ram_load_check_sample(gib(1), cg_check, mi, (dir / "self_scope").string(), dir.string());
+        const std::string cg_msg = ram_load_check_message(cg_check, gib(1));
+        check("load check: cgroup-v2 records limit/current/file",
+              cg_ok && cg_check.source == "cgroup-v2" && cg_check.leaf && cg_check.cgroup_limit == gib(4) &&
+                  cg_check.cgroup_current == gib(3.5) && cg_check.cgroup_file == gib(0.5) &&
+                  cg_msg.find("limit 4096 MiB, current 3584 MiB, file 512 MiB") != std::string::npos &&
+                  cg_msg.find("102400 MiB on host, 1024 MiB required, 1024 MiB reserve") != std::string::npos);
+        RamLoadCheck host_check;
+        const bool host_ok = ram_load_check_sample(gib(200), host_check, mi, self, dir.string());
+        const std::string host_msg = ram_load_check_message(host_check, gib(2));
+        check("load check: host-limited omits cgroup counters",
+              host_ok && host_check.cgroup_limit == 0 &&
+                  host_msg == "RAM load check: 102400 MiB available (MemAvailable), 102400 MiB on host, "
+                              "204800 MiB required, 2048 MiB reserve");
     }
     fs::remove_all(dir);
     // 128G host / 115G avail / 72G cgroup (0.5G used -> 71.5G avail) / 32G reserve

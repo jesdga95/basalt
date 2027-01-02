@@ -13,6 +13,9 @@ Shared::~Shared() {
     }
     if (kv_copy) cudaStreamDestroy(kv_copy);
     if (draft_done) cudaEventDestroy(draft_done);
+    for (cudaEvent_t e : batch_ev)
+        if (e) cudaEventDestroy(e);
+    if (batch_dev_h) cudaFreeHost(batch_dev_h);
     for (void* p : bufs) cudaFree(p);
 }
 
@@ -22,7 +25,8 @@ namespace {
 // Shared::init allocates and what attach_bytes counts. Only the main window runs the head.
 template <class A>
 void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Shared::Role role, bool drafter, bool has_stq,
-                bool mx8, size_t kv_stage_bytes = 0, int kv_stage_slots = 0, bool text_split = false, bool split = false) {
+                bool mx8, size_t kv_stage_bytes = 0, int kv_stage_slots = 0, bool text_split = false, bool split = false,
+                bool has_stq_drafter = false) {
     const bool main = role == Shared::Role::Main;
     const bool blog = main && sessions > 1;
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, QG = 2 * qd + 2 * (int64_t) g.n_kv * g.hd;
@@ -40,7 +44,7 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
     // A lone text split keeps its prompt buffers resident and stages host KV separately.
     // Its head runs between prompts. The image encoder can park these planes, so never
     // capture a pointer into them with vision enabled.
-    const bool reuse = text_split && sessions == 1 && R > kRows && R * g.vocab_rows() <= (int64_t) kChunk * E;
+    const bool reuse = text_split && sessions == 1 && R > kRows && R * g.vocab_rows() <= (int64_t) g.chunk * E;
     const bool drafts = role != Shared::Role::Later && drafter && g.draft.layers > 0;
     const int64_t B = main ? (blog ? R : kRows) : 0;
     const int64_t attn = (int64_t) attn_scratch_floats(kRows, g.n_head, g.hd);   // (attn_rows' groups)
@@ -63,6 +67,19 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
         s.ad_z = f((int64_t) bk::adapter::scratch_floats(bk::adapter::kMaxDests, R, g.adapter_rank));
     }
     s.tree = (int32_t*) a((size_t) kRows * (kTreeSlots + 1) * 4);
+    if (main && sessions > 1 && !split) {
+        auto up16 = [](size_t n) { return (n + 15) & ~(size_t) 15; };
+        constexpr size_t kChunks = kBatchRows / kRows;
+        const int max_slots = std::min(sessions, bk::kWindowSegsMax);
+        s.batch_dev_slots = max_slots;
+        s.batch_dev_grp_off = up16(sizeof(bk::WindowSegs));
+        s.batch_dev_kv_off = up16(s.batch_dev_grp_off + 2 * kChunks * sizeof(AttnGroupDev));
+        const size_t kv_bytes = (size_t) max_slots * (size_t) g.n_layers * sizeof(SegKv);
+        s.batch_dev_dmeta_off = up16(s.batch_dev_kv_off + kv_bytes);
+        s.batch_dev_dkv_off = up16(s.batch_dev_dmeta_off + sizeof(bk::AttnBatchMeta));
+        s.batch_dev_bytes = (size_t) batch_dev_bytes(g, drafts, max_slots);
+        s.batch_dev = a(s.batch_dev_bytes);
+    }
     // Side prefill runs body with zero head rows and commits the context. It never proposes a block.
     if (drafts) lay_draft(s.draft, g, R, B, a, battn);
     window_workspace(g, s.ws.partial_floats, s.ws.tickets_n, mx8);
@@ -73,9 +90,16 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
         s.ws.partial = f((int64_t) s.ws.partial_floats);
         s.ws.tickets = (int32_t*) a(s.ws.tickets_n * 4);
     }
-    if (has_stq) {
-        const int64_t max_k = std::max<int64_t>(2 * std::max(E, qd), g.n_ff);
-        const int64_t max_out = std::max<int64_t>(g.n_ff, QG);
+    if (has_stq || (drafts && has_stq_drafter)) {
+        int64_t max_k = has_stq ? std::max<int64_t>(2 * std::max(E, qd), g.n_ff) : 0;
+        int64_t max_out = has_stq ? std::max<int64_t>(g.n_ff, QG) : 0;
+        if (drafts && has_stq_drafter) {
+            const DraftGeometry& d = g.draft;
+            const int64_t dq = (int64_t) d.n_head * d.hd, dk = (int64_t) d.n_kv * d.hd;
+            const int64_t dyn = d.conv_group > 0 ? 4 * E / d.conv_group : 0;
+            max_k = std::max<int64_t>({max_k, 2 * std::max<int64_t>(E, B > 0 ? dq : 0), B > 0 ? (int64_t) d.n_ff : 0});
+            max_out = std::max<int64_t>({max_out, E, dk, B > 0 ? std::max<int64_t>({(int64_t) d.n_ff, dq, dyn, (int64_t) d.rank}) : 0});
+        }
         void* p = a(stq_decode_scratch_bytes((int) R, max_k, max_out));
         stq_decode_scratch_init(s.stq, p, (int) R, max_k, max_out);
     }
@@ -110,6 +134,21 @@ void lay_own(int32_t*& pick, float*& lp, DraftState* ds, const Geometry& g, int 
 
 }  // namespace
 
+uint64_t batch_dev_bytes(const Geometry& g, bool drafter, int sessions) {
+    auto up16 = [](size_t n) { return (n + 15) & ~(size_t) 15; };
+    constexpr size_t kChunks = kBatchRows / kRows;
+    const int max_slots = std::clamp(sessions, 1, bk::kWindowSegsMax);
+    const size_t grp_off = up16(sizeof(bk::WindowSegs));
+    const size_t kv_off = up16(grp_off + 2 * kChunks * sizeof(AttnGroupDev));
+    const size_t kv_bytes = (size_t) max_slots * (size_t) g.n_layers * sizeof(SegKv);
+    const size_t dmeta_off = up16(kv_off + kv_bytes);
+    const size_t dkv_off = up16(dmeta_off + sizeof(bk::AttnBatchMeta));
+    const size_t dkv_bytes = (drafter && g.draft.layers > 0)
+        ? (size_t) max_slots * (size_t) g.draft.layers * sizeof(bk::AttnSegKv)
+        : 0;
+    return (uint64_t) up16(dkv_off + dkv_bytes);
+}
+
 uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter, int rows, bool kv_host_vmm,
                       int kv_stage_slots, bool text_split, bool split) {
     const Geometry& g = pack.geo;
@@ -124,13 +163,16 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
     const size_t kv_stage = (kv_host_vmm && slots > 0) ? (size_t) context * (size_t) kv_cell_bytes(kv, g.n_kv, g.hd) : 0;
     {
         Shared s;
-        lay_shared(s, g, std::max(rows, window_rows(sessions)), sessions, count, Shared::Role::Main, use_draft, pack.has_stq, pack.mx8,
-                   kv_stage, slots, text_split, split);
-        if (sessions > 1) lay_shared(s, g, kRows, 1, count, Shared::Role::Side, use_draft, pack.has_stq, pack.mx8, 0, 0, false, split);
+        lay_shared(s, g, std::max(rows, window_rows(sessions)), sessions, count, Shared::Role::Main, use_draft, pack.stq_trunk(), pack.mx8,
+                   kv_stage, slots, text_split, split, pack.stq_drafter());
+        if (sessions > 1)
+            lay_shared(s, g, kRows, 1, count, Shared::Role::Side, use_draft, pack.stq_trunk(), pack.mx8, 0, 0, false, split,
+                       pack.stq_drafter());
     }
     const int64_t stage_cells = kv_host_vmm ? context : 0;
     const size_t min_stage_bytes = (kv_host_vmm && sessions == 1) ? host_vmm_alias_bytes(g, context, kv) : 0;
-    sum += core::cuda_malloc_bytes(PromptPath::bytes(g, use_draft, pack.has_stq, stage_cells, pack.mx8, min_stage_bytes, split));
+    sum += core::cuda_malloc_bytes(PromptPath::bytes(g, use_draft, pack.stq_trunk(), stage_cells, pack.mx8, min_stage_bytes,
+                                                     split, pack.stq_drafter(), pack.drafter_blas));
     int32_t* pick = nullptr;
     float* lp = nullptr;
     DraftState ds;
@@ -139,7 +181,7 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
 }
 
 uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool has_stq, bool mx8, int rows, int64_t stage_cells,
-                          size_t kv_stage_bytes, int kv_stage_slots) {
+                          size_t kv_stage_bytes, int kv_stage_slots, bool has_stq_drafter, bool drafter_blas) {
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];
     const auto count = [&](size_t bytes) -> void* {
@@ -149,7 +191,9 @@ uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool ha
     Shared s;
     lay_shared(s, g, std::max(rows, window_rows(sessions)), sessions, count, Shared::Role::Later, false, has_stq, mx8,
                kv_stage_bytes, kv_stage_slots);
-    return sum + core::cuda_malloc_bytes(PromptPath::bytes(g, drafter && g.draft.layers > 0, has_stq, stage_cells, mx8, 0, true));
+    (void) has_stq_drafter;   // later split cards never project drafter taps or context
+    return sum + core::cuda_malloc_bytes(
+                     PromptPath::bytes(g, drafter && g.draft.layers > 0, has_stq, stage_cells, mx8, 0, true, false, drafter_blas));
 }
 
 bool Shared::init(const MuseGlimmerModel& m, int rows, Role role, std::string& err) {
@@ -171,8 +215,8 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, Role role, std::string& e
     const int alloc_slots = alias ? 0 : n_slots;
     const size_t cell_b = (size_t) kv_cell_bytes(m.kv_type(), m.geo().n_kv, m.geo().hd);
     const size_t kv_stage = alloc_slots > 0 ? (size_t) m.context() * cell_b : 0;
-    lay_shared(*this, m.geo(), R, window ? m.sessions() : 1, a, role, m.has_drafter(), m.pack().has_stq, m.pack().mx8, kv_stage,
-               alloc_slots, main && m.cut().split() && !m.encoder().staged() && !alias, m.cut().split());
+    lay_shared(*this, m.geo(), R, window ? m.sessions() : 1, a, role, m.has_drafter(), m.pack().stq_trunk(), m.pack().mx8, kv_stage,
+               alloc_slots, main && m.cut().split() && !m.encoder().staged() && !alias, m.cut().split(), m.pack().stq_drafter());
     if (alias && m.kv_host_vmm()) {
         kv_alias_prompt = true;
         kv_alias_stride = (((size_t) m.context() * cell_b) + 255) & ~(size_t) 255;
@@ -181,6 +225,11 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, Role role, std::string& e
     }
     const bool ping_pong = m.kv_host_vmm() && window && n_slots >= 2;
     if (ok && ws.tickets_n && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;
+    if (ok && batch_dev_bytes > 0) {
+        if (cudaMallocHost(&batch_dev_h, (size_t) kStage * batch_dev_bytes) != cudaSuccess) ok = false;
+        for (cudaEvent_t& e : batch_ev)
+            if (ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) ok = false;
+    }
     if (ok && m.has_drafter() && cudaEventCreateWithFlags(&draft_done, cudaEventDisableTiming) != cudaSuccess) ok = false;
     if (ok && ping_pong) {
         int lo = 0, hi = 0;

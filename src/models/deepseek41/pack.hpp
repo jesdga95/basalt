@@ -37,6 +37,7 @@ struct TensorRef {
     std::vector<uint64_t> shape;   ///< GGUF order, innermost first
     uint64_t offset = 0;           ///< absolute file offset
     uint64_t bytes = 0;
+    bool embedding_type() const { return type == 13 || type == 14 || type == 8 || type == 30; }
 };
 
 struct ExpertLayer {
@@ -102,6 +103,45 @@ inline bool is_router_weight(const std::string& name) {
 
 /// Checks whether every F32 element in `[off, off + bytes)` of `fd` has zero low 16 bits (exact BF16 representation).
 bool f32_range_is_bf16(int fd, uint64_t off, uint64_t bytes, bool& exact, std::string& err);
+
+/// Validates a non-EXL3 routed expert layer for the prompt MMQ path: both layer types and, when `has_per_expert()` is
+/// set, every individual expert's gate/up and down types must fit MMQ and match the layer's uniform MMQ dispatch types.
+template <typename FitsFn>
+inline bool validate_mmq_expert_layer(const ExpertLayer& e, int layer, int64_t n_ff_exp, int64_t n_embd,
+                                      FitsFn&& fits, std::string& err) {
+    const int64_t gu_rows = 2 * n_ff_exp;
+    if (!fits(e.gu_type, gu_rows) || !fits(e.d_type, n_embd)) {
+        err = "deepseek41: layer " + std::to_string(layer) +
+              ": the prompt MMQ path does not cover expert format (" + std::to_string(e.gu_type) + "/" +
+              std::to_string(e.d_type) + ")";
+        return false;
+    }
+    if (!e.has_per_expert()) return true;
+    const size_t n = e.expert_bytes.size();
+    if (e.expert_gu_type.size() != n || e.expert_d_type.size() != n) {
+        err = "deepseek41: layer " + std::to_string(layer) +
+              ": malformed per-expert format table for the prompt MMQ path";
+        return false;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        const int gu = e.expert_gu_type[i];
+        const int dn = e.expert_d_type[i];
+        if (!fits(gu, gu_rows) || !fits(dn, n_embd)) {
+            err = "deepseek41: layer " + std::to_string(layer) + " expert " + std::to_string(i) +
+                  ": the prompt MMQ path does not cover expert format (" + std::to_string(gu) + "/" +
+                  std::to_string(dn) + ")";
+            return false;
+        }
+        if (gu != e.gu_type || dn != e.d_type) {
+            err = "deepseek41: layer " + std::to_string(layer) + " expert " + std::to_string(i) +
+                  ": mixed per-expert MMQ formats (" + std::to_string(gu) + "/" + std::to_string(dn) +
+                  " vs layer " + std::to_string(e.gu_type) + "/" + std::to_string(e.d_type) +
+                  ") are not supported on the prompt MMQ path";
+            return false;
+        }
+    }
+    return true;
+}
 
 /// Opens the pack and fills `p`. False with `err` when it is not a DeepSeek-V4.1 pack or is malformed.
 bool open_pack(const std::string& path, Pack& p, std::string& err);

@@ -143,8 +143,32 @@ static void check_spill_misses() {
     CHECK(use_misses < lru_misses);
 }
 
+static void check_place_slack() {
+    CHECK(place_slack({30, 0, 55, 299}) == kPlaceSlack);
+    CHECK(place_slack({30, 0, 354, 0}) == 0 && place_slack({0, 0, 384, 0}) == 0);
+
+    // Whatever the pack's offsets and the experts' size, an expert starts in its place at its page offset in the file.
+    for (const uint64_t blob : std::vector<uint64_t>{1, 144, 4096, 110592, 161280, 3342336, (14ull << 20) + 3584})
+        for (const uint64_t lead : std::vector<uint64_t>{0, 7, 784, 4095, (2ull << 20) + 64})
+            for (uint64_t place = 0; place < 5; ++place)
+                for (uint64_t e = 0; e < 17; ++e) {
+                    const uint64_t at = place * (blob + kPlaceSlack), off = lead + e * blob, shift = place_shift(off, at);
+                    CHECK(shift < kPlaceSlack);   // so the expert ends before the next place
+                    CHECK((at + shift) % kPlaceSlack == off % kPlaceSlack);
+                }
+
+    // Places that take every expert off the cards have no slack. One expert more, and all of them do.
+    static constexpr uint64_t one = 100000;
+    const auto fit = [](uint64_t room) { return [room](uint64_t slack) { return (int) (room / (one + slack)); }; };
+    CHECK(ram_slots_with_slack(20, fit(20 * one)) == 20);
+    CHECK(ram_slots_with_slack(21, fit(20 * one)) == 19);
+    CHECK(ram_slots_with_slack(21, fit(20 * (one + kPlaceSlack))) == 20);
+    CHECK(ram_slots_with_slack(21, fit(0)) == 0 && ram_slots_with_slack(0, fit(0)) == 0);
+}
+
 int main() {
     check_ram_victims();
+    check_place_slack();
     check_spill_misses();
 
     // admission window: only a repeat inside the window counts, the first miss never does
@@ -238,9 +262,24 @@ int main() {
     }
 
     // the adaptive controller rounds to the nearest miss above the even split, ramps fast for its first observations,
+    // keeps a lone pinned miss on the CPU until kBusShareSingle (agreeing across ramp-up and ramp-down float paths),
     // and keeps the floor at or below the even split
     CHECK(adaptive_bus_count(1, 0, 0.50f) == 0);
-    CHECK(adaptive_bus_count(1, 0, 0.60f) == 1);   // a single pinned miss goes over the bus once PCIe proved faster
+    CHECK(adaptive_bus_count(1, 0, 0.60f) == 0);
+    CHECK(adaptive_bus_count(1, 0, 0.75f) == 0);
+    CHECK(adaptive_bus_count(1, 0, kBusShareSingle) == 1);   // lone pinned miss moves to PCIe once bus dominates
+    {
+        float up = kBusShareInit;
+        for (uint32_t i = 0; i < 12; ++i) up = update_bus_share(up, false, i);
+        float down = kBusShareMax;
+        for (uint32_t i = 0; i < 30; ++i) down = update_bus_share(down, true, kBusShareFastObs + i);
+        CHECK(adaptive_bus_count(1, 0, up) == 1);
+        CHECK(adaptive_bus_count(1, 0, down) == 1);
+        CHECK(cold_bus_split(1, 0, up, false).copies == 1);
+        CHECK(cold_bus_split(1, 0, down, false).copies == 1);
+        CHECK(cold_bus_split(1, 0, 0.75f, false).copies == 0);
+        CHECK(!cold_bus_split(1, 0, up, true).observe);
+    }
     CHECK(adaptive_bus_count(6, 0, 0.95f) == 6);   // fast PCIe + slow CPU: every miss on the bus
     CHECK(adaptive_bus_count(4, 0, 0.95f) == 4);
     CHECK(adaptive_bus_count(6, 0, 0.60f) == 4);   // nearest, not floor (3.6 rounds to 4)
@@ -540,10 +579,11 @@ int main() {
         using basalt::platform::FileCache;
         for (const bool several_cards : {false, true}) {
             CHECK(refill_cache(true, several_cards, 27, 27) == FileCache::Use);
-            CHECK(refill_cache(true, several_cards, 27, 26) == FileCache::BypassOnLinux);
+            for (const bool ram_given : {false, true})   // a cache too small for them all is read around
+                CHECK(refill_cache(ram_given, several_cards, 27, 26) == FileCache::Bypass);
         }
-        CHECK(refill_cache(false, true, 27, 100) == FileCache::Bypass);
-        CHECK(refill_cache(false, false, 27, 100) == FileCache::BypassOnLinux);
+        CHECK(refill_cache(false, true, 27, 27) == FileCache::Bypass);
+        CHECK(refill_cache(false, false, 27, 27) == FileCache::BypassOnLinux);
     }
 
     // split_ram_share: a split card's tier owns only a slice of the model's layers and shares the machine's expert RAM
@@ -773,71 +813,7 @@ int main() {
                 CHECK(lead_dup_in_layer(base, h.ram, h.peer, places) == want);
             }
     }
-    // the estimate is the load's count: both sums equal the experts the card's slots take past the RAM head
-    {
-        const int base[] = {285, 285, 285, 255, 273, 261, 202, 196, 219, 166, 178, 166, 184, 172, 202,
-                            148, 196, 160, 214, 202, 190, 148, 160, 160, 166, 166, 196, 214, 383};
-        const Homes h = plan_homes(512, 0, 406, 106, 208);
-        int total = 0, check = 0;
-        for (int b : base) {
-            total += lead_dup_in_layer(b, h.ram, h.peer, 208);
-            check += std::max(0, std::min(b, 208) - h.ram);
-        }
-        CHECK(total == check);
-        // layers differ, so a uniform count (every layer at the widest) is not the load's count
-        CHECK(total < (int) (sizeof(base) / sizeof(base[0])) * 102);
-        // a layer with fewer slots than the head adds nothing
-        CHECK(lead_dup_in_layer(100, h.ram, h.peer, 208) + lead_dup_in_layer(285, h.ram, h.peer, 208) == 102);
-    }
-    // the free RAM bounds the duplicate: the most places whose bytes fit, from the head up to what is wanted
-    {
-        const int base[] = {285, 255, 202, 166, 383};
-        const auto bytes_for = [&](int places) {
-            uint64_t sum = 0;
-            for (int b : base) sum += (uint64_t) lead_dup_in_layer(b, 106, 406, places) * 3342336ull;
-            return sum;
-        };
-        CHECK(lead_places_fit(106, 208, 0, bytes_for) == 106);                         // no room: none
-        CHECK(lead_places_fit(106, 208, ~0ull, bytes_for) == 208);                     // room to spare: all wanted
-        CHECK(lead_places_fit(106, 208, bytes_for(150), bytes_for) == 150);            // exactly 150 places
-        CHECK(lead_places_fit(106, 208, bytes_for(150) - 1, bytes_for) == 149);        // a byte short: one fewer
-        CHECK(lead_places_fit(106, 208, bytes_for(208) + 1, bytes_for) == 208);
-        CHECK(lead_places_fit(106, 106, ~0ull, bytes_for) == 106);                     // nothing wanted past the head
-        CHECK(lead_places_fit(106, 50, ~0ull, bytes_for) == 106);                      // never below the head
-    }
-    // the seed and the restore stamp with the hottest newest, so a lend keeps the hottest and a take-back returns them first
-    {
-        const uint64_t top = 1000;
-        std::vector<uint64_t> st;
-        for (int64_t put = 0; put < 208; ++put) st.push_back(seed_stamp(top, put));
-        CHECK(st.front() == top && st.back() == top - 207);
-        for (size_t i = 1; i < st.size(); ++i) CHECK(st[i] < st[i - 1]);
-        std::vector<int> order(st.size());
-        for (size_t i = 0; i < order.size(); ++i) order[i] = (int) i;
-        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return st[(size_t) a] > st[(size_t) b]; });
-        for (size_t i = 0; i < order.size(); ++i) CHECK(order[i] == (int) i);   // newest first is rank order
-        CHECK(seed_stamp(3, 5) >= 1);   // never 0, which bulk_place reads as no stamp
-    }
-    // prompt-share tuning budget preserves per-card asymmetric reserves before growing above base_peer
-    {
-        constexpr uint64_t MiB = 1ull << 20;
-        const uint64_t base_peer = 400 * MiB, acc_keep = 400 * MiB;
-        // Two peers with identical 2,600 MiB free VRAM and asymmetric reserves {450 MiB, 2,600 MiB}:
-        // peer 0 can grow above base_peer while leaving 450 + 400 MiB free; peer 1 is capped at base_peer.
-        const uint64_t b0 = peer_share_tune_budget(2600 * MiB, base_peer, 450 * MiB, acc_keep, 0);
-        const uint64_t b1 = peer_share_tune_budget(2600 * MiB, base_peer, 2600 * MiB, acc_keep, 0);
-        CHECK(b0 == 2150 * MiB);
-        CHECK(b1 == base_peer);
-        // When post-pin free VRAM is already below the pre-pin reserve, candidates <= base_peer still fit (freeing VRAM)
-        // while keeping acc_keep intact, and growth above base_peer stays blocked.
-        const uint64_t b_tight = peer_share_tune_budget(359 * MiB, 404 * MiB, 600 * MiB, acc_keep, 0);
-        CHECK(b_tight == 363 * MiB && b_tight < 404 * MiB);
-        // Prefill keep adds to both acc_keep and grow_keep without double counting.
-        const uint64_t b_pf = peer_share_tune_budget(2600 * MiB, base_peer, 450 * MiB, acc_keep, 200 * MiB);
-        CHECK(b_pf == 1950 * MiB);
-        // Extreme shortage yields 0.
-        CHECK(peer_share_tune_budget(100 * MiB, 200 * MiB, 600 * MiB, acc_keep, 0) == 0);
-    }
+#include "tier_policy_test_extra.inc"
 
     if (g_fail) return 1;
     std::printf("tier_policy_test: ok\n");
