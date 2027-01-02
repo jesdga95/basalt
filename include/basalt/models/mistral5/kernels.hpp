@@ -65,6 +65,8 @@ void relu2_q8_1(const float* x, float* y, void* yq, int64_t n, float cap, void* 
 /// out[r] = rms(sum_j w[r][j] e[r * k + j]) * norm (j in slot order): the routed experts' latent sum through its norm.
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
                     void* stream);
+/// out[i] = ids[i] where lo <= ids[i] < hi, else -1 (a pair moe_sort leaves out).
+void ids_in_range(const int32_t* ids, int64_t n, int lo, int hi, int32_t* out, void* stream);
 /// Split the prompt router input in one pass. The first n values are hi = bf16(x),
 /// the next n are bf16(x - hi) for the correction product.
 void bf16_split(const float* x, uint16_t* out, int64_t n, void* stream);

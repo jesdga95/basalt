@@ -20,6 +20,7 @@
 #include "residual_parity.hpp"
 #include "scan_parity.hpp"
 #include "moe_ring_parity.hpp"
+#include "prompt_group_parity.hpp"
 #include "prompt_prefill_bench.hpp"
 
 #include <cuda_runtime.h>
@@ -667,6 +668,12 @@ int main(int argc, char** argv) {
     try {
         test_residual(expect);
         expect(test_latent_combine(), "latent_combine: weighted rows, normalization and offset");
+        expect(test_ids_in_range(do_bench), "ids_in_range: the host's choice of ids, and nothing past the last");
+        expect(test_grouped_products(768, 4096, 4096, 64, do_bench), "grouped expert products: the whole layer's bits");
+        expect(test_grouped_products(1536, 7168, 2048, 64, do_bench), "grouped expert products: the whole layer's bits, wide latent");
+        if (do_bench)
+            for (const int rows : {8192, 10240, 12672, 16384})
+                expect(test_grouped_products(768, 4096, rows, 64, true), "grouped expert products: the whole layer's bits, wide chunk");
         expect(test_moe_ring(), "moe_ring host visibility, masks and abort");
         test_gdp();
         expect(test_gate_norm_projection(), "gate norm and output projection as programmatic dependents");

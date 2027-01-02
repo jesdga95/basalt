@@ -141,7 +141,7 @@ bool PromptPath::start_routed(std::string& err) {
     return false;
 }
 
-int PromptPath::stage_of(int off) const { return routed_ ? (routed_stage_.need(off) + 1) / 2 : off; }
+int PromptPath::stage_of(int off) const { return routed_ ? (routed_stage_.need(off) + 1) / 2 : group_ > 0 ? std::min(off, group_) : off; }
 
 // The experts each layer of a read of `rows` rows gets ahead, none for 0. Only from page-locked memory: a copy from other memory would hold
 // the host.
@@ -269,10 +269,12 @@ void PromptPath::flush_copies(cudaMemcpyKind kind, cudaStream_t st) {
 }
 
 // Open buffers wide enough for the read serve it both ways, but for a staging opened for a routed read alone; a pass when it was asked for as
-// many chunks (it may hold fewer, for want of room), or inside an external loan, where every pass is one chunk. False: begin() opens anew.
+// many chunks (it may hold fewer, for want of room), or inside an external loan, where every pass is one chunk. Groups serve any read but one
+// that pays as a routed one, which needs a staging of its own. False: begin() opens anew.
 bool PromptPath::take_open(cudaStream_t st, int rows) {
-    const bool pass = !staging_ || (!small_ && (boundary_ >= 0 || pass_serves(rows, rows_, pass_cap(), asked_, ride_, rode_)));
-    const bool routed = staging_ && chunk_by_chunk(rows, rows_, pass_slots(), pass) && routed_pays(std::min(rows, rows_));
+    if (group_ > 0 && rows <= rows_ && routed_pays(rows)) return false;
+    const bool pass = !staging_ || (!small_ && (boundary_ >= 0 || group_ > 0 || pass_serves(rows, rows_, pass_cap(), asked_, ride_, rode_)));
+    const bool routed = staging_ && group_ == 0 && chunk_by_chunk(rows, rows_, pass_slots(), pass) && routed_pays(std::min(rows, rows_));
     if (!routed && !pass) return false;
     // the layers of a routed read before wrote their own entries: a pass reads its tables again
     if (routed_ && !routed && !write_tables(st)) return false;

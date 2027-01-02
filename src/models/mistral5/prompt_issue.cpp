@@ -54,6 +54,7 @@ void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream
     cudaEventRecord(staged_, st);
 }
 
+// Copies in turn `l` of the staging: a layer's experts off the card, or a group of them (group()).
 bool PromptPath::issue(int l, int rows, cudaStream_t st, std::string& err) {
     if (l == 0 && !peer_ping_.empty()) {
         const auto now = std::chrono::steady_clock::now();
@@ -92,12 +93,16 @@ bool PromptPath::issue(int l, int rows, cudaStream_t st, std::string& err) {
         batch_len_.push_back(x.bytes);
     };
     if (file_on_) read_files(l);   // they land while the RAM tier's go over the link
+    const bool locked = group_ > 0 && locked_h_;
+    if (locked && !through_locked(l, err)) return false;
     for (Staged& x : ram_[(size_t) l]) {
         if (!x.host) continue;
         if (x.ready) {
             x.ready = false;
         } else if (x.batch) {
             queue(b, x);
+        } else if (locked && !x.file) {
+            // (through_locked() queued it)
         } else if (!x.file || !file_on_) {
             uint8_t* to = staging_ + ((size_t) b * stage_n_ + x.k) * slot;
             if (const cudaError_t e = cudaMemcpyAsync(to, x.host, x.bytes, cudaMemcpyHostToDevice, copy_);
@@ -136,7 +141,7 @@ bool PromptPath::issue(int l, int rows, cudaStream_t st, std::string& err) {
     }
     // Both halves are free at the start of a pass. On wide chunks the dense blocks can
     // cover a full layer of transfers. Fill a short first batch from the second layer.
-    if (banks_ == 2 && l == 0 && rows >= kHomeChunk && ram_.size() > 1 && m_.tier()->peers().empty()) {
+    if (banks_ == 2 && group_ == 0 && l == 0 && rows >= kHomeChunk && ram_.size() > 1 && m_.tier()->peers().empty()) {
         cudaStreamWaitEvent(copy_, done_[1], 0);
         for (Staged& x : ram_[1]) {
             if (batch_dst_.size() >= (size_t) stage_n_) break;

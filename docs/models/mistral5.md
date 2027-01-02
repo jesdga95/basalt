@@ -69,7 +69,9 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   (counted as they are allocated) holds residual streams for, about 0.56 GiB a full chunk; when a full chunk cannot fit,
   more, smaller chunks share it. Each layer stages its experts once for the pass while each chunk keeps its own residual
   streams and positions. If even one chunk cannot fit, the engine halves its width and tries to fit the extra streams
-  again at that width.
+  again at that width. A card without room for two whole layers of experts beside a chunk stages each layer in groups of 64
+  experts instead, one chunk a pass. Reads of up to 1,024 rows go the same way as without groups, and so do reads past 16,384 rows
+  where 4,096-row chunks can share a pass.
   A final tail of up to that many rows stays on the decode windows. `--reproducible` keeps the 320 rows on fully resident TP2
   and, with `--diag-tier-frozen`, beside a peer too.
   A last piece above that, of up to 4,096 rows, is not counted among the three chunks: it joins the read's last pass as one more
