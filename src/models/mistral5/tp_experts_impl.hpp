@@ -91,11 +91,11 @@ struct TpExpertStore::Impl {
     std::vector<uint16_t> looks, uses;
     std::vector<uint64_t> stamp;
     uint64_t tick = 0, token = 0, floor_bytes = 0, gen = 0, dirty_mask = ~0ull;
-    bool shrunk[2] = {false, false}, inflight[2] = {false, false}, wait_copy[2] = {false, false};
+    bool shrunk[2] = {false, false}, inflight[2] = {false, false}, wait_copy[2] = {false, false}, wait_table[2] = {false, false};
     std::vector<std::pair<int, int>> evicted[2];   // (layer, expert) a lend took off each card
     std::vector<Copy> pending[2];
     tp_ex_async::AsyncState async[2];
-    std::vector<uint8_t> promo_busy;    // [NL * NE] 1 while (l, e) is in async[0/1].queued or .inflight
+    std::vector<uint8_t> promo_busy;    // [NL * NE] 1 while (l, e) is in async[0/1].queued or in-flight batches
     std::vector<std::vector<int>> layer_cand;
     std::vector<int> learn_uniq;
     int promo_cursor = 0;
@@ -103,7 +103,8 @@ struct TpExpertStore::Impl {
     unsigned long long *d_tab[2] = {}, *h_tab[2] = {}, *d_ring = nullptr, *h_ring = nullptr;
     uint8_t *d_mask[2] = {}, *h_mask[2] = {};
     cudaEvent_t up_ev[2] = {};          // the last upload has read the staging
-    cudaEvent_t copy_done_ev[2] = {};   // recorded on copy_st[r] after promotion H2D copies
+    cudaEvent_t copy_done_ev[2] = {};   // recorded on copy_st[r] after sync promotion H2D copies
+    cudaEvent_t table_done_ev[2] = {};  // recorded on table_st[r] after async background table uploads
     cudaEvent_t win_ev = nullptr;       // end of the last window on dev0 (doorbell rings done before mutating on_gpu)
     bool win_armed = false, win_armed_r1 = false;
     // the windows' choices: device [NL][pairs] on dev0, two pinned host buffers (one being written, one to learn)
@@ -115,7 +116,7 @@ struct TpExpertStore::Impl {
     std::vector<uint8_t> kept[2], log_on[2];   // log_on: the snapshot the logged window ran with (its hits and misses)
     cudaEvent_t log_ev[2] = {};
     std::vector<cudaEvent_t> done_ev[2];
-    cudaStream_t copy_st[2] = {};
+    cudaStream_t copy_st[2] = {}, table_st[2] = {};
     // the doorbell (rank 0): mapped bell, inputs [rows_cap][width], choices [pairs], the host's rows [pairs][width]
     MoeBell *bell = nullptr, *bell_dev = nullptr;
     uint32_t* seq = nullptr;
@@ -149,11 +150,13 @@ struct TpExpertStore::Impl {
         for (int r = 0; r < 2; ++r) {
             const core::OnDevice on(dev[r]);
             if (copy_st[r]) cudaStreamSynchronize(copy_st[r]);
+            if (table_st[r]) cudaStreamSynchronize(table_st[r]);
             async[r].destroy_events();
             for (cudaEvent_t e : done_ev[r]) if (e) cudaEventDestroy(e);
-            for (cudaEvent_t e : {up_ev[r], copy_done_ev[r], log_ev[r], r == 0 ? win_ev : nullptr})
+            for (cudaEvent_t e : {up_ev[r], copy_done_ev[r], table_done_ev[r], log_ev[r], r == 0 ? win_ev : nullptr})
                 if (e) cudaEventDestroy(e);
             if (copy_st[r]) cudaStreamDestroy(copy_st[r]);
+            if (table_st[r]) cudaStreamDestroy(table_st[r]);
             for (void* d : {(void*) d_tab[r], (void*) d_mask[r],
                             r == 0 ? (void*) d_ring : nullptr, r == 0 ? (void*) d_log : nullptr,
                             r == 0 ? (void*) seq : nullptr})
@@ -261,6 +264,7 @@ struct TpExpertStore::Impl {
         const bool full = (mask & all) == all || std::popcount(mask & all) >= 3;
         bool ok[2] = {true, true};
         std::string e[2];
+        const bool use_t[2] = {bg_copy && async[0].uses_async(), bg_copy && async[1].uses_async()};
         auto copy_rank = [&](int r, cudaStream_t st) {
             if (!bg_copy && wait_copy[r] && copy_done_ev[r])
                 ok[r] = cuda_ok(cudaStreamWaitEvent(st, copy_done_ev[r], 0), "copy wait", e[r]);
@@ -283,14 +287,20 @@ struct TpExpertStore::Impl {
                 }
             }
             if (ok[r]) ok[r] = cuda_ok(cudaEventRecord(up_ev[r], st), "upload event", e[r]);
-            if (ok[r] && bg_copy) ok[r] = cuda_ok(cudaEventRecord(copy_done_ev[r], st), "bg copy_done", e[r]);
+            if (ok[r] && bg_copy)
+                ok[r] = cuda_ok(cudaEventRecord(use_t[r] ? table_done_ev[r] : copy_done_ev[r], st), "bg upload done", e[r]);
         };
-        worker.run_pair([&] { const core::OnDevice on(dev[0]); copy_rank(0, bg_copy ? copy_st[0] : st0); },
-                        [&] { copy_rank(1, bg_copy ? copy_st[1] : st1); });
+        worker.run_pair([&] { const core::OnDevice on(dev[0]); copy_rank(0, bg_copy ? (use_t[0] ? table_st[0] : copy_st[0]) : st0); },
+                        [&] { copy_rank(1, bg_copy ? (use_t[1] ? table_st[1] : copy_st[1]) : st1); });
         if (ok[0] && ok[1]) {
             dirty_mask &= ~mask;
-            if (bg_copy) inflight[0] = inflight[1] = wait_copy[0] = wait_copy[1] = true;
-            else wait_copy[0] = wait_copy[1] = false;
+            if (bg_copy) {
+                for (int r = 0; r < 2; ++r)
+                    if (use_t[r]) wait_table[r] = true;
+                    else inflight[r] = wait_copy[r] = true;
+            } else {
+                wait_copy[0] = wait_copy[1] = wait_table[0] = wait_table[1] = false;
+            }
             return true;
         }
         err = ok[0] ? e[1] : e[0];
@@ -299,19 +309,22 @@ struct TpExpertStore::Impl {
 
     bool ready(cudaStream_t st0, cudaStream_t st1, TpWorker& worker, std::string& err, bool force) {
         const uint64_t mask = force ? all_layers_mask() : (dirty_mask & all_layers_mask());
-        if (mask == 0 && !wait_copy[0] && !wait_copy[1]) return true;
+        if (mask == 0 && !wait_copy[0] && !wait_copy[1] && !wait_table[0] && !wait_table[1]) return true;
         if (mask != 0) return place(worker, mask, err) && upload(st0, st1, worker, err, mask);
         bool ok[2] = {true, true};
         std::string e[2];
-        worker.run_pair(
-            [&] { const core::OnDevice on(dev[0]); if (wait_copy[0] && copy_done_ev[0]) ok[0] = cuda_ok(cudaStreamWaitEvent(st0, copy_done_ev[0], 0), "copy wait", e[0]); },
-            [&] { if (wait_copy[1] && copy_done_ev[1]) ok[1] = cuda_ok(cudaStreamWaitEvent(st1, copy_done_ev[1], 0), "copy wait", e[1]); });
-        if (ok[0] && ok[1]) wait_copy[0] = wait_copy[1] = false; else err = ok[0] ? e[1] : e[0];
+        auto wait_r = [&](int r, cudaStream_t st) {
+            if (wait_copy[r] && copy_done_ev[r]) ok[r] = cuda_ok(cudaStreamWaitEvent(st, copy_done_ev[r], 0), "copy wait", e[r]);
+            if (ok[r] && wait_table[r] && table_done_ev[r]) ok[r] = cuda_ok(cudaStreamWaitEvent(st, table_done_ev[r], 0), "table wait", e[r]);
+        };
+        worker.run_pair([&] { const core::OnDevice on(dev[0]); wait_r(0, st0); }, [&] { wait_r(1, st1); });
+        if (ok[0] && ok[1]) wait_copy[0] = wait_copy[1] = wait_table[0] = wait_table[1] = false;
+        else err = ok[0] ? e[1] : e[0];
         return ok[0] && ok[1];
     }
 
-    void commit_promo(int r) {
-        tp_ex_async::commit_batch(
+    bool commit_promo_front(int r) {
+        return tp_ex_async::commit_front(
             dev[r], NE, async[r], promo_busy, lslots[r], slot_layer[r], slot_exp[r],
             [&](int32_t s) { return live(r, s); },
             [&](int l, int v) { evict(l, v); },
@@ -320,20 +333,32 @@ struct TpExpertStore::Impl {
     }
 
     void poll_promotions(TpWorker& worker) {
-        if (!async[0].busy && !async[1].busy) return;
-        cudaError_t q[2] = {cudaErrorNotReady, cudaErrorNotReady};
-        auto qry = [&](int r) { q[r] = cudaEventQuery(async[r].done_ev); };
-        if (async[0].busy && async[1].busy) worker.run_pair([&] { const core::OnDevice on(dev[0]); qry(0); }, [&] { qry(1); });
-        else for (int r = 0; r < 2; ++r) if (async[r].busy) on_rank(r, worker, [&] { qry(r); });
-        for (int r = 0; r < 2; ++r) {
-            if (!async[r].busy) continue;
-            if (q[r] == cudaSuccess) {
-                on_rank(r, worker, [&] { async[r].record_batch_ms(); });
-                commit_promo(r);
-            } else if (q[r] != cudaErrorNotReady) {
-                (void) cudaGetLastError();
-                fail("GPU " + std::to_string(dev[r]) + " async promotion query: " + cudaGetErrorString(q[r]));
+        const bool b0 = async[0].busy(), b1 = async[1].busy();
+        if (!b0 && !b1) return;
+        int ready_n[2] = {0, 0};
+        cudaError_t qerr[2] = {cudaSuccess, cudaSuccess};
+        auto probe = [&](int r) {
+            auto& a = async[r];
+            for (int i = 0; i < a.ring_count; ++i) {
+                auto& b = a.batches[(a.ring_head + i) % tp_ex_async::kAsyncMaxBatches];
+                const cudaError_t q = cudaEventQuery(b.done_ev);
+                if (q == cudaSuccess) {
+                    if (!cfg.reproducible) a.record_batch_ms(b);
+                    ++ready_n[r];
+                } else {
+                    if (q != cudaErrorNotReady) { (void) cudaGetLastError(); qerr[r] = q; }
+                    break;
+                }
             }
+        };
+        if (b0 && b1) worker.run_pair([&] { const core::OnDevice on(dev[0]); probe(0); }, [&] { probe(1); });
+        else if (b0) { const core::OnDevice on(dev[0]); probe(0); }
+        else worker.run([&] { probe(1); });
+        for (int r = 0; r < 2; ++r) {
+            for (int i = 0; i < ready_n[r]; ++i)
+                if (!commit_promo_front(r)) break;
+            if (qerr[r] != cudaSuccess)
+                fail("GPU " + std::to_string(dev[r]) + " async promotion query: " + cudaGetErrorString(qerr[r]));
         }
     }
 
@@ -342,7 +367,13 @@ struct TpExpertStore::Impl {
         { std::lock_guard<std::mutex> lk(err_mu); if (!error.empty()) return false; }
         bool ok = true;
         for (int r = 0; r < 2; ++r) {
-            if (!inflight[r] && !async[r].busy) continue;
+            if (wait_table[r]) {
+                cudaError_t te = cudaSuccess;
+                on_rank(r, worker, [&] { te = cudaStreamSynchronize(table_st[r]); });
+                if (te != cudaSuccess) { fail("GPU " + std::to_string(dev[r]) + " table upload: " + cudaGetErrorString(te)); ok = false; continue; }
+                wait_table[r] = false;
+            }
+            if (!inflight[r] && !async[r].busy()) continue;
             cudaError_t ce = cudaSuccess;
             on_rank(r, worker, [&] { ce = cudaStreamSynchronize(copy_st[r]); });
             if (ce != cudaSuccess) {
@@ -351,7 +382,7 @@ struct TpExpertStore::Impl {
                 continue;
             }
             inflight[r] = wait_copy[r] = false;
-            if (async[r].busy) commit_promo(r);
+            while (async[r].busy()) if (!commit_promo_front(r)) { ok = false; break; }
         }
         if (!ok) return false;
         { std::lock_guard<std::mutex> lk(err_mu); if (!error.empty()) return false; }
@@ -412,8 +443,8 @@ struct TpExpertStore::Impl {
         return found;
     }
 
-    // Expert e of layer l (in RAM, earned its slot) onto the card with the colder victim (DMA rate, stamp, then queue on ties).
-    bool promote(int l, int e, uint64_t pass0, int max_per_card) {
+    // Expert e of layer l (in RAM, earned its slot) onto the card with the colder victim (LRU-preserving DMA tie-break).
+    bool promote(int l, int e, uint64_t pass0, int max_per_card, bool deferred_use_reset) {
         const size_t idx_e = (size_t) l * NE + e;
         if (promo_busy[idx_e]) return false;
         int32_t vs[2];
@@ -423,18 +454,28 @@ struct TpExpertStore::Impl {
         const bool use_a[2] = {async[0].uses_async(), async[1].uses_async()};
         size_t q_len[2] = {0, 0};
         for (int r = 0; r < 2; ++r) {
-            q_len[r] = use_a[r] ? async[r].queued.size() : pending[r].size();
-            const bool room = use_a[r] ? (!async[r].busy && (int) q_len[r] < kAsyncStageSlots)
-                                       : ((int) q_len[r] < max_per_card);
+            q_len[r] = use_a[r] ? async[r].total_pending() : pending[r].size();
+            const bool room = use_a[r] ? !async[r].ring_full() : ((int) q_len[r] < max_per_card);
             has[r] = room && victim(r, l, pass0, vs[r], vl[r], vt[r], em[r]);
-            if (has[r] && use_a[r] && !em[r] && async[r].free_slots.empty()) has[r] = false;
+            if (has[r] && use_a[r] && !async[r].can_queue(em[r])) has[r] = false;
         }
         if (!has[0] && !has[1]) return false;
         int r = has[0] ? 0 : 1;
-        if (has[0] && has[1])
-            r = tp_pick_promo_rank(em[0], em[1], vl[0], vt[0], q_len[0], async[0].dma_ms_per_item,
-                                   vl[1], vt[1], q_len[1], async[1].dma_ms_per_item);
-        if (!em[r] && (int) looks[idx_e] < (int) vl[r] + kAdmitMargin) return false;
+        if (has[0] && has[1]) {
+            if (!use_a[0] && !use_a[1]) {
+                r = em[0] != em[1] ? (em[0] ? 0 : 1)
+                                   : (core::policy::yields_before(vl[0], vt[0], vl[1], vt[1]) ? 0 : 1);
+            } else {
+                const double ms0 = cfg.reproducible ? 0.0 : async[0].dma_ms_per_item;
+                const double ms1 = cfg.reproducible ? 0.0 : async[1].dma_ms_per_item;
+                r = tp_pick_promo_rank(em[0], em[1], vl[0], vt[0], q_len[0], ms0, vl[1], vt[1], q_len[1], ms1);
+            }
+        }
+        if (!em[r] && (int) looks[idx_e] < (int) vl[r] + kAdmitMargin) {
+            if (deferred_use_reset) uses[idx_e] = 0;
+            return false;
+        }
+        if (deferred_use_reset) uses[idx_e] = 0;
         if (use_a[r]) {
             tp_ex_async::queue_promo(async[r], l, e, NE, em[r], vs[r], em[r] ? -1 : slot_exp[r][(size_t) vs[r]],
                                      blob_bytes(l), host_blob(l, e), promo_busy);
@@ -457,6 +498,7 @@ struct TpExpertStore::Impl {
             for (uint16_t& u : looks) u >>= 1;
         token += (uint64_t) kept_n;
         const uint64_t pass0 = tick + 1;
+        const bool async_on = async[0].uses_async() || async[1].uses_async();
         if (layer_cand.size() != (size_t) NM) layer_cand.resize((size_t) NM);
         for (int l = 0; l < NM; ++l) {
             const int32_t* ids = h_log[b] + (size_t) l * pairs;
@@ -479,14 +521,31 @@ struct TpExpertStore::Impl {
             for (const int e : learn_uniq) {
                 const size_t idx = (size_t) l * NE + e;
                 core::policy::count_look(looks[idx]);
-                if (owner[idx] == kCpu && !cfg.diag_tier_frozen && pinned[(size_t) l] && !promo_busy[idx] &&
-                    core::policy::count_use(uses[idx], kAdmitUses))
-                    cand.push_back(e);
+                if (owner[idx] == kCpu && !cfg.diag_tier_frozen && pinned[(size_t) l] && !promo_busy[idx]) {
+                    if (async_on) {
+                        if (uses[idx] < (uint16_t) kAdmitUses) ++uses[idx];
+                        if (uses[idx] >= (uint16_t) kAdmitUses) cand.push_back(e);
+                    } else if (core::policy::count_use(uses[idx], kAdmitUses)) {
+                        cand.push_back(e);
+                    }
+                }
+            }
+            if (async_on && cand.size() > 1) {
+                const size_t base = (size_t) l * NE;
+                std::stable_sort(cand.begin(), cand.end(),
+                                 [&](int a, int c) { return looks[base + a] > looks[base + c]; });
             }
         }
         int claims = 0;
         const int cap = std::min(kClaimsPerRow * std::max(kept_n, 1), kPromoteCap);
         const int per_card = std::max(1, (cap + 1) / 2);
+        if (!async_on) {
+            for (int l = 0; l < NM && claims < cap; ++l)
+                for (const int e : layer_cand[(size_t) l])
+                    if (claims < cap && owner[(size_t) l * NE + e] == kCpu && promote(l, e, pass0, per_card, false))
+                        ++claims;
+            return;
+        }
         const int start = NM > 0 ? promo_cursor % NM : 0;
         int next_cursor = start;
         bool advanced = false;
@@ -499,7 +558,7 @@ struct TpExpertStore::Impl {
                 any = true;
                 const int e = layer_cand[(size_t) l][round];
                 const size_t idx = (size_t) l * NE + e;
-                if (owner[idx] == kCpu && !promo_busy[idx] && promote(l, e, pass0, per_card)) {
+                if (owner[idx] == kCpu && !promo_busy[idx] && promote(l, e, pass0, per_card, true)) {
                     ++claims;
                     next_cursor = (l + 1) % NM;
                     advanced = true;
@@ -516,8 +575,9 @@ struct TpExpertStore::Impl {
             for (int i = 0; i < 2; ++i)
                 if (log_closed[i] && log_rows[i] > 0 && (b < 0 || log_seq[i] < log_seq[b])) b = i;
             if (b < 0) return;
-            if (const cudaError_t ce = cudaEventSynchronize(log_ev[b]); ce != cudaSuccess)
-                return fail(std::string("choice log: ") + cudaGetErrorString(ce));
+            cudaError_t ce = cudaSuccess;
+            { const core::OnDevice on(dev[0]); ce = cudaEventSynchronize(log_ev[b]); }
+            if (ce != cudaSuccess) return fail(std::string("choice log: ") + cudaGetErrorString(ce));
             learn_one(b);
             log_rows[b] = 0;
             log_closed[b] = false;
@@ -610,7 +670,8 @@ struct TpExpertStore::Impl {
         const uint64_t need[2] = {cfg.need_r0, cfg.need_r1};
         int64_t avail[2], plan_avail[2], stage_n[2];
         for (int r = 0; r < 2; ++r) avail[r] = fr[r] > need[r] + side ? (int64_t) ((fr[r] - need[r] - side) / cfg.slot_bytes) : 0;
-        tp_reserve_stage_slots(avail, NM, NE, mtp, !cfg.diag_tier_frozen, cfg.expert_cache, plan_avail, stage_n);
+        tp_reserve_stage_slots(avail, NM, NE, mtp, !cfg.diag_tier_frozen && !cfg.reproducible, cfg.expert_cache,
+                               plan_avail, stage_n);
         const int fixed = cfg.diag_tier_vram;
         TpSlotSplit sp;
         if (cfg.expert_cache > 0) {
@@ -677,48 +738,14 @@ struct TpExpertStore::Impl {
             tp_ex_async::plan_main_compact(NM, NE, keep_main, lslots[r], slot_exp[r], slot, looks, stamp,
                                            [&](int32_t s) { return live(r, s); }, moves, ev_list);
             for (const auto& [l, e] : ev_list) evicted[r].emplace_back(l, e), evict(l, e);
-            for (const auto& [from, to] : moves) {
-                const int l_from = slot_layer[r][(size_t) from];
-                const int l_to = slot_layer[r][(size_t) to];
-                const int e = slot_exp[r][(size_t) from];
-                slot_exp[r][(size_t) from] = -1;
-                if (l_to != l_from) {
-                    auto& lf = lslots[r][(size_t) l_from];
-                    auto& lt = lslots[r][(size_t) l_to];
-                    const auto it_f = std::find(lf.begin(), lf.end(), from);
-                    const auto it_t = std::find(lt.begin(), lt.end(), to);
-                    if (it_f != lf.end() && it_t != lt.end()) std::iter_swap(it_f, it_t);
-                    slot_layer[r][(size_t) to] = l_from;
-                    slot_layer[r][(size_t) from] = l_to;
-                }
-                assign(l_from, e, r, to);
-            }
+            tp_ex_async::apply_main_moves(moves, lslots[r], slot_layer[r], slot_exp[r],
+                                          [&](int l, int e, int32_t to) { assign(l, e, r, to); });
         }
         if (mtp && keep_mtp >= 0) {
-            const int l = NM;
-            const int64_t keep_lim = main_slots[r] + keep_mtp;
-            std::vector<int32_t> keep_s, free_s;
-            std::vector<int> res;
-            for (const int32_t s : lslots[r][(size_t) l]) {
-                if (s < keep_lim) keep_s.push_back(s);
-                if (live(r, s) && slot_exp[r][(size_t) s] >= 0) res.push_back(slot_exp[r][(size_t) s]);
-            }
-            std::stable_sort(res.begin(), res.end(), [&](int a, int b) {
-                const size_t ia = (size_t) l * NE + a, ib = (size_t) l * NE + b;
-                return looks[ia] != looks[ib] ? looks[ia] > looks[ib] : stamp[ia] > stamp[ib];
-            });
-            const size_t n_keep = std::min(res.size(), keep_s.size());
-            for (size_t i = n_keep; i < res.size(); ++i) evicted[r].emplace_back(l, res[i]), evict(l, res[i]);
-            for (const int32_t s : keep_s)
-                if (slot_exp[r][(size_t) s] < 0) free_s.push_back(s);
-            size_t fi = 0;
-            for (size_t i = 0; i < n_keep; ++i) {
-                const int32_t from = slot[(size_t) l * NE + res[i]];
-                if (from < keep_lim) continue;
-                moves.emplace_back(from, free_s[fi]);
-                slot_exp[r][(size_t) from] = -1;
-                assign(l, res[i], r, free_s[fi++]);
-            }
+            tp_ex_async::plan_mtp_compact(NM, NE, main_slots[r] + keep_mtp, lslots[r][(size_t) NM], slot_exp[r], slot,
+                                          looks, stamp, [&](int32_t s) { return live(r, s); },
+                                          [&](int l, int e) { evicted[r].emplace_back(l, e), evict(l, e); },
+                                          [&](int l, int e, int32_t to) { assign(l, e, r, to); }, moves);
         }
     }
 
@@ -845,8 +872,10 @@ struct TpExpertStore::Impl {
                 ok[r] = ok[r] && cuda_ok(cudaMalloc(&d_tab[r], tb), "table", e[r]) &&
                         cuda_ok(cudaMalloc(&d_mask[r], tab_n()), "mask", e[r]) &&
                         cuda_ok(cudaStreamCreateWithFlags(&copy_st[r], cudaStreamNonBlocking), "copy stream", e[r]) &&
+                        cuda_ok(cudaStreamCreateWithFlags(&table_st[r], cudaStreamNonBlocking), "table stream", e[r]) &&
                         cuda_ok(cudaEventCreateWithFlags(&up_ev[r], cudaEventDisableTiming), "event", e[r]) &&
                         cuda_ok(cudaEventCreateWithFlags(&copy_done_ev[r], cudaEventDisableTiming), "copy event", e[r]) &&
+                        cuda_ok(cudaEventCreateWithFlags(&table_done_ev[r], cudaEventDisableTiming), "table event", e[r]) &&
                         async[r].init_events(e[r]);
                 done_ev[r].assign((size_t) ((NM + 3) / 4), nullptr);   // 4-layer groups on the rank's own card
                 for (cudaEvent_t& ev : done_ev[r])

@@ -67,8 +67,8 @@ int main() {
         CHECK(!tp_all_main_on_card(all_gpu, 3, 3));
         CHECK(!tp_all_main_on_card({}, 0, 3));
     }
-    // Async staging slot reservation: dynamic mode reserves kAsyncStageSlots when main room permits; frozen, tiny,
-    // or full-capacity exact --expert-cache counts reserve zero.
+    // Async staging slot reservation: dynamic mode reserves kAsyncStageSlots when main room permits (falling back to
+    // kAsyncStageMinSlots on tighter cards); frozen/reproducible, tiny, or full-capacity --expert-cache reserve zero.
     {
         const int64_t roomy[2] = {1000, 1000};
         int64_t plan_av[2] = {0, 0}, st[2] = {0, 0};
@@ -77,16 +77,16 @@ int main() {
         CHECK(plan_av[0] == 1000 - kAsyncStageSlots && plan_av[1] == 1000 - kAsyncStageSlots);
         tp_reserve_stage_slots(roomy, 28, 512, true, false, 0, plan_av, st);
         CHECK(st[0] == 0 && st[1] == 0 && plan_av[0] == 1000 && plan_av[1] == 1000);
-        const int64_t tiny[2] = {256 + 28 + 2 * kAsyncStageSlots - 1, 256 + 28 + 2 * kAsyncStageSlots};
+        const int64_t tiny[2] = {256 + 28 + 2 * kAsyncStageMinSlots - 1, 256 + 28 + 2 * kAsyncStageMinSlots};
         tp_reserve_stage_slots(tiny, 28, 512, true, true, 0, plan_av, st);
-        CHECK(st[0] == 0 && st[1] == kAsyncStageSlots);
+        CHECK(st[0] == 0 && st[1] == kAsyncStageMinSlots);
         const int64_t exact_av[2] = {64, 64};
         tp_reserve_stage_slots(exact_av, 28, 512, false, true, 120, plan_av, st);
         CHECK(st[0] == 0 && st[1] == 0 && plan_av[0] == 64 && plan_av[1] == 64);
-        tp_reserve_stage_slots(exact_av, 28, 512, false, true, 100, plan_av, st);
+        tp_reserve_stage_slots(exact_av, 28, 512, false, true, 90, plan_av, st);
         CHECK(st[0] == kAsyncStageSlots && st[1] == kAsyncStageSlots);
     }
-    // Promotion EMA and bandwidth-aware rank tie-breaking.
+    // Promotion EMA and LRU-preserving bandwidth-aware rank tie-breaking.
     {
         const double m0 = tp_ema_dma_ms(0.0, 4.0, 4);
         CHECK(m0 > 0.99 && m0 < 1.01);
@@ -97,12 +97,22 @@ int main() {
         CHECK(tp_pick_promo_rank(false, true, 0, 0, 0, 0.5, 5, 1, 3, 2.0) == 1);
         CHECK(tp_pick_promo_rank(false, false, 1, 99, 3, 5.0, 2, 1, 0, 0.5) == 0);
         CHECK(tp_pick_promo_rank(false, false, 2, 1, 0, 0.5, 1, 99, 3, 5.0) == 1);
-        // Equal looks: faster link breaks ties when drain estimate beats the 15% band, else older stamp / shorter queue.
-        CHECK(tp_pick_promo_rank(false, false, 2, 200, 0, 0.6, 2, 10, 0, 1.2) == 0);
-        CHECK(tp_pick_promo_rank(false, false, 2, 10, 2, 0.6, 2, 200, 0, 1.2) == 1);
-        CHECK(tp_pick_promo_rank(false, false, 2, 200, 0, 1.0, 2, 10, 0, 1.0) == 1);
+        // Untouched profile seed (vt == 0) always yields before a live-used expert (vt > 0).
+        CHECK(tp_pick_promo_rank(false, false, 0, 0, 6, 2.0, 0, 10, 0, 0.2) == 0);
+        CHECK(tp_pick_promo_rank(false, false, 0, 10, 0, 0.2, 0, 0, 6, 2.0) == 1);
+        // Equal stamps (e.g. both untouched at vt == 0): faster/less-loaded drain time breaks ties (15% band).
+        CHECK(tp_pick_promo_rank(false, false, 0, 0, 0, 0.6, 0, 0, 0, 1.2) == 0);
+        CHECK(tp_pick_promo_rank(false, false, 0, 0, 2, 0.6, 0, 0, 0, 1.2) == 1);
         CHECK(tp_pick_promo_rank(false, false, 2, 10, 1, 1.0, 2, 10, 0, 1.0) == 1);
+        // Distinct live stamps: symmetric fast links preserve LRU recency even when queue lengths differ by 1..4.
+        CHECK(tp_pick_promo_rank(false, false, 2, 10, 2, 0.25, 2, 200, 0, 0.25) == 0);
+        CHECK(tp_pick_promo_rank(false, false, 2, 200, 0, 0.25, 2, 10, 2, 0.25) == 1);
+        // Distinct live stamps: genuinely heavy backlog (>= kPromoDrainOverrideMs and >1.5x drain) steers off slow card.
+        CHECK(tp_pick_promo_rank(false, false, 2, 200, 0, 0.5, 2, 10, 4, 1.0) == 0);
+        CHECK(tp_pick_promo_rank(false, false, 2, 10, 4, 1.0, 2, 200, 0, 0.5) == 1);
+        // Unmeasured DMA rates (including --reproducible) always break ties by older stamp then shorter queue.
         CHECK(tp_pick_promo_rank(false, false, 2, 10, 0, 0.0, 2, 5, 0, 0.0) == 1);
+        CHECK(tp_pick_promo_rank(false, false, 2, 10, 1, 0.0, 2, 10, 0, 0.0) == 1);
     }
     std::puts("tensor expert limits OK");
 }

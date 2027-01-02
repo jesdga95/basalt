@@ -26,20 +26,49 @@ void check_promotion(bool listed, int resident) {
     if (listed) slots[0].push_back(1);
     std::vector<int32_t> layer{-1, 0}, expert{-1, resident};
     tp_ex_async::queue_promo(a, 0, 2, 3, false, 1, 1, 4, nullptr, busy);
-    a.inflight.swap(a.queued);
-    a.busy = true;
+    a.batches[0].items.swap(a.queued);
+    a.ring_head = 0;
+    a.ring_count = 1;
     bool evicted = false, assigned = false, failed = false;
-    tp_ex_async::commit_batch(0, 3, a, busy, slots, layer, expert, [](int32_t) { return true; },
+    const bool ok = tp_ex_async::commit_front(0, 3, a, busy, slots, layer, expert, [](int32_t) { return true; },
         [&](int, int) { evicted = true; }, [&](int, int, int32_t) { assigned = true; },
         [&](const std::string&) { failed = true; });
     if (listed && resident == 1) {
-        check(!failed && evicted && assigned && slots[0][0] == 0 && a.retiring_slots == std::vector<int32_t>{1},
+        check(ok && !failed && evicted && assigned && !a.busy() && slots[0][0] == 0 &&
+              a.retiring_slots == std::vector<int32_t>{1},
               "a matching promotion replaces its victim and retires the old slot");
     } else {
-        check(failed && !evicted && !assigned && a.retiring_slots.empty() && expert[1] == resident &&
+        check(!ok && failed && !evicted && !assigned && a.retiring_slots.empty() && expert[1] == resident &&
               layer[0] == -1 && layer[1] == 0 && (!listed || slots[0][0] == 1),
               "a missing or changed victim cannot publish a copy or retire a live slot");
     }
+}
+
+// FIFO multi-batch ring commits batches independently without disturbing newer in-flight batches.
+void check_ring_fifo() {
+    tp_ex_async::AsyncState a;
+    a.init(2, 4);
+    std::vector<uint8_t> busy(6);
+    std::vector<std::vector<int32_t>> slots(1);
+    slots[0] = {2, 3};
+    std::vector<int32_t> layer{-1, -1, 0, 0}, expert{-1, -1, 0, 1};
+    tp_ex_async::queue_promo(a, 0, 4, 6, false, 2, 0, 4, nullptr, busy);
+    a.batches[0].items.swap(a.queued);
+    a.ring_count = 1;
+    check(a.can_queue(false) && a.inflight_items() == 1, "ring accepts second batch while first is in flight");
+    tp_ex_async::queue_promo(a, 0, 5, 6, false, 3, 1, 4, nullptr, busy);
+    a.batches[1].items.swap(a.queued);
+    a.ring_count = 2;
+    check(!a.can_queue(false) && a.inflight_items() == 2, "exhausted staging slots pause further non-empty queuing");
+    int evs = 0, asg = 0;
+    const bool ok0 = tp_ex_async::commit_front(0, 6, a, busy, slots, layer, expert, [](int32_t) { return true; },
+        [&](int, int) { ++evs; }, [&](int, int, int32_t) { ++asg; }, [](const std::string&) {});
+    check(ok0 && evs == 1 && asg == 1 && a.ring_count == 1 && a.inflight_items() == 1 && busy[4] == 0 && busy[5] == 1,
+          "front batch commits while second batch stays in flight");
+    const bool ok1 = tp_ex_async::commit_front(0, 6, a, busy, slots, layer, expert, [](int32_t) { return true; },
+        [&](int, int) { ++evs; }, [&](int, int, int32_t) { ++asg; }, [](const std::string&) {});
+    check(ok1 && evs == 2 && asg == 2 && !a.busy() && a.retiring_slots.size() == 2 && busy[5] == 0,
+          "second batch commits cleanly and retires its old slot");
 }
 
 /// The message `queue` throws, empty when it does not. `used`: what follows it, a read of the copy's bytes, was reached.
@@ -59,6 +88,7 @@ int main() {
     check_promotion(true, 1);
     check_promotion(false, 1);
     check_promotion(true, 0);
+    check_ring_fifo();
     bool used = true;
     const std::string head = "mistral5 prompt: cannot copy a layer's choices: ";
     const auto refused = [&](const std::string& why) { return !used && why.rfind(head, 0) == 0 && why.size() > head.size(); };

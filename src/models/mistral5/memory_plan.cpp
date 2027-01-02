@@ -261,10 +261,11 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         p.host.pinned += have_hm ? ImageEncoder::staged_bytes(g, hm, platform::ram_reserve())
                                  : ImageEncoder::staged_bytes_ring(g);
     const bool store_mtp = layers == g.n_moe + 1;
+    const bool async_promo = !req.diag_tier_frozen && !req.reproducible;
     int64_t plan_avail[2] = {0, 0}, stage_n[2] = {0, 0}, plan_full[2] = {0, 0}, stage_full[2] = {0, 0};
-    tp_reserve_stage_slots(avail, g.n_moe, g.n_expert, store_mtp, !req.diag_tier_frozen, req.expert_cache,
+    tp_reserve_stage_slots(avail, g.n_moe, g.n_expert, store_mtp, async_promo, req.expert_cache,
                            plan_avail, stage_n);
-    tp_reserve_stage_slots(avail_full, g.n_moe, g.n_expert, store_mtp, !req.diag_tier_frozen, req.expert_cache,
+    tp_reserve_stage_slots(avail_full, g.n_moe, g.n_expert, store_mtp, async_promo, req.expert_cache,
                            plan_full, stage_full);
     TpSlotSplit sp, sp_full;
     std::string reason;

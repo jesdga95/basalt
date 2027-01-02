@@ -1,4 +1,4 @@
-// src/models/mistral5/tp_experts_async.hpp - Deferred-publication async promotion state for TpExpertStore.
+// src/models/mistral5/tp_experts_async.hpp - Pipelined deferred-publication async promotion state for TpExpertStore.
 #pragma once
 
 #include "models/mistral5/tp_limits.hpp"
@@ -13,6 +13,9 @@
 
 namespace basalt::models::mistral5::tp_ex_async {
 
+constexpr int kAsyncMaxBatches = 4;   // concurrent in-flight sub-batches tracked in FIFO ring per card
+constexpr size_t kAsyncChunkItems = 4; // progressive sub-batch granularity so early copies publish without waiting for tail
+
 struct InflightPromo {
     int layer = 0;
     int incoming = 0;
@@ -24,18 +27,23 @@ struct InflightPromo {
     bool uses_stage = false;          // true iff new_slot came from free_slots
 };
 
+struct InflightBatch {
+    std::vector<InflightPromo> items;
+    cudaEvent_t start_ev = nullptr;
+    cudaEvent_t done_ev = nullptr;
+    bool start_armed = false;
+};
+
 struct AsyncState {
     int64_t stage_n = 0;
     std::vector<int32_t> free_slots;       // live unassigned staging slots ready for immediate H2D
     std::vector<int32_t> retiring_slots;   // old victim slots awaiting window completion in place() / settle()
     std::vector<int32_t> dormant_stage;    // staging slots temporarily unmapped by shrink() during lend()
     std::vector<InflightPromo> queued;     // selected by learn_one(), awaiting issue()
-    std::vector<InflightPromo> inflight;   // transferring on copy_st[r] until done_ev signals
+    InflightBatch batches[kAsyncMaxBatches];
+    int ring_head = 0;
+    int ring_count = 0;
     std::vector<uint8_t> slot_busy;        // [total_slots] 1 while reserved as old_slot or new_slot
-    bool busy = false;
-    bool start_armed = false;
-    cudaEvent_t done_ev = nullptr;         // recorded on copy_st[r] strictly for async promotion batches
-    cudaEvent_t start_ev = nullptr;        // recorded on copy_st[r] before async H2D copies to estimate copy rate
     double dma_ms_per_item = 0.0;          // EMA of copy_st elapsed ms per promotion item
 
     void init(int64_t n_stage, int64_t total_slots) {
@@ -46,39 +54,67 @@ struct AsyncState {
         retiring_slots.clear();
         dormant_stage.clear();
         queued.clear();
-        inflight.clear();
+        for (InflightBatch& b : batches) { b.items.clear(); b.start_armed = false; }
+        ring_head = 0;
+        ring_count = 0;
         slot_busy.assign((size_t) total_slots, 0);
-        busy = false;
-        start_armed = false;
+        dma_ms_per_item = 0.0;
     }
 
-    void record_batch_ms() {
-        if (!start_armed || !start_ev || !done_ev) return;
-        start_armed = false;
+    bool busy() const { return ring_count > 0; }
+    bool ring_full() const { return ring_count >= kAsyncMaxBatches; }
+    InflightBatch& front() { return batches[ring_head]; }
+    const InflightBatch& front() const { return batches[ring_head]; }
+    bool can_queue(bool empty) const { return !ring_full() && (empty || !free_slots.empty()); }
+
+    size_t inflight_items() const {
+        size_t n = 0;
+        for (int i = 0; i < ring_count; ++i) n += batches[(ring_head + i) % kAsyncMaxBatches].items.size();
+        return n;
+    }
+    size_t total_pending() const { return inflight_items() + queued.size(); }
+
+    void pop_front() {
+        if (ring_count <= 0) return;
+        InflightBatch& b = batches[ring_head];
+        b.items.clear();
+        b.start_armed = false;
+        ring_head = (ring_head + 1) % kAsyncMaxBatches;
+        --ring_count;
+    }
+
+    void record_batch_ms(InflightBatch& b) {
+        if (!b.start_armed || !b.start_ev || !b.done_ev) return;
+        b.start_armed = false;
         float ems = 0.0f;
-        if (cudaEventElapsedTime(&ems, start_ev, done_ev) == cudaSuccess)
-            dma_ms_per_item = tp_ema_dma_ms(dma_ms_per_item, (double) ems, inflight.size());
+        if (cudaEventElapsedTime(&ems, b.start_ev, b.done_ev) == cudaSuccess)
+            dma_ms_per_item = tp_ema_dma_ms(dma_ms_per_item, (double) ems, b.items.size());
         else (void) cudaGetLastError();
     }
 
     bool init_events(std::string& err) {
-        if (cudaEventCreateWithFlags(&done_ev, cudaEventDefault) != cudaSuccess ||
-            cudaEventCreateWithFlags(&start_ev, cudaEventDefault) != cudaSuccess) {
-            err = std::string("mistral5 tensor-mode experts: promo event: ") + cudaGetErrorString(cudaGetLastError());
-            return false;
+        for (InflightBatch& b : batches) {
+            if (cudaEventCreateWithFlags(&b.done_ev, cudaEventDefault) != cudaSuccess ||
+                cudaEventCreateWithFlags(&b.start_ev, cudaEventDefault) != cudaSuccess) {
+                err = std::string("mistral5 tensor-mode experts: promo event: ") + cudaGetErrorString(cudaGetLastError());
+                destroy_events();
+                return false;
+            }
         }
         return true;
     }
 
     // Caller must synchronize copy_st before destroying these events.
     void destroy_events() {
-        if (start_ev) (void) cudaEventDestroy(start_ev);
-        if (done_ev) (void) cudaEventDestroy(done_ev);
-        start_ev = done_ev = nullptr;
-        start_armed = false;
+        for (InflightBatch& b : batches) {
+            if (b.start_ev) (void) cudaEventDestroy(b.start_ev);
+            if (b.done_ev) (void) cudaEventDestroy(b.done_ev);
+            b.start_ev = b.done_ev = nullptr;
+            b.start_armed = false;
+        }
     }
 
-    bool uses_async() const { return !free_slots.empty() || !retiring_slots.empty() || !queued.empty() || busy; }
+    bool uses_async() const { return !free_slots.empty() || !retiring_slots.empty() || !queued.empty() || busy(); }
 
     void recycle_retired() {
         if (retiring_slots.empty()) return;
@@ -109,7 +145,7 @@ struct AsyncState {
     }
 };
 
-// Enqueues one deferred-publication promotion (no host-side ownership mutation until commit_batch()).
+// Enqueues one deferred-publication promotion (no host-side ownership mutation until commit_front()).
 inline void queue_promo(AsyncState& a, int l, int e, int n_expert, bool empty, int32_t vs, int victim,
                         uint64_t bytes, const uint8_t* src_host, std::vector<uint8_t>& promo_busy) {
     InflightPromo p;
@@ -132,42 +168,53 @@ inline void queue_promo(AsyncState& a, int l, int e, int n_expert, bool empty, i
     a.queued.push_back(p);
 }
 
-// Issues all queued async promotions on copy_st with no event wait on compute streams:
+// Issues queued async promotions on copy_st in progressive sub-batches with no event wait on compute streams:
 // new_slot is unused staging/empty VRAM, and old_slot remains immutable live weights until commit + place().
 template <class SlotPtrFn>
 inline bool issue_batch(AsyncState& a, cudaStream_t copy_st, SlotPtrFn&& slot_ptr, std::string& err) {
-    if (a.queued.empty() || a.busy) return true;
-    a.start_armed = a.start_ev && (cudaEventRecord(a.start_ev, copy_st) == cudaSuccess);
-    if (a.start_ev && !a.start_armed) (void) cudaGetLastError();
-    cudaError_t ce = cudaSuccess;
-    for (const InflightPromo& p : a.queued) {
-        ce = cudaMemcpyAsync(slot_ptr(p.new_slot), p.src_host, p.bytes, cudaMemcpyHostToDevice, copy_st);
-        if (ce != cudaSuccess) {
+    if (a.queued.empty() || a.ring_full()) return true;
+    const int avail = kAsyncMaxBatches - a.ring_count;
+    const size_t total = a.queued.size();
+    size_t off = 0;
+    for (int bi = 0; bi < avail && off < total; ++bi) {
+        const size_t take = (bi + 1 == avail) ? (total - off) : std::min<size_t>(kAsyncChunkItems, total - off);
+        InflightBatch& b = a.batches[(a.ring_head + a.ring_count) % kAsyncMaxBatches];
+        b.items.assign(a.queued.begin() + (ptrdiff_t) off, a.queued.begin() + (ptrdiff_t) (off + take));
+        b.start_armed = b.start_ev && (cudaEventRecord(b.start_ev, copy_st) == cudaSuccess);
+        if (b.start_ev && !b.start_armed) (void) cudaGetLastError();
+        for (const InflightPromo& p : b.items) {
+            const cudaError_t ce = cudaMemcpyAsync(slot_ptr(p.new_slot), p.src_host, p.bytes, cudaMemcpyHostToDevice, copy_st);
+            if (ce != cudaSuccess) {
+                (void) cudaGetLastError();
+                b.items.clear();
+                b.start_armed = false;
+                err = std::string("async promotion copy: ") + cudaGetErrorString(ce);
+                return false;
+            }
+        }
+        if (const cudaError_t ev_e = cudaEventRecord(b.done_ev, copy_st); ev_e != cudaSuccess) {
             (void) cudaGetLastError();
-            a.start_armed = false;
-            err = std::string("async promotion copy: ") + cudaGetErrorString(ce);
+            b.items.clear();
+            b.start_armed = false;
+            err = std::string("async promotion event: ") + cudaGetErrorString(ev_e);
             return false;
         }
+        ++a.ring_count;
+        off += take;
     }
-    if (const cudaError_t ev_e = cudaEventRecord(a.done_ev, copy_st); ev_e != cudaSuccess) {
-        (void) cudaGetLastError();
-        a.start_armed = false;
-        err = std::string("async promotion event: ") + cudaGetErrorString(ev_e);
-        return false;
-    }
-    a.inflight.swap(a.queued);
     a.queued.clear();
-    a.busy = true;
     return true;
 }
 
-// Publishes a completed async promotion batch into host ownership tables and defers old_slot reuse via retiring_slots.
+// Publishes the oldest completed async promotion sub-batch into host ownership tables and defers old_slot reuse.
 template <class LiveFn, class EvictFn, class AssignFn, class FailFn>
-inline void commit_batch(int dev_r, int n_expert, AsyncState& a, std::vector<uint8_t>& promo_busy,
+inline bool commit_front(int dev_r, int n_expert, AsyncState& a, std::vector<uint8_t>& promo_busy,
                          std::vector<std::vector<int32_t>>& lslots_r, std::vector<int32_t>& slot_layer_r,
                          std::vector<int32_t>& slot_exp_r, LiveFn&& is_live, EvictFn&& evict_fn,
                          AssignFn&& assign_fn, FailFn&& fail_fn) {
-    for (const InflightPromo& p : a.inflight) {
+    if (!a.busy()) return true;
+    const InflightBatch& b = a.front();
+    for (const InflightPromo& p : b.items) {
         const size_t idx_in = (size_t) p.layer * n_expert + p.incoming;
         promo_busy[idx_in] = 0;
         if (p.new_slot >= 0 && (size_t) p.new_slot < a.slot_busy.size()) a.slot_busy[(size_t) p.new_slot] = 0;
@@ -183,7 +230,7 @@ inline void commit_batch(int dev_r, int n_expert, AsyncState& a, std::vector<uin
             if (it == ls.end() || slot_exp_r[(size_t) p.old_slot] != p.victim ||
                 slot_layer_r[(size_t) p.old_slot] != p.layer) {
                 fail_fn("async promotion missing or changed victim on GPU " + std::to_string(dev_r));
-                return;
+                return false;
             }
             *it = p.new_slot;
             slot_layer_r[(size_t) p.old_slot] = -1;
@@ -194,9 +241,8 @@ inline void commit_batch(int dev_r, int n_expert, AsyncState& a, std::vector<uin
         }
         assign_fn(p.layer, p.incoming, p.new_slot);
     }
-    a.inflight.clear();
-    a.busy = false;
-    a.start_armed = false;
+    a.pop_front();
+    return true;
 }
 
 // Plans balanced main-layer compaction for cache[r] below `keep_main` across all `n_moe` layers. Because async
@@ -260,6 +306,58 @@ inline void plan_main_compact(int n_moe, int n_expert, int64_t keep_main,
             if (from < keep_main) continue;
             moves.emplace_back(from, free_s[fi++]);
         }
+    }
+}
+
+template <class AssignFn>
+inline void apply_main_moves(const std::vector<std::pair<int32_t, int32_t>>& moves,
+                             std::vector<std::vector<int32_t>>& lslots_r, std::vector<int32_t>& slot_layer_r,
+                             std::vector<int32_t>& slot_exp_r, AssignFn&& assign_fn) {
+    for (const auto& [from, to] : moves) {
+        const int l_from = slot_layer_r[(size_t) from];
+        const int l_to = slot_layer_r[(size_t) to];
+        const int e = slot_exp_r[(size_t) from];
+        slot_exp_r[(size_t) from] = -1;
+        if (l_to != l_from) {
+            auto& lf = lslots_r[(size_t) l_from];
+            auto& lt = lslots_r[(size_t) l_to];
+            const auto it_f = std::find(lf.begin(), lf.end(), from);
+            const auto it_t = std::find(lt.begin(), lt.end(), to);
+            if (it_f != lf.end() && it_t != lt.end()) std::iter_swap(it_f, it_t);
+            slot_layer_r[(size_t) to] = l_from;
+            slot_layer_r[(size_t) from] = l_to;
+        }
+        assign_fn(l_from, e, to);
+    }
+}
+
+template <class LiveFn, class EvictFn, class AssignFn>
+inline void plan_mtp_compact(int l, int n_expert, int64_t keep_lim, const std::vector<int32_t>& ls,
+                             std::vector<int32_t>& slot_exp_r, const std::vector<int32_t>& slot_of,
+                             const std::vector<uint16_t>& looks, const std::vector<uint64_t>& stamp,
+                             LiveFn&& is_live, EvictFn&& evict_fn, AssignFn&& assign_fn,
+                             std::vector<std::pair<int32_t, int32_t>>& moves) {
+    std::vector<int32_t> keep_s, free_s;
+    std::vector<int> res;
+    for (const int32_t s : ls) {
+        if (s < keep_lim) keep_s.push_back(s);
+        if (is_live(s) && slot_exp_r[(size_t) s] >= 0) res.push_back(slot_exp_r[(size_t) s]);
+    }
+    std::stable_sort(res.begin(), res.end(), [&](int a, int b) {
+        const size_t ia = (size_t) l * n_expert + a, ib = (size_t) l * n_expert + b;
+        return looks[ia] != looks[ib] ? looks[ia] > looks[ib] : stamp[ia] > stamp[ib];
+    });
+    const size_t n_keep = std::min(res.size(), keep_s.size());
+    for (size_t i = n_keep; i < res.size(); ++i) evict_fn(l, res[i]);
+    for (const int32_t s : keep_s)
+        if (slot_exp_r[(size_t) s] < 0) free_s.push_back(s);
+    size_t fi = 0;
+    for (size_t i = 0; i < n_keep; ++i) {
+        const int32_t from = slot_of[(size_t) l * n_expert + res[i]];
+        if (from < keep_lim) continue;
+        moves.emplace_back(from, free_s[fi]);
+        slot_exp_r[(size_t) from] = -1;
+        assign_fn(l, res[i], free_s[fi++]);
     }
 }
 

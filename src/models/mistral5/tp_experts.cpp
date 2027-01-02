@@ -212,7 +212,6 @@ bool TpExpertStore::prepare_behind_draft(TpWorker& worker, std::string& err) {
     if (failed(err)) return false;
     p.poll_promotions(worker);
     if (failed(err)) return false;
-    if (p.async[0].busy || p.async[1].busy) return true;
     const uint64_t main_mask = p.NM < 64 ? ((1ull << p.NM) - 1ull) : ~0ull;
     const uint64_t mask = p.dirty_mask & main_mask;
     if (mask == 0) return true;

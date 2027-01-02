@@ -326,6 +326,28 @@ int main() {
                          missing.why.c_str(), multi.why.c_str());
             ++failures;
         }
+        // --reproducible disables async staging slot reservation in tensor mode.
+        available = 64 * GiB;
+        basalt::model::MemoryAsk tr;
+        tr.req.paths = {"metadata"};
+        tr.req.gpus.mode = basalt::program::GpuMode::Tensor;
+        tr.req.sessions = 1;
+        tr.req.vram_reserve_given = true;
+        tr.req.vram_reserve_mib = 512;
+        tr.cards = {{0, 0, 14 * GiB, 16 * GiB}, {1, 1, 14 * GiB, 16 * GiB}};
+        tr.context = 32768;
+        tr.kv = "fp8";
+        tr.host_available = available;
+        basalt::model::MemoryPlan p_dyn, p_rep;
+        plan_memory(tr, p_dyn);
+        tr.req.reproducible = true;
+        plan_memory(tr, p_rep);
+        if (!p_dyn.why.empty() || !p_rep.why.empty() || p_dyn.cards.size() != 2 || p_rep.cards.size() != 2 ||
+            p_dyn.cards[0].expert_bytes != (uint64_t) kAsyncStageSlots * blob || p_rep.cards[0].expert_bytes != 0) {
+            std::fprintf(stderr, "tensor reproducible stage bytes: dyn=%llu rep=%llu\n",
+                         (unsigned long long) p_dyn.cards[0].expert_bytes, (unsigned long long) p_rep.cards[0].expert_bytes);
+            ++failures;
+        }
     }
     return failures ? 1 : 0;
 }

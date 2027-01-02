@@ -13,13 +13,16 @@ struct TpSlotSplit {
 };
 
 // Free VRAM staging slots reserved at the head of cache[r] per card for deferred-publication async promotions.
-constexpr int kAsyncStageSlots = 8;
+constexpr int kAsyncStageSlots = 16;
+constexpr int kAsyncStageMinSlots = 8;
 
 inline int64_t tp_async_stage_slots(int64_t avail, int n_moe, int n_expert, bool mtp, int rank, bool dynamic) {
     if (!dynamic || n_moe <= 0) return 0;
     const int64_t mtp_est = mtp ? (rank == 0 ? n_expert / 2 : n_expert - n_expert / 2) : 0;
     const int64_t main_est = avail - mtp_est;
-    return main_est >= (int64_t) n_moe + 2 * kAsyncStageSlots ? kAsyncStageSlots : 0;
+    if (main_est >= (int64_t) n_moe + 2 * kAsyncStageSlots) return kAsyncStageSlots;
+    if (main_est >= (int64_t) n_moe + 2 * kAsyncStageMinSlots) return kAsyncStageMinSlots;
+    return 0;
 }
 
 // Reserves head staging slots from `avail[2]` before slot planning when dynamic promotions are enabled.
@@ -100,21 +103,35 @@ inline double tp_ema_dma_ms(double prev_ms, double elapsed_ms, size_t items) {
     return prev_ms > 0.0 ? 0.75 * prev_ms + 0.25 * per : per;
 }
 
+// Minimum projected drain-time advantage (ms) required before DMA asymmetry overrides LRU victim recency.
+constexpr double kPromoDrainOverrideMs = 2.0;
+
 // Selects the destination card for a promotion when both cards have a valid victim.
-// Empty slots win first, then strictly fewer looks; on equal looks, measured copy-drain time breaks asymmetric
-// ties (within a 15% band, older recency stamp and then shorter queue win).
+// Empty slots win first, then strictly fewer looks, then untouched profile seeds (vt == 0) over live-used
+// residents (vt > 0). On equal stamps (including both untouched), measured copy-drain time breaks ties within a
+// 15% band; on distinct live stamps, LRU recency wins unless one card has a genuinely heavy DMA backlog
+// (>= kPromoDrainOverrideMs slower and > 1.5x drain time), preventing LRU thrashing on symmetric fast-PCIe hosts.
 inline int tp_pick_promo_rank(bool em0, bool em1, uint16_t vl0, uint64_t vt0, size_t q0, double ms0,
                               uint16_t vl1, uint64_t vt1, size_t q1, double ms1) {
     if (em0 != em1) return em0 ? 0 : 1;
     if (vl0 != vl1) return vl0 < vl1 ? 0 : 1;
+    if ((vt0 == 0) != (vt1 == 0)) return vt0 == 0 ? 0 : 1;
+    if (vt0 == vt1) {
+        if (ms0 > 0.0 && ms1 > 0.0) {
+            const double e0 = (double) (q0 + 1) * ms0;
+            const double e1 = (double) (q1 + 1) * ms1;
+            if (e0 < e1 * 0.85) return 0;
+            if (e1 < e0 * 0.85) return 1;
+        }
+        return q0 <= q1 ? 0 : 1;
+    }
     if (ms0 > 0.0 && ms1 > 0.0) {
         const double e0 = (double) (q0 + 1) * ms0;
         const double e1 = (double) (q1 + 1) * ms1;
-        if (e0 < e1 * 0.85) return 0;
-        if (e1 < e0 * 0.85) return 1;
+        if (e0 + kPromoDrainOverrideMs <= e1 && e0 < e1 * 0.65) return 0;
+        if (e1 + kPromoDrainOverrideMs <= e0 && e1 < e0 * 0.65) return 1;
     }
-    if (vt0 != vt1) return vt0 < vt1 ? 0 : 1;
-    return q0 <= q1 ? 0 : 1;
+    return vt0 < vt1 ? 0 : 1;
 }
 
 }  // namespace basalt::models::mistral5
