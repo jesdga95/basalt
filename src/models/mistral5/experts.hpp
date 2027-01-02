@@ -94,6 +94,8 @@ public:
     void issue_copies();
     /// Retire any peer post without publishing choices from an incomplete window.
     void abort_window(const std::string& err, cudaStream_t stream);
+    /// Records that the solo drafter wrote a fresh MTP choice row to be read back at the next end_window.
+    void note_draft();
     /// At the window's end (before its sync): the choices' log to the host, for the next window's issue_copies.
     void end_window(int rows, cudaStream_t stream);
     /// A session settled at a position: of the last window's rows, the `kept` from `row0` are tokens it kept. Only kept rows are learned (the tier's recency is a function of the accepted tokens, not of the window shapes);
