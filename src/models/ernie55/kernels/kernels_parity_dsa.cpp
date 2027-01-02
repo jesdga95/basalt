@@ -496,6 +496,317 @@ void test_dsa_indexer_batched128() {
     check_tol("dsa_indexer batched128 (tc) window and bounds", (double) bounds_err, 0.0);
     check_tol("dsa_indexer batched128 (tc) no NaN read", (double) nan_read, 0.0);
     check_tol("dsa_indexer batched128 (tc) vs fp32 topk_merge", (double) merge_err, 0.0);
+
+    // Direct custom-scorer (tc128 ONE_TOK vs 2-tok) score-buffer parity covering:
+    //   - MXFP4 (fp8=true) and FP16 (fp8=false) direct score buffers, T=1 vs T=2,3,8 bitwise identity
+    //   - 3+ iteration grid-stride pipeline reuse (older_n up to 18053 > 2*8960) & stride boundaries
+    //   - Both mixed active/inactive orientations in a pair + exact canary preservation on inactive/padding slots
+    //   - idx_heads < 64 sweep (1, 15, 16, 17, 31, 32, 63, 64)
+    //   - Isolated e==0 subnormal scales, explicit nib==0x8 (-0.0) keys, and +1/+2/+3/+4 B unaligned MXFP4 bases
+    {
+        const uint32_t kCanaryBits = 0x7fc01234u;
+        float kCanaryF = 0.0f;
+        std::memcpy(&kCanaryF, &kCanaryBits, 4);
+        auto same_bits = [](float a, float b) { return std::memcmp(&a, &b, 4) == 0; };
+
+        static const float kE2m1Ref[16] = {
+            0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+            0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+        };
+
+        const int c_top_k = 64, c_win = 16, c_sel_w = c_top_k + c_win;
+        const int c_max_n = 320;
+        const int c_stride = c_max_n + 32;
+        const int c_max_t = 8;
+        auto ciq = rand_vec((size_t) c_max_t * idx_h * idx_d, -0.8f, 0.8f, 1501);
+        auto ciw = rand_vec((size_t) c_max_t * idx_h, 0.1f, 1.0f, 1502);
+
+        // MXFP4 cache with 16-byte prefix so we can test offsets +0, +1, +2, +3, +4 B
+        std::vector<uint8_t> ck_al((size_t) c_max_n * layout::kIdxFp4RowBytes, 0);
+        auto rbytes = rand_vec((size_t) c_max_n * 68, 0.0f, 255.0f, 1503);
+        for (int j = 0; j < c_max_n; ++j) {
+            uint8_t* row = ck_al.data() + (size_t) j * layout::kIdxFp4RowBytes;
+            for (int b = 0; b < 64; ++b) row[b] = (uint8_t) ((int) rbytes[(size_t) j * 68 + b] & 0xff);
+            for (int b = 0; b < 4; ++b) {
+                const int raw_e = (int) rbytes[(size_t) j * 68 + 64 + b];
+                row[64 + b] = (uint8_t) (116 + (raw_e % 22));
+            }
+            if (j == 7) {
+                // Explicit nib==0x8 (-0.0) across the entire key row to verify finite +0.0 score identity
+                std::memset(row, 0x88, 64);
+            }
+        }
+        // FP16 cache of same length for FP8=false parity
+        auto ck_f32 = rand_vec((size_t) c_max_n * idx_d, -1.2f, 1.2f, 1504);
+        std::vector<__half> ck_f16(ck_f32.size());
+        for (size_t i = 0; i < ck_f32.size(); ++i) ck_f16[i] = __float2half_rn(ck_f32[i]);
+
+        DevBuf<float> d_ciq(ciq.size()), d_ciw(ciw.size());
+        DevBuf<uint8_t> d_ck_al(ck_al.size()), d_ck_pad(ck_al.size() + 16);
+        DevBuf<__half> d_ck_f16(ck_f16.size());
+        DevBuf<int32_t> d_cpos(c_max_t), d_csel((size_t) c_max_t * c_sel_w);
+        DevBuf<float> d_csc((size_t) c_max_t * c_stride), d_csc1((size_t) c_stride);
+        DevBuf<uint8_t> d_cws(dsa_indexer_select_workspace_bytes(c_max_t));
+        d_ciq.upload(ciq); d_ciw.upload(ciw); d_ck_al.upload(ck_al); d_ck_f16.upload(ck_f16);
+
+        // Reference FP64 scores for both MXFP4 (fp8=true) and FP16 (fp8=false)
+        auto cpu_ref_scores = [&](bool fp8_mode, int heads) {
+            const double wsc = 1.0 / std::sqrt((double) (idx_d * heads));
+            std::vector<double> ref((size_t) c_max_t * c_max_n, 0.0);
+            for (int t = 0; t < c_max_t; ++t) {
+                for (int j = 0; j < c_max_n; ++j) {
+                    double tot = 0.0;
+                    for (int h = 0; h < heads; ++h) {
+                        double dot = 0.0;
+                        const float* qrow = ciq.data() + ((size_t) t * heads + h) * idx_d;
+                        for (int d = 0; d < idx_d; ++d) {
+                            const float qbf = __bfloat162float(__float2bfloat16_rn(qrow[d]));
+                            float kbf = 0.0f;
+                            if (fp8_mode) {
+                                const uint8_t* krow = ck_al.data() + (size_t) j * layout::kIdxFp4RowBytes;
+                                const uint8_t b = krow[d >> 1];
+                                const uint8_t nib = (d & 1) ? (b >> 4) : (b & 0x0fu);
+                                const uint8_t e = krow[64 + (d >> 5)];
+                                const float sc = e ? std::ldexp(1.0f, (int) e - 127) : std::ldexp(1.0f, -127);
+                                kbf = kE2m1Ref[nib] * sc;
+                            } else {
+                                kbf = __bfloat162float(__float2bfloat16_rn(__half2float(ck_f16[(size_t) j * idx_d + d])));
+                            }
+                            dot += (double) qbf * (double) kbf;
+                        }
+                        if (dot > 0.0) tot += dot * (double) ciw[(size_t) t * heads + h] * wsc;
+                    }
+                    ref[(size_t) t * c_max_n + j] = tot;
+                }
+            }
+            return ref;
+        };
+
+        const std::vector<int32_t> mix_pos = {
+            191 + c_win - 1, 40 + c_win - 1,    // pair 0: (active, inactive)
+            32 + c_win - 1, 193 + c_win - 1,    // pair 1: (inactive, active)
+            223 + c_win - 1, 224 + c_win - 1,   // pair 2: (active, active)
+            225 + c_win - 1, 303 + c_win - 1    // pair 3: (active, active odd tail)
+        };
+        std::vector<float> canary_fill((size_t) c_max_t * c_stride, kCanaryF);
+        std::vector<float> canary_one(c_stride, kCanaryF);
+
+        for (bool fp8_mode : {true, false}) {
+            const uint8_t* kptr = fp8_mode ? d_ck_al.ptr : reinterpret_cast<const uint8_t*>(d_ck_f16.ptr);
+            const auto ref_sc = cpu_ref_scores(fp8_mode, idx_h);
+            d_cpos.upload(mix_pos);
+            d_csc.upload(canary_fill);
+            dsa_indexer_topk_merge(d_ciq.ptr, d_ciw.ptr, kptr, d_cpos.ptr, c_max_t, idx_h, idx_d, c_top_k, c_win,
+                                   fp8_mode, d_csel.ptr, nullptr, d_csc.ptr, c_stride, d_cws.ptr);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<float> hsc8((size_t) c_max_t * c_stride); d_csc.download(hsc8);
+
+            // Odd T=3 check (tokens 0..2: active, inactive, inactive) and T=2 mixed orientations
+            d_csc.upload(canary_fill);
+            dsa_indexer_topk_merge(d_ciq.ptr, d_ciw.ptr, kptr, d_cpos.ptr, 3, idx_h, idx_d, c_top_k, c_win,
+                                   fp8_mode, d_csel.ptr, nullptr, d_csc.ptr, c_stride, d_cws.ptr);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<float> hsc3((size_t) c_max_t * c_stride); d_csc.download(hsc3);
+
+            double max_rel = 0.0;
+            int bit_1vs8_err = 0, bit_1vs3_err = 0, canary_err = 0, nib8_err = 0;
+            for (int t = 0; t < c_max_t; ++t) {
+                const int older_n = mix_pos[t] + 1 - c_win;
+                const bool active = older_n > c_top_k;
+                const int pad_start = active ? older_n : 0;
+                for (int j = pad_start; j < c_stride; ++j) {
+                    if (!same_bits(hsc8[(size_t) t * c_stride + j], kCanaryF)) ++canary_err;
+                }
+                if (t < 3) {
+                    for (int j = pad_start; j < c_stride; ++j)
+                        if (!same_bits(hsc3[(size_t) t * c_stride + j], kCanaryF)) ++canary_err;
+                }
+                if (!active) continue;
+
+                std::vector<int32_t> p1 = {mix_pos[t]};
+                d_cpos.upload(p1);
+                d_csc1.upload(canary_one);
+                dsa_indexer_topk_merge(d_ciq.ptr + (size_t) t * idx_h * idx_d, d_ciw.ptr + (size_t) t * idx_h,
+                                       kptr, d_cpos.ptr, 1, idx_h, idx_d, c_top_k, c_win, fp8_mode,
+                                       d_csel.ptr, nullptr, d_csc1.ptr, c_stride, d_cws.ptr);
+                CUDA_CHECK(cudaDeviceSynchronize());
+                std::vector<float> hsc1(c_stride); d_csc1.download(hsc1);
+                for (int j = older_n; j < c_stride; ++j)
+                    if (!same_bits(hsc1[j], kCanaryF)) ++canary_err;
+
+                std::vector<float> gvec(older_n); std::vector<double> rvec(older_n);
+                for (int j = 0; j < older_n; ++j) {
+                    const float v8 = hsc8[(size_t) t * c_stride + j];
+                    const float v1 = hsc1[j];
+                    if (!same_bits(v8, v1)) ++bit_1vs8_err;
+                    if (t == 0 && !same_bits(hsc3[j], v1)) ++bit_1vs3_err;
+                    if (fp8_mode && j == 7 && !same_bits(v1, 0.0f)) ++nib8_err;
+                    gvec[j] = v8; rvec[j] = ref_sc[(size_t) t * c_max_n + j];
+                }
+                max_rel = std::max(max_rel, rel_l2_err(gvec, rvec));
+            }
+            const char* tag = fp8_mode ? "mxfp4" : "fp16";
+            check_tol((std::string("dsa_indexer tc128 ") + tag + " vs fp64").c_str(), max_rel, 1e-4);
+            check_tol((std::string("dsa_indexer tc128 ") + tag + " ONE_TOK vs T=8 bitwise").c_str(), (double) bit_1vs8_err, 0.0);
+            check_tol((std::string("dsa_indexer tc128 ") + tag + " ONE_TOK vs T=3 bitwise").c_str(), (double) bit_1vs3_err, 0.0);
+            check_tol((std::string("dsa_indexer tc128 ") + tag + " canary untouched").c_str(), (double) canary_err, 0.0);
+            if (fp8_mode) check_tol("dsa_indexer tc128 mxfp4 nib=0x8 exact +0.0", (double) nib8_err, 0.0);
+        }
+
+        // Unaligned MXFP4 base offsets +1, +2, +3, +4 B vs 16B-aligned base -> bitwise identical
+        int unalign_err = 0;
+        d_cpos.upload(mix_pos);
+        d_csc.upload(canary_fill);
+        dsa_indexer_topk_merge(d_ciq.ptr, d_ciw.ptr, d_ck_al.ptr, d_cpos.ptr, c_max_t, idx_h, idx_d, c_top_k, c_win,
+                               true, d_csel.ptr, nullptr, d_csc.ptr, c_stride, d_cws.ptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<float> hsc_ref((size_t) c_max_t * c_stride); d_csc.download(hsc_ref);
+        for (int off : {1, 2, 3, 4}) {
+            std::vector<uint8_t> padded(ck_al.size() + 16, 0xA5);
+            std::memcpy(padded.data() + off, ck_al.data(), ck_al.size());
+            d_ck_pad.upload(padded);
+            d_csc.upload(canary_fill);
+            dsa_indexer_topk_merge(d_ciq.ptr, d_ciw.ptr, d_ck_pad.ptr + off, d_cpos.ptr, c_max_t, idx_h, idx_d,
+                                   c_top_k, c_win, true, d_csel.ptr, nullptr, d_csc.ptr, c_stride, d_cws.ptr);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<float> hsc_off((size_t) c_max_t * c_stride); d_csc.download(hsc_off);
+            for (int t = 0; t < c_max_t; ++t) {
+                const int older_n = mix_pos[t] + 1 - c_win;
+                if (older_n <= c_top_k) continue;
+                for (int j = 0; j < older_n; ++j)
+                    if (!same_bits(hsc_ref[(size_t) t * c_stride + j], hsc_off[(size_t) t * c_stride + j])) ++unalign_err;
+            }
+        }
+        check_tol("dsa_indexer tc128 mxfp4 +1/+2/+3/+4B unaligned bitwise", (double) unalign_err, 0.0);
+
+        // Isolated e==0 subnormal-only MXFP4 keys (all 4 scales == 0; large Q keeps dot in normal FP32 range)
+        {
+            const int sn = 128;
+            std::vector<uint8_t> sk((size_t) sn * layout::kIdxFp4RowBytes, 0);
+            for (int j = 0; j < sn; ++j) {
+                uint8_t* row = sk.data() + (size_t) j * layout::kIdxFp4RowBytes;
+                for (int b = 0; b < 64; ++b) row[b] = (uint8_t) (0x21u + ((j + b) & 5u));
+                row[64] = row[65] = row[66] = row[67] = 0;   // all subnormal 2^-127
+            }
+            const float q_big = std::ldexp(1.0f, 120);   // q * 2^-127 ~ 2^-7, easily normal in FP32
+            std::vector<float> siq((size_t) idx_h * idx_d, q_big);
+            std::vector<float> siw((size_t) idx_h, 1.0f);
+            DevBuf<float> d_siq(siq.size()), d_siw(siw.size()), d_ssc(sn + 16);
+            DevBuf<uint8_t> d_sk(sk.size());
+            std::vector<int32_t> spos = {sn + c_win - 1};
+            d_siq.upload(siq); d_siw.upload(siw); d_sk.upload(sk); d_cpos.upload(spos);
+            dsa_indexer_topk_merge(d_siq.ptr, d_siw.ptr, d_sk.ptr, d_cpos.ptr, 1, idx_h, idx_d, c_top_k, c_win, true,
+                                   d_csel.ptr, nullptr, d_ssc.ptr, sn + 16, d_cws.ptr);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<float> hss(sn + 16); d_ssc.download(hss);
+            const double wsc = 1.0 / std::sqrt((double) (idx_d * idx_h));
+            std::vector<float> gv(sn); std::vector<double> rv(sn);
+            for (int j = 0; j < sn; ++j) {
+                const uint8_t* row = sk.data() + (size_t) j * layout::kIdxFp4RowBytes;
+                double dot = 0.0;
+                for (int d = 0; d < idx_d; ++d) {
+                    const uint8_t b = row[d >> 1];
+                    const uint8_t nib = (d & 1) ? (b >> 4) : (b & 0x0fu);
+                    dot += (double) q_big * (double) (kE2m1Ref[nib] * std::ldexp(1.0f, -127));
+                }
+                gv[j] = hss[j];
+                rv[j] = dot > 0.0 ? (dot * idx_h * wsc) : 0.0;
+            }
+            check_tol("dsa_indexer tc128 mxfp4 isolated e==0 subnormal", rel_l2_err(gv, rv), 1e-4);
+        }
+
+        // idx_heads < 64 sweep (1, 15, 16, 17, 31, 32, 63, 64) for T=1 and T=2
+        {
+            double max_h_rel = 0.0;
+            int h_bit_err = 0;
+            std::vector<int32_t> hpos2 = {193 + c_win - 1, 225 + c_win - 1};
+            for (int hh : {1, 15, 16, 17, 31, 32, 63, 64}) {
+                const auto ref_h = cpu_ref_scores(true, hh);
+                d_cpos.upload(hpos2);
+                d_csc.upload(canary_fill);
+                dsa_indexer_topk_merge(d_ciq.ptr, d_ciw.ptr, d_ck_al.ptr, d_cpos.ptr, 2, hh, idx_d, c_top_k, c_win,
+                                       true, d_csel.ptr, nullptr, d_csc.ptr, c_stride, d_cws.ptr);
+                CUDA_CHECK(cudaDeviceSynchronize());
+                std::vector<float> h2((size_t) 2 * c_stride);
+                CUDA_CHECK(cudaMemcpy(h2.data(), d_csc.ptr, h2.size() * 4, cudaMemcpyDeviceToHost));
+
+                std::vector<int32_t> hpos1 = {hpos2[0]};
+                d_cpos.upload(hpos1);
+                d_csc1.upload(canary_one);
+                dsa_indexer_topk_merge(d_ciq.ptr, d_ciw.ptr, d_ck_al.ptr, d_cpos.ptr, 1, hh, idx_d, c_top_k, c_win,
+                                       true, d_csel.ptr, nullptr, d_csc1.ptr, c_stride, d_cws.ptr);
+                CUDA_CHECK(cudaDeviceSynchronize());
+                std::vector<float> h1(c_stride); d_csc1.download(h1);
+                const int on0 = hpos2[0] + 1 - c_win;
+                std::vector<float> gv(on0); std::vector<double> rv(on0);
+                for (int j = 0; j < on0; ++j) {
+                    if (!same_bits(h1[j], h2[j])) ++h_bit_err;
+                    gv[j] = h1[j]; rv[j] = ref_h[j];
+                }
+                max_h_rel = std::max(max_h_rel, rel_l2_err(gv, rv));
+            }
+            check_tol("dsa_indexer tc128 idx_heads sweep vs fp64", max_h_rel, 1e-4);
+            check_tol("dsa_indexer tc128 idx_heads sweep ONE_TOK vs T=2", (double) h_bit_err, 0.0);
+        }
+
+        // Multi-iteration 3+ stage pipeline reuse (T=1 kstride=140*64=8960 -> 18053 hits 3 full tiles + partial 4th,
+        // recycling raw stage 0 on iteration 2; plus grid-stride boundaries 8959..8961, 17919..17921) for MXFP4 & FP16.
+        {
+            const int long_n = 18053;
+            const int long_stride = long_n + 64;
+            const int long_tk = 128, long_w = 16;
+            std::vector<uint8_t> lk_fp4((size_t) long_n * layout::kIdxFp4RowBytes);
+            std::vector<__half> lk_f16((size_t) long_n * idx_d);
+            uint32_t rng_s = 0x12345678u;
+            auto xrand = [&]() -> uint32_t {
+                rng_s ^= rng_s << 13; rng_s ^= rng_s >> 17; rng_s ^= rng_s << 5;
+                return rng_s;
+            };
+            for (int j = 0; j < long_n; ++j) {
+                uint8_t* row = lk_fp4.data() + (size_t) j * layout::kIdxFp4RowBytes;
+                for (int b = 0; b < 64; ++b) row[b] = (uint8_t) (xrand() & 0xffu);
+                for (int b = 0; b < 4; ++b) row[64 + b] = (uint8_t) (120 + (xrand() % 13));
+                for (int d = 0; d < idx_d; ++d) {
+                    const float v = ((float) (int) (xrand() & 255u) - 128.0f) * 0.01f;
+                    lk_f16[(size_t) j * idx_d + d] = __float2half_rn(v);
+                }
+            }
+            DevBuf<uint8_t> d_lk_fp4(lk_fp4.size()); d_lk_fp4.upload(lk_fp4);
+            DevBuf<__half> d_lk_f16(lk_f16.size()); d_lk_f16.upload(lk_f16);
+            DevBuf<float> d_lsc1(long_stride), d_lsc2((size_t) 3 * long_stride);
+            DevBuf<int32_t> d_lsel((size_t) 3 * (long_tk + long_w));
+            std::vector<float> lcan1(long_stride, kCanaryF), lcan3((size_t) 3 * long_stride, kCanaryF);
+
+            for (bool fp8_mode : {true, false}) {
+                const uint8_t* lkptr = fp8_mode ? d_lk_fp4.ptr : reinterpret_cast<const uint8_t*>(d_lk_f16.ptr);
+                int pipe_bit_err = 0, pipe_canary_err = 0;
+                for (int on : {8959, 8960, 8961, 17919, 17920, 17921, long_n}) {
+                    std::vector<int32_t> p1 = {on + long_w - 1};
+                    std::vector<int32_t> p3 = {on + long_w - 1, on - 7 + long_w - 1, on - 13 + long_w - 1};
+                    d_cpos.upload(p1); d_lsc1.upload(lcan1);
+                    dsa_indexer_topk_merge(d_ciq.ptr, d_ciw.ptr, lkptr, d_cpos.ptr, 1, idx_h, idx_d, long_tk, long_w,
+                                           fp8_mode, d_lsel.ptr, nullptr, d_lsc1.ptr, long_stride, d_cws.ptr);
+                    d_cpos.upload(p3); d_lsc2.upload(lcan3);
+                    dsa_indexer_topk_merge(d_ciq.ptr, d_ciw.ptr, lkptr, d_cpos.ptr, 3, idx_h, idx_d, long_tk, long_w,
+                                           fp8_mode, d_lsel.ptr, nullptr, d_lsc2.ptr, long_stride, d_cws.ptr);
+                    CUDA_CHECK(cudaDeviceSynchronize());
+                    std::vector<float> h1(long_stride), h3((size_t) 3 * long_stride);
+                    d_lsc1.download(h1); d_lsc2.download(h3);
+                    for (int j = 0; j < on; ++j)
+                        if (!same_bits(h1[j], h3[j])) ++pipe_bit_err;
+                    for (int j = on; j < long_stride; ++j) {
+                        if (!same_bits(h1[j], kCanaryF)) ++pipe_canary_err;
+                        if (!same_bits(h3[j], kCanaryF)) ++pipe_canary_err;
+                    }
+                }
+                const char* tag = fp8_mode ? "mxfp4" : "fp16";
+                check_tol((std::string("dsa_indexer tc128 ") + tag + " 3-stage pipeline ONE_TOK vs T=3").c_str(),
+                          (double) pipe_bit_err, 0.0);
+                check_tol((std::string("dsa_indexer tc128 ") + tag + " 3-stage pipeline canary").c_str(),
+                          (double) pipe_canary_err, 0.0);
+            }
+        }
+    }
 }
 
 }  // namespace ernie55_kernels_parity_detail

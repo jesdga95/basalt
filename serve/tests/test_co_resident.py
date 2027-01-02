@@ -12,6 +12,7 @@ from unittest import mock
 
 from serve import handler, server, start_checks
 from serve.config import build_parser
+from serve.engine.errors import EngineStuck
 from serve.frontend import ChatTemplate
 from serve.router import Router
 from serve.service import Service
@@ -224,6 +225,23 @@ class IdleUnload(CoResident):
 
 class Parked(CoResident):
     CACHE = 10_000
+
+    def test_second_victim_failure_leaves_first_parked_only(self):
+        self.svcs["C"].gpu_indices = [0, 1]
+        for name in ("A", "B"):
+            self.assertEqual(self.chat(name)[0], 200)
+            self.wait_for_idle()
+        with mock.patch.object(self.svcs["B"], "park_refusal", return_value="RAM short"), \
+                mock.patch.object(self.engines["B"], "unload", side_effect=EngineStuck("still releasing")):
+            self.assertEqual(self.chat("C")[0], 503)
+        self.assertEqual(list(self.router.active), [self.svcs["B"]])
+        self.assertEqual(self.router.cache.keys(), [self.svcs["A"]])
+        self.assertEqual(self.chat("A")[0], 200)
+        self.wait_for_idle()
+        with mock.patch("serve.router.available_ram_mib", return_value=1):
+            self.router.guard_once()
+        self.assertTrue(self.engines["A"].alive())
+        self.assertFalse(self.router.cache.keys())
 
     def test_reset_reaches_parked_model_on_wake(self):
         self.chat("A")
