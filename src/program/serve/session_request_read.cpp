@@ -300,10 +300,12 @@ Flow SessionRequest::read_to(int64_t to) {
                                                     runtime_.o.prompt_cache);
             const bool batch_running = rt_.batch_running();
             const int alone_rows = gridded && !batch_running ? rt_.session().prefill_alone_rows() : 0;
+            const int first_rows = rt_.session().prefill_alone_first_rows();
             const PromptGridSlice gs = plan_prompt_grid(
                 at, text_end, gridded, batch_running, rt_.session().prefill_window_rows(), alone_rows,
                 rt_.session().prefill_beside_rows(), one_part, rt_.session().prefill_alone_min_rows(),
-                rt_.session().prefill_running_min_rows());
+                rt_.session().prefill_running_min_rows(), first_rows,
+                (at == read_from && !resumed_partial) || resumed_chunk > 0);
             const int grid = gs.grid;
             const int64_t end = gs.end;
             on_grid = grid > 0;
@@ -334,6 +336,13 @@ Flow SessionRequest::read_to(int64_t to) {
                     return end - base - read > std::max<int64_t>(chunk_rows, kWindowReadMax) && yield_requested();
                 };
                 pr.yield = &give_way;
+            }
+            // a shorter request that comes early in a part wider than the finer grid does not wait for its end: the part is given up
+            basalt::model::PrefillDrop drop;
+            if (part_may_drop(gs, at, first_rows, batch_running) && spans.empty() && admission_yieldable() &&
+                !(ck_to >= 0 && ck_to < to && at >= ck_to)) {
+                drop.requested = [this] { return yield_waits(); };
+                pr.drop = &drop;
             }
             const auto start = Clock::now();
             chunk_start = start;
@@ -373,6 +382,12 @@ Flow SessionRequest::read_to(int64_t to) {
                 mark_first_phase(FirstTokenTiming::Read);
             }
             if (failed) return Flow::error;
+            if (drop.dropped && r.ok() && !runtime_.halted()) {
+                // the read goes on with a part on the finer grid, which is never given up: it gets on however many requests come
+                if (yield_admission(first_rows)) return Flow::quit;
+                resumed_chunk = first_rows;
+                continue;
+            }
             if (pass && r.ok() && !runtime_.halted()) runtime_.keep_check(std::move(*pass));
             if (r.ok() && give_way.tokens == 0 && !runtime_.halted() && user_at > at && user_at <= end &&
                 user_at != ck_to && end - user_at <= rt_.session().checkpoint_lag_rows() &&
@@ -599,10 +614,18 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
     return res;
 }
 
+// Whether the server has asked this admission's read to give way. The line stays for yield_admission.
+bool SessionRequest::yield_waits() {
+    std::lock_guard<std::mutex> lk(runtime_.in_mu);
+    return std::find(runtime_.in_lines.begin(), runtime_.in_lines.end(), "BYIELD " + std::to_string(runtime_.admit_slot)) !=
+           runtime_.in_lines.end();
+}
+
 // A batch admission's read gives way to a shorter waiting request when the server asks (BYIELD <slot>): the slot keeps the
 // prompt read so far (cells and running state at `at`, a chunk boundary of the canonical grid), marked partial, and the
 // same request goes on from there when it is admitted again (request_restore.cpp), reading the same chunks it would have.
-bool SessionRequest::yield_admission() {
+// `chunk`: the finer grid its next part ends on, after a part that was given up (0: the parts go on as they were).
+bool SessionRequest::yield_admission(int64_t chunk) {
     runtime_.answer_left();
     const int b = runtime_.admit_slot;
     if (!admission_can_yield(b, runtime_.bs.size(), ppl != nullptr, runtime_.o.prompt_cache)) return false;
@@ -624,6 +647,7 @@ bool SessionRequest::yield_admission() {
     sb.cached = true;
     sb.partial = true;
     sb.partial_from0 = read_from == 0 || resumed_from0;
+    sb.partial_chunk = chunk;
     sb.partial_prompt = ids32;
     sb.partial_imgs = runtime_.req_imgs;
     sb.partial_owner = held_handle;

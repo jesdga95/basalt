@@ -173,6 +173,7 @@ public:
     model::Result prepare() override;
     size_t running_bytes() const override;
     // session_state.cpp
+    void running_regions(core::RunningState& s) const;
     model::Result running_state(int64_t pos, bool save, core::RunningState& s) override;
     model::Result running_restored(int64_t pos, const uint8_t*) override;
     model::Result set_low_memory(bool low, int64_t& expert_slots) override;
@@ -228,10 +229,14 @@ public:
     std::vector<CardKv> kv_unmapped_by_card() const override;
     // A slot's prompt reads in chunks of the canonical grid. The prompt path shares the expert tier, the CPU pool and the
     // second cards' shares with the windows, so every chunk reads on the serving thread and the windows run between chunks.
-    // While no other slot is decoding, keep the wider kHomeChunk grid (8192) so solo reads on slots >= 1 do not stream
-    // RAM experts twice as often while still honouring BYIELD boundaries.
+    // While no other slot is decoding, the first part ends at the next multiple of kHomeChunk, so that a request that comes right
+    // behind a long one soon gets its turn (BYIELD). The parts behind it are the chunk the workspaces hold (up to kMaxChunk), so the
+    // experts stream once for each.
     int prefill_window_rows() const override { return prefillp::kGridChunk; }
-    int prefill_alone_rows() const override { return prefillp::kHomeChunk; }
+    int prefill_alone_rows() const override {
+        return prefillp::alone_rows(prefill_ && !short_prompt_ ? prefill_->capacity() : 0, m_.tiers().reproducible);
+    }
+    int prefill_alone_first_rows() const override { return prefillp::kHomeChunk; }
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
 
     // ---- batch windows (docs/architecture/batching.md): several sessions' windows in one pass through the weights, on this

@@ -75,6 +75,19 @@ inline bool may_resume(int64_t pos, int64_t held, int64_t stop, int64_t whole, i
     return may_decode(pos, whole) || (pos >= held && whole_from(stop, window) >= whole);
 }
 
+/// The tokens of a part of a slot's read while no other slot decodes, behind its first one (kHomeChunk). The workspaces are planned
+/// for the whole prompt (plan_chunk), so a part is the chunk they hold: every chunk streams the experts again. `open`: that chunk,
+/// 0 before the first part or after a yield closes the workspace. Until it reopens, a wide part could span two chunks
+/// and prevent rollback on the next yield. Reproducible runs keep the home grid independent of free memory.
+inline int alone_rows(int open, bool reproducible) {
+    return reproducible ? kHomeChunk : std::max(open, kHomeChunk);
+}
+
+/// Whether a wide part may still be given up for a shorter request before layer `il` of `layers`. Every layer streams its experts, so
+/// the layers done are the time spent, and a part of kHomeChunk takes about four fifths of a wide one's: up to there that request
+/// would have had its turn on the finer grid too. Past it the part is finished.
+inline bool may_give_up(int il, int layers) { return il > 0 && 5 * il < 4 * layers; }
+
 // A direct read can land in a pinned slot if both ends round out inside the expert
 // section. Otherwise FileReads handles the unaligned ends in its own scratch.
 struct FileSpan { uint64_t offset, bytes, skip; };

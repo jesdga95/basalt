@@ -561,7 +561,8 @@ public:
         std::vector<ConvCheckpoint> checks;
         // a prompt read that gave way to a waiting request (BYIELD): `ids` is the part read so far, and the same
         // request continues from it (the read goes on with the same chunks; `from0`: it had started at token 0;
-        // `chunk`: the chunk of a read beside decoding slots, whose rest is read beside them in it, else 0)
+        // `chunk`: the chunk of a read beside decoding slots, whose rest is read beside them in it, or the finer grid that
+        // the part after one that was given up ends on, else 0)
         bool partial = false, partial_from0 = false;
         int64_t partial_chunk = 0;
         // A resumable partition belongs to the exact prompt, including the image rows behind its pad tokens.
