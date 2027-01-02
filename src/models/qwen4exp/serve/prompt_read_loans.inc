@@ -69,13 +69,15 @@ bool PromptRead::refill(std::string& e) {
 }
 
 bool Engine::begin_loan_return(PfPart& p, const std::vector<uint32_t>& hist) {
-    // Only the doorbell path is known to send a temporarily missing expert to the CPU. A multi-slot server
-    // takes the async return too, but every window then waits for the return's full publication before it
-    // routes (batch.cpp, solo.cpp), so no window sees a temporarily missing expert.
+    // Only the doorbell path is known to send a temporarily missing expert to the CPU (or peer). A multi-slot server
+    // takes the async return too; its windows wait for full publication before routing (batch.cpp, solo.cpp), unless
+    // every returning expert is mirrored on a stable peer card (`peer_backed`), in which case decode runs on the peer
+    // while batches land and adaptation pauses until full publication.
     LoanReturn& job = loan_return_;
     if (!loan_return_ready_ || !loan_part_complete_ || o.reproducible || o.adapt_swaps == 0 ||
         o.no_pool || o.diag_fixed_experts ||
-        turns || !stages.empty() || peer.valid() || !xpeers.empty() || !ver.loan_cpu_misses() ||
+        turns || !stages.empty() || !xpeers.empty() || !ver.loan_cpu_misses() ||
+        (peer.valid() && !peer_stable()) ||
         d_res == nullptr || p.cache != &xcache || p.own != nullptr || p.lent.empty() ||
         srcp != &src || ba_job || xq_stage != 0 || !pending.empty() || job.state.active() || job.residency_pending)
         return false;
@@ -83,15 +85,18 @@ bool Engine::begin_loan_return(PfPart& p, const std::vector<uint32_t>& hist) {
     auto entries = p.lent;
     order_loan_return(entries, hist, prof_rank);
     // The order of unclaimed entries can change between batches. Keep each source keyed by expert.
-    std::vector<const uint8_t*> blobs(host_res.size());
+    std::vector<const uint8_t*> blobs(host_res.size(), nullptr);
+    bool all_on_peer = peer.valid();
     for (const auto& [expert, slot] : entries) {
         const int64_t layer = expert / g.n_expert, id = expert % g.n_expert;
         const uint8_t* blob = src.resident_blob(layer, id);
         if (blob == nullptr || !src.pinned(layer, id) || xcache.device_slot(slot) == nullptr ||
             host_res[(size_t) expert] != basalt::core::kNotResident)
             return false;   // pageable or file-backed copies keep the synchronous path
+        if (all_on_peer && !peer.has(layer, id)) all_on_peer = false;
         blobs[(size_t) expert] = blob;
     }
+    if (peer.valid() && !all_on_peer) return false;
 
     const basalt::core::OnDevice on(0);
     if (job.stream == nullptr) {
@@ -114,12 +119,14 @@ bool Engine::begin_loan_return(PfPart& p, const std::vector<uint32_t>& hist) {
     job.recorded.store(0, std::memory_order_relaxed);
     job.done.store(false, std::memory_order_relaxed);
     job.windows = 0;
+    job.peer_backed = all_on_peer;
     try {
         job.worker = std::thread([this, blobs = std::move(blobs)] {
             copy_loan_batches(blobs);
             loan_return_.done.store(true, std::memory_order_release);
         });
     } catch (const std::system_error&) {
+        job.peer_backed = false;
         job.state.clear();
         return false;
     }
@@ -222,14 +229,15 @@ bool Engine::finish_loan_return(bool wait, std::string& e) {
             }
             job.recorded.store(0, std::memory_order_relaxed);
             job.windows = 0;
+            job.peer_backed = false;
             job.tail = nullptr;
             job.copy_error.clear();
         }
     }
     // A multi-slot window was promised the whole publication; a failed copy leaves experts missing, so the
-    // turn fails instead of routing around them (the single-slot partial path still warns and continues).
+    // turn fails immediately instead of routing or adapting around them (single-slot partial path warns and continues).
     if (copy_failed) {
-        if (auto latched = latched_loan_return_error(wait, o.batch > 1, copy_error_text)) {
+        if (auto latched = latched_loan_return_error(wait || o.batch > 1, o.batch > 1, copy_error_text)) {
             e = *latched;
             return false;
         }
