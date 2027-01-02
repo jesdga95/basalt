@@ -12,6 +12,7 @@
 #include "basalt/core/graph.hpp"
 #include "basalt/core/head_draws.hpp"
 #include "basalt/core/pooled_kv.hpp"
+#include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/adapter.hpp"
@@ -97,12 +98,19 @@ struct Drafts {
     int32_t* io = nullptr;      // [0] the first step's position, [1] its token, [2..] each draft
     int32_t* io_h = nullptr;    // pinned
     float* lp_h = nullptr;      // pinned
-    int32_t* q_ids = nullptr;   // drawn drafts (TP=2): [kMaxDrafts][4] proposal token ids per chain step
-    float* q_p = nullptr;       // drawn drafts (TP=2): the matching proposal probabilities (−1/0 padding)
+    kernels::MxScreenDraw* draw_meta = nullptr;     // single-GPU device: active stochastic draft settings (temperature <= 0: greedy)
+    kernels::MxScreenDraw* draw_meta_h = nullptr;   // single-GPU pinned
+    int32_t* q_ids = nullptr;   // device: [kMaxDrafts][4] (TP=2) or [kMaxDrafts][kMxScreenQMax] (single-GPU) proposal token ids
+    float* q_p = nullptr;       // device: matching proposal probabilities (-1/0 padded)
     TpDraftDrawParams* draw_params = nullptr;   // drawn drafts (TP=2): per-launch device parameters
     std::map<uint64_t, core::CapturedGraph> graphs;
     std::set<uint64_t> direct;
     int pending = 0;
+    bool drawn_active = false;
+    int drawn_n = 0;
+    int64_t drawn_pos = -1;
+    int32_t drawn_anchor = -1;
+    int32_t drawn_ids[kMaxDrafts] = {};
 };
 
 /// What every session's work shares (they run on one stream, one call at a time): a session window's scratch,
@@ -305,7 +313,9 @@ public:
     // session_mtp.cpp
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override;
-    std::optional<bool> last_drafts_drawn() const override { return m_.tp2() ? (rec_valid_ && rec_drawn_) : false; }
+    std::optional<bool> last_drafts_drawn() const override {
+        return m_.tp2() ? (rec_valid_ && rec_drawn_) : (ds_.drawn_active && ds_.drawn_n > 0);
+    }
     /// The slots' drafts in one chain, a row a slot (the window kernels: each row's picks are its own chain's).
     model::Result draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
                               int count) override;
@@ -594,6 +604,7 @@ private:
     size_t d_hist_len_ = 0;
     int history_len_ = 0;
     kernels::SamplerParams sampling_;
+    bool has_sampling_ = false;
     // Drawn MTP drafts (TP=2): eligibility bundle computed at decode entry + the last chain's record.
     bool drawn_active_ = false;              // this request may draw its drafts (see decode_window)
     TpDraftDrawParams* draw_hp_ = nullptr;   // pinned staging for both ranks' draw_params copies
