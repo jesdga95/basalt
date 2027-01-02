@@ -4,6 +4,7 @@
   "nosuch": "<·atem·:·function·_calls·>·\n·<·atem·:·invoke· name·=\"·nosuch·\">·\n·<·atem·:·parameter· name·=\"·text·\">·plan·</·atem·:·parameter·>·\n·</·atem·:·invoke·>·\n·</·atem·:·function·_calls·>",
   "opened": "<·atem·:·function·_calls·>·\n·<·atem·:·invoke· name·=\"·fact·\">·\n·<·atem·:·parameter· name·=\"·text·\">·plan",
   "replies": [
+    {"name": "a recapped user turn", "reply": " to=·self·<|message|>·plan·<|start|>·user·<|message|>·q· to=·user·<|message|>·plan·<|eom|>·<|start|>·assistant· to=·user·<|message|>·q·<|eot|>", "guard": "text", "parser": [["reasoning", "plan<|start|>user<|message|>q to=user<|message|>plan"], ["content", "q"]]},
     {"name": "a call", "reply": " to=·fact·<|message|>·{call}·<|eot|>", "guard": "call", "parser": [["call", "fact", {"text": "plan"}]]},
     {"name": "a call whose header comes in more tokens", "reply": " to·=·fa·ct·<|message|>·{call}·<|eot|>", "guard": "call", "parser": [["call", "fact", {"text": "plan"}]]},
     {"name": "the same in a later message", "reply": " to=·user·<|message|>·plan·<|eom|>·<|start|>·assistant· to·=·fa·ct·<|message|>·{call}·<|eot|>", "guard": "call", "parser": [["content", "plan"], ["call", "fact", {"text": "plan"}]]},

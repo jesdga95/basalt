@@ -473,7 +473,9 @@ class EngineBatch:
                             # Include it in the first admission without delaying a lone request.
                             incoming = (not out and self.info.get("continuous") and self.batch > 1
                                         and self.prompt_lock.locked() and sum(self.slot_busy) == 1)
-                            more = " more=1" if self.waiting or incoming else ""
+                            # A read that gave way does not count: this request's first token comes before its rest.
+                            coming = self.waiting > sum(1 for e in self.wait_lens if e[1])
+                            more = " more=1" if coming or incoming else ""
                         head = (f"BGENI {slot} {left}{gen_keys()}{more} {embeddings}" if embeddings
                                 else f"BGEN {slot} {left}{gen_keys()}{more}")
                         self._start_read(yielded_read if not out else None)

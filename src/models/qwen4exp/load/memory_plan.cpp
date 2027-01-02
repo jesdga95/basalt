@@ -6,6 +6,7 @@
 #include "basalt/core/elastic_kv.hpp"
 #include "basalt/core/exact_slots.hpp"
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
@@ -474,8 +475,10 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
         if (!core::Dflash2Config::from_meta(meta, g, k.srcs.dflash2.bytes, k.dc, err)) return refuse(err);
         const core::Json* d2 = meta.get("dflash2");
         k.dflash2_book = tensor_bytes(d2 ? d2->get("tensors") : nullptr, "candidate_selector.predecessor_codebook");
-        if (o.gpus.mode != program::GpuMode::Tensor)
-            k.dflash2_all = core::Dflash2Drafter::plan_bytes(k.dc, g, sessions, window_rows(o), k.srcs.dflash2.bytes, head);
+        if (o.gpus.mode != program::GpuMode::Tensor) {
+            const int taps = generate::dflash_series(o, g, o.plan_spec) ? generate::kDflashSeriesRows : window_rows(o);
+            k.dflash2_all = core::Dflash2Drafter::plan_bytes(k.dc, g, sessions, taps, k.srcs.dflash2.bytes, head);
+        }
     }
     k.has_mtp = !k.srcs.mtp_dense.empty() && !k.srcs.mtp_dense_index.empty() && !k.srcs.mtp_experts.empty() && !k.dflash2;
     if (k.has_mtp) k.draft = core::MtpDrafter::draft_geometry(core::MtpFiles::from(k.srcs), g);
@@ -689,7 +692,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.host.pinned += (uint64_t) (o.serve ? sessions : 1) * core::session_host_bytes(g, want);
         // The kv-disk tier's shared backing store is one allocation per start when streaming is active
         // (matching session_init's slots < pages check): add its pinned, pageable, and VRAM bytes once.
-        if (!o.kv_disk.empty() && (ask.kv == "int8" || ask.kv == "fp16") && o.kv_resident > 0 && g.n_qsa_layers() > 0) {
+        if (!o.kv_disk.empty() && (ask.kv == "int8" || ask.kv == "fp16" || ask.kv == "nvfp4") &&
+            o.kv_resident > 0 && g.n_qsa_layers() > 0) {
             const basalt::kernels::QsaShapes sh = basalt::core::qsa_shapes(g);
             const int64_t pages = (want + sh.page_size - 1) / sh.page_size;
             const int64_t slots =
@@ -700,7 +704,9 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                 const basalt::kernels::KvDiskBytes b = basalt::kernels::kv_disk_bytes(
                     sh, n_qsa, pages,
                     basalt::kernels::kv_disk_staging_blocks(sh, basalt::core::qsa_kv_window_rows()),
-                    ask.kv == "fp16" ? basalt::kernels::kKvF16 : basalt::kernels::kKvInt8);
+                    ask.kv == "fp16"   ? basalt::kernels::kKvF16
+                    : ask.kv == "nvfp4" ? basalt::kernels::kKvQ4
+                                        : basalt::kernels::kKvInt8);
                 p.host.pinned += b.pinned;
                 p.host.pageable += b.pageable;
                 c.workspace += b.vram;
@@ -722,6 +728,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     la.k = g.n_expert_used;
     la.max_cells = want;
     la.serve = o.serve;
+    la.solo = generate::solo_verify(o);
     la.one_card = !split;
     la.slot0_is_solo = o.batch > 0 && !split;
     la.mtp = mtp_on;
@@ -744,7 +751,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                                                 (int64_t) experts_bytes, window_b);
     const int explicit_rows =
         generate::explicit_partial_window_rows(o.serve, n_cards == 1, o.batch, spec, r.expert_cache, n_experts);
-    const int rows = explicit_rows > 0 ? explicit_rows : auto_rows;
+    if (k.dflash2 && generate::dflash_series(o, g, spec)) la.series_bytes = generate::series_bytes(la, k.dc.block);
+    const int rows = la.series_bytes ? generate::kDflashSeriesRows : explicit_rows > 0 ? explicit_rows : auto_rows;
     r.window_rows = rows;
     const uint64_t graph_budget =
         generate::batch_graph_budget(rows, sizing_free - fixed - window_b(rows) - (int64_t) experts_bytes, batch_windows);
@@ -857,11 +865,12 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         }
     }
 
-    // the host: the experts the cards do not hold once the full context's KV has taken its slots run from RAM, from a
-    // page-locked copy the start sizes up to the whole expert set (the cache's complement, the prompt path's loans and the
-    // adaptive swaps' spares); the start refuses a machine whose RAM cannot hold every expert (weights)
+    // The CPU count is for a full context. The host copy is chosen at load, before the KV grows.
     p.host.experts = n_experts - on_gpus_full;
-    p.host.expert_bytes = experts_bytes;
+    const bool skip_copy = n_cards == 1 && !r.resident_budget_given && !p.cards.empty() &&
+                           p.cards.front().experts == n_experts && !k.profile_blobs.empty() && core::current_device_integrated();
+    p.host.expert_bytes = generate::host_expert_bound(experts_bytes, r.mmap_experts, r.resident_cpu_experts,
+                                                     r.resident_budget, skip_copy);
     p.host.pinned += checkpoints + peer_prompt.host;
     if (const uint64_t ple = tensor_bytes(tensors, "per_layer_token_embd.weight"); ple > 0) {
         p.host.ple_mode = ask.req.ple_io;

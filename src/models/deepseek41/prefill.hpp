@@ -44,16 +44,23 @@ public:
     }
     /// Closes any temporary split-mode PeerShare helpers so decode keeps 100% of VRAM.
     virtual void close_split_shares() {}
+    /// Best-effort allocation of second-chunk workspaces for dual-chunk layer-major prefill when free VRAM allows.
+    virtual bool try_enable_dual(uint64_t after_bytes, uint64_t min_free_bytes) { (void) after_bytes; (void) min_free_bytes; return false; }
     /// Token capacity this workspace was allocated for.
     virtual int capacity() const = 0;
     /// Rebinds this workspace to another session's LayerOps and streams without reallocating device memory.
     virtual bool rebind(LayerOps* const ops[2], void* const stream[2], std::string& err) = 0;
     /// Detaches from the current session's LayerOps, streams, and callbacks while keeping device workspaces alive.
     virtual void detach() = 0;
+    /// A prompt starts: the workspaces forget what the last one's chunks routed (PrefillFfn::forget_rows).
+    virtual void forget_rows() {}
+    /// The caches need room: the workspaces give their copy-ahead buffers back (PrefillFfn::drop_ahead). False: none held.
+    virtual bool drop_ahead() { return false; }
 };
 
 /// `ops` and `stream` (a cudaStream_t) outlive the result.
-std::unique_ptr<Prefill> make_prefill(DsModel& model, LayerOps& ops, void* stream, int max_chunk, std::string& err);
+std::unique_ptr<Prefill> make_prefill(DsModel& model, LayerOps& ops, void* stream, int max_chunk,
+                                      std::string& err, bool peer_windows = false);
 
 /// With gpu-mode split: the layers below `model.split_at()` run on `ops[0]` and `stream[0]`, the rest on `ops[1]` and
 /// `stream[1]` (cudaStream_t); the chunks' state crosses the cut through the object's staging. They outlive the result.

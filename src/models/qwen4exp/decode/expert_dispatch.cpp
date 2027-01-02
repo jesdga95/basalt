@@ -180,7 +180,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 for (int64_t i = i0; i < n; ++i) cnt += first_of[i] == i0;
                 mq[nm] = q;
                 mrows[nm] = cnt;
-                mcopy[nm] = d.src->pinned(d.layers, e) && d.src->blob(d.layers, e) != nullptr;
+                mcopy[nm] = d.src->pinned(d.layers, e) && d.src->device_alias(d.layers, e) != nullptr;
                 ++nm;
             }
             const double bus_us = (double) expert_layout().blob_bytes(d.layers) / ((d.bus_gbps > 0 ? d.bus_gbps : 25.0) * 1e3);
@@ -202,7 +202,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                                                                                  : (size_t) slot * (size_t) d.cache_blob));
                 } else if (d.peer != nullptr && d.peer->has(d.layers, e)) {
                     kd = 2;                        // multi-GPU: the second GPU computes it
-                } else if (to_bus[q]) {
+                } else if (to_bus[q] && d.src->blob(d.layers, e) != nullptr) {
+                    // Count one RAM read per selected expert. CPU misses call blob() when their jobs are built.
                     int cnt = 0;
                     for (int64_t i = i0; i < n; ++i) cnt += first_of[i] == i0;
                     kd = 1;

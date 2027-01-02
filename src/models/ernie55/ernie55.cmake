@@ -23,6 +23,7 @@ add_library(model_ernie55 STATIC
     src/models/ernie55/session_forward.cpp
     src/models/ernie55/session_moe.cpp
     src/models/ernie55/session_moe_prompt.cpp
+    src/models/ernie55/session_moe_prompt_stq.cpp
     src/models/ernie55/session_prompt.cpp
     src/models/ernie55/session_ring.cpp
     src/models/ernie55/session_state.cpp
@@ -43,6 +44,7 @@ target_link_libraries(model_ernie55 PUBLIC
     kernels
     kernels_cpu
     mmq
+    prefill_stq
     core
     cublas_library
     ${_gpu_runtime_target}

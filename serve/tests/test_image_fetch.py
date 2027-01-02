@@ -692,7 +692,52 @@ class LocalBounds(unittest.TestCase):
                 v.read([str(f), str(g)], LOCAL)
 
 
+class LocalReads(unittest.TestCase):
+    """A local file is read whole, without the memory of the cap, on every platform."""
+
+    def setUp(self):
+        d = Path(tempfile.mkdtemp(prefix="image-read-test-"))
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        self.file = d / "clip.mp4"
+
+    @staticmethod
+    def says(size):
+        """The size the read is told: the file grew or shrank since, or reports none, as those under /proc do."""
+        return mock.patch.object(image_source.os, "fstat", return_value=os.stat_result((0o100644, 0, 0, 0, 0, 0, size, 0, 0, 0)))
+
+    def test_a_read_does_not_take_the_caps_memory(self):
+        held = PNG * 10000                              # more than one piece of _read_response
+        self.file.write_bytes(held)
+        with mock.patch.object(image_source, "VIDEO_MAX_BYTES", 1 << 50):       # more than any machine has
+            self.assertEqual(load_image(str(self.file), LOCAL, image_source.VIDEO), held)
+            with self.says(3):
+                self.assertEqual(load_image(str(self.file), LOCAL, image_source.VIDEO), held)
+
+    def test_a_file_that_holds_more_or_less_than_it_says(self):
+        for held in (b"", b"1234", b"12345678", b"123456789"):
+            self.file.write_bytes(held)
+            for size in (-1, 0, 3, 4, 8, 9):
+                with self.subTest(held=len(held), says=size), self.says(size), \
+                        mock.patch.object(image_source, "IMAGE_MAX_BYTES", 8):
+                    if max(len(held), size) <= 8:
+                        self.assertEqual(load_image(str(self.file), LOCAL), held)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "larger than"):
+                            load_image(str(self.file), LOCAL)
+
+
 class DataUrls(unittest.TestCase):
+    def test_compact_and_wrapped_payloads_at_the_limit(self):
+        raw = PNG * 64
+        compact = base64.b64encode(raw).decode()
+        with mock.patch.object(image_source, "IMAGE_MAX_BYTES", len(raw)):
+            for space in ("", " ", "\t", "\r", "\n", "\f", "\v"):
+                with self.subTest(space=space):
+                    payload = compact[:19] + space + compact[19:]
+                    self.assertEqual(load_image("data:;base64," + payload), raw)
+            with self.assertRaisesRegex(ValueError, "not valid base64"):
+                load_image("data:;base64," + compact[:19] + "\u00a0" + compact[20:])
+
     def test_accepted_from_any_policy(self):
         b64 = base64.b64encode(PNG).decode()
         wrapped = "\r\n".join(b64[i:i + 4] for i in range(0, len(b64), 4))

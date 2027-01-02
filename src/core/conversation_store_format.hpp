@@ -8,6 +8,7 @@
 #include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/file.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -28,7 +29,7 @@ constexpr uint64_t kStage = 8ull << 20;    // one write
 constexpr uint64_t kPiece = 4ull << 20;    // one read
 constexpr int kReaders = 8;                // reads in flight
 constexpr uint64_t kSpaceFloor = 4ull << 30;   // a write leaves this much of the volume free
-constexpr int64_t kBlockCells = 4096;      // K/V cells per block file
+constexpr int64_t kBlockCells = ConversationStore::kBlockCells;   // K/V cells per block file
 constexpr int64_t kOrphanAge = 60;         // seconds: a younger unreferenced file may be another process's write
 constexpr int64_t kRefreshEvery = 1;       // seconds between looks at what other processes stored (best())
 // The locks the processes on one directory share, in a folder of their own beside the conversations (a listing of the
@@ -162,6 +163,89 @@ uint64_t key_of(const int32_t* ids, size_t n, const std::vector<ConversationImag
 
 uint64_t key_of(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, uint64_t adapter);
 
+// Computes prefix keys for a conversation's token stream and images in a single Xxh64Stream pass.
+// Records the root checkpoint and block boundaries while advancing so load's call order (live, root, blocks)
+// never re-hashes tokens from 0, and advances an image cursor monotonically when `imgs` is sorted by `start`.
+// Any query behind the stream cursor that was not cached falls back to key_of().
+class PrefixKeyCursor {
+public:
+    PrefixKeyCursor(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, uint64_t adapter,
+                    int64_t root_tokens = -1, int64_t block_step = 0, int64_t n_blocks = 0)
+        : ids_(ids), imgs_(imgs), adapter_(adapter), stream_(adapter_seed(adapter)),
+          imgs_sorted_(std::is_sorted(imgs.begin(), imgs.end(),
+                                      [](const ConversationImageKey& a, const ConversationImageKey& b) {
+                                          return a.start < b.start;
+                                      })),
+          root_tokens_(root_tokens) {
+        if (block_step > 0 && n_blocks > 0) {
+            const int64_t max_blocks = static_cast<int64_t>(ids.size() / static_cast<size_t>(block_step));
+            n_blocks_ = std::min(n_blocks, max_blocks);
+            if (n_blocks_ > 0) block_step_ = block_step;
+        }
+    }
+
+    uint64_t at(int64_t prefix_tokens) {
+        if (root_ready_ && prefix_tokens == root_tokens_) return root_key_;
+        if (block_step_ > 0 && prefix_tokens > 0 && prefix_tokens % block_step_ == 0) {
+            const int64_t b = prefix_tokens / block_step_ - 1;
+            if (b >= 0 && static_cast<size_t>(b) < block_keys_.size()) return block_keys_[static_cast<size_t>(b)];
+        }
+        if (static_cast<size_t>(prefix_tokens) < hashed_)
+            return key_of(ids_.data(), static_cast<size_t>(prefix_tokens), imgs_, adapter_);
+        for (;;) {
+            int64_t stop = prefix_tokens;
+            if (!root_ready_ && root_tokens_ >= 0 && static_cast<size_t>(root_tokens_) >= hashed_ && root_tokens_ < stop)
+                stop = root_tokens_;
+            if (next_block_ < n_blocks_) {
+                const int64_t bt = (next_block_ + 1) * block_step_;
+                if (bt >= static_cast<int64_t>(hashed_) && bt < stop) stop = bt;
+            }
+            const size_t n = static_cast<size_t>(stop);
+            if (n > hashed_) {
+                stream_.update(ids_.data() + hashed_, (n - hashed_) * sizeof(int32_t));
+                hashed_ = n;
+            }
+            const uint64_t k = key_at(stream_.digest(), stop);
+            if (!root_ready_ && stop == root_tokens_) {
+                root_key_ = k;
+                root_ready_ = true;
+            }
+            if (next_block_ < n_blocks_ && stop == (next_block_ + 1) * block_step_) {
+                block_keys_.push_back(k);
+                ++next_block_;
+            }
+            if (stop == prefix_tokens) return k;
+        }
+    }
+
+private:
+    uint64_t key_at(uint64_t ids_hash, int64_t tokens) {
+        if (!imgs_sorted_) return key_from_ids_hash(ids_hash, static_cast<size_t>(tokens), imgs_);
+        while (img_end_ < imgs_.size() && imgs_[img_end_].start < tokens) ++img_end_;
+        uint64_t h = ids_hash;
+        for (size_t i = 0; i < img_end_; ++i) {
+            h = conversation_store_hash(&imgs_[i].start, sizeof imgs_[i].start, h);
+            h = conversation_store_hash(&imgs_[i].hash, sizeof imgs_[i].hash, h);
+        }
+        return h;
+    }
+
+    const std::vector<int32_t>& ids_;
+    const std::vector<ConversationImageKey>& imgs_;
+    uint64_t adapter_ = 0;
+    Xxh64Stream stream_;
+    bool imgs_sorted_ = true;
+    size_t hashed_ = 0;
+    size_t img_end_ = 0;
+    int64_t root_tokens_ = -1;
+    uint64_t root_key_ = 0;
+    bool root_ready_ = false;
+    int64_t block_step_ = 0;
+    int64_t n_blocks_ = 0;
+    int64_t next_block_ = 0;
+    std::vector<uint64_t> block_keys_;
+};
+
 // the images of `all` that start before `tokens`
 std::vector<ConversationImageKey> imgs_below(const std::vector<ConversationImageKey>& all, int64_t tokens);
 
@@ -198,6 +282,17 @@ std::string temp_path(const std::string& path);
 
 // `tmp`, written whole, becomes `path`
 bool place(const std::string& tmp, const std::string& path, std::string& error);
+
+// Exact byte length write_container() writes for `srcs` (deterministic from section sizes alone).
+inline uint64_t container_bytes(const Srcs& srcs) {
+    const uint64_t table_bytes = (uint64_t) srcs.size() * sizeof(Section);
+    const uint64_t hash_offset = align_up(kAlign + table_bytes, kAlign);
+    uint64_t hash_count = 0;
+    for (const auto& s : srcs) hash_count += blocks_of(s.s.bytes);
+    uint64_t at = align_up(hash_offset + hash_count * 8, kAlign);
+    for (const auto& s : srcs) at = align_up(at + s.s.bytes, kAlign);
+    return at;
+}
 
 // Writes `srcs` (numbered) under `h` (kind, identity, keys and counts set) to the temporary file `tmp`, which the
 // caller puts in place.  `hashes`: the block hashes when known, else computed on the way.  The file's size in
@@ -333,6 +428,7 @@ struct ConversationStore::Entry {
     uint64_t id = 0;                          ///< monotonic entry identity (stable across vector erasures)
     std::string name;                         ///< file name in the directory
     uint64_t key = 0, bytes = 0, used = 0;
+    uint64_t hits = 0;                        ///< restores (including RAM-tier hits before spilling to disk)
     int64_t mtime = 0;                        ///< last written or read, by any process (the file's write time)
     bool mine = true;                         ///< written under this identity (others count for the budget only)
     uint64_t adapter = 0;

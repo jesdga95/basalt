@@ -79,6 +79,8 @@ class VisionGeometry:
             raise S.ConvertError(f"config.json: vision heads of {self.w // max(self.heads, 1)}; the engine runs 96")
         if self.merge != 2 or self.temporal != 2 or self.pos_h != self.pos_w:
             raise S.ConvertError("config.json: the engine runs a 2 x 2 merge, 2-frame patches and a square position table")
+        if not v.get("use_ij_pos_encoding"):   # Muse Glimmer 1.0 was trained with the two swapped
+            raise S.ConvertError("config.json: the engine reads the position table by row and column (use_ij_pos_encoding)")
         if self.out_hidden != self.w * self.merge ** 2:
             raise S.ConvertError(f"config.json: out_hidden_size {self.out_hidden} is not the merged width {self.w * 4}")
         for k in ("hidden_act",):

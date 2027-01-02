@@ -10,185 +10,14 @@
 // Every kernel launched through launch_pdl calls pdl_wait() before its first global load (tools/check_pdl_order.py).
 #include "basalt/throw.hpp"
 #include "tp_exchange.cuh"
+#include "../../../kernels/cuda/philox.cuh"
 
 namespace basalt::models::mistral5 {
 namespace {
 
 // ---- gather_rows_tp2 ------------------------------------------------------------------------------------------------
 
-__global__ void __launch_bounds__(kRowThreads)
-gather_rows_tp2_kernel(const uint8_t* __restrict__ h0, const uint8_t* __restrict__ h1, int64_t r0, int64_t row_bytes,
-                       const int32_t* __restrict__ ids, uint8_t* __restrict__ dst, bool vec, bool striped) {
-    const int64_t i = blockIdx.x;
-    const int32_t id = ids[i];
-    if (id < 0) return;
-    // striped: bk::tp_head_stripe_rank / tp_head_stripe_local
-    const bool hi = striped ? ((id >> 7) & 1) != 0 : id >= r0;
-    const int64_t local = striped ? (int64_t) (((id >> 8) << 7) | (id & 127)) : hi ? (int64_t) id - r0 : (int64_t) id;
-    const uint8_t* src = (hi ? h1 : h0) + local * row_bytes;
-    uint8_t* out = dst + i * row_bytes;
-    int64_t done = 0;
-    if (vec) {
-        const int64_t nv = row_bytes >> 4;
-        const uint4* s4 = reinterpret_cast<const uint4*>(src);
-        uint4* d4 = reinterpret_cast<uint4*>(out);
-        for (int64_t v = threadIdx.x; v < nv; v += blockDim.x) d4[v] = s4[v];
-        done = nv << 4;
-    }
-    for (int64_t b = done + threadIdx.x; b < row_bytes; b += blockDim.x) out[b] = src[b];
-}
-
-// ---- latent_masked_sum ----------------------------------------------------------------------------------------------
-
-__global__ void __launch_bounds__(kRowThreads)
-latent_masked_sum_kernel(const float* e, const float* w, const int32_t* ids, const uint8_t* own_mask, int k, int width,
-                         float* out) {
-    bk::pdl_wait();
-    const int64_t r = blockIdx.x;
-    Slots s;
-    load_slots(s, w, ids, own_mask, nullptr, r, k);
-    float* o = out + (size_t) r * (size_t) width;
-    for (int c = threadIdx.x; c < width; c += kRowThreads) {
-        float v = 0.f;
-#pragma unroll
-        for (int j = 0; j < kSlotsMax; ++j)
-            if (j < k && s.on[j]) v += s.w[j] * e[(size_t) (r * k + j) * (size_t) width + c];
-        o[c] = v;
-    }
-}
-
-// ---- tp_latent_combine_allreduce_norm -------------------------------------------------------------------------------
-
-// A block per row (width <= 4096, so a thread holds at most 4 float4 of it).
-// Wait on host doorbell while also exiting early on a TP pair abort.
-__device__ __forceinline__ bool doorbell_spin_tp(const uint32_t* flag, uint32_t want, const uint32_t* bell_abort,
-                                                 const uint32_t* tp_abort, uint32_t* timeout_flag, int abort_every) {
-    int until_abort = abort_every;
-    for (;;) {
-        if (--until_abort == 0) {
-            if (bell_abort && bk::doorbell_load_relaxed(bell_abort)) {
-                if (tp_abort && timeout_flag) give_up(tp_abort, timeout_flag);
-                return false;
-            }
-            if (tp_abort && bk::doorbell_load_relaxed(tp_abort)) return false;
-            until_abort = abort_every;
-        }
-        if (bk::doorbell_load_relaxed(flag) == want) {
-            bk::fence_acquire_system();
-            return true;
-        }
-        spin_pause();
-    }
-}
-
-template <bool kMulti, bool kP2P, bool kMerge>
-__global__ void __launch_bounds__(kRowThreads)
-tp_latent_ar_norm_kernel(const float* e, const float* w, const int32_t* ids, const uint8_t* own_mask, int k, int width,
-                         const float* norm, float eps, float* out, const unsigned long long* ring_tab,
-                         const float* host_rows, MoeBell* bell, const uint32_t* seq, SyncArgs sa) {
-    bk::pdl_wait();
-    __shared__ uint64_t s_ep;
-    __shared__ uint32_t s_host_ok;
-    const int tid = threadIdx.x;
-    const int64_t r = blockIdx.x;
-    if (tid == 0) {
-        s_ep = next_epoch<kMulti>(sa.my_epoch);
-        s_host_ok = 1u;
-    }
-    __syncthreads();
-    const uint64_t ep = s_ep;
-    const int slot = (int) (ep & (TpSync::kSlots - 1));
-    const int nv = width >> 2;
-    float4* peer_v = reinterpret_cast<float4*>(sa.peer_recv + (size_t) slot * sa.stride + (size_t) r * width);
-    const float4* my_v = reinterpret_cast<const float4*>(sa.my_recv + (size_t) slot * sa.stride + (size_t) r * width);
-
-    Slots s;
-    const bool row_cpu = load_slots<kMerge>(s, w, ids, own_mask, ring_tab, r, k);
-    if constexpr (kMerge) {
-        if (row_cpu) {
-            if (tid == 0) s_host_ok = doorbell_spin_tp(&bell->done, *seq, &bell->abort, sa.abort_flag, sa.timeout_flag, 8);
-            __syncthreads();
-        }
-    }
-    const bool host_ok = kMerge ? (s_host_ok != 0u) : false;
-    float4 reg[4];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int v = tid + i * kRowThreads;
-        if (v < nv) {
-            reg[i] = masked_vec<kMerge>(s, e, host_rows, host_ok, r, k, width, v);
-            st_wt_v4_f32(peer_v + v, reg[i]);
-        }
-    }
-    __syncthreads();
-    bk::pdl_launch_dependents();
-    const bool failed = tid == 0 &&
-        !exchange<kMulti, kP2P>(ep, sa.my_epoch, sa.my_sig, sa.peer_sig, sa.arrive_cnt, sa.local_ready, sa.abort_flag,
-                               sa.timeout_flag);
-    if (__syncthreads_or(failed)) return;
-
-    float ss = 0.f;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int v = tid + i * kRowThreads;
-        if (v < nv) {
-            reg[i] = pair_sum(sa.rank, reg[i], ld_cg_v4_f32(my_v + v));
-            ss += sq4(reg[i]);
-        }
-    }
-    const float inv = 1.0f / sqrtf(block_sum<kRowThreads>(ss) / (float) width + eps);
-    float4* o = reinterpret_cast<float4*>(out + (size_t) r * width);
-    const float4* nm = reinterpret_cast<const float4*>(norm);
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int v = tid + i * kRowThreads;
-        if (v < nv) {
-            const float4 g = nm[v];
-            o[v] = make_float4(reg[i].x * inv * g.x, reg[i].y * inv * g.y, reg[i].z * inv * g.z, reg[i].w * inv * g.w);
-        }
-    }
-}
-
-// One warp: lane l carries val[4 l .. 4 l + 3] (n <= 128).
-__global__ void __launch_bounds__(32) tp_broadcast_i32_kernel(int32_t* val, int n, SyncArgs sa) {
-    bk::pdl_wait();
-    __shared__ uint64_t s_ep;
-    const int lane = threadIdx.x;
-    if (lane == 0) s_ep = next_epoch<false>(sa.my_epoch);
-    __syncwarp();
-    const uint64_t ep = s_ep;
-    const int slot = (int) (ep & (TpSync::kSlots - 1));
-    float4* peer_v = reinterpret_cast<float4*>(sa.peer_recv + (size_t) slot * sa.stride);
-    const float4* my_v = reinterpret_cast<const float4*>(sa.my_recv + (size_t) slot * sa.stride);
-    auto at = [&](int j) { return 4 * lane + j < n ? __int_as_float(val[4 * lane + j]) : 0.f; };
-    if (sa.rank == 0 && 4 * lane < n) st_wt_v4_f32(peer_v + lane, make_float4(at(0), at(1), at(2), at(3)));
-    __syncwarp();
-    bool ok = true;
-    if (lane == 0) {
-        __threadfence_system();
-        st_release_sys_u64(sa.peer_sig, ep);
-        ok = spin_wait_sig(sa.my_sig, ep, sa.abort_flag, sa.timeout_flag);
-    }
-    if (!__all_sync(0xffffffffu, ok)) return;
-    __syncwarp();
-    if (sa.rank == 1 && 4 * lane < n) {
-        const float4 r = ld_cg_v4_f32(my_v + lane);
-        const float f[4] = {r.x, r.y, r.z, r.w};
-        for (int j = 0; j < 4 && 4 * lane + j < n; ++j) val[4 * lane + j] = __float_as_int(f[j]);
-    }
-}
-
-// The verify window's accepted row as a greedy check sees it (the first row whose pick is not the next row's token, else
-// the last) into *a_out, and that row of `h` [rows][width] into `out`: the drafter's input after the window.
-__global__ void __launch_bounds__(256) tp_accept_row_kernel(const int32_t* pick, const int32_t* tok, int rows,
-                                                            const float* h, int width, float* out, int32_t* a_out) {
-    bk::pdl_wait();
-    int a = 0;
-    while (a < rows - 1 && pick[a] == tok[a + 1]) ++a;
-    if (threadIdx.x == 0) *a_out = a;
-    const float4* src = reinterpret_cast<const float4*>(h + (size_t) a * width);
-    for (int v = threadIdx.x; v < (width >> 2); v += blockDim.x) reinterpret_cast<float4*>(out)[v] = src[v];
-}
+#include "tp_ops_row.cuh"
 
 // The draft pick of a vocab-sharded head from both ranks' 16-byte MxScreenPartial {id, best_ex, lse_m, lse_sum}, rank 0's
 // first on both ranks: the higher exact score (rank 0's on a tie: its rows come first, and mx_screen_top1 takes the lowest
@@ -218,6 +47,117 @@ tp_draft_screen_reduce_kernel(const float4* local, int32_t* out_id, float* out_p
     const float s = (p0.w > 0.f ? p0.w * expf(p0.z - m) : 0.f) + (p1.w > 0.f ? p1.w * expf(p1.z - m) : 0.f);
     *out_id = id;
     if (out_prob) *out_prob = s > 0.f ? expf(best - m) / s : 1.0f;
+}
+
+// Drawn-draft variant of tp_draft_screen_reduce_kernel over MxScreenTopkPartial (48 bytes: {ids[4], ex[4],
+// lse_m, lse_sum, pad} as three float4s), rank 0's partial first on both ranks (its slots then rank 1's).
+// Phase 1 exchanges the partials exactly as the top-1 reduce; the merge and the top-1 confidence are
+// replicated. Rank 0 then tempers per row, aggregates duplicate token ids, draws (`kPhiloxDraft`, counter
+// (launch_seq << 32) | (counter0 + step)), writes its q row, and phase 2 publishes the drawn id through a
+// second two-sided epoch handshake (tp_broadcast_i32_kernel's shape) before either rank writes out_id.
+__global__ void __launch_bounds__(32)
+tp_draft_screen_reduce_topk_kernel(const float4* __restrict__ local, int32_t* out_id, float* out_prob,
+                                   int32_t* __restrict__ q_ids, float* __restrict__ q_p,
+                                   const TpDraftDrawParams* __restrict__ prm, int step, SyncArgs sa) {
+    bk::pdl_wait();
+    if (threadIdx.x != 0) return;
+    const float4 mine0 = ld_cg_v4_f32(local), mine1 = ld_cg_v4_f32(local + 1), mine2 = ld_cg_v4_f32(local + 2);
+    const uint64_t ep = next_epoch<false>(sa.my_epoch);
+    const int slot = (int) (ep & (TpSync::kSlots - 1));
+    float4* peer_v = reinterpret_cast<float4*>(sa.peer_recv + (size_t) slot * sa.stride);
+    st_wt_v4_f32(peer_v, mine0);
+    st_wt_v4_f32(peer_v + 1, mine1);
+    st_wt_v4_f32(peer_v + 2, mine2);
+    __threadfence_system();
+    st_release_sys_u64(sa.peer_sig, ep);
+    if (!spin_wait_sig(sa.my_sig, ep, sa.abort_flag, sa.timeout_flag)) return;
+    const float4* my_v = reinterpret_cast<const float4*>(sa.my_recv + (size_t) slot * sa.stride);
+    const float4 peer0 = ld_cg_v4_f32(my_v), peer1 = ld_cg_v4_f32(my_v + 1), peer2 = ld_cg_v4_f32(my_v + 2);
+    const float4 a0 = sa.rank == 0 ? mine0 : peer0, a1 = sa.rank == 0 ? mine1 : peer1, a2 = sa.rank == 0 ? mine2 : peer2;
+    const float4 b0 = sa.rank == 0 ? peer0 : mine0, b1 = sa.rank == 0 ? peer1 : mine1, b2 = sa.rank == 0 ? peer2 : mine2;
+    const int32_t ids[8] = {__float_as_int(a0.x), __float_as_int(a0.y), __float_as_int(a0.z), __float_as_int(a0.w),
+                            __float_as_int(b0.x), __float_as_int(b0.y), __float_as_int(b0.z), __float_as_int(b0.w)};
+    const float exs[8] = {a1.x, a1.y, a1.z, a1.w, b1.x, b1.y, b1.z, b1.w};
+    float best = __int_as_float(0xff800000);
+    for (int i = 0; i < 8; ++i) best = fmaxf(best, exs[i] == exs[i] ? exs[i] : best);
+    float prob = 1.0f;
+    if (isfinite(best)) {
+        const float m = fmaxf(a2.x, b2.x);
+        const float s = (a2.y > 0.f ? a2.y * expf(a2.x - m) : 0.f) + (b2.y > 0.f ? b2.y * expf(b2.x - m) : 0.f);
+        prob = s > 0.f ? expf(best - m) / s : 1.0f;
+    }
+    int32_t drawn = 0;
+    if (sa.rank == 0) {
+        const float temp = prm->temperature > 0.f ? prm->temperature : 1.0f;
+        float max_ex = __int_as_float(0xff800000);
+        for (int i = 0; i < 8; ++i) if (isfinite(exs[i])) max_ex = fmaxf(max_ex, exs[i]);
+        int32_t uniq[8];
+        float mass[8];
+        int u = 0;
+        float total = 0.0f;
+        if (isfinite(max_ex)) {
+            const float inv_t = 1.0f / temp;
+            for (int i = 0; i < 8; ++i) {
+                if (!isfinite(exs[i])) continue;
+                const float w = expf((exs[i] - max_ex) * inv_t);
+                int at = -1;
+                for (int j = 0; j < u; ++j) at = uniq[j] == ids[i] ? j : at;
+                if (at < 0) { uniq[u] = ids[i]; mass[u] = w; ++u; }
+                else mass[at] += w;
+                total += w;
+            }
+        }
+        if (u > 0 && total > 0.0f) {
+            // Publish (and draw from) the top-4 unique tokens by tempered mass, renormalized: the draw
+            // distribution is exactly the published proposal the verifier sees.
+            int32_t sel[4];
+            float sm[4];
+            int ns = 0;
+            bool used[8] = {};
+            for (int s = 0; s < 4 && s < u; ++s) {
+                int bj = -1;
+                float bm = -1.0f;
+                for (int j = 0; j < u; ++j)
+                    if (!used[j] && mass[j] > bm) { bm = mass[j]; bj = j; }
+                used[bj] = true;
+                sel[ns] = uniq[bj];
+                sm[ns] = bm;
+                ++ns;
+            }
+            float tot4 = 0.0f;
+            for (int s = 0; s < ns; ++s) tot4 += sm[s];
+            const uint64_t counter =
+                (prm->launch_seq << 32) | (uint32_t) (prm->counter0 + (uint64_t) (uint32_t) step);
+            const float thr = bk::philox_uniform(prm->seed, counter, bk::kPhiloxDraft) * tot4;
+            float cum = 0.0f;
+            drawn = sel[ns - 1];
+            for (int j = 0; j < ns; ++j) {
+                cum += sm[j];
+                if (thr < cum) { drawn = sel[j]; break; }
+            }
+            if (q_ids && q_p)
+                for (int s = 0; s < 4; ++s) {
+                    q_ids[s] = s < ns ? sel[s] : -1;
+                    q_p[s] = s < ns ? sm[s] / tot4 : 0.0f;
+                }
+        } else if (q_ids && q_p) {
+            for (int s = 0; s < 4; ++s) { q_ids[s] = -1; q_p[s] = 0.0f; }
+        }
+    }
+    // Phase 2: rank 0 publishes the drawn id (two-sided rendezvous, abort-aware) before either rank consumes it.
+    const uint64_t ep2 = next_epoch<false>(sa.my_epoch);
+    const int slot2 = (int) (ep2 & (TpSync::kSlots - 1));
+    if (sa.rank == 0)
+        st_wt_v4_f32(reinterpret_cast<float4*>(sa.peer_recv + (size_t) slot2 * sa.stride),
+                     make_float4(__int_as_float(drawn), 0.f, 0.f, 0.f));
+    __threadfence_system();
+    st_release_sys_u64(sa.peer_sig, ep2);
+    if (!spin_wait_sig(sa.my_sig, ep2, sa.abort_flag, sa.timeout_flag)) return;
+    if (sa.rank == 1)
+        drawn = __float_as_int(
+            ld_cg_v4_f32(reinterpret_cast<const float4*>(sa.my_recv + (size_t) slot2 * sa.stride)).x);
+    *out_id = drawn;
+    if (out_prob) *out_prob = prob;
 }
 
 // ---- tp_add_allreduce_f32 -------------------------------------------------------------------------------------------
@@ -584,6 +524,17 @@ void tp_draft_screen_reduce(const void* local_partial, int32_t* out_id, float* o
     bk::launch_pdl(tp_draft_screen_reduce_kernel, dim3(1), dim3(32), 0, (cudaStream_t) stream,
                    (const float4*) local_partial, out_id, out_prob, sync_args(sync));
     check("tp_draft_screen_reduce");
+}
+
+void tp_draft_screen_reduce_topk(const void* local_partial, int32_t* out_id, float* out_prob, int32_t* q_ids,
+                                 float* q_p, const TpDraftDrawParams* params, int step,
+                                 const basalt::kernels::TpSync& sync, void* stream) {
+    need_sync(sync, "tp_draft_screen_reduce_topk");
+    if (!aligned16(local_partial))
+        basalt::throw_runtime("mistral5 tp_draft_screen_reduce_topk: 16-byte partial required");
+    bk::launch_pdl(tp_draft_screen_reduce_topk_kernel, dim3(1), dim3(32), 0, (cudaStream_t) stream,
+                   (const float4*) local_partial, out_id, out_prob, q_ids, q_p, params, step, sync_args(sync));
+    check("tp_draft_screen_reduce_topk");
 }
 
 namespace {

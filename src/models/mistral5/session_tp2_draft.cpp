@@ -97,12 +97,21 @@ void Session::draft_chain_tp2(int rank, int n, int64_t keys) {
         // Fused all-reduce (sh_down + lat_up), residual add, RMSNorm, and Q8_1 quantization.
         tp_mtp_ffn_ar_norm(w.upd, w.routed, ds.res, mt.norm, eps, 1, E, w.hn, w.xq, sync, st);
 
-        // Each card screens its half of the subset draft vocabulary, then reduces the 16-byte partial into identical
-        // (token_id, prob) on both ranks.
+        // Each card screens its half of the subset draft vocabulary, then reduces the partial into identical
+        // (token_id, prob) on both ranks. Drawn mode (sampled requests): top-4 partials, rank 0 draws the
+        // draft from the tempered proposal and publishes it; the q row stays for the verifying sampler.
         float* lp = ds.lp + (size_t) j * bk::kLogprobStride;
-        bk::mx_screen_top1_partial(m_.head_screen(rank), head.w, w.xq, E, head.rows, m_.draft_map(rank), ds.screen,
-                                   partial, st);
-        tp_draft_screen_reduce(partial, ds.io + kMaxDrafts + 1 + j, rank == 0 ? lp : nullptr, sync, st);
+        if (pend_drawn_) {
+            auto* tpartial = reinterpret_cast<bk::MxScreenTopkPartial*>(static_cast<uint8_t*>(ds.screen) + partial_off);
+            bk::mx_screen_topk_partial(m_.head_screen(rank), head.w, w.xq, E, head.rows, m_.draft_map(rank), ds.screen,
+                                       tpartial, st);
+            tp_draft_screen_reduce_topk(tpartial, ds.io + kMaxDrafts + 1 + j, rank == 0 ? lp : nullptr,
+                                        ds.q_ids + (size_t) j * 4, ds.q_p + (size_t) j * 4, ds.draw_params, j, sync, st);
+        } else {
+            bk::mx_screen_top1_partial(m_.head_screen(rank), head.w, w.xq, E, head.rows, m_.draft_map(rank), ds.screen,
+                                       partial, st);
+            tp_draft_screen_reduce(partial, ds.io + kMaxDrafts + 1 + j, rank == 0 ? lp : nullptr, sync, st);
+        }
     }
 }
 
@@ -171,6 +180,7 @@ bool Session::div_fits(int rows) const {
 }
 
 model::Result Session::draft_begin_tp2(int32_t anchor, int64_t pos, int n) {
+    rec_valid_ = false;   // any earlier record dies here; draft_end_tp2 publishes this chain's on success
     if (model::Result r = draft_ready(pos, n); !r.ok() || n == 0) { div_ready_ = false; return r; }
     // draft-in-verify: the window settled at pos made the first draft from the anchor's row (equivalent up to
     // draft-vocabulary timing; verify remains exact), so the chain runs n - 1 steps from pos; else n steps from pos - 1.
@@ -179,6 +189,15 @@ model::Result Session::draft_begin_tp2(int32_t anchor, int64_t pos, int n) {
     div_ready_ = false;
     mtp_exact_ = pos, mtp_anchor_ = anchor;
     const int steps = dv ? n - 1 : n;
+    // Drawn drafts: sampled requests only (div is greedy-only upstream, so !dv is structural there). The record
+    // is consumed by the verifying draw(); the parameters ride a device indirection buffer (graph-safe).
+    const bool drawn = drawn_active_ && !dv;
+    pend_drawn_ = drawn, pend_pos_ = pos, pend_anchor_ = anchor;
+    if (drawn) {
+        // Pinned staging, rewritten per launch: safe because draft_end_tp2 host-syncs both streams every round,
+        // so the previous round's async copies have completed before this overwrite.
+        *draw_hp_ = TpDraftDrawParams{drawn_seed_, drawn_temp_, 0, (uint64_t) pos, launch_seq_++};
+    }
     std::string err;
     for (int j = 0; j < kMaxDrafts; ++j) ds_.io_h[j] = (int32_t) (pos - (dv ? 0 : 1) + j);
     ds_.io_h[kMaxDrafts] = dv ? div_tok_ : anchor;
@@ -187,7 +206,7 @@ model::Result Session::draft_begin_tp2(int32_t anchor, int64_t pos, int n) {
     m_.draft_ctx(nullptr, 0, anchor, stream_);
 
     const int64_t keys = keys_of(pos + n - 2);
-    const uint64_t key = ((uint64_t) keys << 8) | (uint64_t) steps;
+    const uint64_t key = ((uint64_t) keys << 16) | (drawn ? (1ull << 12) : 0ull) | (uint64_t) steps;
     enum class Mode { Replay, Direct, Capture };
     Mode mode = (ds_.graphs.count(key) && r1_.ds.graphs.count(key)) ? Mode::Replay
                 : ds_nocapture_.count(key) != 0                     ? Mode::Direct
@@ -198,11 +217,11 @@ model::Result Session::draft_begin_tp2(int32_t anchor, int64_t pos, int n) {
         if (ds_.graphs.size() >= 8) {
             bool pruned = false;
             for (auto it = ds_.graphs.begin(); it != ds_.graphs.end();)
-                if ((it->first >> 8) != (uint64_t) keys) { it = ds_.graphs.erase(it); pruned = true; } else ++it;
+                if ((it->first >> 16) != (uint64_t) keys) { it = ds_.graphs.erase(it); pruned = true; } else ++it;
             if (pruned)
                 m_.tp_worker().run([&] {
                     for (auto it = r1_.ds.graphs.begin(); it != r1_.ds.graphs.end();)
-                        if ((it->first >> 8) != (uint64_t) keys) it = r1_.ds.graphs.erase(it); else ++it;
+                        if ((it->first >> 16) != (uint64_t) keys) it = r1_.ds.graphs.erase(it); else ++it;
                 });
         }
         auto do_cap = [&](int rank, core::CapturedGraph& gr, std::string& er) -> bool {
@@ -242,6 +261,11 @@ model::Result Session::draft_begin_tp2(int32_t anchor, int64_t pos, int n) {
         const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
         Drafts& ds = rank == 0 ? ds_ : r1_.ds;
         cudaMemcpyAsync(ds.io, ds_.io_h, (size_t) (kMaxDrafts + 1) * 4, cudaMemcpyHostToDevice, st);
+        if (drawn) {
+            const cudaError_t ce = cudaMemcpyAsync(ds.draw_params, draw_hp_, sizeof(TpDraftDrawParams),
+                                                   cudaMemcpyHostToDevice, st);
+            if (ce != cudaSuccess) { er = "tensor-mode drafter draw-params copy failed"; return false; }
+        }
         if (!dv) cudaMemcpyAsync(ds.hin, rank == 0 ? h_last_ : r1_.h_last, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, st);
         if (!m_.tp_gate().arrive(rank)) { er = "tensor-mode drafter gate aborted"; return false; }
         try {
@@ -289,6 +313,12 @@ model::Result Session::draft_end_tp2(int32_t* ids, float* conf, int max_n, int& 
     n = std::min(ds_.pending, max_n);
     for (int i = 0; i < n; ++i) ids[i] = ds_.io_h[kMaxDrafts + 1 + i], conf[i] = ds_.lp_h[(size_t) i * bk::kLogprobStride];
     ds_.pending = 0;
+    // Publish the completed chain's record (only now are its tokens and proposals known-good).
+    rec_valid_ = pend_drawn_ && n > 0;
+    rec_drawn_ = pend_drawn_;
+    rec_pos_ = pend_pos_;
+    rec_anchor_ = pend_anchor_;
+    rec_drafts_ = n;
     return {};
 }
 

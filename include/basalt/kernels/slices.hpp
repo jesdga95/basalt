@@ -1,11 +1,11 @@
-// src/models/inkling2/kernels/slices.hpp - how many slices a full-cache row's keys split into on a card (attn.cu): the
+// include/basalt/kernels/slices.hpp - how many slices a full-cache row's keys split into on a card (decode attention): the
 // count whose launches of `heads` blocks a slice end in the fewest partial waves, at every residency the card's attention
 // plans run at, per key of work.
 #pragma once
 
 #include <vector>
 
-namespace basalt::models::inkling2 {
+namespace basalt::kernels {
 
 /// Of the counts lo..hi, the one with the least sum over `resident` (blocks a multiprocessor, one per plan) of the waves
 /// a launch of heads x count blocks takes on `sms` multiprocessors, per slice; the larger count on a tie. One count for
@@ -27,4 +27,4 @@ inline int slice_count(int sms, const std::vector<int>& resident, int heads, int
     return best;
 }
 
-}  // namespace basalt::models::inkling2
+}  // namespace basalt::kernels

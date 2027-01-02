@@ -91,20 +91,40 @@ class Exl3Checkpoint(C.Checkpoint):
                         raise S.ConvertError(f"{k} holds {stored:#x}, expected {X.MUL1_MULT:#x} (the mul1 codebook)")
 
 
+_MAX_OPEN_SHARDS = 8  # per job or range scan, independent of the checkpoint's shard count
+
+
+def _read_from(handles: dict, path, dtype, count: int, offset: int) -> np.ndarray:
+    """Read at an absolute offset, closing the oldest shard before opening another at the limit."""
+    fh = handles.get(path)
+    if fh is None:
+        if len(handles) >= _MAX_OPEN_SHARDS:
+            handles.pop(next(iter(handles))).close()
+        fh = open(path, "rb")
+        handles[path] = fh
+    fh.seek(offset)
+    return np.fromfile(fh, dtype=dtype, count=count)
+
+
 def _expert_job(args):
     """Blobs of some experts of one layer: per expert nine (path, offset, shape) reads, role-major, then part-major."""
     out = []
-    for ex in args:
-        tr, vec = [], []
-        for (tp, to, tshape), (up, uo, un), (vp, vo, vn) in ex:
-            t = np.fromfile(tp, dtype="<u2", count=int(np.prod(tshape)), offset=to).reshape(tshape)
-            tr.append(np.ascontiguousarray(t.transpose(1, 0, 2)).tobytes())
-            for p, o, n in ((up, uo, un), (vp, vo, vn)):
-                v = np.fromfile(p, dtype="<f2", count=n, offset=o)
-                if not np.isfinite(v).all():
-                    return f"a scale vector with a non-finite value at {p.name}+{o}"
-                vec.append(v.tobytes())
-        out += tr + vec
+    handles = {}
+    try:
+        for ex in args:
+            tr, vec = [], []
+            for (tp, to, tshape), (up, uo, un), (vp, vo, vn) in ex:
+                t = _read_from(handles, tp, "<u2", int(np.prod(tshape)), to).reshape(tshape)
+                tr.append(np.ascontiguousarray(t.transpose(1, 0, 2)).tobytes())
+                for p, o, n in ((up, uo, un), (vp, vo, vn)):
+                    v = _read_from(handles, p, "<f2", n, o)
+                    if not np.isfinite(v).all():
+                        return f"a scale vector with a non-finite value at {p.name}+{o}"
+                    vec.append(v.tobytes())
+            out += tr + vec
+    finally:
+        for fh in handles.values():
+            fh.close()
     return b"".join(out)
 
 
@@ -377,19 +397,34 @@ class Exl3Experts:
         magnitude, so |W| <= max|codebook| max|suh| max|svh| 128 (the sum of squares gives the same: 128 max|inner|).
         Only the scale vectors are read, a matrix per expert at a time."""
         top = float(np.abs(X.mul1_table().astype(np.float32)).max())
-        for l, layer in enumerate(self.entries):
-            for r, role in enumerate(ROLES):
-                bound = np.empty(len(layer))
-                for e, ex in enumerate(layer):
-                    _, (up, uo, un), (vp, vo, vn) = ex[r]
-                    su, sv = (np.fromfile(p, dtype="<f2", count=n, offset=o) for p, o, n in ((up, uo, un), (vp, vo, vn)))
-                    bound[e] = top * float(np.abs(su).max(initial=0)) * float(np.abs(sv).max(initial=0)) * X.HAD
-                over = np.flatnonzero(bound > F16_MAX)
-                if over.size:
-                    raise S.ConvertError(f"layer {l} expert {over[0]} {role}: its weights can reach {bound[over[0]]:.6g} "
-                                         f"(max |codebook| {top:g} x max |suh| x max |svh| x {X.HAD}), past fp16's "
-                                         f"{F16_MAX:g}" + (f"; {over.size - 1} more matrices in layer {l} {role}"
-                                                           if over.size > 1 else ""))
+        handles = {}
+        try:
+            for l, layer in enumerate(self.entries):
+                for r, role in enumerate(ROLES):
+                    bound = np.empty(len(layer))
+                    for e, ex in enumerate(layer):
+                        _, (up, uo, un), (vp, vo, vn) = ex[r]
+                        su = _read_from(handles, up, "<f2", un, uo)
+                        sv = _read_from(handles, vp, "<f2", vn, vo)
+                        for part, p, o, v in (("suh", up, uo, su), ("svh", vp, vo, sv)):
+                            if not np.isfinite(v).all():
+                                raise S.ConvertError(f"layer {l} expert {e} {role}: {part} has a non-finite value at "
+                                                     f"{p.name}+{o}")
+                        bound[e] = top * float(np.abs(su).max(initial=0)) * float(np.abs(sv).max(initial=0)) * X.HAD
+                    bad = np.flatnonzero(~np.isfinite(bound))
+                    if bad.size:
+                        raise S.ConvertError(f"layer {l} expert {bad[0]} {role}: its weight bound is non-finite"
+                                             + (f"; {bad.size - 1} more matrices in layer {l} {role}"
+                                                if bad.size > 1 else ""))
+                    over = np.flatnonzero(bound > F16_MAX)
+                    if over.size:
+                        raise S.ConvertError(f"layer {l} expert {over[0]} {role}: its weights can reach {bound[over[0]]:.6g} "
+                                             f"(max |codebook| {top:g} x max |suh| x max |svh| x {X.HAD}), past fp16's "
+                                             f"{F16_MAX:g}" + (f"; {over.size - 1} more matrices in layer {l} {role}"
+                                                               if over.size > 1 else ""))
+        finally:
+            for fh in handles.values():
+                fh.close()
 
     def layout_text(self) -> bytes:
         head = ("# experts v5: layer gu_type d_type offset blob_bytes (n_expert %d, total %d); EXL3 mul1 experts, "

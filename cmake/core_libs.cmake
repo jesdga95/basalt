@@ -113,6 +113,7 @@ if(BASALT_PEER_ARCH_FLAGS)
     src/kernels/cuda/exl3_pair_rates.cu
     src/kernels/cuda/exl3_pair_w4.cu
     src/kernels/cuda/exl3_pair_w5.cu
+    src/kernels/cuda/exl3_pair_w6.cu
     src/kernels/cuda/exl3_pair_w8.cu
     src/kernels/cuda/quantize_act.cu
     src/kernels/cuda/wait_abort.cu
@@ -164,6 +165,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/exl3_pair_rates.cu
                         src/kernels/cuda/exl3_pair_w4.cu
                         src/kernels/cuda/exl3_pair_w5.cu
+                        src/kernels/cuda/exl3_pair_w6.cu
                         src/kernels/cuda/exl3_pair_w8.cu
                         src/kernels/cuda/tp_allreduce.cu
                         src/kernels/cuda/tp_allreduce_fp8.cu
@@ -269,7 +271,7 @@ target_include_directories(tiers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(tiers PUBLIC core kernels kernels_cpu ${_gpu_runtime_target})
 # the routed-expert tier: slots, per-layer LRU, RAM tier with CPU compute, file reads, second cards
 add_library(expert_tier STATIC src/core/expert_tier.cpp src/core/expert_tier_direct.cpp src/core/expert_tier_ext.cpp src/core/expert_tier_fetch.cpp
-  src/core/expert_tier_lend.cpp src/core/expert_tier_lookup.cpp src/core/expert_tier_peer.cpp
+  src/core/expert_tier_lend.cpp src/core/expert_tier_lookup.cpp src/core/expert_tier_cpu.cpp src/core/ready_experts.cpp src/core/expert_tier_peer.cpp
   src/core/expert_tier_places.cpp src/core/expert_tier_plan.cpp src/core/expert_tier_promo_stage.cpp
   src/core/expert_tier_ram.cpp src/core/expert_tier_restore.cpp src/core/expert_tier_share.cpp
   src/core/expert_tier_shared_ram.cpp src/core/expert_tier_split.cpp src/core/ram_classes.cpp
@@ -341,6 +343,12 @@ if(BUILD_TESTING)
   basalt_embed_manifest(host_registration_test)
   basalt_gpu_test(NAME host_registration_test COMMAND host_registration_test)
   set_tests_properties(host_registration_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+
+  # a record whose body throws must not leave the stream in capture (GPU)
+  add_executable(graph_capture_exception_test tests/core/graph_capture_exception_test.cpp)
+  target_link_libraries(graph_capture_exception_test PRIVATE core)
+  basalt_gpu_test(NAME graph_capture_exception_test COMMAND graph_capture_exception_test)
+  set_tests_properties(graph_capture_exception_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 endif()
 if(BASALT_MODEL_QWEN4EXP)
 # the learned expert profile (--expert-profile-save): its order and file format (CPU only)
@@ -373,7 +381,8 @@ if(BUILD_TESTING)
     tests/core/conversation_cache_slots_test.cpp
     tests/core/host_vmm_limit_test.cpp
     tests/core/cell_copy_layout_test.cpp
-    tests/core/resident_pack_room_test.cpp)
+    tests/core/resident_pack_room_test.cpp
+    tests/core/route_ssd_tail_test.cpp)
   target_link_libraries(core_header_tests PRIVATE core_host)
   basalt_cpu_test(NAME core_header_tests COMMAND core_header_tests)
   add_executable(conversation_memory_test tests/core/conversation_memory_test.cpp)
