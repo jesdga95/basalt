@@ -118,7 +118,7 @@ def serve_http(target: Service | Router, *, make_handler, api_origin_script,
             previous = getattr(shared, "telemetry", None)
             router.start_telemetry()
             if shared.telemetry is not previous:
-                rollback.callback(shared.telemetry.stop)
+                rollback.callback(shared.telemetry.stop, wait=True)
         if httpd.web is not None:
             threading.Thread(target=httpd.web.serve_forever, daemon=True).start()
             # shutdown waits for serve_forever, so only register it after start succeeds.
