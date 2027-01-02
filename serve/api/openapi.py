@@ -179,10 +179,7 @@ def _schemas() -> dict:
             "penalty_last_n": {"type": "integer", "description": "Basalt's own: the window `repetition_penalty` reads"},
             "logprobs": {"type": "boolean"}, "top_logprobs": {"type": "integer", "maximum": 20},
             "tools": {"type": "array", "items": _ref("ChatTool")},
-            "tool_choice": {"description": '"auto", "none", "required", one tool, or '
-                            '`{"type":"allowed_tools","allowed_tools":{"mode":"auto","tools":[{"type":"function",'
-                            '"function":{"name":"read"}}]}}`. Use "auto" or "required" and one or more declared '
-                            'functions. The flat form with `mode` and `tools` next to `type` is also accepted.'},
+            "tool_choice": {"description": "\"auto\", \"none\", \"required\", one tool, or `{\"type\": \"allowed_tools\", \"mode\": ..., \"tools\": [...]}`"},
             "parallel_tool_calls": {"type": "boolean"},
             "response_format": {"type": "object", "properties": {
                 "type": {"type": "string", "enum": ["text", "json_object", "json_schema"]},
@@ -254,9 +251,7 @@ def _schemas() -> dict:
             "stream_options": {"type": "object"},
             "stream_tool_args": {"type": "boolean", "description": "Mistral 5: stream tool argument deltas while the call is generated; only JSON true enables streaming; the final call is still validated"},
             "tools": response_tools,
-            "tool_choice": {"description": '"auto", "none", "required", one tool, or '
-                            '`{"type":"allowed_tools","mode":"auto","tools":[{"type":"function","name":"read"}]}`. '
-                            'Use "auto" or "required" and one or more declared function or custom tools.'},
+            "tool_choice": {"description": "as on Chat Completions"},
             "reasoning": {"type": "object", "properties": {
                 "effort": {"description": effort},
                 "summary": {"type": ["string", "null"], "enum": ["auto", "concise", "detailed", "none", None], "description": "`auto`, `concise` or `detailed` sends the thinking only on the summary channel (the item's `summary`, the `response.reasoning_summary_*` events), the raw thinking whatever the level; omitted, `null` or `none` sends it only as `reasoning_text` (the item's `content`, the `response.reasoning_text.*` events)"}}},
