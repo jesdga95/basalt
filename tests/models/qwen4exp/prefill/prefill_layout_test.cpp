@@ -21,6 +21,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -76,6 +77,38 @@ int main(int argc, char** argv) {
         return 1;
     }
     int fails = 0, cases = 0;
+    {
+        using namespace basalt::prefill::detail;
+        sync_dims(g);
+        const MmqPlan& mp = mmq_plan();
+        const bool fp4 = mode == "nvfp4" && !mp.fallback;
+        const uint64_t bytes = DQ * (al256(2 * FF * N * sizeof(uint16_t)) + al256(N * FF * sizeof(uint16_t)) + 512);
+        std::unique_ptr<uint8_t[]> storage(new uint8_t[bytes]);
+        // Count and carve the same ring used by bytes_needed and init, including an explicit fallback plan.
+        for (bool tp : {false, true}) for (bool fallback : {false, true}) {
+            MmqPlan plan = mp;
+            plan.fallback |= fallback;
+            const bool expect = plan.fallback || (!tp && !fp4);
+            bool ok = true;
+            Alloc count, carve;
+            count.count_only = true;
+            take_dequant_ring(count, plan, tp, ok);
+            carve.base = storage.get();
+            carve.cap = expect ? bytes : 0;
+            uint16_t* gu[DQ]{};
+            uint16_t* down[DQ]{};
+            take_dequant_ring(carve, plan, tp, ok, gu, down);
+            for (int i = 0; i < DQ; ++i)
+                if ((gu[i] != nullptr) != expect || (down[i] != nullptr) != expect) ok = false;
+            ++cases;
+            if (!ok || count.used != carve.cap || carve.used != carve.cap) {
+                ++fails;
+                std::printf("  FAIL dequant ring layout=%s tp=%d fallback=%d: counted %llu, carved %llu, expected %llu\n",
+                            mode.c_str(), (int) tp, (int) plan.fallback, (unsigned long long) count.used,
+                            (unsigned long long) carve.used, (unsigned long long) carve.cap);
+            }
+        }
+    }
     uint64_t worst_headroom = ~0ull;
     for (int pass = 0; pass < 8; ++pass) {
         const int kv_mode = pass % 2;
