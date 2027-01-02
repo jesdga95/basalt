@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/slot_read.cpp - prompt reads a slot's session asks of the engine (batched and short-window
 // reads, pause and loan release), and the reads beside the windows: when, how they split, a chunk of one.
+#include "basalt/core/green_ctx.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/program/image_loan.hpp"
 #include "prompt_read.hpp"
@@ -431,6 +432,10 @@ int64_t Session::prefill_burst_rows() const {
     return 2 * (int64_t) (w > 0 ? w : kBetweenRows);
 }
 
+bool Engine::beside_card() const {
+    return o.batch > 1 && !multi_gpu && !tp.active && stages.empty() && !turns && !peer.valid() && xpeers.empty();
+}
+
 namespace {
 // cli/startup.cpp asks for this when the adapter says reads may go beside the windows; the environment can say otherwise
 bool kernels_loaded_at_start() {
@@ -442,11 +447,31 @@ bool kernels_loaded_at_start() {
 }
 }  // namespace
 
+bool Engine::kv_in_host() const {
+    return g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1;
+}
+
+void Engine::split_read_share() {
+    // no read of this start can go beside the windows (read_beside_ok): no share, and no word of one. The cache's full size
+    // counts, not its live one: the elastic KV shrinks it and gives the slots back
+    if (!beside_card() || mtp_on || !kernels_loaded_at_start() || kv_in_host() || !xcache.segmented() ||
+        xcache.full_slots() < g.n_layers * g.n_expert)
+        return;
+    std::string why;
+    if (basalt::core::green::init_half(why)) read_share_.reset(basalt::core::green::stream());
+    if (read_share_ != nullptr)
+        basalt::log::info("basalt serve", "a prompt read beside the running slots runs on %d of the card's %d SMs",
+                          basalt::core::green::sms(), basalt::core::green::card_sms());
+    else
+        basalt::log::info("basalt serve", "a prompt read beside the running slots runs on the whole card (%s)",
+                          why.empty() ? "no stream on a share of it" : why.c_str());
+}
+
 bool Engine::read_beside_ok(std::string& why, int b, int64_t from) {
     why.clear();
-    if (o.batch <= 1 || multi_gpu || tp.active || !stages.empty() || turns || peer.valid() || !xpeers.empty())
+    if (!beside_card())
         why = "the model is not on one card";
-    else if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) why = "the K/V is in host memory";
+    else if (kv_in_host()) why = "the K/V is in host memory";
     else if (mtp_on) why = "the MTP drafter";
     // a first launch on the read's thread would load its kernel there, which can wait on a window that waits on the load
     else if (!kernels_loaded_at_start()) why = "kernels load on first use";
@@ -527,6 +552,10 @@ int64_t Engine::slot_read_beside(int b, const basalt::model::PrefillRequest& r, 
         df_read_sess = b;
         sp.set_ple_warm(read_ids_.data(), r.pos, r.pos + r.n_tokens, last);
         sp.set_beside(true);
+        if (read_share_ != nullptr) {   // the chunk's kernels on the share's SMs, the windows' on the whole card
+            if (!sp.set_stream(read_share_.get(), e)) { ok = false; return; }
+            if (df_on) dflash2.set_prompt_stream(static_cast<cudaStream_t>(read_share_.get()));
+        }
         read_others_ = true;   // the lone running slot stays on batch windows (solo_enter)
         loan_part_complete_ = false;
     });
@@ -535,13 +564,17 @@ int64_t Engine::slot_read_beside(int b, const basalt::model::PrefillRequest& r, 
         ok = rd.read(r.pos, r.pos + r.n_tokens, [&](int64_t done) { if (r.progress) r.progress((int) (done - r.pos)); }, e);
     }
     mail_.run([&] {
-        loan_part_complete_ = ok;
         if (viewed) {   // else the view is an earlier read's
             slot.ple_prev[0] = view.ple_prev[0];
             slot.ple_prev[1] = view.ple_prev[1];
             slot.ple_token = view.ple_token;
         }
         sp.set_beside(false);
+        if (read_share_ != nullptr) {
+            if (df_on) dflash2.set_prompt_stream(nullptr);
+            if (!sp.set_stream(nullptr, e)) ok = false;
+        }
+        loan_part_complete_ = ok;
         read_others_ = false;
         if (!ok && claimed) reading_claims.finish(b);   // a failed read rolls its claim back
         // a read that had to lend cache slots gives them back before the next window

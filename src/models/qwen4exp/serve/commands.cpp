@@ -181,6 +181,11 @@ bool Engine::vram_reserve(int64_t mib, int64_t& slots_now, std::string& e) {
     return ok;
 }
 
+void Engine::DestroyReadStream::operator()(void* stream) const {
+    const basalt::core::OnDevice on0(0);
+    cudaStreamDestroy(static_cast<cudaStream_t>(stream));
+}
+
 Engine::~Engine() {
     if (ver.fold_on()) {
         const std::string fs = ver.fold_summary();
