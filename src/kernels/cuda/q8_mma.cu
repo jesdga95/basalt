@@ -200,6 +200,8 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_mm
             if constexpr (Cfg::kActivationStages == Cfg::kStages) stage_x(next % Cfg::kStages, next);
             stage_w(next);
             cp_commit();
+        } else {
+            pdl_launch_dependents();
         }
 
         unsigned af[2][MT][4];
@@ -400,6 +402,7 @@ __global__ __launch_bounds__(S::kThreads) void q8_sliced_kernel(const __nv_bfloa
     for (int ni = 0; ni < kNt; ++ni) acc[ni][0] = acc[ni][1] = acc[ni][2] = acc[ni][3] = 0.0f;
     stage_codes(0, 0);
     pdl_wait();
+    pdl_launch_dependents();
     stage_x(0, 0);
     cp_commit();
 #pragma unroll 1

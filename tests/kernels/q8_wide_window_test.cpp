@@ -1,6 +1,8 @@
 // tests/kernels/q8_wide_window_test.cpp - the window gemm on Q8 planes at a routed-expert model's shapes: a window of more than 16 rows
 // (batched sessions) must give each row the same bits as the same rows in windows of 16 or fewer.  Single matrices, the groups
 // a layer runs together, and the BF16 residual add.
+#include "basalt/kernels/dense_ops.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_mma.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 
@@ -181,10 +183,58 @@ void sliced_pairs() {
     cudaFree(dx);
     cudaFree(y);
 }
+
+// Chained Q8 MMA -> SwiGLU -> Q8 MMA inside PdlScope must match plain launches bit for bit
+// across both sliced-K (T <= 32) and tensor-core (T > 48) dispatches.
+void pdl_chain() {
+    namespace q8 = basalt::kernels::q8mma;
+    constexpr int rows = 512, k = 2048, max_t = 64;
+    const Planes pg = make_planes(rows, k), pu = make_planes(rows, k);
+    std::vector<float> xf((size_t) max_t * k);
+    std::normal_distribution<float> nd;
+    for (float& v : xf) v = nd(rng);
+    float *d_xf = nullptr, *d_g = nullptr, *d_u = nullptr;
+    void* d_act = nullptr;
+    uint16_t *d_ref = nullptr, *d_got = nullptr;
+    cudaMalloc(&d_xf, xf.size() * 4);
+    cudaMemcpy(d_xf, xf.data(), xf.size() * 4, cudaMemcpyHostToDevice);
+    cudaMalloc(&d_act, wg::act_bytes(k));
+    wg::pack(d_xf, k, k, max_t, d_act, nullptr);
+    cudaMalloc(&d_g, (size_t) max_t * rows * 4);
+    cudaMalloc(&d_u, (size_t) max_t * rows * 4);
+    cudaMalloc(&d_ref, (size_t) max_t * rows * 2);
+    cudaMalloc(&d_got, (size_t) max_t * rows * 2);
+    const q8::Seg pair[2] = {{pg.w, pg.w + (int64_t) rows * k, rows, d_g, rows},
+                             {pu.w, pu.w + (int64_t) rows * k, rows, d_u, rows}};
+    for (int t : {4, 8, 64}) {
+        const size_t n = (size_t) t * rows;
+        cudaMemset(d_ref, 0x55, n * 2);
+        cudaMemset(d_got, 0xaa, n * 2);
+        q8::run(q8::Table::SwiGLU, pair, 2, k, static_cast<const uint16_t*>(d_act), t, nullptr);
+        basalt::kernels::swiglu_bf16(d_g, d_u, d_ref, t, rows, rows, nullptr);
+        basalt::kernels::pdl_count() = 0;
+        {
+            basalt::kernels::PdlScope pdl(true);
+            q8::run(q8::Table::SwiGLU, pair, 2, k, static_cast<const uint16_t*>(d_act), t, nullptr);
+            basalt::kernels::swiglu_bf16(d_g, d_u, d_got, t, rows, rows, nullptr);
+        }
+        const long pdl_n = basalt::kernels::pdl_count();
+        cudaDeviceSynchronize();
+        std::vector<uint16_t> ref(n), got(n);
+        cudaMemcpy(ref.data(), d_ref, n * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(got.data(), d_got, n * 2, cudaMemcpyDeviceToHost);
+        const bool ok = pdl_n == 2 && std::memcmp(ref.data(), got.data(), n * 2) == 0;
+        std::printf("Q8 PDL chain T=%2d (%ld/2 pdl): %s\n", t, pdl_n, ok ? "same bits" : "MISMATCH");
+        fails += !ok;
+    }
+    cudaFree(pg.w); cudaFree(pu.w); cudaFree(d_xf); cudaFree(d_act);
+    cudaFree(d_g); cudaFree(d_u); cudaFree(d_ref); cudaFree(d_got);
+}
 }  // namespace
 
 int main() {
     sliced_pairs();
+    pdl_chain();
     for (int T : {20, 24, 32}) {
         run("gate_shexp 512 x2048", {512}, 2048, false, T);
         run("down_shexp 2048 x512", {2048}, 512, false, T);
