@@ -548,15 +548,19 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
         if (tail_on() && T <= dm_rows_ && dm_->warm != nullptr && l + 1 < le_) {   // the next layer's warm-up
             CpuWarm& w = *dm_->warm;
             warm_pool_->idle_stop();
-            w.layer = (int) (l + 1);
-            w.n_tok = std::min(n, (int) kVerifyMaxT);
-            w.xq = dm_->h_xq + (size_t) k * dm_->xq_stride;
-            w.res0 = dm_->shadow0.data() + (size_t) (l + 1) * g.n_expert;
-            w.res1 = dm_->pdev >= 0 ? dm_->shadow1.data() + (size_t) (l + 1) * g.n_expert : nullptr;
-            w.arrive.store(0, std::memory_order_relaxed);
-            w.ready.store(0, std::memory_order_relaxed);
-            w.blob = nullptr;
-            warm_pool_->idle_start(&warm_job, &w, 2 * warm_pool_->active_workers());
+            if ((size_t) (l + 1) < w.layer_has_cpu.size() && w.layer_has_cpu[(size_t) (l + 1)] != 0) {
+                w.layer = (int) (l + 1);
+                w.n_tok = std::min(n, (int) kVerifyMaxT);
+                w.xq = dm_->h_xq + (size_t) k * dm_->xq_stride;
+                w.res0 = dm_->shadow0.data() + (size_t) (l + 1) * g.n_expert;
+                w.res1 = dm_->pdev >= 0 ? dm_->shadow1.data() + (size_t) (l + 1) * g.n_expert : nullptr;
+                w.xres.clear();
+                for (const DecMoe::XPeer& x : dm_->xp) w.xres.push_back(x.shadow.data() + (size_t) (l + 1) * g.n_expert);
+                w.arrive.store(0, std::memory_order_relaxed);
+                w.ready.store(0, std::memory_order_relaxed);
+                w.blob = nullptr;
+                warm_pool_->idle_start(&warm_job, &w, 2 * warm_pool_->active_workers());
+            }
         }
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);
@@ -612,7 +616,7 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
         sp.counter = (uint64_t) pos0;
         if (fork_row_) sp.row_offsets = fork_offsets(T);
         if (sampled) { sp.top_ids = m_top_; sp.n_top = kTopIds; }
-        if (!needs_exact_head(sp, (int) n_vocab_, sampled) || exact_head_rows(T, head_err))
+        if (!needs_exact_head(sp, (int) n_vocab_, sampled) || exact_head_rows(head_err))
             sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_,
                                 probe ? m_q_ : nullptr, probe ? T - 1 : 0, probe ? m_qp_ : nullptr, cs_);
     }
@@ -686,7 +690,7 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
         sp.counter = (uint64_t) pos0;
         if (fork_row_) sp.row_offsets = fork_offsets(T);
         if (sampled) { sp.top_ids = m_top_; sp.n_top = kTopIds; }
-        if (needs_exact_head(sp, (int) n_vocab_, sampled) && !exact_head_rows(T, err))
+        if (needs_exact_head(sp, (int) n_vocab_, sampled) && !exact_head_rows(err))
             return false;
         sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, probe ? m_q_ : nullptr,
                             probe ? T - 1 : 0, probe ? m_qp_ : nullptr, cs_);

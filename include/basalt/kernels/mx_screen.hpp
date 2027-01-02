@@ -39,4 +39,18 @@ struct alignas(16) MxScreenPartial {
 void mx_screen_top1_partial(const void* screen, const void* head_mxfp8, const void* x_q8_1, int n_in, int64_t n_rows,
                             const int32_t* map, void* scratch, MxScreenPartial* out_partial, void* stream);
 
+/// Per-shard top-4 partial for drawn-draft screening: the shard's four best exact rows ((score desc, lower row)
+/// order; slot 0 is the top-1 pick) plus the same LSE partial as `MxScreenPartial`. Invalid slots carry
+/// `ex = -inf` (id 0). 48 bytes, layout {ids, scores, lse_m, lse_sum, pad}.
+struct alignas(16) MxScreenTopkPartial {
+    int32_t id[4];    ///< mapped token ids of the shard's top-4 exact rows (0 if invalid)
+    float ex[4];      ///< their exact logits (-inf if invalid)
+    float lse_m;      ///< reference max logit for the denominator sum (best exact score)
+    float lse_sum;    ///< sum_{r in shard} exp(score_r - lse_m) with rescored rows swapped to exact
+    float pad[2];
+};
+/// `mx_screen_top1_partial` writing the top-4 `MxScreenTopkPartial` instead (same scratch). Capturable.
+void mx_screen_topk_partial(const void* screen, const void* head_mxfp8, const void* x_q8_1, int n_in, int64_t n_rows,
+                            const int32_t* map, void* scratch, MxScreenTopkPartial* out_partial, void* stream);
+
 }  // namespace basalt::kernels

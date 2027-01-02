@@ -94,9 +94,20 @@ inline int64_t kv_elem(int64_t cs, int64_t cell, int n_kv, int h, int hd, int eb
     return cs ? cell * (cs / eb) + (int64_t) h * hd : (cell * n_kv + h) * hd;
 }
 /// The caches of the rows of one call: segment i's rows (at.row0[i]..) take c[i]'s; at.n = 0: every row takes c[0].
+/// When `dev_c` is non-null, kernels read `*dev_at` and `dev_c[seg]` from device memory (graph-reusable batches).
 struct KvSegs {
     basalt::kernels::WindowSegs at;
     SegKv c[basalt::kernels::kWindowSegsMax];
+    const basalt::kernels::WindowSegs* dev_at = nullptr;
+    const SegKv* dev_c = nullptr;
+};
+
+/// Device-resident same-segment row groups for one `attn_rows` chunk of up to `kRows` rows.
+struct AttnGroupDev {
+    int32_t ngrp = 0;
+    uint8_t grp_r0[kRows] = {};
+    uint8_t grp_rn[kRows] = {};
+    uint8_t grp_seg[kRows] = {};
 };
 
 /// A tree window's key table (decode only): row r's kTreeSlots entries at tree + r * kTreeSlots are [0] w0, the window's
@@ -141,6 +152,7 @@ void attn_prep(const Prep& p, int rows, void* stream);
 /// split in chunks by the row's own key count (so a row's bits do not depend on the other rows), each chunk a block, the
 /// chunks merged by a second kernel. `max_keys` bounds every row's key count (the launch's grid; a captured window passes
 /// a bound that holds for every replay).
+constexpr int kDecChunks = 64;           ///< the chunks a decode row's keys split into at most, in any layer
 struct Attn {
     const float* q = nullptr;            ///< [rows][n_head][hd], prepared
     const int32_t* pos = nullptr;
@@ -150,6 +162,7 @@ struct Attn {
     KvType kv_type = KvType::F16;
     KvSegs kv;
     int64_t max_keys = 0;
+    int max_chunks = kDecChunks;         ///< attn_max_chunks of the whole layer: part of a row's arithmetic
     float* scratch = nullptr;            ///< attn_scratch_floats
     void* act = nullptr;                 ///< the gated output as the next product's bf16 rows (window_gemm.hpp)
     const int32_t* tree = nullptr;       ///< the rows' key tables [rows][kTreeSlots] (kTreeSlots), or null
@@ -159,6 +172,9 @@ struct Attn {
     int stq_r0 = 0;                      ///< first row index inside stq_T (for attn_rows chunking)
     int stq_T = 0;                       ///< total rows T of the enclosing decode window
     bool first_group = false;            ///< split attention: just KV head zero, keeping the full row strides
+    const AttnGroupDev* dev_grp = nullptr;   ///< device-resident groups for this chunk (graph-reusable batch)
+    int dev_rg = 0;                          ///< RG (1, 4 or 8) matching `dev_grp`
+    int dev_ngrp = 0;                        ///< grid.x upper bound matching `dev_grp` (0: rows)
 };
 /// A tree window's kept path into place: in every layer's caches (`n` layers, k and v), the cell of position w0 + path[k]
 /// copied to the cell of w0 + k for k = 1 .. len - 1 in order (path[k] >= k and rising, so no source is overwritten
@@ -193,6 +209,10 @@ struct StageHostKv {
 };
 void stage_host_kv(const StageHostKv& s, void* stream);
 size_t attn_scratch_floats(int rows, int n_head, int hd);
+/// The chunks a row of this (whole) layer's keys split into at most, on a planning card of `sms` multiprocessors
+/// (core::plan_sms): kDecChunks for a window layer, for a full one the count whose blocks take the fewest
+/// waves a chunk (kernels/slices.hpp).
+int attn_max_chunks(const LayerShape& sh, int sms);
 void attn_decode(const Attn& a, int rows, void* stream);
 // A two-card split: pass the second of two INT8 KV heads (128 codes and 2 scales), its queries and gates.
 constexpr int kPeerHeads = 16, kPeerWidth = kPeerHeads * kHeadDim;

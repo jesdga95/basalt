@@ -655,6 +655,18 @@ void test_stq_prompt_helpers() {
         std::printf("%-30s bad %d  %s\n", (total % 4) == 0 ? "f32_to_f16 vec4" : "f32_to_f16 scalar", bad,
                     bad == 0 ? "ok" : "FAIL");
         failures += (bad != 0);
+        float* dback = nullptr;
+        cudaMalloc(&dback, (size_t) total * sizeof(float));
+        f16_to_f32(ddst, dback, total, nullptr);
+        cudaDeviceSynchronize();
+        std::vector<float> hback = host(dback, (size_t) total);
+        int bad_f = 0;
+        for (int64_t i = 0; i < total; ++i)
+            if (hback[(size_t) i] != __half2float(__ushort_as_half(hgot[(size_t) i]))) ++bad_f;
+        std::printf("%-30s bad %d  %s\n", (total % 4) == 0 ? "f16_to_f32 vec4" : "f16_to_f32 scalar", bad_f,
+                    bad_f == 0 ? "ok" : "FAIL");
+        failures += (bad_f != 0);
+        cudaFree(dback);
         cudaFree(dx);
         cudaFree(ddst);
     }

@@ -32,6 +32,14 @@ int main() {
     // zero tokens prices as one token; a vocabulary under one block keeps no split
     CHECK(head_split_rows(kRb, kBw, kBw, 25e9, 0, kV) == head_split_rows(kRb, kBw, kBw, 25e9, 1, kV));
     CHECK(head_split_rows(kRb, kBw, kBw, 25e9, 3, 256) == 0);
+    // One time unit per row on either card, plus two one-unit crossings: exactly 3/4 stays local.
+    CHECK(head_split_rows(16, 16, 16, 4, 1, 1024) == 768);
+    CHECK(head_split_rows(16, 16, 16, 4, 1, 1023) == 512);
+    CHECK(head_split_rows(16, 16, 16, 3, 1, 1024) == 0);
+    // A twice-as-fast peer with half a unit of transfers gives an even split.
+    CHECK(head_split_rows(16, 16, 32, 16, 1, 512) == 256);
+    CHECK(head_split_rows(16, 16, 32, 16, 1, 511) == 0);
+    CHECK(head_split_rows(0, 16, 32, 16, 1, 512) == 0);
     std::printf("head_split_plan_test: %s\n", g_fail == 0 ? "PASS" : "FAIL");
     return g_fail == 0 ? 0 : 1;
 }

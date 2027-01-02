@@ -114,8 +114,9 @@ __global__ void kv_store_kernel(const float* __restrict__ k, const float* __rest
 __device__ void idx_prepare_stage(const float* __restrict__ q, const float* __restrict__ kw, int64_t ld_kw,
                                   const float* __restrict__ kn, const float* __restrict__ kb, float eps,
                                   const int32_t* __restrict__ pos, int heads, float head_scale,
-                                  uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ qf, float* __restrict__ qw) {
-    const int r = blockIdx.x, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+                                  uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ qf, float* __restrict__ qw,
+                                  int warp_base = 0) {
+    const int r = blockIdx.x, w = warp_base + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (w == 0) {
         const float* x = kw + (size_t) r * ld_kw;
         float v[4], s = 0.f;
@@ -159,6 +160,27 @@ __global__ void idx_prepare_kernel(const float* __restrict__ q, const float* __r
                                    uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ qf, float* __restrict__ qw) {
     bk::pdl_wait();
     idx_prepare_stage(q, kw, ld_kw, kn, kb, eps, pos, heads, head_scale, idx, cs, qf, qw);
+}
+
+// Both stages index the inputs by blockIdx.x. The second grid dimension selects the output table.
+template <bool Rotate>
+__global__ void store_batch_kernel(const float* kv, int64_t ld, const float* q, const float* kw, int64_t ld_kw,
+                                   const float* kn, const float* kb, float eps, const int32_t* pos, int heads,
+                                   float scale, int64_t cs, int64_t is, int fmt, uint8_t* const* row_kv,
+                                   uint8_t* const* row_idx, float* qf, float* qw) {
+    bk::pdl_wait();
+    if (blockIdx.y) {
+        idx_prepare_stage(q, kw, ld_kw, kn, kb, eps, pos, heads, scale, row_idx[blockIdx.x], is, qf, qw);
+        if constexpr (Rotate) {
+            // The transform needs exactly eight warps. Warp zero handles the last query after storing the key.
+            if (heads == 8 && threadIdx.x < 32)
+                idx_prepare_stage(q, kw, ld_kw, kn, kb, eps, pos, heads, scale, row_idx[blockIdx.x], is, qf, qw, 8);
+        }
+    } else if constexpr (Rotate) {
+        kv_store_nvfp4_stage(kv, kv + kSdsaHeadDim, ld, pos, row_kv[blockIdx.x], cs);
+    } else if (threadIdx.x < 128) {
+        kv_store_stage(kv, kv + kSdsaHeadDim, ld, pos, row_kv[blockIdx.x], cs, fmt);
+    }
 }
 
 #include "sdsa_scores.cuh"
@@ -496,6 +518,21 @@ void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_
     bk::launch_pdl(idx_prepare_kernel, dim3(rows), dim3(32 * (heads + 1)), 0, (cudaStream_t) stream, q, kw, ld_kw, k_norm,
                    k_bias, eps, pos, heads, head_scale, c.idx, idx_stride(c), qf, qw);
     check("idx_prepare");
+}
+
+void sdsa_store_batch(const float* kv, int64_t ld, const float* q, const float* kw, int64_t ld_kw,
+                      const float* k_norm, const float* k_bias, float eps, const int32_t* pos, int rows, int heads,
+                      float head_scale, const SdsaCache& layout, uint8_t* const* row_kv, uint8_t* const* row_idx,
+                      float* qf, float* qw, void* stream) {
+    if (rows <= 0) return;
+    if (heads > kIdxMaxHeads) basalt::throw_runtime("mistral5 sdsa_store_batch: too many indexer heads");
+    const bool rotate = layout.fmt == KvFmt::Nvfp4;
+    const int threads = rotate ? kSdsaHeadDim : std::max(128, 32 * (heads + 1));
+    auto store = rotate ? store_batch_kernel<true> : store_batch_kernel<false>;
+    bk::launch_pdl(store, dim3(rows, 2), dim3(threads), 0, (cudaStream_t) stream, kv, ld, q, kw, ld_kw,
+                   k_norm, k_bias, eps, pos, heads, head_scale, kv_stride(layout), idx_stride(layout), (int) layout.fmt,
+                   row_kv, row_idx, qf, qw);
+    check("sdsa_store_batch");
 }
 
 #include "sdsa_panels.cuh"

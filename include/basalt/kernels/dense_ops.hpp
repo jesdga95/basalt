@@ -81,11 +81,12 @@ void attn_qk_prepare(const float* q_full, const float* k, const float* v, const 
                      float eps, const RopeSpec& rope, const int32_t* pos, int64_t T, int n_head, int n_kv,
                      float* q_out, uint16_t* k_cache, uint16_t* v_cache, int64_t cell0, void* stream, int hd = 256,
                      bool gated = true, int64_t cap = 0, const int32_t* cell0_dev = nullptr, KvInt8 q8 = {}, KvFar far_kv = {});
-/// attn_qk_prepare for a batch window's segments in one launch (gated, hd 256) reading segment bounds, positions and
+/// attn_qk_prepare for a batch window's segments in one launch reading segment bounds, positions and
 /// cache addresses from device memory (`meta`, `kv[k * kv_stride]`); bitwise one call per segment.
 void attn_qk_prepare_segs_dev(const float* q_full, const float* k, const float* v, const float* q_norm, const float* k_norm,
                               float eps, const RopeSpec& rope, const int32_t* pos, int rows, int n_head, int n_kv,
-                              float* q_out, const AttnBatchMeta* meta, const AttnSegKv* kv, int kv_stride, void* stream);
+                              float* q_out, const AttnBatchMeta* meta, const AttnSegKv* kv, int kv_stride, void* stream,
+                              int hd = 256, bool gated = true, int64_t cap = 0);
 /// attn_qk_prepare for a batch window's segments in one launch (gated, hd 256): rows row0[k] .. row0[k + 1] are segment k's,
 /// written to its caches (kc/vc or q8, far) from cell *cell0[k] on; the same bits as one call a segment.
 struct PrepSegs {
@@ -97,6 +98,7 @@ struct PrepSegs {
     int64_t cell_host[kWindowSegsMax] = {};   ///< a segment's first cell when it has no cell0 pointer
     KvInt8 q8[kWindowSegsMax] = {};
     KvFar far_kv[kWindowSegsMax] = {};
+    const KvRingPtrs* kv_dev = nullptr;       ///< optional device [n] fp16 K/V ring base pointers (overrides kc/vc)
 };
 void attn_qk_prepare_segs(const float* q_full, const float* k, const float* v, const float* q_norm, const float* k_norm,
                           float eps, const RopeSpec& rope, const int32_t* pos, int n_head, int n_kv, float* q_out,
@@ -220,15 +222,5 @@ struct KvCompactPlan {
     int n_planes;
 };
 void compact_tree_kv(const KvCompactPlan& plan, int64_t pos0, TreePath path, void* stream);
-
-/// Output of GPU SpecInfer multi-child tree rejection sampling.
-struct TreeVerifyOut {
-    int32_t path[32];     // accepted node indices (path[0] = 0, length = len)
-    int32_t tokens[32];   // accepted draft tokens + final bonus token (length = len)
-    int32_t len;          // 1..T (accepted = len - 1)
-};
-/// SpecInfer multi-child rejection sampling over a verified DraftTree at temperature > 0.
-void tree_verify_sample(const float* logits, int n_vocab, int T, const DraftTree* tree, const int32_t* fallback_picks,
-                        float temperature, uint64_t seed, uint64_t counter, TreeVerifyOut* out, void* stream);
 
 }  // namespace basalt::kernels

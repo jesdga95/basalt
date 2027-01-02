@@ -16,6 +16,9 @@
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
+
+struct HostKvCopyTestAccess;
+struct SaveReusingCellsTestAccess;
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/adapter/apply.hpp"
 #include "models/mistral5/draft_batch_collect.hpp"
@@ -94,6 +97,9 @@ struct Drafts {
     int32_t* io = nullptr;      // [0] the first step's position, [1] its token, [2..] each draft
     int32_t* io_h = nullptr;    // pinned
     float* lp_h = nullptr;      // pinned
+    int32_t* q_ids = nullptr;   // drawn drafts (TP=2): [kMaxDrafts][4] proposal token ids per chain step
+    float* q_p = nullptr;       // drawn drafts (TP=2): the matching proposal probabilities (−1/0 padding)
+    TpDraftDrawParams* draw_params = nullptr;   // drawn drafts (TP=2): per-launch device parameters
     std::map<uint64_t, core::CapturedGraph> graphs;
     std::set<uint64_t> direct;
     int pending = 0;
@@ -131,8 +137,8 @@ struct BatchScratch {
         std::vector<Item> items;
     } hist;
     cudaEvent_t stage_ev[kStage] = {};
-    const uint8_t** row_kv = nullptr;     // device [sparse attention layers + the MTP block][kBatchCap]: each row's cache
-    const uint8_t** row_kv_h = nullptr;   // pinned [kStage][...]: its staging
+    uint8_t** row_kv = nullptr;           // device [KV then index per sparse layer, then MTP KV][kBatchCap]
+    uint8_t** row_kv_h = nullptr;         // pinned [kStage][...]: its staging
     GdpSeg* gseg = nullptr;               // device [kWindowSegsMax]: the segments' DeltaProduct buffers
     GdpSeg* gseg_h = nullptr;             // pinned [kStage][kWindowSegsMax]
     uint8_t* seg_of = nullptr;            // device [kBatchCap]: each row's segment index
@@ -248,9 +254,9 @@ public:
     // the rounds shaped by what they measured: a draft row runs where the round's cost model says it pays (the drafter's
     // history follows every kept row, drafted or not)
     bool measured_rounds() const override { return true; }
-    // a batch window runs its launches directly: its composition (each slot's rows and keys' bound) rarely repeats, and a
-    // graph's capture and instantiation cost more than the launches it saves
-    bool batch_captured() const override { return false; }
+    bool batch_captured() const override;
+    bool batch_key_per_seg() const override { return false; }
+    bool batch_key_sessions() const override { return false; }
     uint64_t adapter_id(const std::string& name, bool& known) const override { return adapter::id_of(m_.adapters(), name, known); }
     bool adapter_decode_only(uint64_t id) const override { return adapter::decode_only_of(m_.adapters(), id); }
     void set_adapter(uint64_t id) override { adapter_ = m_.adapters() ? m_.adapters()->by_id(id) : adapter::Bank::kBase; }
@@ -285,7 +291,11 @@ public:
         }
         return (size_t) positions * (size_t) (cs_ + idx_cs_);
     }
+    size_t cells_capture_bytes(int64_t positions, const core::ConversationKvReuse* reuse) const override;
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
+    bool reuses_restored_cells() const override { return true; }
+    model::Result save_reusing_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
+                                     core::ConversationKvReuse& reuse, size_t* reused_bytes) override;
     std::vector<size_t> park_prefault_sizes(int64_t positions) const override;
     model::Result save_park_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
                                   core::ConversationSegmentPool* pool) override;
@@ -295,6 +305,7 @@ public:
     // session_mtp.cpp
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override;
+    std::optional<bool> last_drafts_drawn() const override { return m_.tp2() ? (rec_valid_ && rec_drawn_) : false; }
     /// The slots' drafts in one chain, a row a slot (the window kernels: each row's picks are its own chain's).
     model::Result draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
                               int count) override;
@@ -341,6 +352,8 @@ protected:
     bool batch_end(std::optional<cudaError_t> synced) override;
 
 private:
+    friend struct ::HostKvCopyTestAccess;
+    friend struct ::SaveReusingCellsTestAccess;
     friend class PromptPath;
     friend class TpPromptPath;
     /// A batch window's segment: its session's rows [row0, row0 + rows) at pos, its keys' bound.
@@ -400,8 +413,9 @@ private:
                    bool keys_only, bool xq = false, int state = -1);
     void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out);
     void experts_beside(Work& w, int rows);
-    void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool beside = false);
-    void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm = nullptr);
+    void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool beside = false, bool behind = false);
+    void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const BlockWeights* next = nullptr,
+                    bool overlap = false);
     const int32_t* moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
     void decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids);
     int chunk_from() const;
@@ -453,6 +467,13 @@ private:
     void destroy_tp2();
     bool ensure_tp2(int64_t positions, bool& refused, std::string& err);
     void kv_trim_tp2(int64_t positions);
+    int64_t reusable_prefix(int64_t positions, const core::ConversationKvReuse& reuse) const;
+    model::Result save_cells_from(std::vector<core::ConversationKv>& kv, int64_t positions, int64_t copy_from,
+                                  core::ConversationSegmentPool* pool, size_t* reused_bytes);
+    void keep_restored(int64_t pos) {
+        if (pos < restored_tokens_) restored_tokens_ = std::max<int64_t>(0, pos);
+        if (restored_tokens_ == 0) restored_image_ = 0;
+    }
     bool settle_tp2(int64_t pos, std::string& err);
     bool mtp_history_tp2(int rank, Work& w, int rows, const int32_t* staged_io, const float* h, std::string& err,
                          int mtp_slot = -1);
@@ -530,6 +551,8 @@ private:
     int64_t backed_ = 0;                      // the positions backed
     bool idle_kept_ = false;                  // kv_trim(0) kept fixed state and first cell granule mapped for reuse
     int64_t cells_valid_ = 0;                 // positions with completed cells in VRAM
+    uintptr_t restored_image_ = 0;            // kv.data() of the image last restored into this slot
+    int64_t restored_tokens_ = 0;             // prefix still matching that restored image
     int64_t cs_ = 0;                          // the KV cell stride (single-array path)
     uint8_t* cells_ = nullptr;                // the KV cells' range: position p's at cells_ + p * cs_
     int64_t idx_cs_ = 0;                      // optional split indexer cell stride (0 when interleaved in cells_)
@@ -571,9 +594,24 @@ private:
     size_t d_hist_len_ = 0;
     int history_len_ = 0;
     kernels::SamplerParams sampling_;
+    // Drawn MTP drafts (TP=2): eligibility bundle computed at decode entry + the last chain's record.
+    bool drawn_active_ = false;              // this request may draw its drafts (see decode_window)
+    TpDraftDrawParams* draw_hp_ = nullptr;   // pinned staging for both ranks' draw_params copies
+    uint64_t drawn_seed_ = 0;
+    float drawn_temp_ = 0.0f;
+    uint64_t launch_seq_ = 0;                // incremented per drawn-mode draft_begin (fresh Philox variates)
+    bool rec_valid_ = false;                 // a completed chain's record awaits its verifying draw()
+    bool rec_drawn_ = false;                 // that chain ran in drawn mode
+    int64_t rec_pos_ = -1;                   // the window position it drafted for
+    int32_t rec_anchor_ = 0;                 // the anchor token it started from
+    int rec_drafts_ = 0;                     // drafts draft_end_tp2 returned for it
+    int64_t pend_pos_ = -1;                  // the in-flight chain's stamp (published by draft_end_tp2)
+    int32_t pend_anchor_ = 0;
+    bool pend_drawn_ = false;
     int head_rows_ = 0;
     PromptPath* prompt_ = nullptr;
     std::vector<Seg> segs_;                  // the leader's, while a batch window is staged and run
+    int64_t batch_keys_ = 0;                // greatest key bucket in the verification window
     bool any_head_ = false;
     int scan_fork_ = -1;
     bool join_pending_ = false;

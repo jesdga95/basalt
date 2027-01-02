@@ -103,6 +103,24 @@ def q8_0(x: np.ndarray) -> bytes:
     return out.tobytes()
 
 
+def _round_bf16(x: np.ndarray) -> np.ndarray:
+    """Float32 -> BF16 bits, round to nearest even and keep quiet NaNs."""
+    x = np.ascontiguousarray(x, dtype=np.float32)
+    u = x.view(np.uint32)
+    # Reuse one scratch array for the rounding bias and sum. The input may be read-only.
+    rounded = u >> np.uint32(16)
+    rounded &= np.uint32(1)
+    rounded += np.uint32(0x7FFF)
+    rounded += u
+    rounded >>= np.uint32(16)
+    # Take NaNs from the original high bits, since a carry can turn them into infinity or zero.
+    is_nan = np.isnan(x)
+    if is_nan.any():
+        np.right_shift(u, np.uint32(16), out=rounded, where=is_nan)
+        np.bitwise_or(rounded, np.uint32(0x40), out=rounded, where=is_nan)
+    return rounded.astype("<u2")
+
+
 def _bf16_to_f32(u16: np.ndarray) -> np.ndarray:
     if sys.byteorder == "little" and isinstance(u16, np.ndarray) and u16.size >= 131072 and u16.dtype == np.uint16:
         out = np.zeros(u16.shape, dtype=np.uint32)

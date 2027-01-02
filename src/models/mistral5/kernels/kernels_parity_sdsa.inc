@@ -1,5 +1,10 @@
 // ---- 3. the sparse MQA ------------------------------------------------------------------------------------------------
+#include "idx_batch_parity.inc"
+#include "sdsa_store_parity.inc"
+
 void test_sdsa(KvFmt fmt) {
+    test_store_batch<4>(fmt);
+    if (fmt == KvFmt::Nvfp4) test_store_batch<kIdxMaxHeads>(fmt);
     const char* tag = fmt == KvFmt::Nvfp4 ? "nvfp4" : fmt == KvFmt::Fp8 ? "fp8" : "int8";
     const int P = 300, heads = 16, D = kSdsaHeadDim, topk = 64, R = 6;
     const int64_t ld = 2 * D + 32;

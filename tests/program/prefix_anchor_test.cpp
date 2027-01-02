@@ -12,6 +12,7 @@
 using basalt::program::serve::HeldMeet;
 using basalt::program::serve::leads_pictures;
 using basalt::program::serve::meet_held;
+using basalt::program::serve::picture_left_out;
 using basalt::program::serve::respell_cap;
 using basalt::program::serve::respell_keeps_pads;
 using basalt::program::serve::shared_start;
@@ -82,6 +83,23 @@ int run_prefix_anchor_test() {
         const std::vector<Image> one = {{1, 7}}, other = {{1, 8}}, two = {{3, 7}, {9, 8}};
         check(leads_pictures<Image>({}, one) && leads_pictures(one, two), "a held conversation's pictures lead the prompt's, wherever they start");
         check(!leads_pictures(other, two) && !leads_pictures(two, one), "another picture, or one the prompt lacks, does not");
+    }
+    {   // 13 opens a message, 12 is a picture's pad: what became of the pictures 7, 8 and 9 of a held conversation
+        using Images = std::vector<basalt::core::ConversationImageKey>;
+        const Ids held = {10, 13, 1, 12, 12, 13, 2, 13, 1, 12, 12, 13, 2, 13, 1, 12, 12, 13, 2};
+        const Images three = {{3, 7}, {9, 8}, {15, 9}};
+        const auto left = [&](const Ids& prompt, const Images& imgs) { return picture_left_out(prompt, imgs, held, three, 13); };
+        check(left({10, 13, 1, 6, 13, 2, 13, 1, 12, 12, 13, 2, 13, 1, 12, 12, 13, 2}, {{8, 8}, {14, 9}}) == 3,
+              "a text stands for the first picture");
+        check(left({10, 13, 2, 13, 1, 12, 12, 13, 2, 13, 1, 12, 12, 13, 2}, {{5, 8}, {11, 9}}) == 2, "its whole message left");
+        check(left({10, 13, 1, 12, 12, 13, 2, 13, 1, 12, 12, 13, 2}, {{3, 8}, {9, 9}}) == 3,
+              "its message and the reply left: the same ids, other pictures");
+        check(left({10, 13, 1, 12, 12, 13, 2, 13, 1, 6, 13, 2, 13, 1, 12, 12, 13, 2}, {{3, 7}, {14, 9}}) == 9, "the second one left");
+        check(left({10, 13, 1, 12, 12, 13, 2, 13, 1, 12, 12, 13, 2, 13, 1, 12, 12, 13, 2}, {{3, 7}, {9, 8}, {15, 6}}) == -1,
+              "another picture in the place of the last");
+        check(left({10, 13, 1, 12, 12, 13, 2, 13, 1, 12, 12, 13, 2, 13, 1, 12, 12, 13, 2, 13, 6}, three) == -1, "all stayed");
+        check(left({10, 13, 1, 12, 12, 13, 6, 13, 1, 12, 12, 13, 2, 13, 1, 12, 12}, three) == -1, "another text in a message before");
+        check(left({10, 13, 1, 12, 12}, {{3, 6}}) == -1, "another conversation");
     }
     {   // two tokens of the model's one newline pair against the tokenizer's one token
         const Ids held = {10, 5, 5}, prompt = {10, 7, 6};

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import re
 import threading
 import time
 from contextlib import contextmanager
@@ -80,12 +81,15 @@ def engine_line(line: str) -> str:
     return line[:-2] + "\n" if line.endswith("\r\n") else line
 
 
+_INT_VALUE = re.compile(r"-?[0-9]+")
+
+
 def info_facts(line: str) -> dict:
     """The key=value facts of an `INFO` line, integers as ints."""
     facts = {}
     for kv in line.split()[1:]:
         k, _, v = kv.partition("=")
-        facts[k] = int(v) if v.lstrip("-").isdigit() else v
+        facts[k] = int(v) if _INT_VALUE.fullmatch(v) else v
     return facts
 
 

@@ -215,15 +215,30 @@ def _normalize_search_entry(entry, namespace=None, ns_description="", deferred_b
         if isinstance(ref_name, str) and deferred_by_name and ref_name in deferred_by_name:
             yield deferred_by_name[ref_name]
         return
-    if kind not in (None, "function"):
+    if kind not in (None, "function", "custom"):
         return
     name = entry.get("name")
     if not isinstance(name, str) or not name:
         return
     flat = f"{namespace}.{name}" if namespace else name
-    has_params = "parameters" in entry or "inputSchema" in entry
-    if not has_params and deferred_by_name and flat in deferred_by_name:
+    if deferred_by_name and flat in deferred_by_name:
         yield deferred_by_name[flat]
+        return
+    if kind == "custom":
+        desc = entry.get("description")
+        description = desc if isinstance(desc, str) else ""
+        if ns_description:
+            description = ns_description + ("\n\n" + description if description else "")
+        fmt = entry.get("format") or {}
+        if isinstance(fmt, dict) and fmt.get("type") == "grammar" and fmt.get("definition"):
+            syntax = fmt.get("syntax", "")
+            defn = fmt["definition"]
+            if not isinstance(defn, str) or (syntax is not None and not isinstance(syntax, str)):
+                return
+            description += f"\n\nThe input must follow this {syntax or ''} grammar:\n{defn}"
+        params = {"type": "object", "properties": {"input": {"type": "string", "description": "the raw input"}},
+                  "required": ["input"]}
+        yield {"name": flat, "description": description, "parameters": params}
         return
     desc = entry.get("description")
     description = desc if isinstance(desc, str) else ""
@@ -351,8 +366,10 @@ def input_messages(req: dict, late_system: bool = False) -> list[dict]:
         items = [{"type": "message", "role": "user", "content": items}]
     if not isinstance(items, list):
         raise ResponsesError("input must be a string or an array of input items", "input")
-    thinking = []                                    # reasoning waiting for the assistant turn it belongs to
-    open_turn = None                                 # the assistant message the next function_call joins
+    thinking: list[str] = []                         # reasoning waiting for the assistant turn it belongs to
+    open_turn: dict | None = None                    # the assistant message the next function_call joins
+    turn_content: list = []                          # open_turn's content fragments, joined once on close
+    turn_thinking: list[str] = []                    # open_turn's thinking groups, joined once on close
     skipped_compaction = False
     skipped_agent_history = False
     deferred_by_name = None
@@ -384,14 +401,102 @@ def input_messages(req: dict, late_system: bool = False) -> list[dict]:
         charge(len(content.encode()))
         return content
 
+    def join_texts(chunks: list[str]) -> str:
+        if not chunks:
+            return ""
+        if len(chunks) == 1:
+            return chunks[0]
+        parts: list[str] = []
+        prev = ""
+        for chunk in chunks:
+            if not chunk:
+                continue
+            if prev and not prev.endswith("\n") and not chunk.startswith("\n"):
+                parts.append("\n")
+            parts.append(chunk)
+            prev = chunk
+        return "".join(parts)
+
+    def merge_contents(fragments: list):
+        if not fragments:
+            return ""
+        if len(fragments) == 1:
+            return fragments[0]
+        if all(isinstance(f, str) for f in fragments):
+            return join_texts(fragments)
+        out_parts: list[dict] = []
+        text_run: list[str] = []
+
+        def flush_text_run() -> None:
+            if text_run:
+                out_parts.append({"type": "text", "text": join_texts(text_run)})
+                text_run.clear()
+
+        for frag in fragments:
+            if isinstance(frag, str):
+                if frag:
+                    text_run.append(frag)
+                continue
+            if not frag:
+                continue
+            start = 0
+            if frag[0].get("type") == "text":
+                if frag[0].get("text"):
+                    text_run.append(frag[0]["text"])
+                elif not text_run:
+                    out_parts.append(dict(frag[0]))
+                start = 1
+            if start < len(frag):
+                flush_text_run()
+                end = len(frag)
+                if frag[-1].get("type") == "text":
+                    end -= 1
+                out_parts.extend(frag[start:end])
+                if end < len(frag):
+                    if frag[-1].get("text"):
+                        text_run.append(frag[-1]["text"])
+                    else:
+                        out_parts.append(dict(frag[-1]))
+        flush_text_run()
+        return out_parts
+
+    def claim_thinking() -> None:
+        if thinking:
+            turn_thinking.append("".join(thinking))
+            thinking.clear()
+
+    def close_turn() -> None:
+        nonlocal open_turn
+        if open_turn is None:
+            return
+        if open_turn.get("tool_calls"):
+            claim_thinking()
+        open_turn["content"] = merge_contents(turn_content)
+        if turn_thinking:
+            open_turn["reasoning_content"] = join_texts(turn_thinking)
+        turn_content.clear()
+        turn_thinking.clear()
+        open_turn = None
+
+    def clear_turn() -> None:
+        close_turn()
+        thinking.clear()
+
     def turn(content=""):
         nonlocal open_turn
-        open_turn = {"role": "assistant", "content": content}
-        if thinking:
-            open_turn["reasoning_content"] = "".join(thinking)
-            thinking.clear()
+        close_turn()
+        open_turn = {"role": "assistant", "content": ""}
+        if content:
+            turn_content.append(content)
+        claim_thinking()
         messages.append(open_turn)
         return open_turn
+
+    def call_turn() -> dict:
+        if open_turn is not None:
+            claim_thinking()
+            return open_turn
+        return turn()
 
     for i, item in enumerate(items):
         param = f"input[{i}]"
@@ -404,16 +509,20 @@ def input_messages(req: dict, late_system: bool = False) -> list[dict]:
                 raise ResponsesError(f"unknown message role {role!r}", param + ".role")
             content = _content(item.get("content"), param + ".content")
             if role == "assistant":
-                turn(content)
+                if open_turn is not None and open_turn.get("tool_calls"):
+                    claim_thinking()
+                    if content:
+                        turn_content.append(content)
+                else:
+                    turn(content)
             else:
-                open_turn = None
-                thinking.clear()
+                clear_turn()
                 messages.append({"role": "system" if role == "developer" else role, "content": content})
         elif kind == "reasoning":
             text = _reasoning_text(item, param)
             if text:
-                if open_turn is not None and (open_turn.get("tool_calls") or open_turn["content"]):
-                    open_turn = None                 # thinking starts a new model turn
+                if open_turn is not None and not open_turn.get("tool_calls") and turn_content:
+                    close_turn()                     # thinking after a finished text turn starts a new model turn
                 thinking.append(text)
         elif kind in ("function_call", "custom_tool_call"):
             name = item.get("name")
@@ -431,16 +540,15 @@ def input_messages(req: dict, late_system: bool = False) -> list[dict]:
                 args = _arguments(item.get("arguments"), param + ".arguments")
             else:
                 args = {"input": item.get("input") if isinstance(item.get("input"), str) else ""}
-            target = open_turn if open_turn is not None and not thinking else turn()
+            target = call_turn()
             target.setdefault("tool_calls", []).append({"function": {"name": name, "arguments": args},
                                                         "_call_id": call_id})
         elif kind in ("function_call_output", "custom_tool_call_output"):
             call_id = item.get("call_id")
             if call_id is not None and not isinstance(call_id, str):
                 raise ResponsesError("call_id must be a string", param + ".call_id")
+            clear_turn()
             messages.append({"role": "tool", "content": _tool_output(item, param), "_call_id": call_id})
-            open_turn = None
-            thinking.clear()
         elif kind == "tool_search_call":
             # replayed history: the model's own tool_search call, which the client executed itself
             call_id = item.get("call_id")
@@ -449,7 +557,7 @@ def input_messages(req: dict, late_system: bool = False) -> list[dict]:
             args = item.get("arguments")
             if not isinstance(args, dict):
                 args = _search_arguments(args)
-            target = open_turn if open_turn is not None and not thinking else turn()
+            target = call_turn()
             target.setdefault("tool_calls", []).append({"function": {"name": "tool_search", "arguments": args},
                                                         "_call_id": call_id})
         elif kind == "tool_search_output":
@@ -458,9 +566,8 @@ def input_messages(req: dict, late_system: bool = False) -> list[dict]:
             if call_id is not None and not isinstance(call_id, str):
                 raise ResponsesError("call_id must be a string", param + ".call_id")
             content = search_result(item.get("tools"), param)
+            clear_turn()
             messages.append({"role": "tool", "content": content, "_call_id": call_id})
-            open_turn = None
-            thinking.clear()
         elif kind == "item_reference":
             raise ResponsesError("item references need stored responses, and this server keeps none: send the items "
                                  "themselves", param, "unsupported_parameter")
@@ -468,19 +575,18 @@ def input_messages(req: dict, late_system: bool = False) -> list[dict]:
             continue                                # replayed tool declarations; the request's tools are the live set
         elif kind == "agent_message":
             content = _agent_history(item, param)
-            open_turn = None
-            thinking.clear()
+            clear_turn()
             if content:
                 messages.append({"role": "assistant", "content": content})
             else:
                 skipped_agent_history = True
         elif kind in COMPACTION_ITEMS:
             skipped_compaction = True
-            open_turn = None
-            thinking.clear()
+            clear_turn()
         else:
             raise ResponsesError(f"input items of type {kind!r} are not supported", param + ".type",
                                  "unsupported_parameter")
+    close_turn()
     if (skipped_compaction or skipped_agent_history) and not any(m["role"] != "system" and (m["content"] or m.get("tool_calls"))
                                       for m in messages):
         omitted = "compaction history" if skipped_compaction else "inter-agent history"
@@ -642,7 +748,8 @@ def request_tools(req: dict):
                     for member in members:
                         redeclare(member, ns, desc if isinstance(desc, str) else "")
                 return
-            if entry.get("type") not in (None, "function"):
+            kind = entry.get("type")
+            if kind not in (None, "function", "custom"):
                 return
             name = entry.get("name")
             if not isinstance(name, str) or not name:
@@ -650,8 +757,19 @@ def request_tools(req: dict):
             flat = f"{namespace}.{name}" if namespace else name
             if flat in names:
                 return
-            params = entry.get("parameters", entry.get("inputSchema"))
             desc = entry.get("description")
+            if kind == "custom":
+                redeclared = {"type": "custom", "name": name,
+                              "description": desc if isinstance(desc, str) else ""}
+                fmt = entry.get("format")
+                if isinstance(fmt, dict):
+                    redeclared["format"] = fmt
+                try:
+                    add(redeclared, "input.tool_search_output.tools", namespace, ns_description, defer=True)
+                except ResponsesError:
+                    return
+                return
+            params = entry.get("parameters", entry.get("inputSchema"))
             redeclared = {"type": "function", "name": name,
                           "description": desc if isinstance(desc, str) else "",
                           "parameters": params if isinstance(params, dict) else None}
@@ -732,7 +850,7 @@ def text_format(req: dict):
     raise ResponsesError("text.format.type must be text, json_object or json_schema", "text.format.type")
 
 
-def check_request(req: dict) -> None:
+def check_request(req: dict, *, allow_unset_limit: bool = False) -> None:
     """What this stateless server cannot do, refused before anything runs."""
     if req.get("previous_response_id"):
         raise ResponsesError("this server keeps no responses (stateless): send the whole conversation in input "
@@ -747,8 +865,10 @@ def check_request(req: dict) -> None:
         raise ResponsesError("stored prompt templates are not supported: send instructions and input",
                              "prompt", "unsupported_parameter")
     n = req.get("max_output_tokens")
-    if n is not None and (isinstance(n, bool) or not isinstance(n, int) or n < 1):
-        raise ResponsesError("max_output_tokens must be a positive whole number", "max_output_tokens")
+    minimum = -1 if allow_unset_limit else 1
+    if n is not None and (isinstance(n, bool) or not isinstance(n, int) or n < minimum):
+        expected = "an integer >= -1" if allow_unset_limit else "a positive whole number"
+        raise ResponsesError(f"max_output_tokens must be {expected}", "max_output_tokens")
     reasoning = req.get("reasoning")
     if reasoning is not None and not isinstance(reasoning, dict):
         raise ResponsesError("reasoning must be an object", "reasoning")

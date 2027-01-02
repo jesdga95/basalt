@@ -18,8 +18,9 @@ class UIState:
     def start(self):
         with self.cv:
             if not self.stop.is_set() and (self.worker is None or not self.worker.is_alive()):
-                self.worker = threading.Thread(target=self._run, daemon=True)
-                self.worker.start()
+                worker = threading.Thread(target=self._run, daemon=True)
+                worker.start()
+                self.worker = worker
 
     def _key(self):
         router = self.router

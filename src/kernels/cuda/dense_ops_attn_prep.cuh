@@ -66,8 +66,8 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
         } else {
             while (sk + 1 < segs.n && t >= segs.row0[sk + 1]) ++sk;
             seg_t = t - segs.row0[sk];
-            k_cache = (__half*) segs.kc[sk];
-            v_cache = (__half*) segs.vc[sk];
+            k_cache = (__half*) (segs.kv_dev ? segs.kv_dev[sk].k : segs.kc[sk]);
+            v_cache = (__half*) (segs.kv_dev ? segs.kv_dev[sk].v : segs.vc[sk]);
             cell0_dev = segs.cell0[sk];
             seg_cell0 = segs.cell_host[sk];
             q8 = segs.q8[sk];
