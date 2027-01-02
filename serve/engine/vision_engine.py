@@ -16,7 +16,6 @@ from serve.engine.vision import (
     VideoRows,
     Vision,
     _normalized_key,
-    _note_stats,
     _unlink_quietly,
 )
 
@@ -149,20 +148,12 @@ class EngineVision(Vision):
                 else:
                     results[k] = self._carried(k, blob)
             def tally() -> None:
-                # Named and already-cached rows are resends; a key the batch encoded once is work, its repeats
-                # are resends of that work.
-                seen_encoded: set[str] = set()
-                for i, k in enumerate(keys):
-                    if i in named or k in cached_keys:
-                        _note_stats(stats, True)
-                    elif k in todo_set:
-                        if k in seen_encoded:
-                            _note_stats(stats, True)
-                        else:
-                            seen_encoded.add(k)
-                            _note_stats(stats, False)
+                # todo is deduplicated and excludes the named and verified rows: each of its keys is one encode,
+                # every other row is a resend of a cached or named one.
+                if stats is not None:
+                    stats["encoded"] += len(todo)
+                    stats["cached"] += len(keys) - len(todo)
 
-            cached_keys, todo_set = set(results), set(todo)
             if not todo:
                 tally()
                 debug.record_batch(keys, named, results, parsed)
@@ -198,9 +189,9 @@ class EngineVision(Vision):
                     handle = next((w[6:] for w in line.split() if w.startswith("media=")), None)
                     if register and handle:
                         self._media_handles[k] = handle
-                tally()
                 if error is not None:                     # what was encoded stays in the cache
                     raise error
+                tally()
             finally:
                 for img, part in jobs:
                     _unlink_quietly(img)
