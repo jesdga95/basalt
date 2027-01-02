@@ -245,7 +245,7 @@ inline bool routed_pays(double split, double card, double copies) { return split
 /// Whether a read of `rows` rows is tried as the first routed one although the estimate is against it. Before one there is only a split for even
 /// choices, the longest there is, and a pass's time, which holds its copies: short reads would stay passes for good. What the first one
 /// measures decides from then on.
-inline constexpr int kRoutedTry = 2048;
+inline constexpr int kRoutedTry = 6144;
 inline bool routed_first(int rows, bool measured) { return !measured && rows <= kRoutedTry; }
 
 }  // namespace basalt::models::mistral5
