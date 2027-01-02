@@ -326,6 +326,8 @@ def _schemas() -> dict:
             "content": {"type": "array", "items": _ref("MessagesBlock")},
             "stop_reason": {"type": ["string", "null"]},
             "stop_sequence": {"type": ["string", "null"]},
+            "safeguard_results": {"type": "array", "items": {"type": "object"},
+                                  "description": "auto-mode review verdicts, when the request carried safeguards"},
             "usage": {"type": "object", "properties": {"input_tokens": {"type": "integer"},
                                                        "output_tokens": {"type": "integer"},
                                                        "reasoning_wrap_up": _WRAP_UP}}}},
