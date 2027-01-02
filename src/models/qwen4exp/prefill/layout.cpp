@@ -333,6 +333,18 @@ bool fp4_every_layer() {
     }();
     return all;
 }
+// Only compute_fp16 reads the dequantized expert weights. A fully MMQ-covered NVFP4 pack
+// takes MMQ even on chunks too small for FP4. Keep the existing layout for mixed packs.
+void take_dequant_ring(Alloc& o, const MmqPlan& mp, bool tp, bool& ok, uint16_t** gu, uint16_t** down) {
+    const bool pure_stq = mp.stq_any && !mp.any && !mp.mx8_any;
+    if (!mp.fallback && (tp || pure_stq || fp4_every_layer())) return;
+    for (int i = 0; i < DQ; ++i) {
+        uint16_t* g = o.take<uint16_t>(2 * FF * N, ok);
+        uint16_t* d = o.take<uint16_t>(N * FF, ok);
+        if (gu) gu[i] = g;
+        if (down) down[i] = d;
+    }
+}
 // GPU-grouped host-sync-free flat NVFP4 layout: holds BF16 H and FP4 H planes for all T * K rows (eliminating per-layer
 // cudaStreamSynchronize and CPU scatter while still shrinking total MoE scratch by removing unused GU & tiled Xq).
 bool fp4_fused_layout(size_t T, bool src) {
@@ -615,15 +627,8 @@ bool Prefill::carve(size_t T, void* alloc) {
         }
         if (base == nullptr) ok = false;
     }
-    // Only the FP16 fallback dequantizes whole expert matrices; pure STQ packs skip the dequant ring too.
     const MmqPlan& mp_dq = mmq_plan();
-    const bool pure_stq = mp_dq.stq_any && !mp_dq.fallback && !mp_dq.any && !mp_dq.mx8_any;
-    if ((m.tp_sync == nullptr && !pure_stq) || mp_dq.fallback) {
-        for (int i = 0; i < DQ; ++i) {
-            m.dq_gu[i] = o.take<uint16_t>(2 * FF * N, ok);
-            m.dq_d[i] = o.take<uint16_t>(N * FF, ok);
-        }
-    }
+    take_dequant_ring(o, mp_dq, m.tp_sync != nullptr, ok, m.dq_gu, m.dq_d);
     if (mp_dq.any || mp_dq.mx8_any || mp_dq.stq_any) {
         const MmqPlan& mp = mp_dq;
         m.ids_identity = o.take<int32_t>(T * K, ok);
@@ -751,9 +756,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)),
                                        hc_set_bytes(T, g.hc_bf16, moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)))}), ok);
     const MmqPlan& mp_bn = mmq_plan();
-    const bool pure_stq_bn = mp_bn.stq_any && !mp_bn.fallback && !mp_bn.any && !mp_bn.mx8_any;
-    if ((!tp && !pure_stq_bn) || mp_bn.fallback)
-        for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(2 * FF * N, ok); o.take<uint16_t>(N * FF, ok); }
+    take_dequant_ring(o, mp_bn, tp, ok);
     if (mp_bn.any || mp_bn.mx8_any || mp_bn.stq_any) {
         const MmqPlan& mp = mp_bn;
         o.take<int32_t>(T * K, ok);
