@@ -180,7 +180,7 @@ With batch slots a model says when other conversations may go on while a request
 | `encode_turns` | Their windows run | Used by |
 | --- | --- | --- |
 | `None`, the default | once all the pictures are encoded | |
-| `BetweenImages` | before each picture; a video is one piece | Qwen4-35B-A3B on one card |
+| `BetweenImages` | before each picture; a video is one piece | Qwen4-35B-A3B on one card or with a peer card |
 | `InsideImage` | every few layers of the encoder, in a video too | Muse Glimmer on one card |
 
 Unless it is `None` (`INFO encode_yields=1`), an encode also gives way as a long prompt read does. The server weighs it in
