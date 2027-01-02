@@ -308,6 +308,7 @@ public:
     // session_mtp.cpp
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override;
+    std::optional<bool> last_drafts_drawn() const override { return m_.tp2() ? (rec_valid_ && rec_drawn_) : false; }
     /// The slots' drafts in one chain, a row a slot (the window kernels: each row's picks are its own chain's).
     model::Result draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
                               int count) override;
@@ -381,10 +382,9 @@ private:
     /// pool or the card is short (nothing changed).
     bool ensure(int64_t positions, bool& refused, std::string& err, bool* host_pressure = nullptr);
     model::Result ensured(int64_t positions);
-    /// Ensures every cell granule written by an operation at `pos` is privately writable (copy-on-write), optionally
-    /// trimming stale read-only granules strictly past `pos` first. O(1) no-op when `pos` lies past read-only pages.
-    bool privatize(int64_t pos, bool& refused, std::string& err, bool trim_tail = true);
-    model::Result privatized(int64_t pos, bool trim_tail = true);
+    /// Privatize the write range before discarding any stale read-only suffix. Replacement bypasses MTP settlement.
+    bool privatize(int64_t pos, int64_t end, bool& refused, std::string& err, bool trim_tail = true, bool replacing = false);
+    model::Result privatized(int64_t pos, int64_t end, bool trim_tail = true);
     bool run_kv_vram(const std::function<uint64_t()>& need_fn,
                      const std::function<bool(uint64_t, bool&, std::string&)>& op, const std::string& label,
                      bool& refused, std::string& err, bool* host_pressure = nullptr);

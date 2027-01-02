@@ -120,12 +120,13 @@ struct SimSlot {
         return n;
     }
 
-    uint64_t privatize_bytes(int64_t pos) const {
+    uint64_t privatize_bytes(int64_t pos, int64_t end = INT64_MAX) const {
+        const uint64_t stop = basalt::core::pooled_kv_span_bytes(cell_bytes, end, capacity);
         const uint64_t off = basalt::core::pooled_kv_span_bytes(cell_bytes, pos, capacity);
         if (off >= read_only_end) return 0;
         uint64_t b = 0;
         for (const auto& e : cells)
-            if (e.off + e.bytes > off && e.read_only && e.page && e.page.use_count() > 1) b += e.bytes;
+            if (e.off < stop && e.off + e.bytes > off && e.read_only && e.page && e.page.use_count() > 1) b += e.bytes;
         return b;
     }
 
@@ -256,15 +257,16 @@ struct SimSlot {
         recompute_ro();
     }
 
-    bool privatize_from(int64_t write_pos, SimPool& sp) {
+    bool privatize_from(int64_t write_pos, SimPool& sp, int64_t end = INT64_MAX) {
+        const uint64_t stop = basalt::core::pooled_kv_span_bytes(cell_bytes, end, capacity);
         const uint64_t off = basalt::core::pooled_kv_span_bytes(cell_bytes, write_pos, capacity);
         if (off >= read_only_end) return true;
-        const uint64_t need = privatize_bytes(write_pos);
+        const uint64_t need = privatize_bytes(write_pos, end);
         if (need > 0 && !sp.pool.take(need)) return false;
         uint64_t alloc_b = 0;
         bool ok = true;
         for (auto& e : cells) {
-            if (e.off + e.bytes <= off || !e.read_only) continue;
+            if (e.off >= stop || e.off + e.bytes <= off || !e.read_only) continue;
             if (e.page.use_count() == 1) {
                 e.read_only = false;
                 continue;
@@ -431,6 +433,34 @@ int main() {
         check(p.take(4 * kGran), "reserve 4 granules");
         pooled_kv_cow_pool_reconcile(p, 4 * kGran, 1 * kGran, 3 * kGran);
         check(p.taken() == 0, "fatal release_mappings credits freed private granules without underflow");
+    }
+
+    {
+        SimPool sp;
+        check(sp.init(4 * kGran), "four-page pool");
+        std::vector<SimSlot> slots(2);
+        for (auto& s : slots) {
+            s.cell_bytes = kGran / 4;
+            s.capacity = 4 * kGran;
+        }
+        auto& src = slots[0];
+        auto& dst = slots[1];
+        check(src.back(16, sp) && src.write_cells(0, 16, 19) && dst.share_prefix_from(src, 16, sp) == 4 * kGran &&
+              dst.back(16, sp), "two slots share four pages with no free pool space");
+        check(!dst.privatize_from(5, sp, 6) && !dst.privatize_from(0, sp, 1) &&
+              dst.backed == 16 && dst.cells.size() == 4 && dst.cells[3].page == src.cells[3].page,
+              "refused rewind and reset retain the old prefix and suffix");
+        check_conservation(sp, slots, "refused rewind");
+        sp.pool.set_budget(5 * kGran);
+        sp.oom_after = 0;
+        check(!dst.privatize_from(5, sp, 6) && dst.backed == 16 && sp.pool.free() == kGran,
+              "physical allocation failure retains tail and refunds reservation");
+        sp.oom_after = -1;
+        check(dst.privatize_from(5, sp, 6) && dst.cells.size() == 4, "retry copies only the touched page");
+        dst.trim_read_only(6, sp);
+        check(dst.write_cells(5, 6, 42) && src.cells[1].page->data[0] == 19 && src.cells[3].page->data[0] == 19,
+              "rewound write leaves sibling unchanged");
+        check_conservation(sp, slots, "successful retry");
     }
 
     // 5. Multi-slot COW lifecycle + exact KvPool / KvReservoir conservation + fits_after + unique_bytes.

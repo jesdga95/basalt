@@ -1,6 +1,7 @@
 // tests/core/file_reads_test.cpp - FileReads lands every blob byte for byte, whatever its alignment (no GPU).
 #include "basalt/core/file_reads.hpp"
 
+#include "basalt/core/tier_policy.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 
@@ -28,7 +29,127 @@ static int g_fail = 0;
 using basalt::core::FileReads;
 using basalt::platform::FileCache;
 
+// Blobs of many MiB, some longer than the longest read, through the file cache and around it: at the page offset of their
+// destination, where whole pages can land in place, and at another one, where every byte is staged. The file ends mid-page.
+static void check_large_blobs(const std::string& path) {
+    constexpr uint64_t page = 4096, mib = 1u << 20, residue = 3584;
+    constexpr uint64_t file_bytes = 30 * mib + 1234, expert = 14 * mib + 10 * page + residue;
+    std::vector<uint8_t> data(file_bytes, 0xa5);
+    std::mt19937_64 rng(11);
+    for (size_t i = 0; i + sizeof(uint64_t) <= data.size(); i += sizeof(uint64_t)) {
+        const uint64_t v = rng();
+        std::memcpy(&data[i], &v, sizeof v);
+    }
+    {
+        std::FILE* f = std::fopen(path.c_str(), "wb");
+        CHECK(f && std::fwrite(data.data(), 1, data.size(), f) == data.size());
+        if (f) std::fclose(f);
+    }
+    const int fd = basalt::platform::open_fd_utf8(path);
+    CHECK(fd >= 0);
+    struct Range { uint64_t off, bytes, shift; };   // shift: of the destination from a page boundary
+    const Range ranges[] = {
+        {page, 17 * mib + 5 * page, 0},                        // whole pages only, more than one read takes
+        {1000, 20 * mib + 77, 1000},                           // the same page offset: a page staged at each end
+        {expert, expert, residue},                             // ... as an expert in the middle of a pack has it
+        {expert, expert, 512},                                 // another page offset
+        {7, 8 * mib + 9, 64},
+        {file_bytes - 9 * mib, 9 * mib, 1234},                 // to the end of the file, at the same page offset
+        {file_bytes - 5 * mib, 5 * mib, 5},                    // ... and at another
+        {5 * page + 100, 200, 100},                            // inside one page
+        {6 * page + 100, 2 * page, 100},                       // one whole page between two parts
+        {8 * page, page - 1, 0},                               // no whole page
+        {10 * page - 1, 2, page - 1},                          // two bytes across a page boundary
+    };
+    const auto slot_bytes = [&](const Range& r) { return ((r.shift + r.bytes + page - 1) / page + 2) * page; };
+    size_t total = 0;
+    for (const Range& r : ranges) total += slot_bytes(r);
+    constexpr uint8_t fill = 0x5a;
+    const auto filled = [&](const uint8_t* p, const uint8_t* end) { return std::count(p, end, fill) == end - p; };
+    uint8_t* arena = (uint8_t*) basalt::platform::alloc_aligned(total, page);
+    CHECK(arena != nullptr);
+    if (fd < 0 || arena == nullptr) return;
+    for (const FileCache cache : {FileCache::Bypass, FileCache::BypassOnLinux, FileCache::Use}) {
+        std::string err;
+        FileReads reads;
+        CHECK(reads.open(path, fd, err, cache));
+        std::printf("file_reads_test: large blobs %s\n", reads.unbuffered() ? "unbuffered" : "through the file cache");
+        std::memset(arena, fill, total);
+        FileReads::ReadState states[std::size(ranges)]{};
+        std::vector<FileReads::Blob> blobs;
+        size_t slot = 0;
+        for (const Range& r : ranges) {
+            blobs.push_back({r.off, r.bytes, arena + slot + page + r.shift, &states[blobs.size()]});
+            slot += slot_bytes(r);
+        }
+        reads.start(blobs);
+        for (const FileReads::ReadState& state : states) CHECK(reads.wait_one(state, err));
+        CHECK(reads.wait(err));
+        const uint8_t* before = arena;   // the end of the blob before: nothing between two of them was written
+        for (const FileReads::Blob& b : blobs) {
+            CHECK(std::memcmp(b.dst, data.data() + b.off, b.bytes) == 0);
+            CHECK(filled(before, b.dst));
+            before = b.dst + b.bytes;
+        }
+        CHECK(filled(before, arena + total));
+
+        // One that runs past the end of the file fails alone, writes only inside its destination, and leaves the reader usable.
+        std::memset(arena, fill, total);
+        FileReads::ReadState bad{}, good{};
+        const uint64_t bad_bytes = 6 * mib + 50;
+        uint8_t *bad_dst = arena + page + 1234, *good_dst = arena + 8 * mib;
+        reads.start({{file_bytes - 6 * mib, bad_bytes, bad_dst, &bad}, {page, 5 * mib, good_dst, &good}});
+        CHECK(!reads.wait_one(bad, err));
+        CHECK(reads.wait_one(good, err));
+        CHECK(!reads.wait(err));
+        CHECK(std::memcmp(good_dst, data.data() + page, 5 * mib) == 0);
+        CHECK(filled(arena, bad_dst) && filled(bad_dst + bad_bytes, good_dst) && filled(good_dst + 5 * mib, arena + total));
+        reads.start({{expert, expert, arena + residue}});
+        CHECK(reads.wait(err));
+        CHECK(std::memcmp(arena + residue, data.data() + expert, expert) == 0);
+    }
+    basalt::platform::free_aligned(arena);
+    basalt::platform::close_fd(fd);
+    std::remove(path.c_str());
+}
+
+// RAM places with slack that take one expert after another, each at another page offset. The whole arena must match: a read
+// writes the expert's bytes alone, not the slack around them nor the neighbouring places.
+static void check_places(const std::string& path, int fd, const std::vector<uint8_t>& data) {
+    using basalt::core::policy::kPlaceSlack;
+    constexpr uint64_t lead = 784, bytes = (1u << 20) + 1536, place = bytes + kPlaceSlack, places = 3;
+    constexpr uint64_t total = (places * place + kPlaceSlack - 1) / kPlaceSlack * kPlaceSlack;
+    constexpr uint8_t fill = 0x5a;
+    const uint64_t experts = (data.size() - lead) / bytes;
+    CHECK(experts > places);
+    uint8_t* arena = (uint8_t*) basalt::platform::alloc_aligned(total, kPlaceSlack);
+    CHECK(arena != nullptr);
+    if (arena == nullptr) return;
+    for (const FileCache cache : {FileCache::Bypass, FileCache::BypassOnLinux, FileCache::Use}) {
+        FileReads reads;
+        std::string err;
+        CHECK(reads.open(path, fd, err, cache));
+        std::memset(arena, fill, total);
+        std::vector<uint8_t> want(total, fill);
+        for (uint64_t first = 0; first + places <= experts; ++first) {
+            std::vector<FileReads::Blob> blobs;
+            for (uint64_t p = 0; p < places; ++p) {
+                const uint64_t off = lead + (first + p) * bytes;
+                const uint64_t to = p * place + basalt::core::policy::place_shift(off, p * place);
+                CHECK((off - reinterpret_cast<uintptr_t>(arena + to)) % kPlaceSlack == 0 && to + bytes <= (p + 1) * place);
+                blobs.push_back({off, bytes, arena + to});
+                std::memcpy(want.data() + to, data.data() + off, bytes);
+            }
+            reads.start(blobs);
+            CHECK(reads.wait(err));
+            CHECK(std::memcmp(arena, want.data(), total) == 0);
+        }
+    }
+    basalt::platform::free_aligned(arena);
+}
+
 int main() {
+    check_large_blobs(std::string(BASALT_TEST_TMPDIR) + "/file_reads_test_large.bin");
     const std::string path = std::string(BASALT_TEST_TMPDIR) + "/file_reads_test.bin";
     constexpr size_t kBytes = (9u << 20) + 12345;   // not a multiple of the alignment: the last blob ends mid-page
     std::vector<uint8_t> data(kBytes);
@@ -41,6 +162,7 @@ int main() {
     }
     const int fd = basalt::platform::open_fd_utf8(path);
     CHECK(fd >= 0);
+    check_places(path, fd, data);
     FileReads reads;
     std::string err;
     CHECK(reads.open(path, fd, err));
@@ -151,9 +273,8 @@ int main() {
         CHECK(reads.wait(err));
     }
 
-    // the same blobs read around the file cache, as a split stage or a peer tier sized by itself refills them (on
-    // Windows too): the misaligned pieces go through the staging buffer and the last one is a short read at the end of
-    // the file
+    // the same blobs read around the file cache on every platform: the misaligned pieces go through the staging buffer
+    // and the last one is a short read at the end of the file
     {
         FileReads around;
         CHECK(around.open(path, fd, err, FileCache::Bypass));

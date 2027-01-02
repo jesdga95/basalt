@@ -75,7 +75,7 @@ bool Session::run_kv_vram(const std::function<uint64_t()>& need_fn,
         const bool pool_short = pool_short_for();
         if (pool_short || !pk_.usable()) {   // the pool is short (refused), or a map failed for another reason than room
             if (st.needs_restore() && !prompt_->restore_tier(stream_, err)) return false;
-            refused = pool_short;
+            refused = pool_short && pk_.usable();
             err = "the caches cannot " + label + ": " + e;
             return false;
         }
@@ -183,62 +183,37 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err, bool* h
     return true;
 }
 
-bool Session::privatize(int64_t pos, bool& refused, std::string& err, bool trim_tail) {
+bool Session::privatize(int64_t pos, int64_t end, bool& refused, std::string& err, bool trim_tail, bool replacing) {
     refused = false;
     if (m_.tp2() || !pk_.has_read_only()) return true;
-    const int64_t keep_pos = std::max<int64_t>(pos, 0);
-    const int64_t write_pos = core::pooled_kv_write_pos(keep_pos, m_.mtp() != nullptr, win_pos_, win_rows_, mtp_next_);
+    const int64_t write_pos = replacing ? pos : core::pooled_kv_write_pos(pos, m_.mtp() != nullptr, win_pos_, win_rows_, mtp_next_);
     if (!pk_.needs_privatize(write_pos)) return true;
-    if (trim_tail && keep_pos == 0) {
-        if (cudaStreamSynchronize(stream_) != cudaSuccess) {
-            err = "the session stream failed before dropping shared KV prefix";
-            return false;
-        }
-        {
-            const std::lock_guard<std::mutex> lk(m_.sessions_mu());
-            idle_kept_ = false;
-        }
-        keep_restored(0);
-        const uint64_t had = pk_.backing();
-        pk_.trim(0, m_.kv_pool());
-        backed_ = 0;
-        cells_valid_ = 0;
-        if (pk_.backing() < had && m_.experts()) m_.experts()->rearm_copies();
-        if (!pk_.usable()) {
-            err = "dropping shared KV prefix left the cache backing uncertain";
-            return false;
-        }
-        return true;
-    }
-    if (trim_tail && keep_pos > 0) {
-        keep_restored(keep_pos);
-        const bool ok = pk_.trim_read_only(keep_pos, m_.kv_pool());
-        backed_ = std::min(backed_, pk_.backed());
-        cells_valid_ = std::min(cells_valid_, backed_);
-        if (!ok) {
+    // Copy only pages the write reaches, preserving the old suffix and checkpoint through any pool refusal.
+    core::SharedKvPool& pool = m_.kv_pool();
+    const bool ok = run_kv_vram(
+        [&] { return pk_.privatize_bytes(write_pos, end); },
+        [&](uint64_t keep_free, bool& short_pool, std::string& e) {
+            return pk_.privatize_from(write_pos, pool, stream_, short_pool, e, keep_free, end);
+        },
+        "privatize shared prefix at position " + std::to_string(write_pos), refused, err);
+    if (!ok) return false;
+    // Beyond the current backing, ensure() can still refuse. No tail is stale there.
+    if (trim_tail && end > 0 && end <= backed_) {
+        if (!pk_.trim_read_only(end, pool)) {
             err = "trimming stale read-only KV tail failed";
             return false;
         }
-        if (!pk_.needs_privatize(write_pos)) return true;
-    }
-    core::SharedKvPool& pool = m_.kv_pool();
-    const bool ok = run_kv_vram(
-        [&] { return pk_.privatize_bytes(write_pos); },
-        [&](uint64_t keep_free, bool& short_pool, std::string& e) {
-            return pk_.privatize_from(write_pos, pool, stream_, short_pool, e, keep_free);
-        },
-        "privatize shared prefix at position " + std::to_string(write_pos), refused, err);
-    if (!pk_.usable()) {
         backed_ = std::min(backed_, pk_.backed());
         cells_valid_ = std::min(cells_valid_, backed_);
+        keep_restored(backed_);
     }
-    return ok;
+    return true;
 }
 
-model::Result Session::privatized(int64_t pos, bool trim_tail) {
+model::Result Session::privatized(int64_t pos, int64_t end, bool trim_tail) {
     bool refused = false;
     std::string err;
-    if (privatize(pos, refused, err, trim_tail)) return {};
+    if (privatize(pos, end, refused, err, trim_tail)) return {};
     return {refused ? model::Status::Refused : model::Status::Error, "mistral5: " + err};
 }
 
@@ -556,7 +531,7 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
     if (save) {
         if (stale_ || backed_ == 0) return {model::Status::Error, "mistral5: the conversation has no state to save"};
         if (win_rows_ > 0 && m_.mtp()) {
-            if (model::Result p = privatized(pos, false); !p.ok()) return p;
+            if (model::Result p = privatized(pos, pos, false); !p.ok()) return p;
         }
         if (!prompt_end(err) || !settle(pos, err)) return {model::Status::Error, "mistral5: " + err};
     } else if (model::Result r = ensured(std::max<int64_t>(backed_, std::max<int64_t>(pos, 1))); !r.ok()) {
@@ -803,7 +778,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     } else if (!check_one(0, cs_)) {
         return {model::Status::Error, "mistral5: a parked conversation has other cells"};
     }
-    if (model::Result p = privatized(0); !p.ok()) return p;
+    if (model::Result p = privatized(0, std::max<int64_t>(positions, 1)); !p.ok()) return p;
     if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) return r;
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
     if (m_.tp2()) {
@@ -871,22 +846,11 @@ model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positi
         keep_restored(0);
         return {model::Status::Error, "mistral5: " + err};
     }
-    struct CleanupGuard {
-        Session& s;
-        bool armed = true;
-        ~CleanupGuard() {
-            if (armed && s.backed_ == 0 && (s.pk_.backed() > 0 || s.pk_.backing() > 0))
-                s.pk_.trim(0, s.m_.kv_pool());
-        }
-    } cleanup{*this};
     (void) m_.claim_idle_kv(this);
-    cells_valid_ = 0;
-    keep_restored(0);
+    const int64_t old_backed = backed_;
     const int64_t share_pos = core::pooled_kv_share_positions(
         positions, m_.mtp() != nullptr, src.win_pos_, src.win_rows_, src.mtp_next_);
-    (void) pk_.share_prefix_from(src.pk_, share_pos, m_.kv_pool(), err);
-    backed_ = std::min(backed_, pk_.backed());
-    if (!err.empty()) {
+    const auto share_error = [&]() -> model::Result {
         if (!src.pk_.usable()) {
             src.backed_ = std::min(src.backed_, src.pk_.backed());
             src.cells_valid_ = std::min(src.cells_valid_, src.backed_);
@@ -894,9 +858,32 @@ model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positi
         }
         stale_ = true;
         return {model::Status::Error, "mistral5: " + err};
+    };
+    // A live destination keeps its old pages until the new conversation's tail fits. The staged extension
+    // contains aliases only. Dropping it on refusal leaves both conversations' original data in place.
+    const bool staged = old_backed > 0;
+    const uint64_t prefix = pk_.share_prefix_from(src.pk_, share_pos, m_.kv_pool(), err, staged);
+    if (!err.empty()) return share_error();
+    const int64_t need = std::max<int64_t>(positions, 1);
+    if (staged) {
+        bool refused = false;
+        if (!privatize(prefix ? share_pos : 0, need, refused, err, true, true)) {
+            pk_.trim(old_backed, m_.kv_pool());
+            if (!pk_.usable()) return share_error();
+            return {refused ? model::Status::Refused : model::Status::Error, "mistral5: " + err};
+        }
     }
-    if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) return r;
-    cleanup.armed = false;
+    if (model::Result r = ensured(need); !r.ok()) {
+        pk_.trim(old_backed, m_.kv_pool());
+        if (!pk_.usable()) return {model::Status::Error, "mistral5: failed to drop staged KV pages"};
+        return r;
+    }
+    if (staged && prefix) {
+        (void) pk_.share_prefix_from(src.pk_, share_pos, m_.kv_pool(), err);
+        if (!err.empty()) return share_error();
+    }
+    cells_valid_ = 0;
+    keep_restored(0);
     uint64_t ptr_off = 0;
     const uint64_t shared = pk_.shared_prefix_for_ptr(src.pk_, cells_, src.cells_, ptr_off);
     const size_t skip = (size_t) std::min<uint64_t>(shared > ptr_off ? shared - ptr_off : 0, total_bytes);

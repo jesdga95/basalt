@@ -1,7 +1,8 @@
 // src/core/elastic_array.cpp - see elastic_array.hpp.
 #include "basalt/core/elastic_array.hpp"
 
-#include "basalt/core/device.hpp"
+#include "basalt/core/cuda_error.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/vmm.hpp"
 
@@ -39,13 +40,13 @@ bool clear_extent(void* data, uint64_t bytes, bool& idle, cudaStream_t stream = 
 
 bool check_keep_free(uint64_t fresh_bytes, uint64_t keep_free, std::string& err) {
     if (keep_free == 0 || fresh_bytes == 0) return true;
-    uint64_t free_b = 0, total_b = 0;
-    std::string why;
-    if (!device_memory(-1, free_b, total_b, why)) {
-        err = "cannot read the free device memory: " + why;
+    size_t avail = 0;
+    if (const cudaError_t e = gpu_mem_info_after_reserve(keep_free, &avail, nullptr); e != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "cannot read the free device memory: " + cuda_error_text(e);
         return false;
     }
-    if (keep_free > free_b || fresh_bytes > free_b - keep_free) {
+    if (fresh_bytes > avail) {
         err = "the VRAM reserve of " + std::to_string(keep_free >> 20) + " MiB stays free";
         return false;
     }
@@ -333,7 +334,7 @@ void ElasticArray::release_mappings(uint64_t* freed_physical) {
 }
 
 uint64_t ElasticArray::share_prefix_from(ElasticArray& src, uint64_t prefix_bytes, std::string& err,
-                                         uint64_t* freed_physical, uint64_t* src_freed_physical) {
+                                         uint64_t* freed_physical, uint64_t* src_freed_physical, bool append_only) {
     err.clear();
     if (freed_physical) *freed_physical = 0;
     if (src_freed_physical) *src_freed_physical = 0;
@@ -406,8 +407,12 @@ uint64_t ElasticArray::share_prefix_from(ElasticArray& src, uint64_t prefix_byte
         err = msg;
         return uint64_t{0};
     };
+    // Stage only missing pages while a live destination can still refuse its tail allocation.
+    const size_t first = append_only ? std::min(extents_.size(), share_pages) : 0;
+    if (first == share_pages) return share_bytes;
+    const uint64_t start = first * gran_;
     bool dst_need_ro = false;
-    for (size_t i = 0; i < share_pages; ++i) {
+    for (size_t i = first; i < share_pages; ++i) {
         const uint64_t off = (uint64_t) i * gran_;
         const Extent& se = src.extents_[i];
         if (i < extents_.size()) {
@@ -432,13 +437,13 @@ uint64_t ElasticArray::share_prefix_from(ElasticArray& src, uint64_t prefix_byte
             dst_need_ro = true;
         }
     }
-    if (dst_need_ro && !vmm::set_access(base_, share_bytes, true))
+    if (dst_need_ro && !vmm::set_access(base_ + start, share_bytes - start, true))
         return fail_dst("cannot mark shared destination pages read-only");
     bool src_need_ro = false;
-    for (size_t i = 0; i < share_pages; ++i)
+    for (size_t i = first; i < share_pages; ++i)
         if (!src.extents_[i].read_only) { src_need_ro = true; break; }
     if (src_need_ro) {
-        if (!vmm::set_access(src.base_, share_bytes, true)) {
+        if (!vmm::set_access(src.base_ + start, share_bytes - start, true)) {
             rollback();
             uint64_t dst_rel = 0, src_rel = 0;
             if (unusable_) release_mappings(&dst_rel);
@@ -450,10 +455,10 @@ uint64_t ElasticArray::share_prefix_from(ElasticArray& src, uint64_t prefix_byte
             err = "cannot mark source prefix pages read-only";
             return 0;
         }
-        for (size_t i = 0; i < share_pages; ++i) src.extents_[i].read_only = true;
+        for (size_t i = first; i < share_pages; ++i) src.extents_[i].read_only = true;
         src.read_only_end_ = std::max(src.read_only_end_, share_bytes);
     }
-    for (size_t i = 0; i < share_pages; ++i) extents_[i].read_only = true;
+    for (size_t i = first; i < share_pages; ++i) extents_[i].read_only = true;
     backed_ = std::max(backed_, share_bytes);
     recompute_read_only_end();
     const uint64_t replaced_freed = drain_modified();
@@ -462,7 +467,7 @@ uint64_t ElasticArray::share_prefix_from(ElasticArray& src, uint64_t prefix_byte
 }
 
 bool ElasticArray::privatize_from(uint64_t offset, uint64_t keep_free, std::string& err, void* stream,
-                                  KvReservoir* reservoir, uint64_t* allocated_physical, uint64_t* freed_physical) {
+                                  KvReservoir* reservoir, uint64_t* allocated_physical, uint64_t* freed_physical, uint64_t end) {
     out_of_memory_ = false;
     uint64_t alloc_b = 0, freed_b = 0;
     struct AccountOut {
@@ -490,7 +495,7 @@ bool ElasticArray::privatize_from(uint64_t offset, uint64_t keep_free, std::stri
                                   : (reservoir && reservoir->active() && reservoir->granule() == gran_ ? reservoir : nullptr);
     uint64_t need_pages = 0;
     for (const Extent& e : extents_)
-        if (e.off + e.bytes > offset && e.read_only && e.page && e.page.use_count() > 1) ++need_pages;
+        if (e.off < end && e.off + e.bytes > offset && e.read_only && e.page && e.page.use_count() > 1) ++need_pages;
     if (need_pages > 0) {
         const uint64_t free_pages = res ? res->free_pages() : 0;
         const uint64_t fresh = need_pages > free_pages ? (need_pages - free_pages) * gran_ : 0;
@@ -525,7 +530,7 @@ bool ElasticArray::privatize_from(uint64_t offset, uint64_t keep_free, std::stri
     };
     for (size_t ei = 0; ei < extents_.size(); ++ei) {
         Extent& e = extents_[ei];
-        if (e.off + e.bytes <= offset || !e.read_only) {
+        if (e.off >= end || e.off + e.bytes <= offset || !e.read_only) {
             if (!flush_flips()) return false;
             continue;
         }
@@ -585,11 +590,11 @@ bool ElasticArray::privatize_from(uint64_t offset, uint64_t keep_free, std::stri
     return true;
 }
 
-uint64_t ElasticArray::privatize_bytes(uint64_t offset) const {
+uint64_t ElasticArray::privatize_bytes(uint64_t offset, uint64_t end) const {
     if (plain_ || offset >= read_only_end_) return 0;
     uint64_t b = 0;
     for (const Extent& e : extents_)
-        if (e.off + e.bytes > offset && e.read_only && e.page && e.page.use_count() > 1) b += e.bytes;
+        if (e.off < end && e.off + e.bytes > offset && e.read_only && e.page && e.page.use_count() > 1) b += e.bytes;
     return b;
 }
 

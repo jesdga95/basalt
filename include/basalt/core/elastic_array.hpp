@@ -58,17 +58,18 @@ public:
     /// granularity, and the device must be idle before calling. Returns the byte length `[0, returned)` now shared
     /// (a multiple of `granule()`, 0 when sharing is inapplicable). When `freed_physical` / `src_freed_physical` are set,
     /// stores physical bytes whose last reference was dropped on `this` / `src` (replaced extents or failure rollback).
+    /// append_only leaves existing pages alone and returns the eventual length including these untouched pages.
     uint64_t share_prefix_from(ElasticArray& src, uint64_t prefix_bytes, std::string& err,
-                               uint64_t* freed_physical = nullptr, uint64_t* src_freed_physical = nullptr);
-    /// Ensures every backed extent overlapping `[offset, backed())` is privately writable (copy-on-write): extents with
+                               uint64_t* freed_physical = nullptr, uint64_t* src_freed_physical = nullptr, bool append_only = false);
+    /// Ensures every backed extent overlapping `[offset, end)` is privately writable (copy-on-write): extents with
     /// sole ownership simply flip back to read-write; shared extents are replaced by fresh private pages copying the full
     /// granule so every cell in a boundary-straddling page stays intact. No-op when `offset >= read_only_end()`.
     /// When `allocated_physical` / `freed_physical` are set, stores physical bytes newly allocated / released by this call.
     bool privatize_from(uint64_t offset, uint64_t keep_free, std::string& err, void* stream = nullptr,
                         KvReservoir* reservoir = nullptr, uint64_t* allocated_physical = nullptr,
-                        uint64_t* freed_physical = nullptr);
+                        uint64_t* freed_physical = nullptr, uint64_t end = UINT64_MAX);
     /// Physical bytes that `privatize_from(offset)` would allocate for still-shared read-only granules (`use_count > 1`).
-    uint64_t privatize_bytes(uint64_t offset) const;
+    uint64_t privatize_bytes(uint64_t offset, uint64_t end = UINT64_MAX) const;
     /// False once a new extent's map, clear or release could not be confirmed: the array is not grown or trimmed again.
     bool usable() const { return !unusable_; }
     /// The last ensure failed only because the device lacked the memory (nothing was mapped).

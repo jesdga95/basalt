@@ -255,7 +255,7 @@ void PooledKv::trim(int64_t positions, SharedKvPool& shared) {
     backed_ = std::min(backed_, positions);
 }
 
-uint64_t PooledKv::share_prefix_from(PooledKv& src, int64_t positions, SharedKvPool& shared, std::string& err) {
+uint64_t PooledKv::share_prefix_from(PooledKv& src, int64_t positions, SharedKvPool& shared, std::string& err, bool append_only) {
     err.clear();
     if (this == &src || arrays_.empty() || arrays_.size() != src.arrays_.size() || positions < 0) return 0;
     bool any_work = false;
@@ -293,7 +293,7 @@ uint64_t PooledKv::share_prefix_from(PooledKv& src, int64_t positions, SharedKvP
         uint64_t dst_freed = 0, src_freed = 0;
         std::string why;
         const uint64_t shared_b =
-            span.share_bytes > 0 ? dst_a.share_prefix_from(src_a, span.share_bytes, why, &dst_freed, &src_freed) : 0;
+            span.share_bytes > 0 ? dst_a.share_prefix_from(src_a, span.share_bytes, why, &dst_freed, &src_freed, append_only) : 0;
         if (!dst_a.host_vmm() && dst_freed + src_freed > 0) shared.pool.give(dst_freed + src_freed);
         if (!why.empty()) {
             if (!src.usable()) src.release_all_locked(shared);
@@ -303,7 +303,7 @@ uint64_t PooledKv::share_prefix_from(PooledKv& src, int64_t positions, SharedKvP
         }
         // Any pre-existing read-only extents past `shared_b` belong to a replaced conversation: unmap them instead of
         // privatizing stale bytes so tail backing goes through normal pool accounting.
-        if (dst_a.read_only_end() > shared_b) {
+        if (!append_only && dst_a.read_only_end() > shared_b) {
             uint64_t tail_freed = 0;
             dst_a.trim(shared_b, &shared.reservoir, &tail_freed);
             if (!dst_a.host_vmm() && tail_freed > 0) shared.pool.give(tail_freed);
@@ -345,7 +345,7 @@ bool PooledKv::trim_read_only(int64_t keep_positions, SharedKvPool& shared) {
 }
 
 bool PooledKv::privatize_from(int64_t position, SharedKvPool& shared, void* stream, bool& refused, std::string& err,
-                              uint64_t keep_free) {
+                              uint64_t keep_free, int64_t end) {
     refused = false;
     if (arrays_.empty()) return true;
     const std::lock_guard<std::mutex> lk(shared.mu);
@@ -360,7 +360,8 @@ bool PooledKv::privatize_from(int64_t position, SharedKvPool& shared, void* stre
         const uint64_t off = pooled_kv_span_bytes(cell_[i], position, arrays_[i]->capacity());
         if (arrays_[i]->read_only_end() <= off) continue;
         any_ro = true;
-        if (!arrays_[i]->host_vmm()) need += arrays_[i]->privatize_bytes(off);
+        const uint64_t stop = pooled_kv_span_bytes(cell_[i], end, arrays_[i]->capacity());
+        if (!arrays_[i]->host_vmm()) need += arrays_[i]->privatize_bytes(off, stop);
     }
     if (!any_ro) return true;
     if (need > 0 && !shared.pool.take(need)) {
@@ -376,7 +377,8 @@ bool PooledKv::privatize_from(int64_t position, SharedKvPool& shared, void* stre
         const uint64_t off = pooled_kv_span_bytes(cell_[i], position, arrays_[i]->capacity());
         if (arrays_[i]->read_only_end() <= off) continue;
         uint64_t alloc_b = 0, freed_b = 0;
-        ok = arrays_[i]->privatize_from(off, keep_free, err, stream, &shared.reservoir, &alloc_b, &freed_b);
+        const uint64_t stop = pooled_kv_span_bytes(cell_[i], end, arrays_[i]->capacity());
+        ok = arrays_[i]->privatize_from(off, keep_free, err, stream, &shared.reservoir, &alloc_b, &freed_b, stop);
         if (!arrays_[i]->host_vmm()) {
             total_alloc += alloc_b;
             total_freed += freed_b;
@@ -408,12 +410,13 @@ bool PooledKv::needs_privatize(int64_t position) const {
     return false;
 }
 
-uint64_t PooledKv::privatize_bytes(int64_t position) const {
+uint64_t PooledKv::privatize_bytes(int64_t position, int64_t end) const {
     uint64_t n = 0;
     for (size_t i = 0; i < arrays_.size(); ++i) {
         if (cell_[i] == 0 || arrays_[i]->host_vmm()) continue;
         const uint64_t off = pooled_kv_span_bytes(cell_[i], position, arrays_[i]->capacity());
-        if (arrays_[i]->read_only_end() > off) n += arrays_[i]->privatize_bytes(off);
+        const uint64_t stop = pooled_kv_span_bytes(cell_[i], end, arrays_[i]->capacity());
+        if (arrays_[i]->read_only_end() > off) n += arrays_[i]->privatize_bytes(off, stop);
     }
     return n;
 }

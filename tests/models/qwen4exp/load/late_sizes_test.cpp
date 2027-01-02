@@ -156,6 +156,29 @@ int main() {
     la.slot0_is_solo = true;
     la.prompt_reads = true;
     {
+        core::NativeHead::Form head;
+        head.i8 = true;
+        auto solo = la;
+        solo.head = &head;
+        solo.solo = true;
+        const auto saved = [&](int rows, int64_t cells) {
+            solo.max_cells = cells;
+            return core::Verifier::arena_bytes(g, &head, la.n_vocab, la.k, cells, rows) -
+                   generate::late_bytes(solo, rows, 0, false).windows;
+        };
+        // A3B: 34 chunks per head, each with a vector, maximum and sum, plus the row pad.
+        constexpr uint64_t scratch = (34 * 16 * (256 + 2) + 64) * sizeof(float);
+        for (int rows : {8, 12, 16, 24, 32})
+            check(saved(rows, 66661) == rows * scratch, "solo int8 logits cover scores and attention");
+        const uint64_t scores = (8 * (524288 / 4 + 2) * sizeof(float) + 255) & ~255ull;
+        check(saved(8, 524288) == 8 * la.n_vocab * sizeof(float) - scores,
+              "scores and attention stay disjoint when their sum exceeds the logits");
+        check(saved(8, 1048576) == 0, "scores alone can exceed the logits");
+        head.i8 = false;
+        head.vproxy_bytes = 1;
+        check(saved(8, 66661) == 0, "screened Q6_K keeps separate attention scratch");
+    }
+    {
         kernels::cpu::NativeFmt f;
         std::string err;
         check(kernels::cpu::native_fmt(GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, g.n_embd, g.n_ff, f, err), "NVFP4 expert layout");

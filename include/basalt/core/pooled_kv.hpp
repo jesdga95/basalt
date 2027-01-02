@@ -94,21 +94,22 @@ public:
     /// past the newly shared prefix and crediting `shared` for any replaced or trimmed sole-owner pages. Fixed regions and
     /// non-shareable/host-VMM/plain caches are untouched. Returns total bytes shared (0 with empty `err` when inapplicable;
     /// non-empty `err` on a fatal mapping error).
-    uint64_t share_prefix_from(PooledKv& src, int64_t positions, SharedKvPool& shared, std::string& err);
+    /// With append_only, preserve existing mappings and stage only missing pages. Returns the eventual prefix size.
+    uint64_t share_prefix_from(PooledKv& src, int64_t positions, SharedKvPool& shared, std::string& err, bool append_only = false);
     /// Unmaps stale read-only shared granules strictly past `keep_positions` without copy-on-write duplication (`<= 0`
     /// releases all backing like `trim(0)` when read-only pages are held). Returns `usable()`.
     bool trim_read_only(int64_t keep_positions, SharedKvPool& shared);
-    /// Ensures every backed per-position granule overlapping `[position, backed())` is privately writable (copy-on-write),
+    /// Ensures every backed per-position granule overlapping `[position, end)` is privately writable (copy-on-write),
     /// charging `shared` for newly allocated physical pages (`use_count > 1`) while flipping sole-owner pages in place.
     /// O(1) no-op when `position` lies past all read-only granules.
     bool privatize_from(int64_t position, SharedKvPool& shared, void* stream, bool& refused, std::string& err,
-                        uint64_t keep_free = 0);
+                        uint64_t keep_free = 0, int64_t end = INT64_MAX);
     /// Whether any per-position cache currently holds read-only shared prefix granules.
     bool has_read_only() const;
     /// Whether any read-only shared prefix granule overlaps `[position, backed())`.
     bool needs_privatize(int64_t position) const;
     /// Physical device bytes `privatize_from(position)` would allocate for still-shared granules (`use_count > 1`).
-    uint64_t privatize_bytes(int64_t position) const;
+    uint64_t privatize_bytes(int64_t position, int64_t end = INT64_MAX) const;
     /// Physical device bytes backed by granules currently shared with at least one other session.
     uint64_t shared_bytes() const;
     /// Physical bytes mapped by this session not yet recorded in `seen` (adds their handles to `seen`).

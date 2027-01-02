@@ -237,7 +237,9 @@ class Flags(unittest.TestCase):
 
     @unittest.skipUnless(lifeline.LINUX and lifeline._prctl is not None, "needs PR_SET_PDEATHSIG")
     def test_a_parent_that_already_died_kills_the_child(self):
-        done = subprocess.run(lifeline._with_death_signal([sys.executable, "-c", "print('ran')"], 1),
+        # In a container the unittest process may itself be PID 1.
+        wrong_parent = 1 if os.getpid() != 1 else 2
+        done = subprocess.run(lifeline._with_death_signal([sys.executable, "-c", "print('ran')"], wrong_parent),
                               capture_output=True, text=True, timeout=30)
         self.assertEqual(done.returncode, -signal.SIGKILL)
         self.assertEqual(done.stdout, "")
