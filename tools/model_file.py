@@ -630,7 +630,7 @@ def _rename_part(src: str, dst: str) -> None:
         raise OSError(err, os.strerror(err), dst)
     # Some mounts support exclusive link creation but no rename flags.
     os.link(src, dst)
-    _sync_dir(os.path.dirname(dst))
+    _sync_dir(os.path.dirname(dst) or ".")
     os.unlink(src)
 
 
@@ -700,7 +700,11 @@ def split_in_place(path: str, limit: int, chunk: int = 256 << 20) -> list[str]:
             if os.path.getsize(actual) != plan.sizes[k] or _read_head(actual) != plan.header(k):
                 raise ValueError(f"{actual}: not what this split wrote")
         if not renamed and path != first:
-            if os.path.lexists(first) and os.path.samestat(os.lstat(path), os.lstat(first)):
+            linked = False
+            if os.name == "posix" and os.path.lexists(first):
+                source = os.lstat(path)
+                linked = source.st_ino != 0 and os.path.samestat(source, os.lstat(first))
+            if linked:
                 # The link fallback published the verified pack before interruption.
                 _sync_dir(folder)
                 os.unlink(path)

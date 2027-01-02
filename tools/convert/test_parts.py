@@ -234,6 +234,7 @@ class Parts(unittest.TestCase):
         self.assertTrue(self.one.samefile(first))
         self.check_sections(M.split_in_place(str(self.one), LIMIT)[0])
         self.assertFalse(self.one.exists())
+        self.assertFalse(self.one.with_suffix(".split").exists())
 
     def test_interruption_before_first_part_rename(self):
         first = self.one.with_name("T-01.basalt")
@@ -246,6 +247,12 @@ class Parts(unittest.TestCase):
 
         with mock.patch.object(M, "_rename_part", collide), self.assertRaises(FileExistsError):
             M.split_in_place(str(self.one), LIMIT, chunk=MIB)
+        # Some mounts report zero inode numbers for unrelated files.
+        unknown = os.stat_result((0, 0, 1, 1, 0, 0, 0, 0, 0, 0))
+        with mock.patch.object(os, "lstat", return_value=unknown), self.assertRaises(FileExistsError):
+            M.split_in_place(str(self.one), LIMIT)
+        self.assertTrue(self.one.exists())
+        self.assertTrue(self.one.with_suffix(".split").exists())
         with self.assertRaises(FileExistsError):
             M.split_in_place(str(self.one), LIMIT)
         self.assertEqual(first.read_bytes(), b"unrelated")
