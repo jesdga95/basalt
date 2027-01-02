@@ -464,8 +464,9 @@ def _split_tool_steps(messages: list[dict]) -> list[dict]:
         m = messages[i]
         i += 1
         calls = m.get("tool_calls") if m.get("role") == "assistant" else None
-        if not isinstance(calls, list) or not all(isinstance(c, dict) and isinstance(c.get("id"), str) for c in calls):
-            out.append(m)                               # an id that is no string: left for the checks further on
+        if not isinstance(calls, list) or len(calls) < 2 or \
+                not all(isinstance(c, dict) and isinstance(c.get("id"), str) for c in calls):
+            out.append(m)                               # one call, or an id that is no string: nothing to split
             continue
         steps: list[tuple[str, list[dict]]] = []        # (response mark, its calls in order)
         marked = True
