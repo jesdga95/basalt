@@ -44,7 +44,8 @@ void plan_tensor_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t w
 struct PromptLane {
     static constexpr int kParts = 4;                    ///< the MLP's rows cross in parts, each while the next one computes
     static constexpr int kPieces = 16;
-    static constexpr size_t kPieceBytes = 1u << 20;     ///< (at least: a send has at most kPieces)
+    static constexpr size_t kPieceBytes = 4u << 20;     ///< (at least: a send has at most kPieces)
+    static constexpr size_t kQueuedPieceBytes = 1u << 20;   ///< the same where the driver queues launches
     PromptPath* path[kTensorCards] = {};
     cudaStream_t stream[kTensorCards] = {};
     cudaStream_t copy[kTensorCards] = {};

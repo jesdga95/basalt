@@ -23,6 +23,12 @@ namespace {
 
 constexpr size_t align128(size_t n) { return (n + 127) & ~(size_t) 127; }
 
+/// Whether the driver queues launches and copies before a card gets them (WDDM): it is the driver that also pages.
+bool driver_queues() {
+    static const bool queues = platform::gpu_memory_pages();
+    return queues;
+}
+
 /// One card's inbox: the flags it waits on, then the partial sums and the embedded rows the other card sends it.
 struct InboxLayout {
     size_t flags = 0, sums = 0;
@@ -292,7 +298,9 @@ void TensorShared::send(PromptLane& a, int r, int part, void* dst, const void* s
         ck(cudaEventRecord(a.sent[r][part], a.copy[r]));
         return;
     }
-    const size_t piece = std::max(PromptLane::kPieceBytes, align128((bytes + PromptLane::kPieces - 1) / PromptLane::kPieces));
+    // with small pieces the way in starts earlier but there are more copies: they pay only where the driver queues launches
+    const size_t least = driver_queues() ? PromptLane::kQueuedPieceBytes : PromptLane::kPieceBytes;
+    const size_t piece = std::max(least, align128((bytes + PromptLane::kPieces - 1) / PromptLane::kPieces));
     ck(cudaStreamWaitEvent(a.copy[r], a.sent[r][part], 0));   // the part before has been read out of the page-locked memory
     ck(cudaStreamWaitEvent(a.copy[r], a.packed[r], 0));
     const core::OnDevice other(devs[1 - r]);
@@ -527,8 +535,7 @@ bool Session::tensor_window(int rows, int head, float* logits, uint64_t shape, s
         const bk::PdlScope pdl(true, first);
         f(r);
     };
-    static const bool batched = platform::gpu_memory_pages();   // the driver that pages also queues its launches
-    const bool replay = batched && !view_;
+    const bool replay = driver_queues() && !view_;
     auto kept = tensor_graphs_.find(shape);
     if (replay ? kept == tensor_graphs_.end()
                : ts.loaded.insert(view_ ? 1ull << 63 | (uint64_t) rows : shape).second) {   // kernels no window has run
