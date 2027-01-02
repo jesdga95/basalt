@@ -263,7 +263,8 @@ DirectFile::~DirectFile() {
     delete impl_;
 }
 
-bool DirectFile::open(const std::string& path, std::string& err, int workers, FileCache cache, int backing_fd) {
+bool DirectFile::open(const std::string& path, std::string& err, int workers, FileCache cache, int backing_fd,
+                      ReadScheduling /*scheduling*/) {
     close();
     if (!valid_workers(workers, err)) return false;
     // NO_BUFFERING: the cache manager never holds these pages, so the table cannot grow into RAM. It is left out for

@@ -1,0 +1,38 @@
+{
+  "submitter": "bitdo1",
+  "date": "2026-12-31",
+  "commit": "9588324af4",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Muse-Glimmer-1.5-30B",
+  "gpus": [
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 300,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 54.7,
+      "sm_mhz": 2737,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 32,
+  "cpu": "Intel Core Ultra 7 265F, 20 cores",
+  "ram_gbps": 79.6,
+  "os": "Windows",
+  "quant": "STQ_PAIR1",
+  "kv": "int8",
+  "prefill_16k_tps": 3727.8,
+  "prefill_64k_tps": 3188.5,
+  "decode_tps": 390.0,
+  "decode_conv_tps": 191.0,
+  "decode_struct_tps": 864.3,
+  "decode_prose_tps": 137.0,
+  "accept_conv_pct": 21.6,
+  "accept_struct_pct": 95.9,
+  "accept_prose_pct": 13.6,
+  "draft_len_conv": 15.0,
+  "draft_len_struct": 25.0,
+  "draft_len_prose": 15.0,
+  "engine_args": "--gpu 0 --max-context 65742 --kv int8"
+}

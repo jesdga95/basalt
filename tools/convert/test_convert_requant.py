@@ -1,10 +1,13 @@
 """Tests for the Q6_K requantizer, the per-tensor FP8 n-gram table and bounded_imap (split from test_convert.py)."""
 import json
+import os
 import struct
 import sys
 import tempfile
 import unittest
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -99,8 +102,7 @@ class PleFp8Test(unittest.TestCase):
             got = b"".join(S._ple_job(j) for j in ple.jobs())
             self.assertEqual(len(got), ple.nbytes)
             self.assertEqual(got, want)
-            import multiprocessing
-            with multiprocessing.Pool(2) as pool:
+            with S.worker_pool(2) as pool:
                 self.assertEqual(b"".join(ple.chunks(pool, depth=2)), want)
 
             # the same table as IQ4_NL rows: 90 bytes a row and the type the engine's own PLE rows are
@@ -132,17 +134,43 @@ class BoundedImapTest(unittest.TestCase):
         class Pool:
             live = peak = 0
 
-            def apply_async(self, fn, args):
+            def submit(self, fn, *args):
                 Pool.live += 1
                 Pool.peak = max(Pool.peak, Pool.live)
                 return self
 
-            def get(self):
+            def result(self):
                 Pool.live -= 1
                 return 1
 
         self.assertEqual(sum(S.bounded_imap(Pool(), None, range(20), 3)), 20)
         self.assertEqual(Pool.peak, 3)
+
+
+_dead_worker_jobs = [0]
+
+
+def _die_on_second_job(j):
+    # Runs in a pool worker: dies abruptly on the second job, the way a native crash or an OOM kill does.
+    _dead_worker_jobs[0] += 1
+    if _dead_worker_jobs[0] == 2:
+        os._exit(1)
+    return j * 10
+
+
+class WorkerPoolTest(unittest.TestCase):
+    def test_a_dead_worker_fails_instead_of_hanging(self):
+        # A worker that dies mid-job must fail the pending results instead of blocking them for ever.
+        with S.worker_pool(1) as pool:
+            with self.assertRaises(BrokenProcessPool):
+                list(S.bounded_imap(pool, _die_on_second_job, range(4), 2))
+
+    def test_workers_are_clamped_to_the_windows_limit(self):
+        # ProcessPoolExecutor waits on its workers with WaitForMultipleObjects on Windows (63 objects at
+        # most, two of them its queues), so worker_pool clamps instead of failing there.
+        with mock.patch.object(sys, "platform", "win32"):
+            with S.worker_pool(64) as pool:
+                self.assertEqual(pool._max_workers, 61)
 
 
 class Q6KRequantTest(unittest.TestCase):
@@ -333,8 +361,7 @@ class Q6KRequantTest(unittest.TestCase):
             plan = S.DenseQ6K(tens, str(ck))
             m = ModelFile(str(t / "base.basalt"))
             gguf_off, _ = m.section("gguf")
-            import multiprocessing
-            with multiprocessing.Pool(1) as pool:
+            with S.worker_pool(1) as pool:
                 with self.assertRaises(S.ConvertError):
                     list(plan.chunks("blk.0.attn_q.weight", tens["blk.0.attn_q.weight"], str(t / "base.basalt"), gguf_off, pool))
 
@@ -348,6 +375,6 @@ class Q6KRequantTest(unittest.TestCase):
             plan2 = S.DenseQ6K(tens2, None)
             m2 = ModelFile(str(t / "nan_q8.basalt"))
             gguf_off2, _ = m2.section("gguf")
-            with multiprocessing.Pool(1) as pool:
+            with S.worker_pool(1) as pool:
                 with self.assertRaises(S.ConvertError):
                     list(plan2.chunks("blk.0.attn_q.weight", tens2["blk.0.attn_q.weight"], str(t / "nan_q8.basalt"), gguf_off2, pool))

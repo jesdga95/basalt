@@ -3,6 +3,12 @@
 
 namespace basalt::dense {
 
+Result Session::beside_begin(int64_t pos) {
+    if (pos <= 0 || pend_T_ == 0) return {};
+    const core::OnDevice on(m_.dev);
+    return settle(pos);
+}
+
 Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (r.n_tokens == 0) return {};
     const core::OnDevice on(m_.dev);   // the read may run on a worker thread (beside other sessions' windows)

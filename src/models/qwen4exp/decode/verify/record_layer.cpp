@@ -527,7 +527,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         } catch (const std::exception& e) { err = "verify route-prior: " + std::string(e.what()); return false; }
         if (v_.route_tail_skip_ > 0)   // then drop the tail experts no GPU holds
             route_tail_skip(v_.ids_, v_.w_, held, n * (int) K, (int) K, v_.route_tail_skip_, (int) g.n_expert,
-                            v_.dm_->route_counts, cs);
+                            v_.dm_->route_counts, cs, v_.route_file_frac_);
     }
     if (v_.hits_.routing) {
         // The resident graph never rings the host pool. Save both arrays before the next layer reuses them.
