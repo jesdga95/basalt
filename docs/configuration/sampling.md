@@ -183,7 +183,11 @@ generated token.
 - **Single-token loops:** when one token repeats 256 times inside the thinking, the server closes the thinking and the model answers
   (`thinking-loop-tokens`, `0` turns it off). Only the thinking is watched. `finish_reason` stays honest.
 - **A few words over and over:** the same setting ends a thinking that repeats a passage of up to 64 tokens word for word, back to back,
-  over that many tokens and at least 8 times. A passage written with changes in between does not count.
+  over that many tokens and at least 8 times.
+- **Phrase, shuffled, and longer-period loops:** an O(1) rolling counter also watches 5-grams over the trailing `max(512, 3*N)` tokens;
+  reaching 92% repeated 5-grams triggers a second check for progress across longer spans (paragraphs, indented or compact records, lines,
+  or 20-grams) in the recent history. Thinking ends only when that check also confirms repetition. Only the thinking is watched.
+  `finish_reason` stays honest.
 - **Repeated code-block drafts:** `thinking-max-codeblocks` (default `0`, off; e.g. `6` to `8`) closes the thinking once it completes
   that many fenced code blocks (` ``` `), stopping runaway draft-rewrite loops. The counter resets whenever the parser leaves
   the thinking state.

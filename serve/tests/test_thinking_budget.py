@@ -291,11 +291,11 @@ class ThinkingBudget(unittest.TestCase):
         self.assertLess(len(msg["reasoning_content"]), len(self.engine.THOUGHT) // 2)
         self.assertEqual(len(self.engine.prompts), 2)
 
-    def test_the_watch_reads_exact_repeats_back_to_back_only(self):
+    def test_the_watch_catches_exact_and_longer_period_loops(self):
         from serve.service_think import ThinkWatch
 
         def ends(tokens, limit=256):
-            w = ThinkWatch()
+            w = ThinkWatch(limit)
             for i, t in enumerate(tokens, 1):
                 w.token(t, True)
                 if w.looping(limit):
@@ -304,12 +304,158 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(ends([7] * 400), (256, "repeated one token 256 times"))
         self.assertEqual(ends([1, 2, 3] * 200)[0], 256)
         self.assertEqual(ends([9, 9, 8] + [1, 2, 3] * 200)[0], 259)
-        self.assertEqual(ends(list(range(64)) * 20)[0], 512)                             # eight times, not 256 tokens
-        self.assertIsNone(ends(list(range(65)) * 20))                                    # longer than the watch reads
+        self.assertEqual(ends(list(range(64)) * 20)[0], 512)                             # exact short period: 8x
+        long_hit = ends(list(range(65)) * 20)                                            # >64 period caught by 5-gram
+        self.assertIsNotNone(long_hit)
+        self.assertIn("5-grams", long_hit[1])
+        broken_hit = ends(([1, 2, 3] * 80 + [5]) * 4)                                    # interrupted loop caught
+        self.assertIsNotNone(broken_hit)
+        self.assertIn("5-grams", broken_hit[1])
         self.assertIsNone(ends([1, 2, 3] * 80))
         self.assertIsNone(ends([x for i in range(300) for x in (1, 2, 1000 + i)]))       # a list that counts on
-        self.assertIsNone(ends(([1, 2, 3] * 80 + [5]) * 4))                              # broken off in time
         self.assertIsNone(ends([1, 2, 3] * 200, limit=0))
+
+    def test_watch_history_expires_and_resets_after_reasoning(self):
+        """A long passage expires once pushed past history, repeats immediately, and resets after leaving reasoning."""
+        from serve.service_think import ThinkWatch
+        w = ThinkWatch(256)
+        passage = list(range(1000, 1640))
+        filler = list(range(10000, 10000 + w._history + w._window + 256))
+        for t in passage + filler + passage:
+            w.token(t, True)
+            self.assertEqual(w.looping(256), "")
+        hit = ""
+        for t in passage + passage:
+            w.token(t, True)
+            hit = w.looping(256)
+            if hit:
+                break
+        self.assertIn("5-grams", hit)
+        w.token(4, False)
+        for t in passage:
+            w.token(t, True)
+            self.assertEqual(w.looping(256), "")
+
+    def test_a_shuffled_phrase_loop_in_the_thinking_ends_it(self):
+        """Shuffled short phrases (which break exact period matching) still end thinking via 5-gram watch."""
+        self.engine.max_context = 16384
+        phrases = [
+            "Wait, let me check that again.\n",
+            "Actually, let me double check.\n",
+            "Hold on, let me verify this.\n",
+            "Let me re-read carefully now.\n",
+        ]
+        order = [0, 1, 2, 3, 1, 0, 3, 2, 2, 0, 1, 3, 3, 1, 0, 2] * 6
+        self.engine.THOUGHT = "Start:\n" + "".join(phrases[i] for i in order)
+        code, b = self.openai(max_tokens=4000)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(b["usage"]["completion_tokens_details"]["reasoning_wrap_up"], "loop")
+        self.assertEqual(b["choices"][0]["message"]["content"], ThinkingEngine.ANSWER)
+        self.assertEqual(len(self.engine.prompts), 2)
+
+    def test_a_passage_near_the_history_length_repeated_in_the_thinking_ends_it(self):
+        """A passage of distinct paragraphs, repeated after ~2,800 tokens, still finds its earlier copy."""
+        import random
+        self.engine.max_context = 32768
+        rng = random.Random(7)
+        words = "court term penalty appeal statute article sentence fraction regime record hearing clerk".split()
+        passage = ""
+        while len(passage) < 2800:
+            passage += " ".join(rng.choices(words, k=8)).capitalize() + ".\n\n"
+        self.engine.THOUGHT = passage[:2798] + "\n\n"
+        self.engine.THOUGHT *= 5
+        code, b = self.openai(max_tokens=16000)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(b["usage"]["completion_tokens_details"].get("reasoning_wrap_up"), "loop")
+        self.assertEqual(b["choices"][0]["message"]["content"], ThinkingEngine.ANSWER)
+
+    def test_truth_table_in_the_thinking_stays_one_pass(self):
+        """Structured non-looping reasoning stays one pass, while repeated compact JSON objects still stop."""
+        from itertools import product
+        self.engine.max_context = 16384
+        # 1. Markdown truth table (64 distinct rows)
+        self.engine.THOUGHT = "".join(
+            "| " + " | ".join(row) + " |\n" for row in product("01", repeat=6)
+        )
+        code, b = self.openai(max_tokens=4800)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(len(self.engine.prompts), 1)
+        self.assertEqual(b["choices"][0]["message"]["reasoning_content"], self.engine.THOUGHT)
+        # 2. Indented JSON objects closed at indent 0 followed by a summary line
+        self.engine.THOUGHT = "[\n" + ",\n".join(
+            "  {\n" + ",\n".join(f'    "x{j}": {v}' for j, v in enumerate(r)) + "\n  }"
+            for r in product("01", repeat=5)
+        ) + "\n]\nDone checking these 32 records.\n"
+        code, b = self.openai(max_tokens=4800)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(len(self.engine.prompts), 2)
+        self.assertEqual(b["choices"][0]["message"]["reasoning_content"], self.engine.THOUGHT)
+        # 3. Indented nested JSON arrays
+        rows = [list(map(int, row)) for row in product("01", repeat=6)]
+        self.engine.THOUGHT = json.dumps(rows, indent=2)
+        code, b = self.openai(max_tokens=4800)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(len(self.engine.prompts), 3)
+        self.assertEqual(b["choices"][0]["message"]["reasoning_content"], self.engine.THOUGHT)
+        # 4. Compact single-line JSON array of distinct objects (no newlines)
+        compact_rows = [dict(id=i, **{f"gate{j}": False for j in range(16)}) for i in range(20)]
+        self.engine.THOUGHT = json.dumps(compact_rows, separators=(",", ":"))
+        code, b = self.openai(max_tokens=7200)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(len(self.engine.prompts), 4)
+        self.assertEqual(b["choices"][0]["message"]["reasoning_content"], self.engine.THOUGHT)
+        # 5. Single-line binary enumeration without newlines
+        self.engine.THOUGHT = ", ".join("".join(row) for row in product("01", repeat=7))
+        code, b = self.openai(max_tokens=4800)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(len(self.engine.prompts), 5)
+        self.assertEqual(b["choices"][0]["message"]["reasoning_content"], self.engine.THOUGHT)
+        # 6. Repeated compact JSON objects (genuine single-line loop) still get caught
+        dup_rows = [dict(id=0, **{f"gate{j}": False for j in range(16)}) for _ in range(12)]
+        self.engine.THOUGHT = json.dumps(dup_rows, separators=(",", ":"))
+        code, b = self.openai(max_tokens=4800)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(b["usage"]["completion_tokens_details"].get("reasoning_wrap_up"), "loop")
+        self.assertEqual(b["choices"][0]["message"]["content"], ThinkingEngine.ANSWER)
+
+    def test_long_records_differing_after_512_chars_and_single_line_sql(self):
+        """Records differing past 512 chars and single-line ;-statements advance freely, while repeats still stop."""
+        import re
+        from serve.service_think import ThinkWatch
+
+        def replay(text):
+            vocab = {}
+            w = ThinkWatch(256)
+            for idx, piece in enumerate(re.findall(r"\w+|[^\w]", text), 1):
+                tid = vocab.setdefault(piece, len(vocab) + 1)
+                w.token(tid, True)
+                w.stagnated(piece, True, 0)
+                hit = w.looping(256)
+                if hit:
+                    return idx, hit
+            return None
+
+        # 1. Compact JSON records > 512 chars whose changing field (`invoice_id`) appears after char 512
+        pad = {f"field_{j:02d}": f"constant_value_{j:02d}_payload" for j in range(18)}
+        long_distinct = [json.dumps({**pad, "invoice_id": i}, separators=(",", ":")) for i in range(40)]
+        self.assertGreater(len(long_distinct[0]), 550)
+        self.assertIsNone(replay(", ".join(long_distinct)))
+        self.assertIsNone(replay(",\n".join(long_distinct)))
+        long_dup = [long_distinct[0]] * 40
+        self.assertIsNotNone(replay(", ".join(long_dup)))
+        self.assertIsNotNone(replay(",\n".join(long_dup)))
+
+        # 2. Single-line space-separated SQL statements advancing on account_id vs identical repeat control
+        sql_tmpl = (
+            "UPDATE accounts SET state = 'processed', updated_at = CURRENT_TIMESTAMP "
+            "WHERE tenant_id = 42 AND account_id = %d AND state = 'pending' AND deleted_at IS NULL "
+            "AND billing_country = 'US' AND last_login_at IS NOT NULL AND email_verified = TRUE "
+            "AND created_at < CURRENT_TIMESTAMP - INTERVAL '30 days' "
+            "AND EXISTS (SELECT 1 FROM payments WHERE payments.account_id = accounts.id "
+            "AND payments.state = 'settled');"
+        )
+        self.assertIsNone(replay(" ".join(sql_tmpl % i for i in range(60))))
+        self.assertIsNotNone(replay(" ".join(sql_tmpl % 0 for _ in range(60))))
 
     def test_the_watch_starts_anew_behind_the_thinking(self):
         from serve.service_think import ThinkWatch
@@ -556,6 +702,7 @@ class ThinkingBudget(unittest.TestCase):
 
     def test_thinking_budget_caps_the_thinking_not_the_reply_on_the_text_path(self):
         # the engine answers PT with the pass's cap (the budget); that must not become the total cap
+        self.svc.thinking_loop_tokens = 0
         self.engine.max_context = 16384
         self.engine.THOUGHT = ThinkingEngine.THOUGHT * 40           # far longer than any budget below
         self._pt_engine()
@@ -577,6 +724,7 @@ class ThinkingBudget(unittest.TestCase):
         self.assertGreater(b["usage"]["completion_tokens"], 4096)
 
     def test_thinking_budget_over_max_tokens_is_still_capped_by_max_tokens(self):
+        self.svc.thinking_loop_tokens = 0
         self.engine.max_context = 16384
         self.engine.THOUGHT = ThinkingEngine.THOUGHT * 40
         self._pt_engine()
@@ -585,6 +733,7 @@ class ThinkingBudget(unittest.TestCase):
         self.assertLessEqual(b["usage"]["completion_tokens"], 1000)
 
     def test_thinking_budget_on_the_anthropic_route_keeps_max_tokens(self):
+        self.svc.thinking_loop_tokens = 0
         self.engine.max_context = 16384
         self.engine.THOUGHT = ThinkingEngine.THOUGHT * 40
         self._pt_engine()
@@ -607,6 +756,7 @@ class ThinkingBudget(unittest.TestCase):
 
     def test_answer_room_reserves_a_quarter_of_an_8192_token_cap(self):
         from serve.service_core import REASONING_WRAP_UP
+        self.svc.thinking_loop_tokens = 0
         self.engine.max_context = 16384
         self.engine.THOUGHT = ThinkingEngine.THOUGHT * 40
         code, b = self.openai(max_tokens=8192)
@@ -619,6 +769,7 @@ class ThinkingBudget(unittest.TestCase):
 
     def test_the_automatic_answer_room_is_reported_as_a_budget_wrap_up(self):
         """No budget in the request: the answer room's own limit closes the thinking, and the usage names it."""
+        self.svc.thinking_loop_tokens = 0
         self.engine.max_context = 16384
         self.engine.THOUGHT = ThinkingEngine.THOUGHT * 40
         code, b = self.openai(max_tokens=8192)
