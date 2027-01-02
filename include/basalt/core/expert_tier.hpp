@@ -317,6 +317,8 @@ public:
     bool tier_failed() const { return tier_failed_; }
     bool reads_open() const { return reads_.is_open(); }
     bool peer_compact() const { return peer_compact_; }
+    /// Copies, queued claims and peer moves waiting to land; settle() drains them.
+    int pending_moves() const { return (int) (pending_.size() + peer_moves_.size() + queue_.size()); }
     /// The first second card's share of a prompt chunk's experts; null without a second card.
     prefill::PeerShare* peer_share() const { return shares_.empty() ? nullptr : shares_[0].get(); }
     /// The share of `layer`'s prompt experts, opened on peer_for(layer)'s card; null without a second card.
