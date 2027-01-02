@@ -13,6 +13,24 @@
 
 namespace basalt::core {
 
+// Cap VRAM-sized homes only when a peer streams decode experts faster than the main card.
+int ExpertTier::limit_decode_homes(int homes, int peer_slots) const {
+    // One rate cannot price layers assigned to different peers. Keep explicit placement unchanged.
+    if (s_.n_embd <= 0 || s_.n_ff <= 0 || s_.gpus.cards.size() != 2 || s_.diag_tier_frozen ||
+        s_.diag_tier_vram >= 0 || s_.expert_cache > 0 || homes <= n_expert_ - peer_slots) return homes;
+    int main_dev = 0;
+    if (cudaGetDevice(&main_dev) != cudaSuccess) return homes;
+    const double main_rate = core::calibrate_decode_expert_rate(main_dev, s_.n_embd, s_.n_ff);
+    const double peer_rate = core::calibrate_decode_expert_rate(s_.gpus.cards[1].device, s_.n_embd, s_.n_ff);
+    basalt::log::info(s_.area.c_str(), "decode calibration: main %.0f GB/s, peer %.0f GB/s (main homes %d)",
+                      main_rate / 1e9, peer_rate / 1e9, homes);
+    const int target = policy::decode_homes(n_expert_, s_.top_k, homes, peer_slots, main_rate, peer_rate);
+    if (target >= homes) return homes;
+    basalt::log::info(s_.area.c_str(), "decode calibration: peer streams faster (%.0f vs %.0f GB/s); main homes %d -> %d",
+                      peer_rate / 1e9, main_rate / 1e9, homes, target);
+    return target;
+}
+
 // Re-sizes second card `card`'s prompt share strictly within post-pinning / post-slot / post-scratch free VRAM,
 // preserving the card's configured peer reserve and headroom for the on-demand FP32 reduction buffer so decode slots
 // and fetch scratch are never reduced.

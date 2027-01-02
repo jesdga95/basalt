@@ -316,7 +316,9 @@ bool calibrate_gemm_validate(int ordinal, int M, int N, int K, std::string& why)
     return true;
 }
 
-double calibrate_rows_per_sec(int ordinal, int64_t n_embd, int64_t n_ff) {
+// Cache each tile height separately. Prefill and decode have different bottlenecks.
+template<int M>
+static double measure_rows_per_sec(int ordinal, int64_t n_embd, int64_t n_ff) {
     constexpr int max_n = std::numeric_limits<int>::max() - 15; // grid rounds N up to 16
     if (n_embd <= 0 || n_ff <= 0 || n_embd > max_n || n_ff > max_n / 2 || n_embd % 16 || n_ff % 16)
         return 0.0;
@@ -335,7 +337,6 @@ double calibrate_rows_per_sec(int ordinal, int64_t n_embd, int64_t n_ff) {
         (void) cudaGetLastError();
         return 0.0;
     }
-    constexpr int M = 2048;
     const int K1 = (int)n_embd, N1 = (int)(2 * n_ff), K2 = (int)n_ff, N2 = (int)n_embd;
     __half *A1 = nullptr, *W1 = nullptr, *A2 = nullptr, *W2 = nullptr;
     float *C1 = nullptr, *C2 = nullptr;
@@ -396,6 +397,22 @@ double calibrate_rows_per_sec(int ordinal, int64_t n_embd, int64_t n_ff) {
         cache[{ordinal, n_embd, n_ff}] = result;
     }
     return result;
+}
+
+double calibrate_rows_per_sec(int ordinal, int64_t n_embd, int64_t n_ff) {
+    return measure_rows_per_sec<2048>(ordinal, n_embd, n_ff);
+}
+
+// Decode-shape counterpart of calibrate_rows_per_sec: same kernel, M=16
+// (one warp tile), timed on weight bytes read. At decode row counts the
+// product is memory-bound, so GB/s of streamed weights is the rate that
+// decides main-vs-peer homes; the prefill bench above saturates tensor
+// cores instead and would price a slow-streaming card as fast.
+double calibrate_decode_expert_rate(int ordinal, int64_t n_embd, int64_t n_ff) {
+    constexpr int M = 16;
+    const double rows = measure_rows_per_sec<M>(ordinal, n_embd, n_ff);
+    const double weight_bytes = 6.0 * n_embd * n_ff; // FP16 gate, up and down
+    return rows * (weight_bytes / M);
 }
 
 

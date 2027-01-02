@@ -193,6 +193,7 @@ bool ExpertTier::probe_open(const Reserve& reserve, float* h_rows, uint64_t plan
     for (const auto& peer : peers_)
         peer_init_room_.push_back(peer->room() > pin_map_reserve ? peer->room() - pin_map_reserve : 0);
     p.uniform_peer_slots = peers_.empty() ? 0 : split_.on() ? split_.total() : peer_placement().homes;
+    p.main_homes = limit_decode_homes(p.main_homes, p.uniform_peer_slots);
     p.peer_slots = p.uniform_peer_slots;
     if (p.any_per_expert && !peers_.empty()) {
         const int est_off = std::min(n_expert_, s_.keep_homes ? p.main_homes : p.copies);

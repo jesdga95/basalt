@@ -83,6 +83,7 @@ private:
     bool open_share(size_t card, std::string& err);
     void tune_share(size_t card);
     void fill_share_rates();
+    int limit_decode_homes(int homes, int peer_slots) const;
     // model::PeerHooks: each second card's plain slots and prompt share, the blocks dealt by the rooms they leave
     bool peer_card(size_t card, int device, std::string& err) override;
     uint64_t peer_room(size_t card) const override;

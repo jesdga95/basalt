@@ -38,11 +38,22 @@ int main() {
         std::puts("FAIL invalid calibration device left CUDA in a bad state");
         ++fails;
     }
+    if (basalt::core::calibrate_decode_expert_rate(n, 1536, 1536) != 0.0 || cudaGetLastError() != cudaSuccess) {
+        std::puts("FAIL invalid decode calibration device");
+        ++fails;
+    }
     for (int dev = 0; dev < n; ++dev) {
         const double rows = basalt::core::calibrate_rows_per_sec(dev, 1536, 1536);
         if (!(rows > 0.0) || !std::isfinite(rows) || rows != basalt::core::calibrate_rows_per_sec(dev, 1536, 1536) ||
             cudaGetDevice(&current) != cudaSuccess || current != original) {
             std::printf("FAIL device %d prefill calibration or device restore\n", dev);
+            ++fails;
+        }
+        const double rate = basalt::core::calibrate_decode_expert_rate(dev, 1536, 1536);
+        if (!(rate > 0.0) || !std::isfinite(rate) ||
+            rate != basalt::core::calibrate_decode_expert_rate(dev, 1536, 1536) ||
+            cudaGetDevice(&current) != cudaSuccess || current != original) {
+            std::printf("FAIL device %d decode calibration or device restore\n", dev);
             ++fails;
         }
         cudaDeviceProp prop{};
