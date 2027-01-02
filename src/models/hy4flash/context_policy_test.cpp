@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <vector>
 
 using namespace basalt::models::hy4flash::ctxp;
 using basalt::models::hy4flash::KvRow;
@@ -79,6 +80,47 @@ int main() {
         check(need(kMin, true) == need(kMin) && pick(true, need(8192), 0, true) == 4096 && pick(true, need(8192, true), 0, true) == 8192,
               "STQ: the FP16 latent rows count");
         check(pick(true, need(8192), 0, false, gib) == 4096 && pick(true, need(8192) + gib, 0, false, gib) == 8192, "the expert ring counts beside the chunk");
+    }
+    // A prompt chunk's shared scratch: what one stage holds at once never overlaps, and what takes turns shares its bytes.
+    {
+        const auto apart = [](const std::vector<PromptSlice>& live, uint64_t bytes) {
+            for (size_t i = 0; i < live.size(); ++i) {
+                if (live[i].bytes == 0 || live[i].at % kPromptSliceAlign != 0 || live[i].end() > bytes) return false;
+                for (size_t j = 0; j < i; ++j)
+                    if (live[i].at < live[j].end() && live[j].at < live[i].end()) return false;
+            }
+            return true;
+        };
+        // 32 heads, 8 experts a row; a step takes at most 2,048 rows
+        const auto at_rows = [](int64_t rows) {
+            return prompt_scratch({rows, std::min<int64_t>(rows, 2048), 32, 256, 256, 512, 3072, 8, 1536});
+        };
+        const auto saved = [](const PromptScratch& s) {
+            uint64_t alone = 0;
+            for (const PromptSlice& p : {s.erows, s.ekv, s.q, s.vout, s.qabs, s.olat, s.qcur, s.gate, s.pair_rows}) alone += p.bytes;
+            return alone - s.bytes;
+        };
+        std::vector<PromptScratch> all;
+        for (const int64_t rows : {8, 12, 300, 2048, 2049, 3584, 7104, 16384, 32768}) all.push_back(at_rows(rows));
+        all.push_back(prompt_scratch({3, 3, 1, 250, 130, 510, 50, 3, 70}));   // widths that leave every slice off the alignment
+        all.push_back(prompt_scratch({3, 3, 1, 130, 250, 510, 50, 3, 70}));   // ... and values wider than the query
+        bool engram = true, query = true, output = true, experts = true, turns = true;
+        for (const PromptScratch& s : all) {
+            engram = engram && apart({s.erows, s.ekv}, s.bytes);
+            query = query && apart({s.q, s.qabs, s.qcur, s.gate}, s.bytes);
+            output = output && apart({s.qcur, s.olat, s.gate}, s.bytes) && apart({s.olat, s.vout, s.gate}, s.bytes);
+            experts = experts && apart({s.pair_rows}, s.bytes);
+            turns = turns && s.olat.at == s.qabs.at && s.olat.bytes == s.qabs.bytes && s.vout.at == s.q.at;
+        }
+        check(engram, "prompt scratch: erows and ekv apart");
+        check(query, "prompt scratch: q, qabs, qcur and gate apart");
+        check(output, "prompt scratch: olat, vout and gate apart");
+        check(experts, "prompt scratch: pair_rows inside");
+        check(turns, "prompt scratch: olat over qabs, vout over q");
+        const uint64_t mib = 1ull << 20;
+        check(at_rows(3584).bytes == 400 * mib && saved(at_rows(3584)) == 504 * mib, "prompt scratch: 3,584 rows take 504 MiB less");
+        check(at_rows(7104).bytes == 400 * mib && saved(at_rows(7104)) == 669 * mib, "prompt scratch: 7,104 rows take 669 MiB less");
+        check(at_rows(16384).bytes == 768 * mib && at_rows(16384).pair_rows.bytes == 768 * mib, "prompt scratch: a wide chunk's pair_rows set its size");
     }
     // STQ prompt FP16 dequant ring & split-mode scratch accounting: each slot allocates gate/up (2*F*L*2) and down
     // (L*F*2) separately via cudaMalloc, so at 1536 x 1536 each slot rounds to 10 + 6 = 16 MiB (64 MiB for 4 slots).

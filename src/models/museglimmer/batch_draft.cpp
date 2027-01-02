@@ -236,6 +236,17 @@ void Session::batch_commit(const model::BatchView& v, float* dacc_o, void* dact_
     wg::norm_pack(dacc, w.hidden_norm, dg.eps, E, R, dact, nullptr, s);
     DraftOps ops{w, g_, dact, nullptr, ws, s, nullptr, stq};
     const spec::dflash2::Shape sh = draft_shape(g_);
+    if (!dacc_o && batch_dev_segs()) {
+        const auto* base_d = static_cast<const uint8_t*>(sh_->batch_dev);
+        const auto* dmeta = reinterpret_cast<const bk::AttnBatchMeta*>(base_d + sh_->batch_dev_dmeta_off);
+        const auto* dkv = reinterpret_cast<const bk::AttnSegKv*>(base_d + sh_->batch_dev_dkv_off);
+        for (int l = 0; l < dg.layers; ++l) {
+            ops.kv(l, dact, dk, dv, R);
+            kernels::attn_qk_prepare_segs_dev(nullptr, dk, dv, nullptr, ops.layer(l).k_norm, sh.eps, sh.rope, cpos, R, 0,
+                                              sh.n_kv, nullptr, dmeta, dkv + l, dg.layers, s, sh.head_dim, false, ds_->cells);
+        }
+        return;
+    }
     kernels::PrepSegs ps{};
     ps.n = v.n;
     for (int i = 0; i < v.n; ++i) {

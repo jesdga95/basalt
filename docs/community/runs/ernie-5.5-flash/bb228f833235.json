@@ -1,0 +1,38 @@
+{
+  "submitter": "puiul",
+  "date": "2026-12-26",
+  "commit": "14a54d7236",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "ERNIE-5.5-Flash",
+  "gpus": [
+    {
+      "name": "RTX 5080",
+      "vram_gib": 16,
+      "power_w": 360,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 28.2,
+      "sm_mhz": 2902,
+      "mem_mhz": 14801
+    }
+  ],
+  "ram_gib": 504,
+  "cpu": "AMD EPYC 7663, 48 cores",
+  "ram_gbps": 154.1,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "fp8",
+  "prefill_16k_tps": 1112.5,
+  "prefill_64k_tps": 1108.1,
+  "decode_tps": 66.4,
+  "decode_conv_tps": 43.7,
+  "decode_struct_tps": 75.5,
+  "decode_prose_tps": 46.8,
+  "accept_conv_pct": 70.9,
+  "accept_struct_pct": 99.0,
+  "accept_prose_pct": 62.7,
+  "draft_len_conv": 1.8,
+  "draft_len_struct": 6.4,
+  "draft_len_prose": 1.5,
+  "engine_args": "--gpu 0 --max-context 66407 --kv fp8"
+}

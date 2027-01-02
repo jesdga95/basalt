@@ -212,6 +212,9 @@ private:
         std::vector<cudaEvent_t> events;
         std::atomic<size_t> recorded{0};
         std::atomic<bool> done{false};
+        std::atomic<bool> stop_after_batch{false};
+        int64_t lent_chunk = 0;   // the prompt loan's chunk whose slots the return is giving back
+        PfPart* part = nullptr;   // the part holding that loan (pf_parts is fixed once built)
         size_t windows = 0;
         std::string copy_error;
         cudaStream_t stream = nullptr;
@@ -227,7 +230,8 @@ private:
     bool loan_part_complete_ = false;   // the batched read and its side consumers drained
     bool begin_loan_return(PfPart& p, const std::vector<uint32_t>& hist);
     void copy_loan_batches(const std::vector<const uint8_t*>& blobs);
-    bool finish_loan_return(bool wait, std::string& e);
+    bool finish_loan_return(bool wait, std::string& e, bool allow_reloan = false);
+    std::optional<bool> try_reloan_loan_return(std::string& e);
     // A prompt read beside decoding slots lends at most this many cache slots, so their experts stay in the
     // cache, and its streamed ring is this deep (the loan shrinks with it); otherwise the ring is full depth.
     static constexpr int64_t kLendCapDecoding = 1216;
@@ -425,7 +429,7 @@ private:
     std::optional<int64_t> repro_budget(int side) const;
     void repro_prompt_note(const basalt::core::ExpertCache* cache, uint64_t bytes);
     int64_t tracked_kv_vram(int side = 0) const;
-    int64_t kv_vram_room(int side, int64_t live_free, int64_t reserve) const;
+    int64_t kv_vram_room(int side, size_t free_bytes, int64_t reserve) const;
     int64_t read_kv_vram_room(int side, int64_t reserve) const;
     std::chrono::steady_clock::time_point kv_mapped_at{};   // last session_kv_map timestamp (paged-driver telemetry settles after)
     int64_t kv_ceiling_sent = -1;   // the elastic KV's ceiling the server was last told (INFO elastic_kv_ceiling)
@@ -580,7 +584,7 @@ private:
     void kv_ceiling_note();
     bool move_routed_below(int64_t first, const char* why, std::string& e,
                            const std::vector<serve_loans::LentEntry>* lent_out = nullptr);
-    bool kv_drain(std::string& e);
+    bool kv_drain(std::string& e, bool allow_reloan = false);
     /// Waits until no staged window is open (see pipe_gate_). On the serving thread it also clears pipe_ok_.
     bool pipe_land(std::string& e);
     /// Releases the startup kPipeReserveMib headroom bump once chain B's buffers and graphs are allocated (or given back).
@@ -652,7 +656,8 @@ private:
     bool pipe_experts_home();
     int resident_peers_side(const KvSide& sd, const basalt::core::SessionState& self);
     int peers_with_cells(const KvSide& sd, const basalt::core::SessionState& self);
-    bool kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_t cells, std::string& e, bool shrink = true, int64_t min_cells = -1);
+    bool kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_t cells, std::string& e, bool shrink = true,
+                     int64_t min_cells = -1, bool allow_reloan = false);
     bool kv_release_side(const KvSide& sd, basalt::core::SessionState& s, int64_t cells, std::string& e, bool regrow = true, bool to_zero = false);
     bool cache_regrow_side(const KvSide& sd, std::string& e);
     /// `keep_free`: device bytes that stay free beside `bytes` above the reserve (a KV grow's headroom for window graphs).
@@ -763,13 +768,14 @@ private:
     basalt::model::Result privatize_slot(int b, int64_t pos, bool trim_tail = false);
     bool drop_shared_slot(int b, std::string& e);
     basalt::model::Result zero_slot(int b, int64_t keep_cells = -1);
-    basalt::model::Result slot_kv_back_floor(int b, int64_t positions, int64_t min_backed_cells);
+    basalt::model::Result slot_kv_back_floor(int b, int64_t positions, int64_t min_backed_cells,
+                                            bool allow_reloan = false);
     /// The slot's GDN state current before another path reads (`writes` false) or writes it (the GDN fold): its pending
     /// rows replayed; refused while the state is indeterminate or being restored.
     bool gdn_current(int b, const char* why, bool writes, std::string& e);
     bool slot_restore_begin(int b, std::string& e);
     int fold_selftest(const std::vector<Session*>& ss);   ///< slot check build (fold_selftest.cpp)
-    basalt::model::Result slot_kv_back(int b, int64_t positions);
+    basalt::model::Result slot_kv_back(int b, int64_t positions, bool allow_reloan = false);
     void slot_kv_trim(int b, int64_t positions);
     bool trims_due() const;
     void trims_due_apply();
@@ -825,8 +831,8 @@ private:
     std::atomic<bool> beside_busy_{false};   ///< the chunk's worker runs the prompt path's layers, or is about to (set on the serving thread)
     std::string beside_why_ = "unset";    ///< why the last chunk read between rounds ("" beside them): logged when it changes
     /// Whether a chunk of a read beside running slots may read beside their windows: one card, every expert of every layer
-    /// in its slot on the card now, the K/V on the card, no expert move in flight, the read's buffers in free memory of its own, no MTP drafter,
-    /// no adapter on the request and no picture in the part of the slot the read keeps. Else `why` names the first condition that failed.
+    /// in its slot on the card now, the K/V on the card, no expert move in flight, the read's buffers in free memory of its own, no MTP drafter
+    /// and no picture in the part of the slot the read keeps. Else `why` names the first condition that failed.
     /// b: the reading slot (-1: none in hand), reading from `from` (its pictures at or past it are dropped)
     bool read_beside_ok(std::string& why, int b = -1, int64_t from = INT64_MAX);
     /// Logs where a chunk read while other slots run goes ("": beside their windows, else why between them), when it changes.

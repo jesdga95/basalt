@@ -772,6 +772,7 @@ int main() {
     test_format("fp16", false, false, false, dev);
     test_kv_disk_elastic("int8", true);
     test_kv_disk_elastic("fp16", false);
+    test_kv_disk_shared_multi_slot_elastic(dev);
     test_two_stage_split(dev, dev);
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) == cudaSuccess && ndev >= 2) {

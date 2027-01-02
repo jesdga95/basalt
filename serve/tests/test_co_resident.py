@@ -7,10 +7,12 @@ import json
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 from serve import handler, server, start_checks
 from serve.config import build_parser
+from serve.engine.errors import EngineStuck
 from serve.frontend import ChatTemplate
 from serve.router import Router
 from serve.service import Service
@@ -64,6 +66,43 @@ class CoResident(Base):
     def tearDown(self):
         self.printing.stop()
         super().tearDown()
+
+    def check_concurrent_reserves(self, order):
+        self.chat("A")
+        self.chat("B")
+        self.wait_for_idle()
+        entered, blocked, resume = threading.Event(), threading.Event(), threading.Event()
+        lock = self.router._vram_lock
+        resize = self.engines["B"].vram
+
+        def acquire():
+            if not lock.acquire(blocking=False):
+                blocked.set()
+                lock.acquire()
+
+        def pause(reserve):
+            result = resize(reserve)
+            if reserve == 512:
+                entered.set()
+                resume.wait(5)
+            return result
+
+        with mock.patch.object(self.router, "_vram_lock") as guard, mock.patch.object(self.engines["B"], "vram", pause):
+            guard.__enter__.side_effect = acquire
+            guard.__exit__.side_effect = lambda *args: lock.release()
+            with ThreadPoolExecutor(2) as pool:
+                first = pool.submit(self.router.vram, 512)
+                try:
+                    self.assertTrue(entered.wait(5))
+                    second = pool.submit(self.router.vram, 1024)
+                    self.assertTrue(blocked.wait(5))
+                finally:
+                    resume.set()
+                first.result()
+                second.result()
+        self.assertTrue(all(s.vram_reserve == 1024 for s in self.router.engines))
+        self.assertEqual([e for e in self.events if e[0] == "vram"],
+                         [("vram", name, reserve) for reserve in (512, 1024) for name in order])
 
     def loaded(self):
         return [s.model for s in self.router.loaded_models()]
@@ -187,6 +226,36 @@ class IdleUnload(CoResident):
 class Parked(CoResident):
     CACHE = 10_000
 
+    def test_second_victim_failure_leaves_first_parked_only(self):
+        self.svcs["C"].gpu_indices = [0, 1]
+        for name in ("A", "B"):
+            self.assertEqual(self.chat(name)[0], 200)
+            self.wait_for_idle()
+        with mock.patch.object(self.svcs["B"], "park_refusal", return_value="RAM short"), \
+                mock.patch.object(self.engines["B"], "unload", side_effect=EngineStuck("still releasing")):
+            self.assertEqual(self.chat("C")[0], 503)
+        self.assertEqual(list(self.router.active), [self.svcs["B"]])
+        self.assertEqual(self.router.cache.keys(), [self.svcs["A"]])
+        self.assertEqual(self.chat("A")[0], 200)
+        self.wait_for_idle()
+        with mock.patch("serve.router.available_ram_mib", return_value=1):
+            self.router.guard_once()
+        self.assertTrue(self.engines["A"].alive())
+        self.assertFalse(self.router.cache.keys())
+
+    def test_reset_reaches_parked_model_on_wake(self):
+        self.chat("A")
+        self.wait_for_idle()
+        self.router.vram(3000)
+        self.chat("B")
+        self.chat("C")
+        self.wait_for_idle()
+        self.assertTrue(self.engines["A"].asleep)
+        self.router.vram(None)
+        self.assertNotIn(("vram", "A", None), self.events)
+        self.assertEqual(self.chat("A")[0], 200)
+        self.assertIn(("vram", "A", None), self.events)
+
     def test_a_model_that_makes_room_is_parked_and_wakes_beside_the_other(self):
         for name in ("A", "B", "C"):
             self.chat(name)
@@ -250,6 +319,65 @@ class Control(CoResident):
         self.assertEqual([m["model"] for m in out["models"]], ["B", "A"])
         self.assertEqual(sorted(e for e in self.events if e[0] == "vram"), [("vram", "A", 512), ("vram", "B", 512)])
         self.assertEqual(self.svcs["C"].vram_reserve, 512)    # a model loaded later applies it
+
+    def test_vram_reaches_running_model_during_another_load(self):
+        self.chat("A")
+        self.wait_for_idle()
+        self.engines["B"].hold_start = True
+        t = self.chat_later("B")
+        try:
+            self.wait_until(lambda: ("start", "B") in self.events)
+            self.router.vram(512)
+            self.assertIn(("vram", "A", 512), self.events)
+        finally:
+            self.engines["B"].gate.set()
+            t.join(10)
+
+    def test_rejected_reserve_leaves_unloaded_models_alone(self):
+        self.chat("A")
+        self.wait_for_idle()
+        self.router.vram(512)
+        with mock.patch.object(self.engines["A"], "vram", side_effect=ValueError("below floor")):
+            with self.assertRaises(ValueError):
+                self.router.vram(0)
+        self.assertEqual([s.vram_reserve for s in self.svcs.values()], [512] * 3)
+
+    def test_late_registration_inherits_reserve(self):
+        self.router.vram(512)
+        a = self.svcs["A"]
+        late = Service(CardEngine(a.tok, "D", self.events), a.tok, a.template, model_name="D")
+        with mock.patch.object(self.router, "registry") as registry:
+            registry.slots = []
+            self.router.add_service(late, 3)
+        self.assertEqual(late.vram_reserve, 512)
+
+    def test_unloaded_model_supersedes_queued_resize(self):
+        self.chat("A")
+        self.chat("B")
+        self.wait_for_idle()
+        a = self.svcs["A"]
+        worker = a._vram_worker
+        resume = threading.Event()
+
+        def delayed():
+            resume.wait(5)
+            worker()
+
+        with mock.patch.object(a, "_vram_worker", delayed), a.fifo:
+            self.router.vram(512)
+            thread = a.vram_worker
+        try:
+            self.assertEqual(self.router.unload(a), "unloaded")
+            self.router.vram(1024)
+        finally:
+            resume.set()
+            thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(a.vram_reserve, 1024)
+        self.assertIsNone(a.vram_state()["pending"])
+
+    def test_concurrent_reserves_agree_across_models(self):
+        self.check_concurrent_reserves(["B", "A"])
 
     def control_vram(self, reserve):
         c = self.conn()
@@ -386,6 +514,112 @@ class SleepOne(CoResident):
 class PoolSleep(CoResident):
     """A pooled model (one replica per card) sleeps and wakes as one."""
     control = SleepOne.control
+    control_vram = Control.control_vram
+
+    def test_pending_secondary_returns_202_and_failure_restores_pool(self):
+        self.chat("A")
+        self.wait_for_idle()
+        primary, second = self.router.pools[self.svcs["A"]]
+        self.router.vram(256)
+        with mock.patch.object(second.engine, "vram", side_effect=ValueError("late refusal")):
+            with second.fifo:
+                status, body = self.control_vram(512)
+                self.assertEqual(primary.vram_reserve, 512)
+                pending = self.get("/v1/status")[1]["vram"]["pending"]
+            self.wait_until(lambda: second.vram_worker is None)
+        self.assertEqual((status, body["status"]), (202, "pending"))
+        self.assertEqual([row["status"] for row in body["replicas"]], ["ok", "pending"])
+        self.wait_until(lambda: primary.vram_reserve == 256)
+        self.assertEqual(second.vram_reserve, 256)
+        self.assertEqual(second.vram_state()["error"], "late refusal")
+        self.assertEqual(pending, {"reserve_mib": 512})
+        self.assertIn("late refusal", self.get("/v1/status")[1]["vram"]["error"])
+
+    def test_queued_primary_failure_cancels_unstarted_peer(self):
+        self.chat("A")
+        self.wait_for_idle()
+        primary, second = self.router.pools[self.svcs["A"]]
+        self.router.vram(256)
+        with second.fifo, mock.patch.object(primary.engine, "vram", side_effect=ValueError("refused")):
+            with primary.fifo:
+                self.assertEqual(self.router.vram(512)["status"], "pending")
+            self.wait_until(lambda: primary.vram_worker is None)
+            self.wait_until(lambda: second.vram_state()["pending"] is None)
+        self.wait_until(lambda: second.vram_worker is None)
+        self.assertNotIn(("vram", "A2", 512), self.events)
+
+    def test_newer_pending_failure_restores_last_settled_reserve(self):
+        self.chat("A")
+        self.wait_for_idle()
+        primary, second = self.router.pools[self.svcs["A"]]
+        self.router.vram(256)
+        with mock.patch.object(second.engine, "vram", side_effect=ValueError("late refusal")):
+            with second.fifo:
+                self.router.vram(512)
+                self.router.vram(1024)
+            self.wait_until(lambda: second.vram_worker is None)
+        self.wait_until(lambda: primary.vram_reserve == 256)
+        self.assertEqual(second.vram_reserve, 256)
+
+    def test_late_failure_cannot_undo_a_newer_post(self):
+        self.chat("A")
+        self.wait_for_idle()
+        primary, second = self.router.pools[self.svcs["A"]]
+        entered, resume, done = threading.Event(), threading.Event(), threading.Event()
+        recover = self.router._recover_vram_pool
+
+        def delayed(*args):
+            entered.set()
+            resume.wait(5)
+            recover(*args)
+            done.set()
+
+        with mock.patch.object(self.router, "_recover_vram_pool", delayed):
+            try:
+                with mock.patch.object(second.engine, "vram", side_effect=ValueError("late refusal")):
+                    with second.fifo:
+                        self.router.vram(512)
+                    self.assertTrue(entered.wait(5))
+                self.router.vram(1024)
+            finally:
+                resume.set()
+            self.assertTrue(done.wait(5))
+        self.assertEqual([s.vram_reserve for s in (primary, second)], [1024, 1024])
+
+    def test_recovery_keeps_refusal_visible_after_restoring_failed_replica(self):
+        self.chat("A")
+        self.wait_for_idle()
+        primary, second = self.router.pools[self.svcs["A"]]
+        self.router.vram(256)
+        with mock.patch.object(primary.engine, "vram", side_effect=[{}, ValueError("late refusal"), {}]):
+            with second.fifo:
+                self.router.vram(512)
+                with primary.fifo:
+                    self.router.vram(1024)
+                self.wait_until(lambda: primary.vram_reserve == 256)
+            self.wait_until(lambda: second.vram_worker is None)
+        self.assertEqual(self.get("/v1/status")[1]["vram"]["error"], "late refusal")
+        self.router.vram(768)
+        self.assertIsNone(self.get("/v1/status")[1]["vram"]["error"])
+
+    def test_pending_restore_is_not_a_new_baseline(self):
+        self.chat("A")
+        self.wait_for_idle()
+        primary, second = self.router.pools[self.svcs["A"]]
+        self.router.vram(256)
+        with mock.patch.object(second.engine, "vram", side_effect=ValueError("late refusal")):
+            with second.fifo:
+                self.router.vram(512)
+                primary.fifo.acquire()
+            try:
+                self.wait_until(lambda: primary.vram_state()["pending"] == {"reserve_mib": 256})
+                with second.fifo:
+                    self.router.vram(1024)
+                self.wait_until(lambda: primary.vram_state()["pending"] != {"reserve_mib": 1024})
+            finally:
+                primary.fifo.release()
+        self.wait_until(lambda: primary.vram_worker is None)
+        self.assertEqual(primary.vram_reserve, 256)
 
     def pools(self):
         primary = self.svcs["A"]
@@ -395,6 +629,129 @@ class PoolSleep(CoResident):
         replica._sleep_fits = lambda *a, **k: None
         replica.share_model_state(primary)
         return {primary: [primary, replica]}
+
+    def test_concurrent_reserves_agree_across_replicas(self):
+        self.check_concurrent_reserves(["B", "A", "A2"])
+
+    def test_replica_refusal_restores_previous_reserve(self):
+        self.chat("A")
+        self.wait_for_idle()
+        self.router.vram(512)
+        with mock.patch.object(self.engines["A2"], "vram", side_effect=ValueError("below floor")):
+            with self.assertRaisesRegex(ValueError, "below floor"):
+                self.router.vram(1024)
+        self.assertEqual([s.vram_reserve for s in self.router.engines], [512] * 4)
+        self.assertEqual(self.events[-1], ("vram", "A", 512))
+
+    def test_restore_failure_preserves_replica_error(self):
+        self.chat("A")
+        self.wait_for_idle()
+        with mock.patch.object(self.engines["A"], "vram", side_effect=[{}, ValueError("restore failed")]), \
+                mock.patch.object(self.engines["A2"], "vram", side_effect=ValueError("below floor")):
+            with self.assertRaisesRegex(ValueError, "below floor"):
+                self.router.vram(1024)
+        self.assertIn("restore failed", self.out.getvalue())
+
+    def test_replica_refusal_restores_previous_pending_request(self):
+        self.chat("A")
+        self.wait_for_idle()
+        primary = self.svcs["A"]
+        with primary.fifo:
+            self.router.vram(512)
+            with mock.patch.object(self.engines["A2"], "vram", side_effect=ValueError("below floor")):
+                with self.assertRaisesRegex(ValueError, "below floor"):
+                    self.router.vram(1024)
+            pending = primary.vram_state()["pending"]
+        self.wait_until(lambda: primary.vram_state()["pending"] is None)
+        self.assertEqual(pending, {"reserve_mib": 512})
+        self.assertEqual(primary.vram_reserve, 512)
+
+    def test_refusing_replica_keeps_its_displaced_job(self):
+        self.chat("A")
+        self.wait_for_idle()
+        self.router.vram(256)
+        replica = self.router.pools[self.svcs["A"]][1]
+        worker, resume = replica._vram_worker, threading.Event()
+
+        def delayed():
+            resume.wait(5)
+            worker()
+
+        with mock.patch.object(replica, "_vram_worker", delayed), replica.fifo:
+            self.router.vram(512)
+            thread = replica.vram_worker
+        try:
+            with mock.patch.object(replica.engine, "vram", side_effect=[ValueError("refused"), {}]):
+                with self.assertRaisesRegex(ValueError, "refused"):
+                    self.router.vram(1024)
+        finally:
+            resume.set()
+            thread.join(5)
+        self.assertEqual(replica.vram_reserve, 512)
+
+    def test_refusal_cancels_unstarted_resize_without_queuing_a_reset(self):
+        self.chat("A")
+        self.wait_for_idle()
+        primary = self.svcs["A"]
+        with primary.fifo, mock.patch.object(self.engines["A2"], "vram", side_effect=ValueError("refused")):
+            with self.assertRaisesRegex(ValueError, "refused"):
+                self.router.vram(1024)
+            pending = primary.vram_state()["pending"]
+        self.wait_until(lambda: primary.vram_worker is None)
+        self.assertIsNone(pending)
+        self.assertNotIn(("vram", "A", None), self.events)
+
+    def test_rollback_does_not_retry_failed_inflight_reserve(self):
+        self.chat("A")
+        self.wait_for_idle()
+        self.router.vram(256)
+        primary = self.svcs["A"]
+        entered, resume = threading.Event(), threading.Event()
+        resize = primary.engine.vram
+
+        def fail_old(reserve):
+            if reserve == 512:
+                entered.set()
+                resume.wait(5)
+                raise ValueError("old request failed")
+            return resize(reserve)
+
+        def refuse_new(reserve):
+            resume.set()
+            self.wait_until(lambda: primary.vram_reserve == 1024)
+            raise ValueError("refused")
+
+        with mock.patch.object(primary.engine, "vram", side_effect=fail_old) as calls:
+            with primary.fifo:
+                self.router.vram(512)
+            try:
+                self.assertTrue(entered.wait(5))
+                with mock.patch.object(self.engines["A2"], "vram", refuse_new):
+                    with self.assertRaisesRegex(ValueError, "refused"):
+                        self.router.vram(1024)
+            finally:
+                resume.set()
+            self.wait_until(lambda: primary.vram_worker is None)
+            self.assertEqual(calls.call_args_list, [mock.call(512), mock.call(1024), mock.call(256)])
+        self.assertEqual(primary.vram_reserve, 256)
+
+    def test_rollback_on_sleeping_replica_preserves_deferred_reserve(self):
+        self.chat("A")
+        self.wait_for_idle()
+        primary = self.svcs["A"]
+        for reserve in (None, 3000):
+            with self.subTest(reserve=reserve):
+                primary.engine.asleep, primary.engine.restore_s = True, 0.0
+                primary.vram(reserve)
+                with mock.patch.object(primary.engine, "vram") as resize:
+                    with mock.patch.object(self.engines["A2"], "vram", side_effect=ValueError("refused")):
+                        with self.assertRaisesRegex(ValueError, "refused"):
+                            self.router.vram(1024)
+                    self.assertEqual(primary.vram_reserve, reserve)
+                    resize.assert_not_called()
+                    with primary.fifo:
+                        self.assertTrue(primary._wake())
+                    self.assertEqual(resize.call_args_list, [] if reserve is None else [mock.call(reserve)])
 
     def test_a_pool_sleeps_and_wakes_every_replica(self):
         self.chat("A")

@@ -123,6 +123,57 @@ class BothPaths(unittest.TestCase):
 
 
 class VisionCache(BothPaths):
+    def test_sidecar_drops_input_and_partial_output_on_failure(self):
+        v = sidecar()
+        self.addCleanup(v._close_workdir)
+        write = Path.write_bytes
+
+        def short_write(path, data):
+            write(path, data[:1])
+            raise OSError("disk full")
+
+        def timeout(img, part):
+            part.write_bytes(b"partial")
+            raise ValueError("encoder timed out")
+
+        for failure, error in (
+            (mock.patch.object(Path, "write_bytes", short_write), "disk full"),
+            (mock.patch.object(v, "_enc", timeout), "encoder timed out"),
+            (mock.patch.object(os, "replace", side_effect=PermissionError("busy")), "busy"),
+        ):
+            with self.subTest(error=error):
+                with failure, self.assertRaisesRegex((OSError, ValueError), error):
+                    v.encode([b"image"])
+                self.assertEqual(list(v.dir.iterdir()), [])
+                self.assertEqual(v.pinned, {})
+
+    def test_failed_publication_leaves_no_untracked_embeddings(self):
+        def video(src, part, words):
+            part.write_bytes(SVE)
+            return "OK 3 3 2 12 0.3,1.5,2.4"
+
+        read = Path.read_bytes
+
+        def fail_output(path):
+            if path.suffix == ".sve":
+                raise OSError("read failed")
+            return read(path)
+
+        for name, make in PATHS.items():
+            for kind in ("image", "video"):
+                with self.subTest(path=name, kind=kind):
+                    v = make()
+                    self.addCleanup(v._close_workdir)
+                    v._encv = video
+                    v.cache_limit = 0
+                    jobs = [(kind, b"sample", {})]
+                    with mock.patch.object(Path, "read_bytes", fail_output), self.assertRaisesRegex(OSError, "read failed"):
+                        v.encode_media(jobs)
+                    self.assertEqual(list(v.dir.iterdir()), [])
+                    self.assertEqual((v.cache, v.cache_bytes, v.videos, v.pinned), ({}, 0, {}, {}))
+                    path, _ = v.encode_media(jobs)
+                    self.assertEqual(carried(path), [SVE])
+
     def test_missing_workdir_is_replaced_before_the_next_encode(self):
         for name, make in PATHS.items():
             with self.subTest(path=name):
@@ -284,8 +335,8 @@ class VisionCache(BothPaths):
             holding, b_done = threading.Event(), threading.Event()
             encode_pinned = v._encode_pinned
 
-            def pausing(sources, pins, need=frozenset()):
-                encoded = encode_pinned(sources, pins, need)
+            def pausing(sources, pins, need=frozenset(), stats=None):
+                encoded = encode_pinned(sources, pins, need, stats=stats)
                 if sources[0] == b"a0":                 # request A's images
                     holding.set()
                     b_done.wait(30)

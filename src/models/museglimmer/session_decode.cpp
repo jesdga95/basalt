@@ -27,6 +27,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         cells_valid_ = r.pos + t0 + n;
         for (int i = 0; i < n; ++i) hist_.push_back(r.tokens[t0 + i]);
         head_rows_ = head;
+        batch_logits_ = nullptr;
         if (!want) continue;
         err.clear();
         const int32_t* p = draw(r, t0, head, err, stream_);
@@ -88,6 +89,7 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
         return true;
     }
     head_rows_ = N;
+    batch_logits_ = nullptr;
     err.clear();
     const int32_t* p = draw(r, 0, N, err, stream_, x_->tree + (size_t) kRows * kTreeSlots);
     if (!p) {
@@ -217,7 +219,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
             pc.io_h[R + r] = v.w.positions[(size_t) r];
         }
         pc.rows = v.w.rows;
-        pc.any_head = std::any_of(v.head, v.head + v.n, [](int h) { return h > 0; });
+        pc.any_head = batch_has_head(v);
         pc.head = pc.any_head ? v.w.rows : 0;
         pc.commit = ds_ && !no_context(v);
         if (pc.commit)
@@ -231,6 +233,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         return true;
     }
     stage(v.w.tokens.data(), v.w.rows, 0, v.w.positions.data(), &v);
+    if (!m_.cut().split()) ++sh_->blog_gen;
     if (adapted_) key.push_back(1);
     if (m_.kv_host_vmm()) {
         for (int i = 0; i < v.n; ++i) {
@@ -238,7 +241,95 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
             key.push_back((uint64_t) host_stage_bucket(v.reqs[i].pos + v.reqs[i].n_tokens, m_.context()));
         }
     }
-    if (ds_ && !no_context(v)) {   // the drafter context's positions (batch_commit, in the graph)
+    const bool commit = ds_ && !no_context(v);
+    if (batch_dev_segs()) {
+        const int bslot = (int) (sh_->batch_stage_n % kStage);
+        if (sh_->batch_stage_broken || core::window_sync::host_sync(sh_->batch_ev[bslot]) != cudaSuccess) {
+            err = "batch segment staging wait failed";
+            return false;
+        }
+        auto* base_h = static_cast<uint8_t*>(sh_->batch_dev_h) + (size_t) bslot * sh_->batch_dev_bytes;
+        *reinterpret_cast<bk::WindowSegs*>(base_h) = v.w.device_segs();
+        int max_seg = 1;
+        for (int i = 0; i < v.n; ++i) max_seg = std::max(max_seg, std::min(v.w.segs[(size_t) i].rows, kRows));
+        const int rg_win = max_seg > 1 ? 4 : 1;
+        const int rg_glob = max_seg > 4 && std::max<int64_t>(1024, m_.context()) > 4096 ? 8 : (max_seg > 1 ? 4 : 1);
+        sh_->batch_rg_win = rg_win;
+        sh_->batch_rg_glob = rg_glob;
+        constexpr int kChunks = kBatchRows / kRows;
+        auto* grp_h = reinterpret_cast<AttnGroupDev*>(base_h + sh_->batch_dev_grp_off);
+        const auto fill_grp = [&](AttnGroupDev& dst, int r0, int n, int rg) -> int {
+            int ngrp = 0;
+            for (int k = 0; k < v.n; ++k) {
+                const int b = std::max(v.w.segs[(size_t) k].row0, r0) - r0;
+                const int e = std::min(v.w.segs[(size_t) k].row0 + v.w.segs[(size_t) k].rows, r0 + n) - r0;
+                if (b >= e) continue;
+                for (int r = b; r < e; r += rg) {
+                    dst.grp_r0[ngrp] = (uint8_t) r;
+                    dst.grp_rn[ngrp] = (uint8_t) std::min(rg, e - r);
+                    dst.grp_seg[ngrp] = (uint8_t) k;
+                    ++ngrp;
+                }
+            }
+            dst.ngrp = ngrp;
+            return ngrp;
+        };
+        int max_ngrp_win = 1, max_ngrp_glob = 1;
+        for (int r0 = 0, ci = 0; r0 < v.w.rows; r0 += kRows, ++ci) {
+            const int n = std::min(kRows, v.w.rows - r0);
+            max_ngrp_win = std::max(max_ngrp_win, fill_grp(grp_h[ci], r0, n, rg_win));
+            max_ngrp_glob = std::max(max_ngrp_glob, fill_grp(grp_h[kChunks + ci], r0, n, rg_glob));
+        }
+        auto bucket_ngrp = [](int n) { return n <= 2 ? 2 : n <= 4 ? 4 : n <= 8 ? 8 : n <= 12 ? 12 : kRows; };
+        const int ngrp_win = bucket_ngrp(max_ngrp_win);
+        const int ngrp_glob = bucket_ngrp(max_ngrp_glob);
+        sh_->batch_ngrp_win = ngrp_win;
+        sh_->batch_ngrp_glob = ngrp_glob;
+        if (commit) {
+            auto* dmeta = reinterpret_cast<bk::AttnBatchMeta*>(base_h + sh_->batch_dev_dmeta_off);
+            *dmeta = {};
+            dmeta->n = v.n;
+            for (int i = 0; i < v.n; ++i) {
+                dmeta->row0[i] = v.w.segs[(size_t) i].row0;
+                dmeta->pos0[i] = (int32_t) v.reqs[i].pos;
+            }
+            dmeta->row0[v.n] = v.w.rows;
+            const int dl = g_.draft.layers;
+            auto* dkv = reinterpret_cast<bk::AttnSegKv*>(base_h + sh_->batch_dev_dkv_off);
+            for (int i = 0; i < v.n; ++i) {
+                const DraftState& ds = *static_cast<const Session*>(v.ss[i])->ds_;
+                for (int l = 0; l < dl; ++l) {
+                    bk::AttnSegKv& e = dkv[(size_t) i * (size_t) dl + (size_t) l];
+                    e = {};
+                    e.kc = ds.dk[(size_t) l];
+                    e.vc = ds.dv[(size_t) l];
+                }
+            }
+        }
+        // Pack SegKv layer-major [layer][batch_dev_slots] for contiguous L1 locality across segments within each layer.
+        auto* kv_h = reinterpret_cast<SegKv*>(base_h + sh_->batch_dev_kv_off);
+        const size_t stride = (size_t) sh_->batch_dev_slots;
+        for (int l = 0; l < g_.n_layers; ++l) {
+            SegKv* row = kv_h + (size_t) l * stride;
+            for (int i = 0; i < v.n; ++i) row[i] = static_cast<const Session*>(v.ss[i])->caches_[(size_t) l];
+        }
+        const size_t copy_bytes = commit ? sh_->batch_dev_bytes : sh_->batch_dev_dmeta_off;
+        if (cudaMemcpyAsync(sh_->batch_dev, base_h, copy_bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
+            cudaEventRecord(sh_->batch_ev[bslot], stream_) != cudaSuccess) {
+            // The copy can still own base_h even though the event was never recorded.
+            (void) cudaGetLastError();
+            sh_->batch_stage_broken = cudaStreamSynchronize(stream_) != cudaSuccess;
+            err = "batch segment staging failed";
+            return false;
+        }
+        ++sh_->batch_stage_n;
+        key.push_back((uint64_t) rg_win);
+        key.push_back((uint64_t) rg_glob);
+        key.push_back((uint64_t) ngrp_win);
+        key.push_back((uint64_t) ngrp_glob);
+        key.push_back(batch_graph_flags(v, commit));
+    }
+    if (commit) {   // the drafter context's positions (batch_commit, in the graph)
         int32_t* h = ds_->cpos_h;
         for (int r = 0; r < v.w.rows; ++r) h[r * 3] = h[r * 3 + 1] = h[r * 3 + 2] = v.w.positions[(size_t) r];
         cudaMemcpyAsync(sh_->draft.cpos, h, (size_t) v.w.rows * 3 * 4, cudaMemcpyHostToDevice, stream_);
@@ -283,9 +374,10 @@ bool Session::batch_end(std::optional<cudaError_t> synced) {
 bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     mirrored_ = 0;
     view_ = &v;
+    const int head = batch_has_head(v) ? v.w.rows : 0;
     bool ok = true;
-    if (m_.cut().split()) ok = split_window(v.w.rows, v.w.rows, sh_->blog, 0, err);
-    else body(v.w.rows, v.w.rows, sh_->blog);
+    if (m_.cut().split()) ok = split_window(v.w.rows, head, sh_->blog, 0, err);
+    else body(v.w.rows, head, sh_->blog);
     if (ok && ds_ && !no_context(v)) batch_commit(v);   // every segment's rows into its session's rings (batch_draft.cpp)
     view_ = nullptr;
     return ok;
@@ -307,8 +399,19 @@ void Session::batch_take(const model::BatchView& v, int i) {
         else note_commit(*ds_, r.pos, r.n_tokens);   // batch_commit wrote them
     }
     head_rows_ = h;
-    if (h == 0) return;
-    cudaMemcpyAsync(logits_, blog + (size_t) (sg.row0 + sg.rows - h) * V, (size_t) h * V * 4, cudaMemcpyDeviceToDevice, v.stream);
+    if (h == 0) {
+        batch_logits_ = nullptr;
+        return;
+    }
+    const float* src = blog + (size_t) (sg.row0 + sg.rows - h) * V;
+    if (!m_.cut().split()) {
+        batch_logits_ = const_cast<float*>(src);
+        batch_logits_gen_ = sh_->blog_gen;
+        if (r.logits) cudaMemcpyAsync(r.logits, src + (size_t) (h - 1) * V, (size_t) V * 4, cudaMemcpyDeviceToHost, v.stream);
+        return;
+    }
+    batch_logits_ = nullptr;
+    cudaMemcpyAsync(logits_, src, (size_t) h * V * 4, cudaMemcpyDeviceToDevice, v.stream);
     if (r.logits) cudaMemcpyAsync(r.logits, logits_ + (size_t) (h - 1) * V, (size_t) V * 4, cudaMemcpyDeviceToHost, v.stream);
 }
 
@@ -377,7 +480,7 @@ model::Result Session::set_logit_bias(const float* bias) {
 
 model::Result Session::resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
     std::string e;
-    if (row < 0 || row >= head_rows_) return {model::Status::Error, "museglimmer: the row is not in the last window"};
+    if (!active_logits() || row < 0 || row >= head_rows_) return {model::Status::Error, "museglimmer: the row is not in the last window"};
     int32_t t = 0;
     if (!draws_.redraw(head_rows(), row, sampling_, allow_mask, bias, false, pick_, &t, e))
         return {model::Status::Error, "museglimmer: " + e};
@@ -386,7 +489,8 @@ model::Result Session::resample_row(int row, const uint32_t* allow_mask, const f
 }
 
 model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
-    if (row0 < 0 || n < 1 || row0 + n > head_rows_) return {model::Status::Error, "museglimmer: the session keeps the last window's logits only"};
+    if (!active_logits() || row0 < 0 || n < 1 || row0 + n > head_rows_)
+        return {model::Status::Error, "museglimmer: the session keeps the last window's logits only"};
     float* d_out = lp_ + bk::row_logprobs_scratch_floats(n, g_.n_vocab);
     if (draws_.logprobs(head_rows(), row0, n, picks, top, lp_, d_out, pick_, out) != core::HeadDraws::Logprobs::ok)
         return {model::Status::Error, "museglimmer: the log probabilities failed"};
@@ -396,7 +500,8 @@ model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int t
 // the KV format and the weights' placement (a community row reads both)
 std::string Session::info_words() const {
     return std::string("kv=") + kv_name(m_.kv_type()) + " gpu_weight_bytes=" + std::to_string(m_.weight_bytes()) +
-           " host_weight_bytes=0 host_embedding_bytes=" + std::to_string(m_.host_embedding_bytes()) + " " +
+           " host_weight_bytes=" + std::to_string(m_.host_selector_bytes()) +
+           " host_embedding_bytes=" + std::to_string(m_.host_embedding_bytes()) + " " +
            program::spill_words({});
 }
 
@@ -418,8 +523,9 @@ model::Result Session::set_low_memory(bool, int64_t&) {
 }
 
 model::Result Session::copy_logits(int row, float* out) {
-    if (row < 0 || row >= head_rows_) return {model::Status::Error, "museglimmer: no logits for that row"};
-    if (core::device_copy(out, logits_ + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
+    const float* lg = active_logits();
+    if (!lg || row < 0 || row >= head_rows_) return {model::Status::Error, "museglimmer: no logits for that row"};
+    if (core::device_copy(out, lg + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
         return {model::Status::Error, "museglimmer: copying the logits failed"};
     return {};
 }

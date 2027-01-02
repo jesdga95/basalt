@@ -163,9 +163,13 @@ TierFit plan_tier(const TierAsk& a) {
     const bool ram_given = a.resident_budget > 0;
     const auto ram_slots = [&] {
         if (a.diag_tier_ram >= 0) return std::min(a.diag_tier_ram, a.n_expert);
-        const uint64_t places = core::ram_tier_room(usable, plan_extra + tier_extra, true) / f.one_each_ram;
-        const int available = (int) std::min<uint64_t>(places > 0 ? places - 1 : 0, (uint64_t) a.n_expert);
-        return ram_given ? (int) core::policy::slots_beside(a.resident_budget, 0, f.one_each_ram, available) : available;
+        const uint64_t room = core::ram_tier_room(usable, plan_extra + tier_extra, true);
+        const int off_cards = std::max(0, a.n_expert - main_homes - a.peer_slots);
+        return core::policy::ram_slots_with_slack(off_cards, [&](uint64_t slack) {
+            const uint64_t each = f.one_each_ram + (uint64_t) a.blob.size() * slack, places = room / each;
+            const int available = (int) std::min<uint64_t>(places > 0 ? places - 1 : 0, (uint64_t) a.n_expert);
+            return ram_given ? (int) core::policy::slots_beside(a.resident_budget, 0, each, available) : available;
+        });
     };
     platform::HostMemory total_hm;
     total_hm.host_available = total_hm.host_pinnable = a.host_total;

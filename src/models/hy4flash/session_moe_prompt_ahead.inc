@@ -27,9 +27,10 @@ bool Session::await_ids(std::string& err) {
             platform::cpu_relax();
         }
     }
-    core::window_sync::host_sync(stream_);
+    const cudaError_t ended = core::window_sync::host_sync(stream_);
     if (seq.load(std::memory_order_acquire) == sc_->seq_want) return true;
     err = "the router's ids did not arrive";
+    if (ended != cudaSuccess) err += std::string(": ") + cudaGetErrorString(ended);
     sc_->seq_want = seq.load(std::memory_order_acquire);
     return false;
 }

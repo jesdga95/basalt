@@ -1,5 +1,5 @@
 // src/models/deepseek41/dspark.hpp - the DSpark drafter: three DeepSeek-V4.1 stages (window-only attention, 128 routed
-// MXFP4 experts with top-3 and a shared expert, single-pass hyper-connections), a block-parallel pass over
+// MXFP4 or IQ2_XXS experts with top-3 and a shared expert, single-pass hyper-connections), a block-parallel pass over
 // [anchor, mask x4], and the Markov and confidence heads. It shares the main model's token embedding and output matrix.
 //
 // The main model hands it, for every committed position, the mean over the four hyper-connection streams of the inputs
@@ -63,17 +63,22 @@ struct DsparkBatchItem {
 std::vector<std::vector<int>> dspark_kept_experts(const std::vector<std::pair<int32_t, int32_t>>& ranked, int stages, int experts,
                                                   int keep);
 
+struct DsparkExperts {
+    std::vector<std::vector<int>> stages;
+    std::string problem;
+};
+
+/// Resolve the sorted IDs to load, keeping all experts if the ranking is unavailable or invalid.
+DsparkExperts dspark_resolve_experts(const std::string& ranking, int asked);
+
 class DsparkDrafter {
 public:
     ~DsparkDrafter();
 
     /// Loads the pack's dspark/gguf section onto `device` (weights, a window ring per stage, scratch). Null with `err` set
     /// on failure.
-    /// `ranking` (the format of data/profiles, a pair per stage and expert, most routed first): each stage keeps its `keep`
-    /// most routed experts (0: all) and the router picks among them; without the file every expert loads.
     /// `windows`: the sessions that will draft, each with a window of its own.
-    static std::unique_ptr<DsparkDrafter> create(const DsModel& main, int device, const std::string& ranking, int keep,
-                                                 int windows, std::string& err);
+    static std::unique_ptr<DsparkDrafter> create(const DsModel& main, int device, int windows, std::string& err);
 
     /// The next of the `windows` the drafter was made for; -1 when all are taken.
     int open_window();

@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
+import os
 import re
 import struct
 import sys
@@ -19,26 +21,9 @@ from model_file import TENSOR_ALIGN, ModelFile, Stream, append_section, undo_app
 from convert_job import Job, die, source_record  # noqa: E402
 
 
-def check_dspark(path: Path) -> None:
-    """Stops on what the engine's drafter cannot read: another architecture, or dense tensors no decode kernel reads."""
-    from gguf_reader import GGUFFile
-    if not path.is_file():
-        die(f"missing input: {path}")
-    try:
-        g = GGUFFile(path)
-    except (ValueError, KeyError, struct.error) as e:
-        die(f"{path}: {e}")
-    if g.metadata.get("general.architecture") != "dflash":
-        die(f"{path} is not a DSpark (dflash) drafter GGUF")
-    for t in g.tensors:
-        if t.name == "fc.weight" and t.type_name in ("BF16", "F16", "F32"):
-            die(f"{path}: {t.name} is {t.type_name}, which no decode kernel reads; take the Q8_0 drafter")
-
-
 def add_dense_i8(a) -> None:
     """--dense-i8 both with --into: the int8 copy of the dense projections joins a qwen4exp pack built from --checkpoint,
     beside the Q6_K / Q8_0 copies; no other section moves, and --roll-back restores the pack bit for bit."""
-    import multiprocessing
     import checkpoint as C
     pack = Path(a.into)
     if not pack.is_file():
@@ -55,7 +40,7 @@ def add_dense_i8(a) -> None:
         t, rec = meta.get("tensors", {}).get(name), di8.tensors[name]
         if t is None or [int(d) for d in t["shape"]] != [rec["in"], rec["out"]]:
             die(f"{pack}: {name} is {t and t['shape']} in the pack, [{rec['in']}, {rec['out']}] in {a.checkpoint}")
-    with tempfile.TemporaryDirectory(dir=pack.parent) as tmp, multiprocessing.Pool(a.workers) as pool:
+    with tempfile.TemporaryDirectory(dir=pack.parent) as tmp, S.worker_pool(a.workers) as pool:
         sec = Path(tmp) / "dense_i8.bin"
         with open(sec, "wb") as f:
             for b in di8.chunks(pool):
@@ -78,7 +63,6 @@ def splice_dense_i8(a) -> None:
     """--dense-i8 only --splice BASE --checkpoint DIR --out PACK: BASE (a qwen4exp pack built from DIR) with the int8 copy
     as the only copy of the projections it stands in for. Those leave gguf, whose other tensors keep their bytes and are
     packed again; dense_i8 joins; meta.tensors follows the new gguf; every other section is copied byte for byte."""
-    import multiprocessing
     import checkpoint as C
     src, out = Path(a.splice), Path(a.out)
     if not src.is_file():
@@ -113,7 +97,7 @@ def splice_dense_i8(a) -> None:
     job = Job(w)
     ok = False
     try:
-        with multiprocessing.Pool(a.workers) as pool:
+        with S.worker_pool(a.workers) as pool:
             print("writing sections:", flush=True)
             moved = {}
             for name in base.names():
@@ -160,7 +144,6 @@ def _splice_head_i8(a, stack: contextlib.ExitStack) -> None:
     --drafter DIR: BASE (a qwen4exp pack, built from DIR) with the head_i8 section added (the output head as int8 rows
     rounded once from DIR's BF16 lm_head), the hc_fp8 section added (checkpoint.HcFp8) and the dflash2 section in place of BASE's (dflash2_attach.py's rounding of the
     drafter's BF16 tensors). Every other section is copied byte for byte; BASE is never touched."""
-    import multiprocessing
     import checkpoint as C
     src, out = Path(a.splice), Path(a.out)
     if not src.is_file():
@@ -206,7 +189,7 @@ def _splice_head_i8(a, stack: contextlib.ExitStack) -> None:
     job = Job(w)
     ok = False
     try:
-        with multiprocessing.Pool(a.workers) as pool:
+        with S.worker_pool(a.workers) as pool:
             print("writing sections:", flush=True)
             for name in base.names():
                 if name == "meta" or (drafter is not None and name == "dflash2"):
@@ -243,7 +226,6 @@ def _splice_head_i8(a, stack: contextlib.ExitStack) -> None:
 
 def splice_ple(a) -> None:
     """Replace the table from stored rows or round it from the matching checkpoint."""
-    import multiprocessing
     import checkpoint as C
     from ple_donor import TABLE, pack_meta, read_donor
 
@@ -286,7 +268,7 @@ def splice_ple(a) -> None:
             if a.ple is not None:
                 chunks = ple.chunks()
             else:
-                chunks = ple.chunks(stack.enter_context(multiprocessing.Pool(a.workers)))
+                chunks = ple.chunks(stack.enter_context(S.worker_pool(a.workers)))
             print("writing sections:", flush=True)
             for sec in base.names():
                 if sec == "meta":
@@ -346,7 +328,6 @@ def splice_experts_mxfp8(a) -> None:
     checkpoint) with the routed experts of LAYERS rounded once from DIR's weights to MXFP8. The other layers' experts
     keep BASE's bytes; experts, experts.layout and meta.checkpoint.experts follow; every other section is copied byte
     for byte."""
-    import multiprocessing
     import checkpoint as C
     import checkpoint_gemma4 as G4
     src, out = Path(a.splice), Path(a.out)
@@ -377,7 +358,7 @@ def splice_experts_mxfp8(a) -> None:
     job = Job(w)
     ok = False
     try:
-        with multiprocessing.Pool(a.workers) as pool:
+        with S.worker_pool(a.workers) as pool:
             print("writing sections:", flush=True)
             for sec in base.names():
                 if sec == "meta":
@@ -418,7 +399,6 @@ def splice_mtp(a) -> None:
     same tensors at the same shapes (config.json and the shards with mtp.* tensors suffice), so every section keeps its
     place and size. meta.sources follows DIR's shards; every other section, and every other tensor of hc_fp8, is copied
     byte for byte."""
-    import multiprocessing
     import checkpoint as C
     src, out = Path(a.splice), Path(a.out)
     if not src.is_file():
@@ -461,7 +441,7 @@ def splice_mtp(a) -> None:
     job = Job(w)
     ok = False
     try:
-        with multiprocessing.Pool(a.workers) as pool:
+        with S.worker_pool(a.workers) as pool:
             print("writing sections:", flush=True)
             for name in base.names():
                 if name == "meta":
@@ -616,6 +596,33 @@ def splice_one_copy(a) -> None:
     print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
 
 
+def dspark_source(path: Path, target_kv: dict, *, dry: bool = False) -> tuple[dict, bytes | None]:
+    """Bind the source record and the digest used at write time to the drafter we inspected."""
+    from arch.deepseek41 import check_dspark
+
+    def stamp(info):
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    if not path.is_file():
+        raise S.ConvertError(f"missing input: {path}")
+    try:
+        with path.open("rb") as f:
+            before = stamp(os.fstat(f.fileno()))
+            check_dspark(path, target_kv, stream=f)
+            record = source_record(path, stream=f)
+            digest = None
+            if not dry:
+                f.seek(0)
+                digest = hashlib.file_digest(f, "sha256").digest()
+            # Windows: st_ctime is the time of the last change for a descriptor, that of creation for a path
+            after = os.fstat(f.fileno())
+            if stamp(after) != before or not os.path.samestat(path.stat(), after):
+                raise S.ConvertError(f"{path}: DSpark input changed during preflight")
+    except OSError as e:
+        raise S.ConvertError(f"{path}: {e}") from e
+    return record, digest
+
+
 def dspark_record(size: int) -> dict:
     return {"section": "dspark/gguf", "bytes": size, "architecture": "dflash"}
 
@@ -632,19 +639,27 @@ def add_dspark(a) -> None:
             die(str(e))
         print(f"done: {pack} is back to {pack.stat().st_size} bytes")
         return
+    from arch.deepseek41 import dspark_target
     dspark = Path(a.dspark)
-    check_dspark(dspark)
-    m = ModelFile(str(pack))
-    meta = json.loads(m.read("meta"))
-    if meta.get("arch") != "deepseek41":
-        die(f"{pack} is no deepseek41 pack")
-    meta["dspark"] = dspark_record(dspark.stat().st_size)
-    meta["sources"].append(source_record(dspark))
     try:
-        append_section(str(pack), "dspark/gguf", str(dspark), json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), a.undo_dir)
-    except (ValueError, FileExistsError) as e:
-        die(str(e))
+        m = ModelFile(str(pack), one_file=True)
+        meta = json.loads(m.read("meta"))
+        if not isinstance(meta, dict) or meta.get("arch") != "deepseek41":
+            raise ValueError("expected a deepseek41 pack")
+        if "dspark/gguf" in m.sections:
+            raise ValueError("pack already has a dspark/gguf section")
+        draft, digest = dspark_source(dspark, dspark_target(meta))
+        sources = meta.setdefault("sources", [])
+        if not isinstance(sources, list) or not all(isinstance(s, dict) for s in sources):
+            raise ValueError("invalid meta.sources")
+        if draft not in sources:
+            sources.append(draft)
+        meta["dspark"] = dspark_record(draft["size"])
+        new_meta = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        append_section(str(pack), "dspark/gguf", str(dspark), new_meta, a.undo_dir, expected_digest=digest)
+    except (S.ConvertError, ValueError, KeyError, OSError, struct.error) as e:
+        die(f"cannot add DSpark to {pack}: {e}")
     m = ModelFile(str(pack))
-    if not m.verify("dspark/gguf") or not m.verify("meta"):
+    if m.sections["dspark/gguf"][2] != digest or not m.verify("dspark/gguf") or not m.verify("meta"):
         die(f"{pack}: the new sections do not read back as written; --roll-back puts the file back")
     print(f"done: {pack} is {pack.stat().st_size} bytes, {len(m.names())} sections")

@@ -23,11 +23,13 @@ def _enc_path(path) -> str:
 
 
 class _GiveWay:
-    """An encode that may give way: the tokens that may still pass it (`room`), the video groups `done`, and
-    the control lines' epoch when it last gave them up."""
+    """An encode that may give way: the tokens it still has to encode (`weight`) and those that may still pass it
+    (`room`), the video groups `done`, and the control lines' epoch when it last gave them up."""
 
-    def __init__(self, room: int):
-        self.room, self.done, self.epoch = room, 0, None
+    def __init__(self, weight: int, run=None):
+        self.run = run
+        self.weight = self.room = weight
+        self.done, self.epoch = 0, None
 
 
 class WakeEvent(threading.Event):
@@ -430,7 +432,7 @@ class EngineControl:
     ENC_PIXELS = 32 << 20   # the most in one command of several pictures: three A4 pages at 300 dpi
     ENC_IMAGES = 64         # and of small ones
     # What an encode weighs in the line for the control lines, in tokens to read: requests under half of it pass.
-    IMAGE_WEIGHT = 2048     # each picture still to encode
+    IMAGE_WEIGHT = 2048     # a picture of unknown size
     VIDEO_WEIGHT = 32768
 
     def encode_images(self, jobs: list, timeout: float | None = None, *, register: bool = False, pixels: list | None = None,
@@ -441,13 +443,16 @@ class EngineControl:
         `pixels` a command takes ENC_PIXELS of them and ENC_IMAGES images, and has the time limit for itself. `enough(lines)` is asked before
         each command, with the lines so far: when it is true, no more are encoded. ValueError carries the engine's refusal."""
         got: list[str] = []
-        way = _GiveWay(len(jobs) * self.IMAGE_WEIGHT)
+        rate, most = (int((self.info or {}).get(k) or 0) for k in ("image_tokens_mp", "image_tokens_most"))
+        weights = [min(most, max(1, n * rate >> 20)) if n and rate else self.IMAGE_WEIGHT for n in pixels or [0] * len(jobs)]
+        way = _GiveWay(sum(weights), self._run)
 
         def command(new: list[str]) -> tuple[str, int] | None:
             """The next command and how many images it has, after the lines of those before it."""
             at = len(got) + len(new)
             if at == len(jobs) or enough is not None and enough(got + new):
                 return None
+            way.weight = sum(weights[at:])
             part = jobs[at:]
             if pixels:
                 fit = sum(n <= self.ENC_PIXELS for n in itertools.accumulate(pixels[at:at + self.ENC_IMAGES]))
@@ -455,27 +460,28 @@ class EngineControl:
             fields = " ".join(f"{_enc_path(img)} {_enc_path(out)}" for img, out in part)
             return f"{'ENCM' if register else 'ENC'} {fields}", len(part)
         while first := command([]):
-            got += self._encode(*first, "image", timeout, (len(jobs) - len(got)) * self.IMAGE_WEIGHT, way, command)
+            got += self._encode(*first, "image", timeout, way.weight, way, command)
         return got
 
     def encode_video(self, video, out, words: str = "", timeout: float | None = None) -> str:
         """ENCV: the engine's in-process encoder reads the video file and writes one record per group to `out`; its
         `OK <groups> <nx> <ny> <ms> <time,...>` line. As encode_images otherwise."""
         command = f"ENCV {_enc_path(video)} {_enc_path(out)} {words}".rstrip()
-        way = _GiveWay(self.VIDEO_WEIGHT)
+        way = _GiveWay(self.VIDEO_WEIGHT, self._run)
         while not (got := self._encode(command + (f" from={way.done}" if way.done else ""), 1, "video", timeout,
                                        self.VIDEO_WEIGHT, way)):
             pass
         return got[0]
 
-    def _retire(self, why: str) -> None:
+    def _retire(self, why: str, *, run=None) -> None:
         """End the engine after an encode timeout: a late reply leaves the command stream unsafe to
         reuse, so the next request restarts a fresh one; the child is stopped now, not left holding
         the VRAM the restart needs."""
-        self.ended = True
-        proc = self.proc
-        if proc is not None and proc.poll() is None and not self.silent_note:   # a live child: retirement is the cause
-            self.silent_note = why + "; the engine was retired"
+        run = self._run if run is None else run
+        run.ended = True
+        proc = run.proc
+        if proc is not None and proc.poll() is None and not run.silent_note:   # a live child: retirement is the cause
+            run.silent_note = why + "; the engine was retired"
             try:
                 proc.kill()
                 proc.wait(timeout=20)                   # restart()/close() handles one still exiting
@@ -486,9 +492,16 @@ class EngineControl:
                 more=None) -> list[str]:
         """One command and its replies, and those of the next ones that `more(replies so far)` gives, without the control
         lines changing hands in between: fewer when it gave way (`way`) to a request that waits."""
-        if not self.alive():
+        run = way.run if way is not None and way.run is not None else self._run
+        if run is not self._run or not self.alive():
             raise EngineDied("the engine is not running")
         timeout = self.ENC_TIMEOUT_S if timeout is None else timeout
+
+        def send(text):
+            if run is not self._run:
+                raise EngineDied("the engine restarted during the encode")
+            self._send(text, target=(run.proc, run.wlock))
+
         have_ctl = False
         gives = way is not None and self.batch > 1 and (self.info or {}).get("encode_yields") == 1
         if not gives:
@@ -501,22 +514,26 @@ class EngineControl:
             except StopIteration:
                 have_ctl = True
         try:
-            self._send(command)
+            send(command)
             deadline = time.monotonic() + timeout
             got: list[str] = []
             may = have_ctl and gives
             passing = 0                                 # the waiting request the encode was asked to give way to
             while len(got) < replies:
                 if may and not passing and (passing := self._shorter_waiting(weight, way.room)):
-                    self._send("EYIELD")
+                    send("EYIELD")
                 look = may and not passing              # for a request that waits, ten times a second
                 try:
-                    line = self.lines.get(timeout=0.1 if look else max(0.1, deadline - time.monotonic()))
+                    line = run.lines.get(timeout=0.1 if look else max(0.1, deadline - time.monotonic()))
                 except queue.Empty:
+                    if run is not self._run:
+                        raise EngineDied("the engine restarted during the encode") from None
                     if look and time.monotonic() < deadline:
                         continue
-                    self._retire(f"the {what} command timed out")
+                    self._retire(f"the {what} command timed out", run=run)
                     raise EngineDied(f"the engine did not answer the {what} command") from None
+                if run is not self._run:
+                    raise EngineDied("the engine restarted during the encode")
                 if line is _WAKE:
                     continue
                 if line is None:
@@ -531,14 +548,14 @@ class EngineControl:
                     if passing:                         # the command ended first: what is left waits in the line
                         way.room -= max(passing, self.PASS_MIN)
                     elif following := more(got):
-                        self._send(following[0])
-                        replies, deadline = replies + following[1], time.monotonic() + timeout
+                        send(following[0])
+                        replies, deadline, weight = replies + following[1], time.monotonic() + timeout, way.weight
                 elif line.startswith("ENC YIELDED "):
                     way.done = int(line.split()[2])
                     way.room -= max(passing, self.PASS_MIN)     # as a prompt read counts those that pass it
                     break
                 elif time.monotonic() > deadline:
-                    self._retire(f"the {what} command timed out")
+                    self._retire(f"the {what} command timed out", run=run)
                     raise EngineDied(f"the engine did not answer the {what} command")
             return got
         finally:

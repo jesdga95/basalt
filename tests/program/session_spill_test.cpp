@@ -18,6 +18,7 @@
 #include <iomanip>
 #include <map>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -56,8 +57,13 @@ struct FakeSession final : basalt::model::ModelSession {
     bool can_stream = true;
     size_t run_bytes = 4096;
     size_t head_dim = 32;
+    bool reuse_restored = false;
     int save_cells_calls = 0;
+    int save_reusing_calls = 0;
     int cells_source_calls = 0;
+    int64_t immutable_limit = -1;
+    uint64_t prefix_read_bytes = 0;
+    uint64_t prefix_read_bound = 0;
     int restore_calls = 0;
     int64_t last_restored_pos = 0;
     std::vector<int32_t> emitted;
@@ -179,6 +185,17 @@ struct FakeSession final : basalt::model::ModelSession {
         return {};
     }
 
+    bool reuses_restored_cells() const override { return reuse_restored; }
+
+    basalt::model::Result save_reusing_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions,
+                                             basalt::core::ConversationKvReuse& reuse,
+                                             size_t* reused_bytes = nullptr) override {
+        ++save_reusing_calls;
+        if (reused_bytes) *reused_bytes = cells_bytes(std::min(positions, reuse.unchanged_tokens));
+        reuse = {};
+        return save_cells(kv, positions);
+    }
+
     basalt::model::Result save_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions) override {
         ++save_cells_calls;
         const size_t nbytes = (size_t) positions * row_bytes();
@@ -208,6 +225,10 @@ struct FakeSession final : basalt::model::ModelSession {
         return {};
     }
 
+    int64_t disk_immutable_cells(int64_t positions) const override {
+        return immutable_limit >= 0 ? std::min(positions, immutable_limit) : positions;
+    }
+
     basalt::model::Result cells_source(std::vector<basalt::core::ConversationKvSource>& kv, int64_t positions) override {
         if (!can_stream) return {basalt::model::Status::NotImplemented, "streaming disabled"};
         ++cells_source_calls;
@@ -223,11 +244,13 @@ struct FakeSession final : basalt::model::ModelSession {
             src.heads = 1;
             src.head_dim = (int64_t) head_dim;
             src.page_size = 1;
-            const auto make_reader = [](const std::vector<uint8_t>& buf, uint64_t total) {
+            const auto make_reader = [this](const std::vector<uint8_t>& buf, uint64_t total) {
                 basalt::core::ConversationBytes b;
                 b.size = total;
-                b.read = [&buf, total](uint64_t off, uint8_t* dst, uint64_t n) {
+                b.read = [this, &buf, total](uint64_t off, uint8_t* dst, uint64_t n) {
                     if (off > total || n > total - off) return false;
+                    if (prefix_read_bound > 0 && off < prefix_read_bound)
+                        prefix_read_bytes += std::min(n, prefix_read_bound - off);
                     std::memcpy(dst, buf.data() + off, (size_t) n);
                     return true;
                 };
@@ -302,6 +325,7 @@ struct EngineCfg {
     bool park_before_exit = false;
     size_t head_dim = 32;
     size_t run_bytes = 4096;
+    int64_t max_context = 4096;
 };
 
 struct EngineInstance {
@@ -313,7 +337,7 @@ struct EngineInstance {
     std::unique_ptr<SessionRuntime> rt;
 
     explicit EngineInstance(const EngineCfg& cfg) {
-        opts.max_context = 4096;
+        opts.max_context = cfg.max_context;
         opts.prompt_cache = 1;
         opts.conversation_cache_mib = 0;
         opts.conversation_cache_min_free_mib = 0;
@@ -732,6 +756,98 @@ void test_refused_park_keeps_superseded_prefix(bool oversized) {
     CHECK(e.rt->live.size() == 5);
 }
 
+void test_streamed_repark_skips_prefix_blocks(const std::string& base_dir) {
+    const std::string dir = base_dir + "-repark-prefix";
+    remove_dir(dir);
+    const auto prompt1 = make_tokens(4500, 17);
+    auto prompt2 = prompt1;
+    const auto extra = make_tokens(600, 91);
+    prompt2.insert(prompt2.end(), extra.begin(), extra.end());
+    EngineCfg cfg;
+    cfg.cache_dir = dir;
+    cfg.disk_mib = 256;
+    cfg.queue_mib = 0;
+    cfg.mode = ParkMode::Stream;
+    cfg.max_context = 8192;
+    {
+        EngineInstance e(cfg);
+        e.rt->conversations.emplace(0, 0);
+        e.sess->prefix_read_bound = (uint64_t) basalt::core::ConversationStore::kBlockCells * e.sess->row_bytes();
+        // Turn 1: cold write reads block 0 from session cells_source.
+        e.opts.batch = 1;
+        e.rt->bs.resize(1);
+        e.run_gen(16, prompt1);
+        CHECK(e.rt->pool_park(-1, false, nullptr));
+        CHECK(e.rt->disk.stats().streamed == 1);
+        CHECK(e.sess->prefix_read_bytes > 0);
+        // Turn 2: restore from disk, extend past block 0, re-park streamed: block 0 must skip cells_source reads.
+        e.sess->prefix_read_bytes = 0;
+        e.run_gen(16, prompt2);
+        CHECK(e.sess->last_restored_pos >= (int64_t) prompt1.size() - 1);
+        CHECK(e.rt->pool_park(-1, false, nullptr));
+        CHECK(e.rt->disk.stats().streamed == 2);
+        CHECK(e.sess->prefix_read_bytes == 0);
+        // Fail-closed: disk_immutable_cells() == 0 forces full block 0 read on re-park.
+        e.sess->immutable_limit = 0;
+        e.sess->prefix_read_bytes = 0;
+        auto prompt3 = prompt2;
+        const auto more = make_tokens(128, 131);
+        prompt3.insert(prompt3.end(), more.begin(), more.end());
+        e.run_gen(16, prompt3);
+        CHECK(e.rt->pool_park(-1, false, nullptr));
+        CHECK(e.rt->disk.stats().streamed == 3);
+        CHECK(e.sess->prefix_read_bytes > 0);
+        e.quit();
+    }
+    // Reopen fresh store and verify the skipped-prefix turn-2/3 disk snapshot restores cleanly.
+    {
+        EngineInstance check(cfg);
+        check.run_gen(8, prompt2);
+        CHECK(check.sess->last_restored_pos >= (int64_t) prompt2.size() - 1);
+        check.quit();
+    }
+    remove_dir(dir);
+}
+
+void test_idle_park_reuses_retained_kv(bool pool) {
+    EngineInstance e(EngineCfg{});
+    e.sess->reuse_restored = true;
+    e.sess->head_dim = 384;  // More than 8 MiB retained, so charging the whole peak fails the 80 MiB case.
+    e.rt->conversations.emplace(32u << 20, 4);
+    const auto prompt = make_tokens(512, 41);
+    e.run_gen(16, prompt);
+    e.rt->bs.resize(1);
+    std::vector<basalt::core::ConversationKv> kept0, kept1;
+    CHECK(e.sess->save_cells(kept0, (int64_t) e.rt->live.size()).ok());
+    CHECK(e.sess->save_cells(kept1, (int64_t) e.rt->live.size()).ok());
+    e.sess->save_cells_calls = 0;
+    const void* peer_owner = (const void*) (uintptr_t) 0x1234;
+    e.rt->conversations->retain(std::move(kept0), (int64_t) e.rt->live.size(), {}, &e.rt->session());
+    e.rt->conversations->retain(std::move(kept1), (int64_t) e.rt->live.size(), {}, peer_owner);
+    const auto* own = e.rt->conversations->peek_reuse(&e.rt->session());
+    CHECK(own != nullptr);
+    CHECK(e.rt->conversations->peek_reuse(peer_owner) != nullptr);
+    if (!own) return;
+    // Only the increase consumes new host RAM. The tier still has to hold the whole image.
+    constexpr size_t mib = 1u << 20, growth = 8 * mib;
+    const size_t peak = own->bytes() + growth;
+    const size_t need = e.rt->park_capture_need(peak);
+    CHECK(need == growth);
+    CHECK(e.rt->park_capture_need(peak, mib) == growth);  // retained captures do not consume warm segments
+    CHECK(basalt::core::conversation_memory_admit(80 * mib, need, 64 * mib));
+    CHECK(!basalt::core::conversation_memory_admit(70 * mib, need, 64 * mib));
+    std::optional<size_t> tier;
+    CHECK(e.rt->slot_park_fits(peak, e.rt->checks, false, 0, &tier) && tier && *tier >= peak);
+    if (pool) CHECK(e.rt->pool_park(-1, false, nullptr));
+    else (void) e.rt->park_idle_slot(-1);
+    CHECK(e.sess->save_reusing_calls == 1);
+    CHECK(e.rt->conversations->peek_reuse(&e.rt->session()) == nullptr);
+    CHECK(e.rt->conversations->peek_reuse(peer_owner) != nullptr);
+    CHECK(e.rt->park_capture_need(peak) == peak);   // no credit from the other owner on a retry
+    CHECK(e.rt->park_capture_need(peak, mib) == peak - mib);
+    CHECK(e.rt->conversations->slot_size() == 1u);
+}
+
 }  // namespace
 
 int main() {
@@ -755,6 +871,7 @@ int main() {
     }
     test_pre_capture_queue_cap_spill_and_restart(base_dir);
     test_post_capture_vector_capacity_fallback_and_restart(base_dir);
+    test_streamed_repark_skips_prefix_blocks(base_dir);
     test_refused_park_keeps_superseded_prefix(true);
     test_refused_park_keeps_superseded_prefix(false);
     for (bool pool : {false, true}) {
@@ -766,6 +883,7 @@ int main() {
         test_idle_park(dir, pool, true, ParkMode::Auto, 1, false);  // refused before writing
         test_idle_park(dir, pool, false, ParkMode::Auto, 0, false, /*slots=*/0);  // an engine without batch slots
         test_idle_image_short_ram(dir, pool, 0);
+        test_idle_park_reuses_retained_kv(pool);
     }
     test_idle_image_short_ram(base_dir + "-idle", true, 256);
 
