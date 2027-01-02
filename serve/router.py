@@ -613,25 +613,31 @@ class Router(RouterQueue, RouterStatus):
             if self.swap or self._unloading or (primary in self.active and self.busy[primary]) or any(
                     t.svc is primary for t in self.queue):
                 return "busy"
-            if idle_for is not None and primary not in self.active:
+            if idle_for is not None and not svc.loaded() and (self.cache is None or svc not in self.cache):
                 return "not loaded"
             self._unloading = primary
         results = []
+        handled = set()
         try:
-            if self.cache is not None and idle_for is None:
+            if self.cache is not None:
                 with self.park_lock:
                     self.prune()
                     for replica in replicas:
                         if replica in self.cache:
-                            self._evict(replica, "unloaded")
-                            results.append("unloaded")
-            results.extend(replica.unload(idle_for=idle_for) for replica in replicas)
+                            handled.add(replica)
+                            if idle_for is not None and time.time() - (
+                                    replica.last_request_at or replica.started_at) < idle_for:
+                                results.append("busy")
+                            else:
+                                self._evict(replica, "unloaded" if idle_for is None else f"idle {idle_for:.0f} s")
+                                results.append("unloaded")
+            results.extend(replica.unload(idle_for=idle_for) for replica in replicas if replica not in handled)
             if "busy" in results:
                 return "busy"
             return "unloaded" if "unloaded" in results else "not loaded"
         finally:
             with self.cv:
-                if idle_for is None and all(not r.loaded() for r in replicas):
+                if all(not r.loaded() for r in self.pools[primary]):
                     self.active.pop(primary, None)
                 self._unloading = None
                 self.cv.notify_all()
