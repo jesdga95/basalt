@@ -171,14 +171,19 @@ inline bool prefill_yields_media(bool yieldable, int batch, int prompt_cache, in
 
 /// `one_part`: a read beside running slots shorter than the model's prefill_between_min_rows, read whole.
 /// `alone_min_rows`: the fewest rows a chunk holds with no slot running (prefill_alone_min_rows).
+/// `alone_first_rows`: the finer grid of a solo read (prefill_alone_first_rows; 0: none). The first part ends at that grid's
+/// next line; later parts end on that line while holding up to `alone_rows` rows.
 /// `running_min_rows`: the same beside running slots (prefill_running_min_rows, under half the grid): the cuts lie whole tiles
 /// (kPromptTileRows) from `at`, none leaves a shorter chunk, and no chunk grows past `window_rows`.
 inline PromptGridSlice plan_prompt_grid(int64_t at, int64_t text_end, bool gridded, bool batch_running,
                                         int window_rows, int alone_rows, int beside_rows, bool one_part = false,
-                                        int alone_min_rows = 0, int running_min_rows = 0) {
+                                        int alone_min_rows = 0, int running_min_rows = 0,
+                                        int alone_first_rows = 0, bool first = false) {
     PromptGridSlice s;
     s.grid = gridded ? (batch_running ? (one_part ? 0 : window_rows) : alone_rows) : 0;
-    s.end = s.grid > 0 ? std::min(text_end, (at / s.grid + 1) * s.grid) : text_end;
+    const int64_t line = !batch_running && alone_first_rows > 0 ? std::min(alone_first_rows, s.grid) : s.grid;
+    const auto part_end = [&](int64_t from, int64_t rows) { return std::min(text_end, (from + rows) / line * line); };
+    s.end = s.grid > 0 ? part_end(at, first ? line : s.grid) : text_end;
     if (s.grid > 0 && !batch_running) {
         if (s.end - at < alone_min_rows) s.end = std::min(text_end, s.end + s.grid);
         if (text_end - s.end < alone_min_rows) s.end = text_end;
@@ -195,8 +200,7 @@ inline PromptGridSlice plan_prompt_grid(int64_t at, int64_t text_end, bool gridd
     s.beside = s.grid > 0 && batch_running && s.end - at >= beside_rows;
     s.between = s.grid > 0 && batch_running && !s.beside;
     if (s.grid > 0 && s.end < text_end && !s.between && !s.beside) {
-        const int64_t next_end = std::min(text_end, (s.end / s.grid + 1) * s.grid);
-        s.next_n = (int) (next_end - s.end);
+        s.next_n = (int) (part_end(s.end, s.grid) - s.end);
     }
     return s;
 }

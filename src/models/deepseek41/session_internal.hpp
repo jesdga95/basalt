@@ -229,7 +229,8 @@ public:
     // A slot's prompt reads in chunks of the canonical grid. The prompt path shares the expert tier, the CPU pool and the
     // second cards' shares with the windows, so every chunk reads on the serving thread and the windows run between chunks.
     // While no other slot is decoding, STQ packs keep the widest kMaxChunk grid so solo reads on slots >= 1 do not stream
-    // RAM experts twice as often while still honouring BYIELD boundaries; other packs stay on kHomeChunk.
+    // RAM experts twice as often while still honouring BYIELD boundaries; the first part ends on kHomeChunk so a short
+    // request arriving during it gets its first turn where the baseline grid gives it one. Other packs stay on kHomeChunk.
     int prefill_window_rows() const override { return prefillp::kGridChunk; }
     int prefill_alone_rows() const override {
         const auto& ex = m_.pack().experts;
@@ -240,6 +241,9 @@ public:
                 break;
             }
         return stq ? prefillp::kMaxChunk : prefillp::kHomeChunk;
+    }
+    int prefill_alone_first_rows() const override {
+        return prefill_alone_rows() == prefillp::kMaxChunk ? prefillp::kHomeChunk : 0;
     }
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
 
