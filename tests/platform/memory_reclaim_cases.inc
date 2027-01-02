@@ -117,6 +117,8 @@ int guard_reclaim_cases() {
     report("read, the file cache before reclaim", cache_before, !wsl || cache_before > 0.9);
 
     ram_guard_reclaim_view(base, bytes, view_fd);
+    const bool idle_enabled = ram_guard_idle_reclaim_enabled();
+    report("idle reclaim enabled only on WSL2", idle_enabled ? 1.0 : 0.0, idle_enabled == wsl);
 #if !defined(_WIN32)
     if (view_fd >= 0) {
         ::close(view_fd);

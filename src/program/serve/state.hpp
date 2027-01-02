@@ -509,6 +509,7 @@ public:
     uint64_t requests_taken = 0;
     bool request_active = false;
     bool idle_reclaim_pending = false;
+    Clock::time_point idle_reclaim_since{};
     std::deque<uint64_t> pending_stops;
     std::deque<std::string> in_lines{};
     bool in_eof{};

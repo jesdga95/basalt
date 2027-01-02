@@ -11,6 +11,8 @@
 namespace basalt::program::serve {
 
 namespace {
+constexpr int kIdleReclaimDelayMs = 5000;   // minimum idle time before a pending view is given back
+
 // the busy clock runs while a request or a batch window does
 struct BusyClock {
     double& total;
@@ -199,6 +201,7 @@ Flow Runtime::dispatch() {
                 stats_peer_slots();
                 slot_session(0).between_requests();
                 idle_reclaim_pending = basalt::platform::ram_guard_idle_reclaim_enabled();
+                idle_reclaim_since = Clock::now();
             }
             return Flow::next;
         }
@@ -223,7 +226,13 @@ Flow Runtime::dispatch() {
         if (!got && !asleep) prefault_during_idle();
         std::string pe;
         while (!asleep && !got && (disk.enabled() || parking || park_wait_ms > 0)) {
-            const int r = next_idle_line(park_wait_ms > 0 ? park_wait_ms : 1000);
+            int wait_ms = park_wait_ms > 0 ? park_wait_ms : 1000;
+            if (idle_reclaim_pending) {
+                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - idle_reclaim_since);
+                const auto remaining = std::chrono::milliseconds(kIdleReclaimDelayMs) - elapsed;
+                if (remaining.count() > wait_ms) wait_ms = static_cast<int>(remaining.count());
+            }
+            const int r = next_idle_line(wait_ms);
             if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
             got = r == 1;
             while (!got && !(got = try_next_line(line)) && disk.enabled()) {
@@ -239,7 +248,8 @@ Flow Runtime::dispatch() {
             }
             if (!pe.empty()) { emit_err("%s", pe.c_str()); return Flow::error; }
             prefault_during_idle();
-            if (r == 0 && idle_reclaim_pending && !got) {
+            if (r == 0 && idle_reclaim_pending && !got &&
+                Clock::now() - idle_reclaim_since >= std::chrono::milliseconds(kIdleReclaimDelayMs)) {
                 if (try_next_line(line)) {
                     got = true;
                 } else {
@@ -408,6 +418,7 @@ Flow Runtime::dispatch() {
     if (flow == Flow::next && !batch_on()) {
         slot_session(0).between_requests();
         idle_reclaim_pending = basalt::platform::ram_guard_idle_reclaim_enabled();
+        idle_reclaim_since = Clock::now();
     }
     return flow;
 }

@@ -1,4 +1,4 @@
-// tests/program/between_requests_test.cpp - Runtime::dispatch between_requests() hooks (CPU only):
+// tests/program/between_requests_test.cpp - Runtime::dispatch between_requests and idle reclaim hooks (CPU only):
 // fires once no batch slot is active after a solo request or final batch window, skips while decoding and on QUIT.
 #include "state.hpp"
 
@@ -32,8 +32,10 @@ struct TestRuntime final : Runtime {
     bool activate_on_request = false;
     bool finish_on_window = false;
     std::vector<int> idle_results{};
+    std::vector<int> wait_args{};
     std::vector<std::string> events{};
     bool queue_line_on_park = false;
+    bool advance_on_wait = false;
 
     TestRuntime(basalt::program::CommonOptions& opts, basalt::core::ModelFile& mf,
                 std::string& err_s, const int64_t& nv,
@@ -75,7 +77,9 @@ struct TestRuntime final : Runtime {
     }
     void kv_ceiling_note() override { events.push_back("idle_entry"); }
     int next_idle_line(int ms) override {
-        events.push_back("wait:" + std::to_string(ms));
+        events.push_back("wait");
+        wait_args.push_back(ms);
+        if (advance_on_wait && ms > 0) idle_reclaim_since -= std::chrono::milliseconds(ms);
         int r = -1;
         if (!idle_results.empty()) {
             r = idle_results.front();
@@ -145,37 +149,44 @@ void test_idle_reclaim_schedule() {
     CHECK(rt.dispatch() == Flow::next);
     CHECK(!rt.idle_reclaim_pending);
 
-    auto run_idle = [&]() {
+    auto run_idle = [&](std::vector<int> results) {
         rt.line.clear();
         rt.events.clear();
-        rt.idle_results = {0, 1};
+        rt.wait_args.clear();
+        rt.idle_results = results;
+        rt.advance_on_wait = true;
         return rt.dispatch();
     };
-    const std::vector<std::string> expect_no_reclaim = {
-        "idle_entry", "expire", "wait:1000", "park:0", "wait:-1"};
-    CHECK(run_idle() == Flow::quit);
-    CHECK(rt.events == expect_no_reclaim);
+    const std::vector<std::string> expect_sequence = {"idle_entry", "expire", "wait", "park:0", "wait"};
+    CHECK(run_idle({0, 1}) == Flow::quit);
+    CHECK(rt.events == expect_sequence);
+    CHECK(rt.wait_args == std::vector<int>({1000, -1}));
     CHECK(!rt.idle_reclaim_pending);
 
-    // Simulate a host with a pending idle reclaim: it uses the existing wait and runs after parking, with no extra wait.
+    // A pending reclaim extends only the existing wait and runs after parking once the idle threshold is reached.
     rt.idle_reclaim_pending = true;
-    const std::vector<std::string> expect_reclaim = {
-        "idle_entry", "expire", "wait:1000", "park:1", "wait:-1"};
-    CHECK(run_idle() == Flow::quit);
-    CHECK(rt.events == expect_reclaim);
+    rt.idle_reclaim_since = Clock::now();
+    CHECK(run_idle({0, 1}) == Flow::quit);
+    const std::vector<std::string> expect_reclaim_sequence = {"idle_entry", "expire", "wait", "park:1", "wait"};
+    CHECK(rt.events == expect_reclaim_sequence);
+    CHECK(rt.wait_args.size() == 2);
+    CHECK(rt.wait_args[0] > 4900 && rt.wait_args[0] <= 5000);
+    CHECK(rt.wait_args[1] == -1);
     CHECK(!rt.idle_reclaim_pending);
 
     // Input arriving after the timeout is consumed before reclaim; pending stays for a later idle interval.
     rt.in_lines.clear();
     rt.idle_reclaim_pending = true;
+    rt.idle_reclaim_since = Clock::now();
     rt.queue_line_on_park = true;
     rt.line.clear();
     rt.events.clear();
+    rt.wait_args.clear();
     rt.idle_results = {0};
     CHECK(rt.dispatch() == Flow::quit);
-    const std::vector<std::string> expect_late_input = {
-        "idle_entry", "expire", "wait:1000", "park:1"};
+    const std::vector<std::string> expect_late_input = {"idle_entry", "expire", "wait", "park:1"};
     CHECK(rt.events == expect_late_input);
+    CHECK(rt.wait_args.size() == 1 && rt.wait_args[0] > 4900 && rt.wait_args[0] <= 5000);
     CHECK(rt.idle_reclaim_pending);
 }
 
