@@ -8,6 +8,7 @@
 #include "basalt/kernels/tp_rows10.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/clock.hpp"
+#include "basalt/platform/system.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 
 #include <algorithm>
@@ -505,6 +506,8 @@ void Session::tensor_draft_head(const void* packed, int rows, float* logits, cud
 // wait for its card, and the card for the other one's kernel, which is not out yet: the first window of a set of kernels is
 // captured once and the graph dropped, which loads them with both cards idle. `shape` names a solo window's kernels, a batch
 // window's follow from its rows.
+// Where the driver queues launches (WDDM), one costs more than a graph holds the window up: there a solo window keeps its
+// graphs, one a card, and is replayed.
 // `tree`: a tree window (tree_window), whose key tables forward staged in tree_h_ and on the main card; the other card gets
 // its own copy.
 bool Session::tensor_window(int rows, int head, float* logits, uint64_t shape, std::string& err, bool tree) {
@@ -524,16 +527,25 @@ bool Session::tensor_window(int rows, int head, float* logits, uint64_t shape, s
         const bk::PdlScope pdl(true, first);
         f(r);
     };
-    if (ts.loaded.insert(view_ ? 1ull << 63 | (uint64_t) rows : shape).second) {   // kernels no window has run
+    static const bool batched = platform::gpu_memory_pages();   // the driver that pages also queues its launches
+    const bool replay = batched && !view_;
+    auto kept = tensor_graphs_.find(shape);
+    if (replay ? kept == tensor_graphs_.end()
+               : ts.loaded.insert(view_ ? 1ull << 63 | (uint64_t) rows : shape).second) {   // kernels no window has run
         if (cudaStreamSynchronize(stream_) != cudaSuccess || !ts.sync()) {
             err = "a card's stream failed before a window of new kernels";
             return false;
         }
+        std::vector<core::CapturedGraph> graphs(kTensorCards);
         for (int r = kTensorCards - 1; r >= 0; --r) {
             const core::OnDevice on(ts.devs[r]);
             const cudaStream_t st = r == 0 ? stream_ : ts.stream1;
-            core::CapturedGraph load;
+            core::CapturedGraph& load = graphs[(size_t) r];
             if (!load.begin(st, err)) return false;
+            if (replay) {   // a replay has the marks it was captured with: they count from 1 again, over cleared ones
+                ts.ready_seq[r] = 0;
+                cudaMemsetAsync(ts.ready[r], 0, (size_t) (g_.n_embd + 127) / 128 * sizeof(uint32_t), st);
+            }
             run(r, true, [&](int) { tensor_begin(r, rows); });
             run(r, false, [&](int) {
                 for (int l = 0; l < g_.n_layers; ++l) tensor_layer(l, r, rows, tree);
@@ -541,6 +553,14 @@ bool Session::tensor_window(int rows, int head, float* logits, uint64_t shape, s
             });
             if (!load.end(st, err)) return false;
         }
+        if (replay) kept = tensor_graphs_.emplace(shape, std::move(graphs)).first;
+    }
+    if (replay) {
+        for (int r = kTensorCards - 1; r >= 0; --r) {
+            const core::OnDevice on(ts.devs[r]);
+            if (!kept->second[(size_t) r].launch(r == 0 ? stream_ : ts.stream1, err)) return false;
+        }
+        return check(err);
     }
     for (int r = kTensorCards - 1; r >= 0; --r) run(r, true, [&](int) { tensor_begin(r, rows); });
     for (int l = 0; l < g_.n_layers; ++l)
