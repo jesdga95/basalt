@@ -412,7 +412,8 @@ __device__ __forceinline__ void kv_post_dev(const QsaDecKvPost& a, int n, int n_
                 a.v_pool[rowp * HD + d] = f16_from_f32(basalt::kernels::q8_1_finite(v));
             }
             if (a.host.k_pool != nullptr) {
-                const long long rowp = ((pos / page_size) * n_kv + h) * page_size + (pos % page_size);
+                const long long hblk = a.host.ring_blocks > 0 ? ((pos / page_size) % a.host.ring_blocks) : (pos / page_size);
+                const long long rowp = (hblk * n_kv + h) * page_size + (pos % page_size);
                 a.host.k_pool[rowp * HD + d] = f16_from_f32(basalt::kernels::q8_1_finite(y));
                 a.host.v_pool[rowp * HD + d] = f16_from_f32(basalt::kernels::q8_1_finite(v));
             }

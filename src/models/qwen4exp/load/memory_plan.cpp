@@ -59,7 +59,7 @@ constexpr uint64_t kMiB = 1ull << 20;
 
 // The session sizes use the same KV format and resident window as run_engine. Clear both on the way out.
 struct KvSwitches {
-    KvSwitches(const std::string& kv, int64_t resident, const std::string& disk_dir, int window_rows) {
+    KvSwitches(const std::string& kv, int64_t resident, const std::string& disk_dir, int window_rows, int shared_slots = 1) {
         basalt::core::qsa_set_kv_int8(kv == "int8");
         basalt::core::qsa_set_kv_fp4(kv == "nvfp4");
         basalt::core::qsa_set_kv_hybrid(kv == "k8v4");
@@ -68,6 +68,7 @@ struct KvSwitches {
         basalt::core::qsa_set_kv_disk_dir(disk_dir);
         // the streamed KV's floor and the disk's staging follow the window this run resolves
         basalt::core::qsa_set_kv_window_rows(window_rows);
+        basalt::core::qsa_set_kv_shared_slots(shared_slots);
     }
     ~KvSwitches() {
         basalt::core::qsa_set_kv_int8(false);
@@ -77,6 +78,7 @@ struct KvSwitches {
         basalt::core::qsa_set_kv_resident(0);
         basalt::core::qsa_set_kv_disk_dir("");
         basalt::core::qsa_set_kv_window_rows(0);   // back to main's 8
+        basalt::core::qsa_set_kv_shared_slots(1);
     }
 };
 
@@ -566,7 +568,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // every size below is the asked KV format's: the sessions', the floor's conversations' (read by plan_kv_floor) and the
     // drafter's.  The window width follows the asked batch: if the run's slots fall back to solo, the start narrows
     // --spec back to this window (sessions.cpp) and never widens past it, so no run outgrows the sized page tables
-    const KvSwitches kv_switches(ask.kv, raw_o.kv_resident, raw_o.kv_disk, cli::kv_stream_window_rows(raw_o));
+    const int plan_shared =
+        (raw_o.serve && raw_o.batch > 1 && cli::kv_has_batch_kernels(ask.kv, (int) raw_o.kv_resident)) ? raw_o.batch : 1;
+    const KvSwitches kv_switches(ask.kv, raw_o.kv_resident, raw_o.kv_disk, cli::kv_stream_window_rows(raw_o),
+                                 plan_shared);
     const PlanPack& k = ask.reads->get<PlanPack>([&](PlanPack& t) { read_pack(ask, raw_o, split, t); });
     if (!k.reason.empty()) {
         p.reason = k.reason;
@@ -695,10 +700,11 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         if (!o.kv_disk.empty() && (ask.kv == "int8" || ask.kv == "fp16" || ask.kv == "nvfp4") &&
             o.kv_resident > 0 && g.n_qsa_layers() > 0) {
             const basalt::kernels::QsaShapes sh = basalt::core::qsa_shapes(g);
+            const int n_disk_slots = std::max(basalt::core::qsa_kv_shared_slots(), 1);
             const int64_t pages = (want + sh.page_size - 1) / sh.page_size;
             const int64_t slots =
                 (std::max(o.kv_resident, basalt::core::qsa_kv_resident_min()) + sh.page_size - 1) / sh.page_size;
-            if (slots < pages) {
+            if (slots < pages * (int64_t) n_disk_slots) {
                 const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
                 const int n_qsa = (int) std::max<int64_t>(g.n_layers / I, g.n_qsa_layers() > 0 ? 1 : 0);
                 const basalt::kernels::KvDiskBytes b = basalt::kernels::kv_disk_bytes(
@@ -706,7 +712,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                     basalt::kernels::kv_disk_staging_blocks(sh, basalt::core::qsa_kv_window_rows()),
                     ask.kv == "fp16"   ? basalt::kernels::kKvF16
                     : ask.kv == "nvfp4" ? basalt::kernels::kKvQ4
-                                        : basalt::kernels::kKvInt8);
+                                        : basalt::kernels::kKvInt8, n_disk_slots);
                 p.host.pinned += b.pinned;
                 p.host.pageable += b.pageable;
                 c.workspace += b.vram;
