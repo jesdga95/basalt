@@ -378,7 +378,7 @@ void test_rejects_tensor_shape_and_offset_errors(const std::string& tmpdir) {
         {"neg_shape_wrap.safetensors",
          R"({"conv_off":{"dtype":"I64","shape":[9223372036854775808],"data_offsets":[0,0]}})",
          0,
-         "negative shape"},
+         "malformed tensor entry"},  // The scanner rejects values above INT64_MAX before shape validation.
         {"neg_shape.safetensors",
          R"({"conv_off":{"dtype":"I64","shape":[-1],"data_offsets":[0,0]}})",
          0,
