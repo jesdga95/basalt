@@ -215,6 +215,7 @@ struct PrefillCallbacks {
     std::function<void(int)> live;       ///< an estimate from a driver thread inside a chunk
     std::function<bool()> stop;          ///< true ends the read at a chunk's end
     int total_tokens = 0;                ///< what the whole prompt still has to read, this part included: sizes the workspaces
+    PrefillDrop* drop = nullptr;         ///< optional: this part may be given up. A model that cannot do so leaves it alone
 };
 
 struct PrefillRequest : PrefillCallbacks {

@@ -1,6 +1,8 @@
 // src/models/deepseek41/session_prompt.cpp - Session prompt prefill: chunks, images, embeddings, the prompt path open and close, and the feature taps.
 #include "models/deepseek41/session_internal.hpp"
 
+#include "basalt/core/checkpoint_transfer.hpp"
+
 namespace basalt::models::deepseek41 {
 
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
@@ -70,8 +72,24 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             if (split_) prefill_->open_split_shares(plan_tokens, /*allow_skip=*/r.rows_after >= 0);
             tap_features();
             kv_valid_ = std::min(kv_valid_, r.pos);
+            core::RunningState start;   // of a part that may be given up
+            std::vector<uint8_t> start_bytes;
+            if (r.drop) {
+                const core::OnDevice here(cs_[0].dev);
+                running_regions(start);
+                start_bytes.resize(start.bytes());
+                if (!core::running_copy_out(start, start_bytes.data(), err)) return prompt_failed(err);
+            }
             if (!prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, r, r.next_tokens, r.next_n))
                 return prompt_failed(err);
+            if (r.drop && r.drop->dropped) {   // its cells lie behind r.pos, where the next part writes them anew
+                reopen_plan_ = plan_tokens;
+                close_prompt_path(/*reset_prompt=*/false);
+                const core::OnDevice here(cs_[0].dev);
+                if (!core::running_copy_in(start, start_bytes.data(), err)) return prompt_failed(err);
+                for (int c = 0; c < nc_; ++c) op_[(size_t) c]->turn_restored();
+                return {};
+            }
             kv_valid_ = (int64_t) hist_.size();
             if (prefill_->left_rows()) whole_from_ = prefillp::whole_from(r.pos + r.n_tokens + r.rows_after, kWindow);
             if (!r.more) {

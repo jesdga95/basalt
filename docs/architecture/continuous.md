@@ -205,7 +205,10 @@ send its first token from its own prompt read; it then waits with the others for
 
 With no slot running, an admission reads in parts of `prefill_alone_rows`, and can give way to a shorter request between two.
 A model with wide parts can end the first one sooner (`prefill_alone_first_rows`), so that a request that comes right behind a long
-one does not wait for a wide part; a read that gave way goes on with the wide parts it would have had.
+one does not wait for a wide part; a read that gave way goes on with the wide parts it would have had. A shorter request that comes
+while less than half of a wide part's layers are done does not wait for its end either: the part is given up
+(`PrefillRequest::drop`), the model puts its state back to the part's start, and the request gets its turn there. The read then goes
+on with a part on the finer grid, which is never given up, so it gets on however many requests come.
 A first or last part shorter than `prefill_alone_min_rows` (0 by default) is read with its neighbor: Qwen3.8-Flash-Next and
 Qwen4-35B-A3B compute a chunk of fewer than 2048 rows on another expert path, with other rounding, so a short part would
 change the read's bits. They only advertise the alone grid on one card when the current residency table and verifier

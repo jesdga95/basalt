@@ -164,6 +164,12 @@ void prompt_windows() {
         check(plan(10000, 40000, false).end == 24576, "a part that starts off the grid ends on it, within the model's chunk");
         const PromptGridSlice r = plan_prompt_grid(0, 40000, true, true, 4096, 16384, kInf, false, 0, 0, 8192, true);
         check(r.end == 4096 && r.between, "beside running slots the parts stay on the window grid");
+        // a wide part may be given up for a request that comes while it is read; the part after it ends on the finer grid and may not
+        check(!part_may_drop(a, 0, 8192, false) && part_may_drop(b, 8192, 8192, false) && part_may_drop(c, 24576, 8192, false),
+              "only a part longer than the finer grid's is given up");
+        const PromptGridSlice d = plan(8192, 40000, true);
+        check(d.end == 16384 && !part_may_drop(d, 8192, 8192, false), "the read gets on by a part of the finer grid after that");
+        check(!part_may_drop(r, 0, 8192, true) && !part_may_drop(b, 8192, 0, false), "not beside running slots, not without a finer grid");
         // with both grids equal (--reproducible) every read is cut as on the one grid, wherever it starts
         bool same = true;
         for (int64_t at = 0; at < 40000; at += 509)

@@ -38,12 +38,8 @@ void Session::save_profile(const char* why) {
     }
 }
 
-model::Result Session::running_state(int64_t pos, bool save, core::RunningState& s) {
-    if (!ops_) return {model::Status::NotImplemented, "no state yet"};
-    if (save) {
-        if (!prefillp::may_save(pos, whole_from_)) return {model::Status::Error, kSkippedRows};
-        sync_rewind(pos);
-    }
+// What a chunk or a window writes over: the cards' rings and compressors.
+void Session::running_regions(core::RunningState& s) const {
     op_[(size_t) 0]->turn_regions(s.regions);
     s.stream = stream_on(0);
     if (split_) {   // the head card's pieces follow the others in the checkpoint's bytes, moved on their own card
@@ -51,6 +47,15 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
         s.peer_stream = stream_on(head_);
         s.peer_device = cs_[(size_t) head_].dev;
     }
+}
+
+model::Result Session::running_state(int64_t pos, bool save, core::RunningState& s) {
+    if (!ops_) return {model::Status::NotImplemented, "no state yet"};
+    if (save) {
+        if (!prefillp::may_save(pos, whole_from_)) return {model::Status::Error, kSkippedRows};
+        sync_rewind(pos);
+    }
+    running_regions(s);
     return {};
 }
 

@@ -173,6 +173,7 @@ public:
     model::Result prepare() override;
     size_t running_bytes() const override;
     // session_state.cpp
+    void running_regions(core::RunningState& s) const;
     model::Result running_state(int64_t pos, bool save, core::RunningState& s) override;
     model::Result running_restored(int64_t pos, const uint8_t*) override;
     model::Result set_low_memory(bool low, int64_t& expert_slots) override;

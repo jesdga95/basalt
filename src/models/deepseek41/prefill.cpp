@@ -333,6 +333,8 @@ public:
                 }
             }
             core::progress_at("deepseek41 prefill: preparing chunk from token", pos0 + off);
+            // only a part that is one chunk: what an earlier chunk of it has written could not be put back
+            drop_ = n <= cap_ ? callbacks.drop : nullptr;
             // Queued layer ticks borrow this call's live callback until the streams finish.
             struct DrainOnFailure {
                 PrefillImpl* owner;
@@ -344,6 +346,7 @@ public:
                                 : chunk(tokens ? tokens + off : nullptr,
                                         embd ? embd + (size_t) off * g_.n_embd : nullptr, T, pos0 + off, off, hist,
                                         next_ptr, next_T, callbacks.live);
+            if (!ok && drop_ && drop_->dropped) return true;   // given up: Session puts the chunk's start back
             if (!ok) {
                 err = err_.empty() ? "deepseek41: prefill failed" : err_;
                 return false;
@@ -705,6 +708,11 @@ private:
         // a host function queued after each layer reports the layers done when the GPU gets there: no synchronization
         ticks_.resize((size_t) n_run);
         for (int il = 0; il < n_run; ++il) {
+            // Every layer streams its experts, so the layers done are the time spent: past the half it is sooner to finish.
+            if (drop_ && il > 0 && il < n_run / 2 && drop_->requested()) {
+                drop_->dropped = true;
+                return false;
+            }
             core::progress_at("deepseek41 prefill: submitting layer", il, pos0);
             const int card = m_.card_of(il);
             core::OnDevice here(dev_[(size_t) card]);
@@ -890,6 +898,7 @@ private:
     std::string err_;
     std::string dump_dir_;
     bool dual_ready_ = false;
+    model::PrefillDrop* drop_ = nullptr;   // the part at work may be given up
 };
 
 #include "prefill_split_shares.hpp"

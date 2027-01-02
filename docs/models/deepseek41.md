@@ -269,8 +269,9 @@ compressed caches come from the same pool as the conversation grows; the expert 
 context, as with one slot. A slot's prompt reads in 4,096-token chunks of the canonical grid with the other slots' windows between
 them ([continuous batching](../architecture/continuous.md#experts-in-ram)). While no other slot writes, it reads up
 to the next multiple of 8,192 tokens first and from there in the largest chunks the cards hold (16,384 tokens at most), so its
-experts stream fewer times; a shorter request that waits gets its turn at a chunk's end. With `--reproducible` all of these chunks
-end at multiples of 8,192. With experts in RAM a batch's rows reach other experts
+experts stream fewer times; a shorter request that waits gets its turn at a chunk's end, or at once when less than half of a larger
+chunk is done (that chunk is read again later, 8,192 tokens first). With `--reproducible` all of these chunks end at multiples of
+8,192. With experts in RAM a batch's rows reach other experts
 than one slot's window, so a request's tokens are not the same alone and batched.
 
 ## Lossy flags

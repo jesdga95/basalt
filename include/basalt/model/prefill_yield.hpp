@@ -13,6 +13,14 @@ struct PrefillYield {
     int chunk_rows = 0;
 };
 
+/// A long part that may be given up before its layers are through, because another request waits for its turn.
+struct PrefillDrop {
+    /// Asked between two layers while less than half of them are done. True: give the part up.
+    std::function<bool()> requested;
+    /// Set when the part was given up: the read returns Ok, and the session stands at the part's start again as before it.
+    bool dropped = false;
+};
+
 /// Keep the original partition when a read continues: balancing the remainder would move its chunk boundaries.  A read
 /// that resumes with less room than it started with (a wide read resuming in prompt windows beside decoding slots)
 /// partitions its remainder anew.
