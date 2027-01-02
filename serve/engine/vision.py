@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -42,6 +43,32 @@ VIDEO_MAX_TOKENS = 8192                         # one video's merged tokens over
 # work that stall the server).
 PILLOW_FORMATS = ("JPEG", "PNG", "BMP", "GIF", "WEBP", "TIFF", "AVIF", "HEIF", "TGA", "PPM", "QOI")
 _decodes = threading.Semaphore(4)               # reads run outside the request turn: this bounds Pillow's memory
+# A probe can hang past its timeout on a loaded machine without the engine ever having answered: it is retried
+# before its failure is taken at face value, which would refuse a model or keep a flag the model lacks.
+PROBE_TIMEOUT_S = 60.0
+PROBE_ATTEMPTS = 3
+PROBE_RETRY_DELAY_S = 2.0
+
+
+def _run_probe(cmd: list[str]) -> subprocess.CompletedProcess:
+    """`subprocess.run` of one engine probe, retrying a transient spawn failure or timeout (`run` kills and waits
+    for the child itself); raises the last error once the attempts are used."""
+    last: Exception | None = None
+    for attempt in range(PROBE_ATTEMPTS):
+        try:
+            return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                  timeout=PROBE_TIMEOUT_S, creationflags=lifeline.console_flags())
+        except (FileNotFoundError, NotADirectoryError, PermissionError, IsADirectoryError):
+            # Waiting on each flag cannot fix a bad engine path or missing execute permission.
+            raise
+        except (OSError, subprocess.SubprocessError) as e:
+            if isinstance(e, OSError) and e.errno == errno.ENOEXEC:
+                raise  # Retrying the same binary cannot fix its executable format.
+            last = e
+            if attempt + 1 < PROBE_ATTEMPTS:
+                time.sleep(PROBE_RETRY_DELAY_S * (attempt + 1))
+    assert last is not None
+    raise last
 
 
 def model_plan(engine_bin: str, path: str, value, words: list[str], mode=None, share=None) -> dict:
@@ -53,7 +80,7 @@ def model_plan(engine_bin: str, path: str, value, words: list[str], mode=None, s
     cmd = [engine_bin, "--model", path, *words, "--gpu-plan"] + (["--gpu", text] if text else []) + \
         (["--gpu-mode", mode_text] if mode_text else []) + (["--gpu-share", share_text] if share_text else [])
     try:
-        run = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+        run = _run_probe(cmd)
     except (OSError, subprocess.SubprocessError):
         raise ValueError(f"{engine_bin} could not check this model's flags") from None
     errors = [ln.split("error: ", 1)[1].strip() for ln in run.stderr.splitlines() if "error: " in ln]
@@ -72,8 +99,7 @@ def flag_refused(engine_bin: str, path: str, group: list[str]) -> bool:
     """Whether the model refuses the flag. Trailing help exits after parsing the group, before GPU planning."""
     # Keep dry-run mode even if an incomplete group consumes the help argument as its value.
     try:
-        run = subprocess.run([engine_bin, "--model", path, "--gpu-plan", *group, "--help"], capture_output=True, text=True,
-                             encoding="utf-8", errors="replace", timeout=60)
+        run = _run_probe([engine_bin, "--model", path, "--gpu-plan", *group, "--help"])
     except (OSError, subprocess.SubprocessError):
         return False
     return f"unknown argument: {group[0]}" in run.stderr
@@ -600,8 +626,8 @@ class Vision:
             finally:
                 _unlink_quietly(vid)
                 _unlink_quietly(part)                                  # a failed resume may have written earlier groups
-            self.videos[key] = rows
             blob, _ = self._remember(key, out, rows.groups * rows.rows)
+            self.videos[key] = rows
             _note_stats(stats, False)
             return self._carried(key, blob)
 
@@ -689,17 +715,17 @@ class Vision:
             tag = uuid.uuid4().hex[:8]
             directory = self._ensure_workdir()
             img, part, out = directory / f"{key}-{tag}.img", directory / f"{key}-{tag}.part", directory / f"{key}.sve"
-            img.write_bytes(data)
             try:
+                img.write_bytes(data)
                 line = self._enc(img, part)
-            finally:                                                   # also when the pipe is gone
+                if not line.startswith("OK"):
+                    reason = line[4:] if line.startswith("ERR") else "the vision encoder stopped"
+                    raise ValueError("the image could not be read: " + reason)
+                info = debug.encoded(line)
+                os.replace(part, out)
+            finally:
                 _unlink_quietly(img)
-            if not line.startswith("OK"):
                 _unlink_quietly(part)
-                raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
-                                                                     "the vision encoder stopped"))
-            os.replace(part, out)                                      # published whole: a reader never sees half of it
-            info = debug.encoded(line)
             blob, _ = self._remember(key, out, info.tokens, info.fit)
             debug.note(info)
             _note_stats(stats, False)
@@ -731,8 +757,12 @@ class Vision:
     def _remember(self, key: str, out: Path, n: int, fit: tuple[int, int] | None = None) -> tuple[bytes, int]:
         """Publish an encoder's answer: read and digest its bytes ONCE, and hand them back, so the request that
         published them sends the very bytes it verified rather than trusting a later read of a Low-writable file."""
-        blob = out.read_bytes()
-        self.cache[key] = (out, n, len(blob), hashlib.sha256(blob).hexdigest())
+        try:
+            blob = out.read_bytes()
+            self.cache[key] = (out, n, len(blob), hashlib.sha256(blob).hexdigest())
+        except BaseException:
+            _unlink_quietly(out)   # no cache entry owns the renamed file yet
+            raise
         if fit is not None:
             self.__dict__.setdefault("_fits", {})[key] = fit
         self.cache_bytes += len(blob)

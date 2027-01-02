@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import multiprocessing
 import pathlib
 import sys
 import tempfile
@@ -91,7 +90,7 @@ def verify(pack: str, checkpoint: str, workers: int = 16) -> bool:
 
     if m.read("experts.layout") != experts.layout_text():
         bad("experts.layout differs from the release's")
-    with tempfile.TemporaryDirectory() as tmp, M.drain_on_convert_error(multiprocessing.Pool(max(1, workers))) as pool:
+    with tempfile.TemporaryDirectory() as tmp, M.drain_on_convert_error(S.worker_pool(max(1, workers))) as pool:
         tokenizer.extract_metadata(kv, pathlib.Path(tmp))   # as the converter does: it adds the tokenizer's keys to kv
         if kv != meta["gguf_kv"]:
             bad("meta.gguf_kv differs from the one the release gives")

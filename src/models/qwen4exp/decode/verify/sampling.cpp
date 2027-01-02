@@ -36,9 +36,7 @@ int Verifier::head_keep() const {
     if (head_adapted()) return 0;
     if (!head_sampling_) return 1;   // the recorded greedy pick only
     if (sampling_.logit_bias != nullptr) return 0;
-    if (hist_d_ != nullptr && sampling_.penalty_last_n > 0 &&
-        (sampling_.penalty_repeat != 1.0f || sampling_.penalty_freq != 0.0f || sampling_.penalty_present != 0.0f))
-        return 0;
+    if (hist_d_ != nullptr && penalized(sampling_)) return 0;
     if (phase_.active() ? sampling_.think_temperature <= 0.0f : (sampling_.greedy || sampling_.temperature <= 0.0f))
         return 1;
     const int n = sampler_list_len(sampling_.top_k, (int) n_vocab_);

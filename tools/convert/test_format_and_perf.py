@@ -508,7 +508,11 @@ class ModelFileAppendUndoTest(unittest.TestCase):
                     append_section(*args)
             self.assertEqual(pack.stat().st_size, len(before))
             self.assertEqual(pack.read_bytes()[:HEADER_BYTES], before[:HEADER_BYTES])
-            self.assertFalse(undo.exists())
+            # The writer did not publish a new header, but another write damaged the old metadata.
+            self.assertEqual((undo / "meta.bin").read_bytes(), b'{"v":1}')
+            self.assertEqual((undo / "header.bin").read_bytes(), before[:HEADER_BYTES])
+            model_file.undo_append(str(pack), str(undo))
+            self.assertEqual(pack.read_bytes(), before)
 
     def test_undo_append_refuses_wrong_pack_and_corrupt_undo_files(self):
         with tempfile.TemporaryDirectory() as tmp:

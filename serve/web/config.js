@@ -153,29 +153,43 @@ const BTConfig = typeof document === "undefined" ? null : (function () {
     draw();
   }
   // the edit on the file as it is now; where both changed the same lines the person picks. True when the draft took the change
-  async function merge() {
+  let merging = null, validating = null;
+  async function merge(side) {
+    if (busy || (side ? !over || merging : over)) return false;
+    const request = {};
+    validating = null; merging = request;
     const text = draft, card = adding, p = card && card.card.p;
-    const ask = () => post("merge", { base: file.text, text, picks, ...(p ? { target: p.target, ...BTChat.change(p) } : {}) });
+    const current = () => merging === request && shown && text === draft;
+    let answers = side ? [...picks, side] : [];
+    const ask = () => post("merge", { base: file.text, text, picks: answers, ...(p ? { target: p.target, ...BTChat.change(p) } : {}) });
     try {
       let got = await ask();
-      if (over && picks.length && got.revision !== over.revision) { picks = []; got = await ask(); }
-      if (text !== draft || !shown) return false;            // typed meanwhile: the check after it comes back here
+      if (!current()) return false;
+      if (over && answers.length && got.revision !== over.revision) {
+        answers = []; got = await ask();
+        if (!current()) return false;
+      }
       moved = !got.base && !card;
       if (got.wait) { adding = null; if (card) say(t("cfg.waits")); draw(); return false; }
       if (got.rows) {
+        say("");
+        picks = answers;
         const first = !over || picks.length > over.picks;
         over = { ...got, picks: picks.length }; draw(); if (first) reveal(".cl.pick");
         return false;
       }
       const lines = cfgAdded(cfgDiff(text, got.text)), at = place();
       file = { ...file, text: got.base, revision: got.revision };
-      if (card && !picks.includes("mine")) carried = { m: card, rows: cfgDiff(text, got.text), text: got.text };
+      if (card && !answers.includes("mine")) carried = { m: card, rows: cfgDiff(text, got.text), text: got.text };
       over = adding = null; picks = []; check = null; keep(text, at); draft = got.text;
       say(!dirty() ? "" : t(card ? "cfg.suggests" : "cfg.merged"));
       mark(lines, false); if (at !== null) caret(got.text.startsWith(text.slice(0, at)) ? at : got.text.endsWith(text.slice(at)) ? got.text.length - text.length + at : Math.min(at, draft.length));
       later();
       return true;
-    } catch (e) { adding = null; say(e.message, true); draw(); return false; }
+    } catch (e) {
+      if (current()) { if (!side) adding = null; say(e.message, true); draw(); }
+      return false;
+    } finally { if (merging === request) merging = null; }
   }
 
   /* ---- Salty ---- */
@@ -228,6 +242,8 @@ const BTConfig = typeof document === "undefined" ? null : (function () {
     changed(at, e.isComposing);
   }
   function changed(at, composing) {
+    validating = null;
+    if (!over) merging = adding = null;
     done = new Set(); say("");
     if (composing) {                                        // an input method is at work in the field: its lines as they stand
       const old = rows.filter(r => r[0] === "-"); let k = 0;
@@ -246,21 +262,25 @@ const BTConfig = typeof document === "undefined" ? null : (function () {
   // what the server says about the draft; true while nothing is wrong and it is still the text that was asked about
   async function ask() {
     clearTimeout(checking);
-    const text = draft;
+    const text = draft, request = {};
+    validating = request;
+    const current = () => validating === request && shown && text === draft;
     if (!dirty()) { check = null; moved = false; draw(); return false; }
     try {
       const got = await post("check", { text });
-      if (text !== draft) return false;
+      if (!current()) return false;
       check = got;
       if (got.revision !== file.revision) { await merge(); return false; }
       draw();
       return !wrong();
-    } catch (e) { if (text === draft) { say(e.message, true); draw(); } return false; }
+    } catch (e) { if (current()) { say(e.message, true); draw(); } return false; }
   }
   async function save() {
     if (busy || over) return;
     if (drawn()) return BTChat.apply(salty.m);
+    merging = adding = null;                               // save the visible draft, abandon an earlier card request
     if (!dirty() || !await ask()) return;                   // a change on disk stops here too: its lines are seen first
+    if (!shown || busy || over || merging || !dirty()) return;
     const text = draft;
     busy = true; draw();
     try {
@@ -283,8 +303,7 @@ const BTConfig = typeof document === "undefined" ? null : (function () {
     reveal(`.cl:nth-child(${row(n) + 1})`);
   }
   const row = n => { let k = 0; return rows.findIndex(r => r[0] !== "-" && ++k === n); };       // where line n of the draft is drawn
-  const pick = side => { picks.push(side); merge(); };
-  const ACTIONS = { save, close: () => close(), mine: () => pick("mine"), theirs: () => pick("file"), go: b => jump(+b.dataset.n) };
+  const ACTIONS = { save, close: () => close(), mine: () => merge("mine"), theirs: () => merge("file"), go: b => jump(+b.dataset.n) };
 
   /* ---- the names of the keys, while one is typed ---- */
   let names = [], chosen = 0;
@@ -376,7 +395,12 @@ const BTConfig = typeof document === "undefined" ? null : (function () {
       if (e.key !== "Escape" || !shown || asking || names.length || e.isComposing || e.target.closest?.("#chat .pk")) return;
       e.preventDefault(); e.stopPropagation(); close();
     }, true);
-    pane.addEventListener("click", e => { const b = e.target.closest("[data-a]"); if (b && b.getAttribute("aria-disabled") !== "true") ACTIONS[b.dataset.a](b); });
+    pane.addEventListener("click", e => {
+      const b = e.target.closest("[data-a]");
+      if (!b || b.getAttribute("aria-disabled") === "true") return;
+      if (e.detail > 1 && ["mine", "theirs"].includes(b.dataset.a)) return;
+      ACTIONS[b.dataset.a](b);
+    });
     const ta = $("textarea");
     ta.addEventListener("input", typed); ta.addEventListener("keydown", keydown); ta.addEventListener("beforeinput", beforeInput);
     ta.addEventListener("compositionend", () => { draft = cfgDraft(ta.value); changed(cfgOut(ta.value, ta.selectionStart)); });
@@ -390,7 +414,7 @@ const BTConfig = typeof document === "undefined" ? null : (function () {
   }
   // the footer's status: [the hexagon's state, the words, the line they are about]
   function status() {
-    if (over) return ["warn", t("cfg.against")];
+    if (over && !(bad && note)) return ["warn", t("cfg.against")];
     if (note) return [bad ? "bad" : "ok", note];
     if (drawn()) return ["ok", t("cfg.suggests")];
     const p = wrong() ? check.problems[0] : null;
@@ -465,7 +489,7 @@ const BTConfig = typeof document === "undefined" ? null : (function () {
     if (dirty()) { draft = file.text; file.revision = null; }
     moved = false; over = check = salty = want = adding = carried = null; picks = []; past = []; ahead = []; done = new Set(); say("");
     clearInterval(timer); clearTimeout(checking);
-    shown = false; host.hidden = true;
+    validating = merging = null; shown = false; host.hidden = true;
     document.body.classList.remove("cfg-on"); page().forEach(el => { el.inert = false; });
     if (reopen) BTChat.toggle(); else if (from) BTChat.focus(from); else document.querySelector('#top [data-k="config"]')?.focus();
   }

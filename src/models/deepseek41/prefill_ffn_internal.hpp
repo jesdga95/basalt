@@ -131,6 +131,10 @@ public:
     bool init(std::string& err, bool peer_windows);
     bool prime_files(int il, int rows, std::string& err) override;
     void chunk_layers(const std::vector<int>& tokens) override;
+    void forget_rows() override {
+        for (auto& layer : rows_seen_) std::fill(layer.begin(), layer.end(), 0u);
+    }
+    bool drop_ahead() override;
     bool prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* x, std::string& err) override;
     bool routed(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
                 std::string& err) override;
@@ -271,6 +275,24 @@ private:
         int64_t blob_lo = 0, blob_hi = 0;
     };
     Stage stage_[2];
+    // Copies ahead (all-STQ/EXL3 pack, one card, memory reads): the next layer's experts that only RAM holds, queued
+    // behind this layer's own copies so that they cross the bus while the next layer's attention runs
+    uint8_t* nx_buf_ = nullptr;                       // prefillp::kStqAhead slots; null: no copies ahead
+    std::vector<int16_t> nx_slot_;                    // [expert] its slot in nx_buf_ for layer nx_layer_, else -1
+    int nx_layer_ = -1;
+    std::vector<std::vector<uint32_t>> rows_seen_;    // [tier layer][expert] rows it had in the last chunk that ran the layer
+    cudaEvent_t nx_ready_ = nullptr, nx_free_ = nullptr;
+    bool nx_tried_ = false;
+    // What the count follows. Two sets of events by layer parity: the copies start, they end, the layer they are for reads them.
+    struct AheadTimes {
+        cudaEvent_t start = nullptr, end = nullptr, need = nullptr;
+        int layer = -1, copies = 0, rows = 0;
+        bool needed = false;
+    } nx_times_[2];
+    double nx_copy_ms_ = 0, nx_window_row_ms_ = 0;    // an expert's copy; from the copies' start to the need, a row of the layer
+    void read_ahead_times(AheadTimes& t);
+    void take_ahead();
+    void stq_copy_ahead(int il, cudaStream_t st);
     prefillp::EarlyExperts early_;
     int early_layer_ = -1;
     std::vector<std::vector<int>> recent_;   // first main-card experts of each layer in the previous chunk
@@ -359,6 +381,8 @@ private:
     core::FileReads stq_reads_;
     // The other packs' experts that neither a card nor the RAM tier holds.
     prefillp::PromptFileReads<core::FileReads> blob_reads_;
+    platform::FileCache prompt_cache() const;
+    bool open_reads(core::FileReads& reads, std::string& err);
     bool read_blobs(const std::vector<core::FileReads::Blob>& blobs, std::string& err);
     // Demand reads follow launch order. Drain them before the layer releases the ring, even on an early return.
     struct LayerFiles {

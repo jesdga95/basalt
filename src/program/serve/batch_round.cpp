@@ -574,7 +574,6 @@ bool Runtime::batch_round() {
                 gap_offload_ms += std::min(win_ms, std::max(0.0, w.parts.cpu_offload_ms));   // the offload inside gap_work_ms
             }
             if (!slot_window_finish(b, w)) return false;
-            stats_lookups_end();
         }
         return true;
     }

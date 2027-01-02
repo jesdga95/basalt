@@ -64,7 +64,8 @@ int main() {
           cudaSuccess);
     if (h_rows) {
         // Coordinated split RAM sharing (1 GPU, device = 0): balanced tight budget + asymmetric 0-demand.
-        const uint64_t one_ram = (uint64_t) kLayers * blob, tight = 22 * one_ram;
+        // Experts stay in the file, so every RAM place has its slack.
+        const uint64_t one_ram = (uint64_t) kLayers * (blob + core::policy::kPlaceSlack), tight = 22 * one_ram;
         auto make_sp = [&](int vram, uint64_t budget) {
             core::ExpertTierSpec sp;
             sp.area = "basalt test"; sp.name = "split-ram-test";

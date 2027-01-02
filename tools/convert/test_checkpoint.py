@@ -147,6 +147,74 @@ class CheckpointMtpHashTest(unittest.TestCase):
             self.assertEqual(updated, C.CheckpointMtp(C.Checkpoint(root)).source_sha256())
 
 
+class RoundBf16AndMtpNonFiniteTest(unittest.TestCase):
+    def test_round_bf16_keeps_nans_quiet_without_wrapping(self):
+        bits = np.array([
+            0x7F800000, 0xFF800000,                         # +inf, -inf
+            0x7F7F7FFF, 0x7F7F8000, 0xFF7F8000,             # max finite BF16, overflow to ±inf
+            0x7F800001, 0x7FFF8000, 0x7FFFFFFF,             # +NaN payloads (incl. wrap range)
+            0xFF800001, 0xFFFF8000, 0xFFFFFFFF,             # -NaN payloads (incl. wrap range)
+        ], dtype="<u4")
+        want = np.array([
+            0x7F80, 0xFF80,
+            0x7F7F, 0x7F80, 0xFF80,
+            0x7FC0, 0x7FFF, 0x7FFF,
+            0xFFC0, 0xFFFF, 0xFFFF,
+        ], dtype="<u2")
+        np.testing.assert_array_equal(C._round_bf16(bits.view("<f4")), want)
+
+    def _mtp(self, root: Path, extra: dict):
+        (root / "config.json").write_text(json.dumps({
+            "text_config": {"hidden_size": 8, "moe_intermediate_size": 4, "num_experts": 1},
+        }), encoding="utf-8")
+        tensors = {
+            "mtp.layers.0.mlp.experts.gate_up_proj": ("BF16", (1, 8, 8), b"\0" * 128),
+            "mtp.layers.0.mlp.experts.down_proj": ("BF16", (1, 8, 4), b"\0" * 64),
+            **extra,
+        }
+        write_safetensors(root / "model-00001-of-00001.safetensors", tensors)
+        return C.CheckpointMtp(C.Checkpoint(root))
+
+    def test_mtp_rejects_non_finite_and_bf16_overflow(self):
+        cases = (
+            ("f32_nan_wrap_pos", {"mtp.fc.weight": ("F32", (1, 1), np.array([0x7FFF8000], "<u4").tobytes())}, "non-finite"),
+            ("f32_nan_wrap_neg", {"mtp.fc.weight": ("F32", (1, 1), np.array([0xFFFF8000], "<u4").tobytes())}, "non-finite"),
+            ("f32_overflow", {"mtp.fc.weight": ("F32", (1, 1), np.array([0x7F7F8000], "<u4").tobytes())}, "overflows BF16"),
+            ("bf16_nan", {"mtp.fc.weight": ("BF16", (1, 1), np.array([0x7FC0], "<u2").tobytes())}, "non-finite"),
+            ("bf16_inf", {"mtp.norm.weight": ("BF16", (1,), np.array([0x7F80], "<u2").tobytes())}, "non-finite"),
+            ("fp8_nan", {
+                "mtp.fc.weight": ("F8_E4M3", (1, 1), bytes([0x7F])),
+                "mtp.fc.weight_scale_inv": ("F32", (1, 1), np.float32(1.0).tobytes()),
+            }, "non-finite"),
+        )
+        for label, extra, msg in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                mtp = self._mtp(Path(tmp), extra)
+                with self.assertRaisesRegex(S.ConvertError, msg):
+                    list(mtp.dense_chunks())
+
+    def test_mtp_bf16_matrix_stays_packed(self):
+        from unittest import mock
+        raw = np.array([0, 0x8000, 1, 0x8001, 0x7F7F, 0xFF7F], dtype="<u2").tobytes()
+        with tempfile.TemporaryDirectory() as tmp:
+            mtp = self._mtp(Path(tmp), {"mtp.fc.weight": ("BF16", (2, 3), raw)})
+            with mock.patch.object(S, "_bf16_to_f32", side_effect=AssertionError("widened a BF16 matrix")):
+                self.assertEqual(b"".join(mtp.dense_chunks()), raw)
+
+    def test_dense_chunks_checks_finiteness_before_emitting(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            mtp = self._mtp(Path(tmp), {"mtp.norm.weight": ("BF16", (1,), np.array([0], "<u2").tobytes())})
+            with mock.patch.object(mtp, "_bf16", return_value=np.array([0x7FC0], "<u2")):
+                with self.assertRaisesRegex(S.ConvertError, "non-finite"):
+                    list(mtp.dense_chunks())
+        with tempfile.TemporaryDirectory() as tmp:
+            mtp = self._mtp(Path(tmp), {"mtp.fc.weight": ("BF16", (1, 1), np.array([0], "<u2").tobytes())})
+            with mock.patch.object(mtp, "_bf16", return_value=np.array([[0xFF80]], "<u2")):
+                with self.assertRaisesRegex(S.ConvertError, "non-finite"):
+                    list(mtp.dense_chunks())
+
+
 class CheckpointDenseTest(unittest.TestCase):
     """A one-layer checkpoint at the real GDN head geometry with narrow matrices."""
 
@@ -216,10 +284,9 @@ class CheckpointDenseTest(unittest.TestCase):
         self.assertEqual(dn.bytes("blk.0.indexer.k_proj.weight").tobytes(), bf16(qk[512:]).tobytes())
 
     def test_quantized_streams(self):
-        import multiprocessing
         dn = C.CheckpointDense(C.Checkpoint(self.d), q6k=True, require_complete=False)
         L, v = self.L, self.v
-        with multiprocessing.Pool(2) as pool:
+        with S.worker_pool(2) as pool:
             z = b"".join(dn.chunks("blk.0.attn_gate.weight", pool))
             o = b"".join(dn.chunks("blk.0.ssm_out.weight", pool))
             dw = b"".join(dn.chunks("blk.0.ffn_down_shexp.weight", pool))
@@ -293,21 +360,19 @@ class QuantizedSourceTest(unittest.TestCase):
         return v * np.repeat(S.fp8_e4m3_table()[scales] * np.float32(scale2), 16, axis=1)
 
     def test_mxfp8_decodes_and_rounds_once(self):
-        import multiprocessing
         dn = C.CheckpointDense(C.Checkpoint(self.d), q6k=True, require_complete=False)
         L = self.L
         # a BF16 target: E4M3 codes times a power of two are exactly BF16, so the bytes must be exact
         self.assertEqual(dn.bytes("blk.0.ssm_alpha.weight").tobytes(),
                          bf16(self.decode_mx(L + "linear_attn.in_proj_a")[S.gdn_block_source()]).tobytes())
-        with multiprocessing.Pool(2) as pool:
+        with S.worker_pool(2) as pool:
             got = b"".join(dn.chunks("blk.0.attn_gate.weight", pool))
         want = self.decode_mx(L + "linear_attn.in_proj_z")[S.gdn_index(48 * S.GDN_HEAD, 0)]
         self.assertEqual(got, S.q6_k(want.reshape(-1)))
 
     def test_nvfp4_decodes_and_rounds_once(self):
-        import multiprocessing
         dn = C.CheckpointDense(C.Checkpoint(self.d), q6k=True, require_complete=False)
-        with multiprocessing.Pool(2) as pool:
+        with S.worker_pool(2) as pool:
             got = b"".join(dn.chunks("blk.0.ssm_out.weight", pool))
         want = np.ascontiguousarray(self.decode_nv(self.L + "linear_attn.out_proj")[:, S.gdn_index(48 * S.GDN_HEAD, 0)])
         self.assertEqual(got, S.q6_k(want.reshape(-1)))
@@ -343,12 +408,11 @@ class Fp8ScaleDialectsTest(unittest.TestCase):
         return S.fp8_e4m3_table()[codes] * (sc.reshape(rows, 1) if per_channel else sc[0])
 
     def check(self, scale_dt, per_channel):
-        import multiprocessing
         with tempfile.TemporaryDirectory() as tmp:
             self.d = Path(tmp)
             v = self.build(scale_dt, per_channel)
             dn = C.CheckpointDense(C.Checkpoint(self.d), q6k=True, require_complete=False)
-            with multiprocessing.Pool(2) as pool:
+            with S.worker_pool(2) as pool:
                 got = b"".join(dn.chunks("blk.0.attn_gate.weight", pool))
             self.assertEqual(got, S.q6_k(v[S.gdn_index(48 * S.GDN_HEAD, 0)].reshape(-1)))
             self.assertIn(scale_dt, dn.sources["blk.0.attn_gate.weight"])

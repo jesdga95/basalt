@@ -193,12 +193,12 @@ sys.path.insert(0, str(HERE.parent))   # for model_file, gguf_reader, tokenizer
 import arch as A  # noqa: E402
 import model_sections as S  # noqa: E402
 import qwen4moe_spec as Q4  # noqa: E402
-import tiktoken_tokenizer as TT  # noqa: E402
+from tiktoken_tokenizer import same_tokens  # noqa: E402
 from model_file import TENSOR_ALIGN, ModelFile  # noqa: E402
 from convert_args import checkpoint_model_type, parse_args  # noqa: E402
 from convert_job import (DryWriter, Job, MTP_LAYER_SECTIONS, die, fingerprint, mtp_lost_matrices,  # noqa: E402
                          mtp_lost_note, source_record)
-from convert_splice import (add_dense_i8, add_dspark, check_dspark, dspark_record, splice_dense_i8,  # noqa: E402
+from convert_splice import (add_dense_i8, add_dspark, dspark_record, dspark_source, splice_dense_i8,  # noqa: E402
                             splice_experts_mxfp8, splice_head_i8, splice_mtp, splice_one_copy, splice_ple)
 from convert_sources import from_checkpoint, from_exl3, requant_dense  # noqa: E402
 from convert_sources import exl3_meta  # noqa: E402,F401
@@ -259,14 +259,6 @@ def source_paths(given) -> list[Path]:
         die(str(e))
 
 
-def same_tokens(a, b) -> bool:
-    """Two token lists of one vocabulary: equal, except that an unused id may be `[PADn]` in one (llama.cpp's name) and
-    `<|reserved_token_n|>` in the other (tiktoken_tokenizer.py's, as in a pack built from the Qwen4 checkpoint)."""
-    if a is None or b is None or len(a) != len(b):
-        return a == b
-    return all(x == y or {x, y} == {f"[PAD{i}]", TT.reserved_name(i)} for i, (x, y) in enumerate(zip(a, b)))
-
-
 def convert(a) -> None:
     out = Path(a.out)
     if out.exists() and not a.force:
@@ -286,11 +278,8 @@ def convert(a) -> None:
         die(f"{arch.name} packs {'need' if arch.needs_hf_dir else 'take no'} --hf-dir")
     dspark = Path(a.dspark) if getattr(a, "dspark", None) else None
     draft_dir = dspark is not None and dspark.is_dir()
-    if dspark is not None:
-        if not arch.dspark_ok:
-            die(f"{arch.name} packs take no --dspark drafter")
-        if not draft_dir:
-            check_dspark(dspark)
+    if dspark is not None and not arch.dspark_ok:
+        die(f"{arch.name} packs take no --dspark drafter")
     vision = arch.side_sections and not a.no_vision
     if arch.mmproj_only and a.mmproj and not a.no_vision:
         vision = True
@@ -318,6 +307,7 @@ def convert(a) -> None:
 
     err = None
     model = None
+    draft = None
     try:
         print("reading the source GGUFs ...", flush=True)
         model = S.SourceModel(paths, frozenset(arch.own_sections) if base is not None else frozenset(),
@@ -327,7 +317,8 @@ def convert(a) -> None:
         own = {n: model.where[n][1] for n in arch.own_sections if n in model.where}
         if not arch.side_sections:
             arch.check(kv, own)
-        arch.check_tensors({n: t for n, _, _, _, t in tensors})
+        target_tensors = {n: t for n, _, _, _, t in tensors}
+        arch.check_tensors(target_tensors)
         for k, v in arch.sampling_kv.items():
             kv.setdefault(k, v)
         hf_meta = arch.hf_meta(hf_dir) if hf_dir else {}
@@ -352,6 +343,10 @@ def convert(a) -> None:
         if base is not None:
             if not same_tokens(base_meta.get("gguf_kv", {}).get("tokenizer.ggml.tokens"), kv.get("tokenizer.ggml.tokens")):
                 die(f"{a.sections_from}'s vocabulary differs from the GGUF's; its drafter and vision sections would not fit")
+        if base is not None or (dspark is not None and not draft_dir):
+            arch.check_drafter(base, kv, target_tensors)
+        if dspark is not None and not draft_dir:
+            draft, draft_digest = dspark_source(dspark, kv, dry=dry)
     except S.ConvertError as e:
         err = str(e)
     if err is not None:
@@ -466,10 +461,9 @@ def convert(a) -> None:
                 if dry:
                     job.chunks("mtp/experts", iter(()), mtp.expert_bytes)
                 else:
-                    import multiprocessing
                     workers = max(1, min(getattr(a, "workers", 16), S.MTP_NE))
                     if workers > 1:
-                        with multiprocessing.Pool(workers) as pool:
+                        with S.worker_pool(workers) as pool:
                             job.chunks("mtp/experts", mtp.expert_chunks(pool), mtp.expert_bytes)
                     else:
                         job.chunks("mtp/experts", mtp.expert_chunks(), mtp.expert_bytes)
@@ -489,9 +483,11 @@ def convert(a) -> None:
                         job.bytes(name, data)
                     else:
                         job.file(name, src, off, size)
-            if dspark and not draft_dir:
+            if draft is not None:
                 job.file("dspark/gguf", dspark)
-                draft_sources.append(source_record(dspark))
+                if not dry and w.entries[-1][2:] != (draft["size"], draft_digest):
+                    raise S.ConvertError(f"{dspark}: DSpark input changed while copying")
+                draft_sources.append(draft)
 
             sources = [source_record(p) for p in model.paths + ([mmproj] if vision and base is None else [])] + draft_sources
             meta = {

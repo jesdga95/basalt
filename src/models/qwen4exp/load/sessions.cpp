@@ -8,6 +8,7 @@
 #include "models/qwen4exp/cli/options.hpp"
 #include "context.hpp"
 #include "elastic_plan.hpp"
+#include "late_bytes.hpp"
 #include "split_budget.hpp"
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -262,6 +263,7 @@ int sessions(Context& context) {
         if (off != nullptr) {
             basalt::log::warn("basalt generate", "%d slots are off: %s", o.batch, off);
             o.batch = 0;
+            basalt::core::qsa_set_kv_shared_slots(1);
             cli::narrow_kv_window_to_sessions(o);   // solo windows must fit the KV sized for the slot run
         }
     }
@@ -288,6 +290,7 @@ int sessions(Context& context) {
                              dev, (long long) ((solo_b + slot_b) >> 20), (long long) (fb >> 20));
                 slot_limit = slot_limit_info("whole_context_slot_does_not_fit", dev, solo_b + slot_b, fb);
                 o.batch = 0;
+                basalt::core::qsa_set_kv_shared_slots(1);
                 cli::narrow_kv_window_to_sessions(o);
             }
         }
@@ -349,30 +352,7 @@ int sessions(Context& context) {
             return 1;
         }
         if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {
-            if (ss.kv_disk != nullptr) {
-                const basalt::kernels::QsaShapes sh = basalt::core::qsa_shapes(g);
-                const basalt::kernels::KvDiskBytes plan = basalt::kernels::kv_disk_bytes(
-                    sh, (int) ss.qsa_alloc, ss.kv_disk->max_blocks(), ss.kv_disk->staging_blocks(),
-                    basalt::core::qsa_kv_int8() ? basalt::kernels::kKvInt8 : basalt::kernels::kKvF16);
-                const basalt::kernels::KvDiskBytes actual = ss.kv_disk->actual_bytes();
-                basalt::log::info("basalt generate", "KV streaming (disk): %lld of %lld cells per QSA layer in VRAM, "
-                                  "dir=%s (direct_io=%d, %.1f MiB RAM ring+scales)",
-                             (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
-                             (long long) o.max_context, ss.kv_disk->file_path().c_str(),
-                             (int) ss.kv_disk->bypasses_cache(),
-                             (double) ss.kv_disk->host_bytes() / 1048576.0);
-                basalt::log::info("basalt generate", "kv_disk: planned pinned %.2f MiB / pageable %.2f MiB / VRAM %.2f MiB; "
-                                  "actual pinned %.2f MiB / pageable %.2f MiB / VRAM %.2f MiB (per-layer rings %.2f MiB pinned)",
-                             (double) plan.pinned / 1048576.0, (double) plan.pageable / 1048576.0,
-                             (double) plan.vram / 1048576.0, (double) actual.pinned / 1048576.0,
-                             (double) actual.pageable / 1048576.0, (double) actual.vram / 1048576.0,
-                             (double) basalt::core::session_host_bytes(g, o.max_context, 0, hi0) / 1048576.0);
-            } else {
-                basalt::log::info("basalt generate", "KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
-                                     "%.2f GiB of pinned RAM",
-                             (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
-                             (long long) o.max_context, (double) basalt::core::qsa_kv_host_bytes() / 1073741824.0);
-            }
+            // logged after batch slots initialize so shared-pool & multi-slot disk totals are final
         }
         // the PLE block above built everything but the history, which session_init has just carved
         ss.ple.hist = ss.ple_hist;
@@ -629,7 +609,7 @@ int sessions(Context& context) {
                 SlotSession u(new basalt::core::SessionState(), SlotDelete{true, dev, nullptr});
                 basalt::core::qsa_set_kv_lazy(lazy != nullptr);
                 if ((lazy == nullptr && cudaMalloc(&buf, bytes) != cudaSuccess) ||
-                    basalt::core::slot_state_init(g, slot_cap[(size_t) b], K, buf, *u, stage_ss, lo, hi) == 0) {
+                    basalt::core::slot_state_init(g, slot_cap[(size_t) b], K, buf, *u, stage_ss, lo, hi, b) == 0) {
                     cudaGetLastError();
                     basalt::core::qsa_set_kv_lazy(false);
                     if (lazy == nullptr && buf != nullptr) cudaFree(buf);
@@ -687,6 +667,7 @@ int sessions(Context& context) {
                     // what the slot backs now: its state, unless that is a range its first request maps, and its cells
                     const SlotSession& u = bslot_ss[k][(size_t) b];
                     const uint64_t sb = u.get_deleter().arena != nullptr ? 0
+                        : (k == 0 && b == 0 && slot0_shared) ? solo_kv_bytes
                         : basalt::core::slot_state_bytes(g, slot_cap[(size_t) b], k == 0 ? 0 : stages[k - 1]->lb,
                                                          k == 0 ? (multi_gpu ? split_at[0] : -1) : stages[k - 1]->le);
                     basalt::core::LoadProgress::kv(
@@ -702,11 +683,52 @@ int sessions(Context& context) {
                     kept += basalt::core::slot_state_bytes(g, slot_cap[(size_t) b], 0, multi_gpu ? split_at[0] : -1);
             slot_kv_cuda0 = kept;
             const uint64_t per_slot = basalt::core::slot_state_bytes(g, slot_cap[0], 0, multi_gpu ? split_at[0] : -1);
-            basalt::log::info("basalt generate", "%d slots: %.2f GiB of KV cache and state per slot (%lld tokens), "
+            const uint64_t total_slots = slot0_shared
+                ? (solo_kv_bytes + per_slot * (uint64_t) (o.batch - 1))
+                : (per_slot * (uint64_t) o.batch);
+            basalt::log::info("basalt generate", "%d slots: %.2f GiB of KV cache and state per extra slot (%lld tokens), "
                                  "%.2f GiB in all; the slots beyond the solo one take %.2f GiB of VRAM on CUDA0 that "
                                  "the expert cache would otherwise hold", o.batch, (double) per_slot / 1073741824.0,
-                         (long long) slot_cap[0], (double) (per_slot * (uint64_t) o.batch) / 1073741824.0,
+                         (long long) slot_cap[0], (double) total_slots / 1073741824.0,
                          (double) kept / 1073741824.0);
+        }
+    }
+
+    if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {
+        const int64_t hi0 = multi_gpu ? split_at[0] : -1;
+        if (ss.kv_disk != nullptr) {
+            const int active_slots = std::max(o.batch, 1);
+            const basalt::kernels::QsaShapes sh = basalt::core::qsa_shapes(g);
+            const basalt::kernels::KvDiskBytes plan = basalt::kernels::kv_disk_bytes(
+                sh, (int) ss.qsa_alloc, ss.kv_disk->max_blocks(), ss.kv_disk->staging_blocks(),
+                basalt::core::qsa_kv_format(ss.qsa_states[ss.qsa_primary()]),
+                ss.kv_disk->n_slots());
+            const basalt::kernels::KvDiskBytes actual = ss.kv_disk->actual_bytes();
+            basalt::log::info("basalt generate", "KV streaming (disk%s): %lld of %lld cells per QSA layer in VRAM "
+                              "(%d slot%s), dir=%s (direct_io=%d, %.1f MiB RAM ring+scales)",
+                         ss.kv_disk->n_slots() > 1 ? ", shared pool" : "",
+                         (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
+                         (long long) o.max_context, active_slots, active_slots == 1 ? "" : "s",
+                         ss.kv_disk->file_path().c_str(),
+                         (int) ss.kv_disk->bypasses_cache(),
+                         (double) ss.kv_disk->host_bytes() / 1048576.0);
+            basalt::log::info("basalt generate", "kv_disk: planned pinned %.2f MiB / pageable %.2f MiB / VRAM %.2f MiB; "
+                              "actual pinned %.2f MiB / pageable %.2f MiB / VRAM %.2f MiB (per-slot rings %.2f MiB pinned)",
+                         (double) plan.pinned / 1048576.0, (double) plan.pageable / 1048576.0,
+                         (double) plan.vram / 1048576.0, (double) actual.pinned / 1048576.0,
+                         (double) actual.pageable / 1048576.0, (double) actual.vram / 1048576.0,
+                         (double) basalt::core::session_host_bytes(g, o.max_context, 0, hi0) / 1048576.0);
+        } else if (basalt::core::qsa_kv_shared_slots() > 1) {
+            basalt::log::info("basalt generate", "KV streaming (shared pool): %lld cells per QSA layer in VRAM "
+                              "shared across %d slots (context %lld/slot, %.2f GiB pinned RAM)",
+                         (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
+                         std::max(o.batch, 1),
+                         (long long) o.max_context, (double) basalt::core::qsa_kv_host_bytes() / 1073741824.0);
+        } else {
+            basalt::log::info("basalt generate", "KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
+                                 "%.2f GiB of pinned RAM",
+                         (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
+                         (long long) o.max_context, (double) basalt::core::qsa_kv_host_bytes() / 1073741824.0);
         }
     }
 
@@ -766,8 +788,9 @@ int sessions(Context& context) {
     if (!o.dflash2.empty() && o.spec >= 2) {
         // tensor mode: the drafter runs whole on rank 0, from rank 0's taps (the stream is replicated on both ranks)
         const basalt::core::ModelGeometry& df_g = tp_on ? context.tp->g_full : g;
+        const int taps = dflash_series(o, g, o.spec) ? kDflashSeriesRows : window_rows(o);
         if (!dflash2.load(srcs.dflash2, srcs.mtp_draft_vocab, model_file.meta(), df_g, std::max(o.batch, 1),
-                          basalt::models::qwen4exp::window_rows(o), err, multi_gpu)) {
+                          taps, err, multi_gpu)) {
             basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
             return 1;
         }

@@ -87,7 +87,8 @@ struct ExpertTierSpec {
     int profile_layers = 0;
     int profile_layer_lo = 0;
     /// CPU uses that earn a slot (policy::count_use) for every placement; 0: the repeat-miss rule with RAM holding all
-    /// experts and kPromoteUses with the file's, the way the first model ran them.
+    /// experts (and on spilling layer-split stages whose victim_half_life and admit_margin already gate promotions),
+    /// and kPromoteUses on other spilling tiers.
     int admit_uses = 0;
     /// Copies (bus fetches and promotions) a window may claim per row; 0: 128 a window whatever its rows, the way the first
     /// model ran them. A window's rows route to mostly different experts, so a per-row budget keeps their admissions.
@@ -123,6 +124,8 @@ struct ExpertTierSpec {
     /// Bytes of each segment the base arena of copies is mapped in, so a prompt or the caches can borrow part of it
     /// (ExpertTier::lend) and the rest keep their experts; 0: one allocation, which only lend_all gives up.
     uint64_t lend_segment = 0;
+    /// Map single-card homes in segments too. A temporary loan can restore their original bytes from the pack.
+    bool segment_homes = false;
     /// A prompt can read direct-file experts still mapped beside its workspace.
     bool keep_direct = false;
     bool shared_direct = false;
@@ -135,6 +138,8 @@ struct ExpertTierSpec {
     /// While the RAM tier caches the file, stage ready pinned RAM hits through non-evicting fetch_scratch under the
     /// adaptive PCIe/CPU split.
     bool fetch_spill_hits = false;
+    /// Submit routed file misses inline on a physical direct I/O device.
+    bool inline_file_reads = false;
     /// The prompt path's host buffers, which are allocated before the RAM tier is sized beside them. Each is optional.
     struct Host {
         std::function<bool(std::string&)> open;                 ///< before the RAM tier is sized

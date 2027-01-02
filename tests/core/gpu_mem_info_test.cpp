@@ -1,5 +1,4 @@
-// tests/core/gpu_mem_info_test.cpp - an integrated GPU's free memory as a plan may spend it (CPU only: the arithmetic of
-// integrated_free_bytes, carveout_integrated_memory, and unified_pool_available, no GPU, no file).
+// tests/core/gpu_mem_info_test.cpp - spendable memory on integrated and discrete GPUs (CPU-only arithmetic).
 #include "basalt/core/gpu_mem_info.hpp"
 
 #include <cstdint>
@@ -139,6 +138,51 @@ int main() {
     // nvml_free above total: clamped to total before subtracting reserve
     check(paged_free_after_reserve((size_t) gib(20), (size_t) gib(20), card_total, res_700) == card_total - res_700,
           "WDDM nvml_free above total is clamped to total");
+
+    // A process can still back fresh pages when its budget is below the card's reserve.
+    constexpr size_t mib = 1u << 20;
+    constexpr size_t reserve = 728 * mib;
+    check(paged_free_after_reserve(415 * mib, 1180 * mib, card_total, reserve) == 159 * mib,
+          "415 MiB runtime permits 100 MiB of fresh pages and at most 159 MiB");
+    check(paged_free_after_reserve(321 * mib, 1073 * mib, card_total, reserve) == 65 * mib,
+          "321 MiB runtime leaves exactly 65 MiB for fresh pages");
+    check(paged_free_after_reserve(255 * mib, 1180 * mib, card_total, reserve) == 0,
+          "runtime below the stall floor refuses growth");
+    check(paged_free_after_reserve(256 * mib, 1180 * mib, card_total, reserve) == 0,
+          "runtime at the stall floor refuses growth");
+    check(paged_free_after_reserve(415 * mib, reserve, card_total, reserve) == 0,
+          "physical free at the reserve refuses growth");
+    check(paged_free_after_reserve(415 * mib, reserve + 1, card_total, reserve) == 1,
+          "only the byte above the physical reserve is spendable");
+
+    // A cache cut needs the signed shortfall even when no bytes are available for allocation.
+    constexpr size_t device_total = 17074421760, pressure_free = 671125504, pool = 112 * mib;
+    const auto room = [](size_t runtime, std::optional<size_t> physical, size_t base, size_t extra = 0) {
+        const size_t free_b = effective_free_for_reserve(runtime, device_total, physical, base);
+        return (int64_t) free_b - (int64_t) base - (int64_t) extra;
+    };
+    check(room(kPagedRuntimeFloor, device_total, res_700) == 0, "runtime exactly at the floor");
+    check(room(kPagedRuntimeFloor - 1, device_total, res_700) == -1, "one byte below the runtime floor");
+    check(room(rt_free, res_700 - 1, res_700) == -1, "one byte below the physical reserve");
+    check(room(res_128 - 1, device_total, res_128) == -1, "a small reserve gets no runtime credit");
+    check(room(rt_free, 0, res_700) == -(int64_t) res_700, "a physical zero binds even with runtime room");
+    check(room(rt_free, std::nullopt, res_700) == (int64_t) (rt_free - res_700),
+          "without paging or NVML the full reserve comes out of runtime free");
+    check(room(0, std::nullopt, res_700, pool) == -812 * (int64_t) mib,
+          "an exhausted runtime gets no credit without NVML");
+
+    check(room(0, pressure_free, 0, res_700 + pool) == -812 * (int64_t) mib,
+          "ordinary free loses the reserve overlap at zero runtime free");
+    check(room(0, pressure_free, res_700, pool) == -385875968, "pool headroom adds to the runtime deficit");
+    check(room(0, pressure_free, res_700 + pipe, pool) == -473919488, "the pipe makes physical free bind");
+    check(room(0, device_total, res_700 + pipe, pool) == room(0, device_total, res_700, pool),
+          "releasing the pipe buys no room when the runtime binds");
+    check(room(455045120, 1162768384, res_700, pool + 64 * mib) == 2060288,
+          "regrowth retains pool headroom and the extra cushion");
+    check(paged_free_after_reserve(SIZE_MAX - 1, SIZE_MAX, SIZE_MAX, res_700) == SIZE_MAX - res_700,
+          "reserve overlap cannot wrap past the physical bound");
+    check(paged_free_after_reserve(SIZE_MAX, SIZE_MAX, SIZE_MAX, SIZE_MAX) == 0,
+          "a reserve equal to the entire card leaves no allocation room");
 
     std::printf("gpu_mem_info_test: %d checks passed\n", checks);
     return 0;

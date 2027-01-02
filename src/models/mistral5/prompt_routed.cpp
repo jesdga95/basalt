@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <future>
 #include <stdexcept>
+#include <utility>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
@@ -49,9 +50,10 @@ void PromptPath::routed_measure() {
                           (unsigned long long) ((ram > taken ? ram - taken : 0) >> 20));
         return;
     }
-    all_locked_ = true;
+    layer_locked_.assign((size_t) g.n_moe, 1);
     for (int l = 0; l < g.n_moe; ++l)
-        for (int e = 0; e < g.n_expert && all_locked_; ++e) all_locked_ = m_.tier()->locate(l, e).dev || m_.tier()->pinned_blob(l, e);
+        for (int e = 0; e < g.n_expert && layer_locked_[(size_t) l]; ++e) layer_locked_[(size_t) l] = m_.tier()->locate(l, e).dev || m_.tier()->pinned_blob(l, e);
+    all_locked_ = std::find(layer_locked_.begin(), layer_locked_.end(), 0) == layer_locked_.end();
     const uint64_t need = routed_pin_need(room, core::kLinkProbeBytes);
     uint64_t left = 0;
     const bool told = routed_pins_left(left);
@@ -68,10 +70,13 @@ void PromptPath::routed_measure() {
     const double gbps = core::probe_h2d_gbps();
     if (gbps > 0 && cudaEventCreate(&pass_ev_[0]) == cudaSuccess && cudaEventCreate(&pass_ev_[1]) == cudaSuccess &&
         cudaEventCreate(&link_ev_[0]) == cudaSuccess && cudaEventCreate(&link_ev_[1]) == cudaSuccess &&
-        cudaEventCreate(&pass_link_ev_[0]) == cudaSuccess && cudaEventCreate(&pass_link_ev_[1]) == cudaSuccess) {
+        cudaEventCreate(&pass_link_ev_[0]) == cudaSuccess && cudaEventCreate(&pass_link_ev_[1]) == cudaSuccess &&
+        cudaEventCreate(&ahead_ev_) == cudaSuccess && cudaEventCreate(&free_ev_[0]) == cudaSuccess && cudaEventCreate(&free_ev_[1]) == cudaSuccess &&
+        cudaEventCreate(&products_ev_) == cudaSuccess && cudaEventCreate(&behind_ev_) == cudaSuccess) {
         copy_ms_.probed((double) m_.pack().experts[0].blob_bytes / (gbps * 1e6), all_locked_ ? 0 : held_copy_ms());
         pass_copy_ms_ = copy_ms_.locked;
         choices_.open(g.n_moe, g.n_expert, g.n_used);
+        products_.assign((size_t) g.n_moe, {});
     } else {
         cudaGetLastError();
         copy_ms_.probed(-1, 0);
@@ -136,7 +141,36 @@ bool PromptPath::start_routed(std::string& err) {
     return false;
 }
 
-int PromptPath::stage_of(int off) const { return routed_ ? std::min(off, kRoutedStage) : off; }
+int PromptPath::stage_of(int off) const { return routed_ ? (routed_stage_.need(off) + 1) / 2 : off; }
+
+// The experts each layer of a read of `rows` rows gets ahead, none for 0. Only from page-locked memory: a copy from other memory would hold
+// the host.
+void PromptPath::plan_ahead(int rows) {
+    const int layers = m_.geo().n_moe;
+    routed_stage_.ahead.assign((size_t) layers + 1, 0);
+    for (int l = 0; l < layers && rows > 0; ++l)
+        if (link_free(l)) routed_stage_.ahead[(size_t) l] = std::min(off_most_, choices_.ahead(l, rows, pass_copy_ms_));
+}
+
+// Layer `l`'s to the card, the likeliest first, once the link is free.
+void PromptPath::copy_ahead(int l) {
+    ahead_layer_ = -1;
+    const int n = routed_stage_.ahead[(size_t) l];
+    if (n <= 0) return;
+    const uint8_t* const* host = off_host_.data() + (size_t) l * m_.geo().n_expert;
+    choices_.likely(l, [&](int e) { return host[e] != nullptr; }, n, ahead_);
+    if (ahead_.empty()) return;
+    if (cudaStreamWaitEvent(copy_, free_ev_[0], 0) != cudaSuccess) throw std::runtime_error("mistral5 prompt: the copies ahead cannot wait for a layer's own");
+    for (size_t k = 0; k < ahead_.size(); ++k) {
+        batch_dst_.push_back(routed_slot(routed_stage_.ahead_at(l, (int) k)));
+        batch_src_.push_back(host[ahead_[k]]);
+        batch_len_.push_back(m_.pack().experts[(size_t) l].blob_bytes);
+    }
+    flush_copies(cudaMemcpyHostToDevice, copy_);
+    if (cudaEventRecord(ahead_ev_, copy_) != cudaSuccess) throw std::runtime_error("mistral5 prompt: the copies ahead cannot be waited for");
+    ahead_layer_ = l;
+    r_ahead_ += ahead_.size();
+}
 
 // The experts off the card are read from RAM by the pool and by the link alike, so all of them must be there (none in the mapped file);
 // a layer the driver did not page-lock is one too (experts_routed). The split follows measured times and with it which experts the CPU
@@ -187,6 +221,7 @@ bool PromptPath::routed_pays(int rows) {
         job_ms_ = (double) m_.pack().experts[0].blob_bytes * ms / (double) pool->multi_bytes;
     }
     std::vector<uint8_t> off((size_t) g.n_expert);
+    routed_stage_.own.assign((size_t) g.n_moe, 0);
     double split = 0, copies = 0;
     for (int l = 0; l < g.n_moe; ++l) {
         int n = 0;
@@ -194,7 +229,9 @@ bool PromptPath::routed_pays(int rows) {
         for (int e = 0; e < g.n_expert; ++e)
             if ((off[(size_t) e] = tier->locate(l, e).dev == nullptr)) ++n, locked = tier->pinned_blob(l, e) != nullptr;
         const double copy_ms = copy_ms_.of(locked);
-        const RoutedSplit s = choices_.expect(l, off.data(), rows, 2 * std::min(n, kRoutedStage), bk::cpu::MAXT, copy_ms, job_ms_);
+        const int early = link_free(l) ? std::min(n, choices_.ahead(l, rows, pass_copy_ms_)) : 0;
+        const RoutedSplit s = choices_.expect(l, off.data(), rows, std::min(n, RoutedStage::kOwn), bk::cpu::MAXT, copy_ms, job_ms_, early);
+        routed_stage_.own[(size_t) l] = RoutedStage::own_for(s.copies);
         split += routed_layer_ms(s, copy_ms, job_ms_);
         copies += pass_layer_ms(n, pass_staged_, locked ? pass_copy_ms_ : 0, copy_ms);
     }
@@ -202,7 +239,7 @@ bool PromptPath::routed_pays(int rows) {
     double card = card_rows_ > 0 ? card_ms_ / card_rows_ : pass_ms_ > 0 ? pass_ms_ : -1;
     if (pass_ms_ > 0 && rows > card_rows_) card = std::min(card, pass_ms_);
     if (card > 0) card *= (double) rows * g.n_moe;
-    judged_ = mistral5::routed_pays(split, card, copies);
+    judged_ = mistral5::routed_pays(split, card, copies) || routed_first(rows, card_rows_ > 0);
     // Only routed reads measure the pool and the card's part. One that another load held up would keep every later read out, so what
     // they measured fades a little with each read they refuse, and one is tried again.
     if (!judged_ && card_rows_ > 0) job_ms_ *= 0.99, card_ms_ *= 0.99;
@@ -240,6 +277,7 @@ bool PromptPath::take_open(cudaStream_t st, int rows) {
     // the layers of a routed read before wrote their own entries: a pass reads its tables again
     if (routed_ && !routed && !write_tables(st)) return false;
     routed_ = routed;
+    if (routed) plan_ahead(std::min(rows, rows_)), routed_stage_.fit(off_most_);
     return true;
 }
 
@@ -248,12 +286,15 @@ void PromptPath::routed_end() {
     if (r_layers_) {
         char held[64] = "";
         if (!all_locked_) std::snprintf(held, sizeof held, ", %.3f from memory that is not page-locked", copy_ms_.held);
-        basalt::log::info("basalt mistral5", "prompt path: a routed read, %.0f experts a layer copied in, the pool computed %.0f of the %.0f pairs "
-                          "off the card (%.3f ms a copy%s, %.3f ms a job, %.1f us a row until the choices are back)",
-                          (double) r_copies_ / r_layers_, (double) r_cpu_ / r_layers_, (double) r_off_ / r_layers_, copy_ms_.locked, held, job_ms_,
+        basalt::log::info("basalt mistral5", "prompt path: a routed read, %.0f experts a layer copied in and %.0f ahead of its choices (%.0f of them "
+                          "chosen), the pool computed %.0f of the %.0f pairs off the card (%.3f ms a copy%s, %.3f ms a job, %.1f us a row until the "
+                          "choices are back)",
+                          (double) r_copies_ / r_layers_, (double) r_ahead_ / r_layers_, (double) r_ahead_hit_ / r_layers_, (double) r_cpu_ / r_layers_,
+                          (double) r_off_ / r_layers_, copy_ms_.locked, held, job_ms_,
                           card_rows_ > 0 ? 1e3 * card_ms_ / card_rows_ : 0.);
     }
-    r_layers_ = r_copies_ = r_cpu_ = r_off_ = 0;
+    r_layers_ = r_copies_ = r_cpu_ = r_off_ = r_ahead_ = r_ahead_hit_ = 0;
+    ahead_layer_ = behind_layer_ = products_layer_ = -1;
     routed_ = false;
 }
 
@@ -293,17 +334,26 @@ void PromptPath::experts_routed(int l, const float* lat, const int32_t* ids, int
     const int NE = g.n_expert, LT = g.n_latent, n = rows * g.n_used;
     const uint64_t bytes = m_.pack().experts[(size_t) l].blob_bytes;
     core::ExpertTier* tier = m_.tier();
-    const uint64_t slot = m_.stage_slot();
     const uint8_t* const* host = off_host_.data() + (size_t) l * NE;
     const auto t0 = std::chrono::steady_clock::now();
     queue_copy(ids_h_, ids, (size_t) n * 4, cudaMemcpyDeviceToHost, st, "a layer's choices");
     queue_copy(lat_h_, lat, (size_t) rows * LT * 4, cudaMemcpyDeviceToHost, st, "a layer's activations");
+    float free_ms = 0;
+    cudaEventRecord(free_ev_[1], st);
     if (cudaStreamSynchronize(st) != cudaSuccess) throw std::runtime_error("mistral5 prompt: a layer's choices did not come back");
+    if (cudaEventElapsedTime(&free_ms, free_ev_[0], free_ev_[1]) != cudaSuccess) cudaGetLastError(), free_ms = 0;
     if (link_timed_ > 0) {   // the copies of the routed layer before: a link that was held up when it was probed does not stay slow
         float ms = 0;
         if (cudaEventElapsedTime(&ms, link_ev_[0], link_ev_[1]) != cudaSuccess) cudaGetLastError();
         else if (double& now = copy_ms_.of(link_locked_); ms > 0) now = routed_retimed(now, ms, link_timed_);
         link_timed_ = 0;
+    }
+    if (l == 0) products_ms_ = 0;
+    if (products_layer_ >= 0) {   // from the routed layer before's last copy to the end of its products
+        float ms = 0;
+        if (cudaEventElapsedTime(&ms, free_ev_[0], products_ev_) != cudaSuccess) cudaGetLastError();
+        else if (ms > 0) products_[(size_t) products_layer_].saw(products_rows_, ms), products_ms_ = l > 0 ? ms : 0;
+        products_layer_ = -1;
     }
     if (l == 0) card_ms_ *= 0.5, card_rows_ *= 0.5;   // older reads count half as much as the next
     card_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / g.n_moe;
@@ -311,23 +361,42 @@ void PromptPath::experts_routed(int l, const float* lat, const int32_t* ids, int
     std::fill(chosen_.begin(), chosen_.end(), 0);
     for (int i = 0; i < n; ++i)
         if (const int e = ids_h_[i]; e >= 0 && e < NE) ++chosen_[(size_t) e];
-    choices_.saw(l, chosen_, rows);
+    choices_.saw(l, chosen_, rows, free_ms);
     int off = 0;
     for (int e = 0; e < NE; ++e) off += cnt_[(size_t) e] = host[e] ? chosen_[(size_t) e] : 0;
+    const bool came = ahead_layer_ == l;
+    ahead_hit_.clear();   // these are on the card already
+    if (came)
+        for (size_t k = 0; k < ahead_.size(); ++k)
+            if (std::exchange(cnt_[(size_t) ahead_[k]], 0) > 0) ahead_hit_.push_back((int32_t) k);
+    r_ahead_hit_ += ahead_hit_.size();
     order_.clear();
     for (int e = 0; e < NE; ++e)
         if (cnt_[(size_t) e] > 0) order_.push_back(e);
     std::stable_sort(order_.begin(), order_.end(), [&](int a, int b) { return cnt_[(size_t) a] > cnt_[(size_t) b]; });
     const bool locked = order_.empty() || tier->pinned_blob(l, order_[0]) != nullptr;   // the driver page-locks whole layers
-    const RoutedSplit split = routed_split(order_, cnt_, 2 * stage_n_, bk::cpu::MAXT, copy_ms_.of(locked), job_ms_);
+    // what the link did not bring in time, which now comes beside the pool
+    const double late = came ? std::max(0., (double) ahead_.size() - free_ms / pass_copy_ms_) : 0;
+    const RoutedSplit split = routed_split(order_, cnt_, routed_stage_.own_room(l, came ? (int) ahead_.size() : 0), bk::cpu::MAXT, copy_ms_.of(locked),
+                                           job_ms_, late * copy_ms_.of(locked) + (products_[(size_t) l].known() ? products_[(size_t) l].at(rows) : products_ms_));
     const int copies = split.copies, left = split.pool_rows;
     held_.clear();
     std::copy(up_h_.begin() + (size_t) l * NE, up_h_.begin() + (size_t) (l + 1) * NE, tab_h_);
     std::copy(dn_h_.begin() + (size_t) l * NE, dn_h_.begin() + (size_t) (l + 1) * NE, tab_h_ + NE);
     const size_t down_off = (size_t) ((const uint8_t*) dn_h_[(size_t) l * NE] - (const uint8_t*) up_h_[(size_t) l * NE]);
+    for (const int32_t k : ahead_hit_) {
+        uint8_t* at = routed_slot(routed_stage_.ahead_at(l, k));
+        const size_t e = (size_t) ahead_[(size_t) k];
+        tab_h_[e] = at, tab_h_[NE + e] = at + down_off;
+    }
+    // Without an `out` the mixer runs on `st` next. All copies in share one queue of the card, so the small ones for the products go right behind
+    // the layer's own too: on `st` they would wait there for the experts ahead, and the mixer with them.
+    const bool behind = out == nullptr;
+    const cudaStream_t link = behind ? copy_ : st;
+    if (came && !behind) cudaStreamWaitEvent(st, ahead_ev_, 0);   // also before this layer's own copies: they are timed alone
     for (int k = 0; k < copies; ++k) {
         const int e = order_[(size_t) k];
-        uint8_t* to = staging_ + (size_t) k * slot;
+        uint8_t* to = routed_slot(routed_stage_.own_at(l, k));
         if (locked) {
             batch_dst_.push_back(to);
             batch_src_.push_back(host[e]);
@@ -339,11 +408,14 @@ void PromptPath::experts_routed(int l, const float* lat, const int32_t* ids, int
         cnt_[(size_t) e] = 0;   // the card's
     }
     const auto timed = [&](auto&& copy) {
-        const bool begun = copies > 0 && (!locked || batch_dst_.size() == (size_t) copies) && cudaEventRecord(link_ev_[0], st) == cudaSuccess;
+        const bool begun = copies > 0 && (!locked || batch_dst_.size() == (size_t) copies) && cudaEventRecord(link_ev_[0], link) == cudaSuccess;
         copy();
-        if (begun && cudaEventRecord(link_ev_[1], st) == cudaSuccess) link_timed_ = copies, link_locked_ = locked;
+        if (begun && cudaEventRecord(link_ev_[1], link) == cudaSuccess) link_timed_ = copies, link_locked_ = locked;
     };
-    if (locked) timed([&] { flush_copies(cudaMemcpyHostToDevice, st); });
+    if (locked) {
+        timed([&] { flush_copies(cudaMemcpyHostToDevice, link); });
+        cudaEventRecord(free_ev_[0], link);
+    }
     // the pool's share: jobs of up to MAXT rows an expert, the rows past its room in turns (cpu_merge)
     std::fill(quant_.begin(), quant_.begin() + rows, 0);
     pool_turn();
@@ -372,17 +444,32 @@ void PromptPath::experts_routed(int l, const float* lat, const int32_t* ids, int
         cpu_pending_ = true;
     }
     // a copy from memory that is not page-locked holds the host: the pool is at work beside it
-    if (!locked)
+    if (!locked) {
         timed([&] {
             for (const auto& [to, from] : held_) queue_copy(to, from, bytes, cudaMemcpyHostToDevice, st, "an expert's weights");
         });
-    queue_copy(ids_d_, ids_h_, (size_t) n * 4, cudaMemcpyHostToDevice, st, "the card's share of the choices");
-    queue_copy((void*) (up_ptrs_ + (size_t) l * NE), tab_h_, (size_t) NE * sizeof(void*), cudaMemcpyHostToDevice, st, "a layer's expert table");
-    queue_copy((void*) (dn_ptrs_ + (size_t) l * NE), tab_h_ + NE, (size_t) NE * sizeof(void*), cudaMemcpyHostToDevice, st, "a layer's expert table");
-    expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
-                    reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, ids_d_, rows,
-                    (int64_t) rows * g.n_used, out, st, tier->fmt(l).sparse_down, tier->fmt(l).down_sectors);
+        cudaEventRecord(free_ev_[0], st);
+    }
+    queue_copy(ids_d_, ids_h_, (size_t) n * 4, cudaMemcpyHostToDevice, link, "the card's share of the choices");
+    queue_copy((void*) (up_ptrs_ + (size_t) l * NE), tab_h_, (size_t) NE * sizeof(void*), cudaMemcpyHostToDevice, link, "a layer's expert table");
+    queue_copy((void*) (dn_ptrs_ + (size_t) l * NE), tab_h_ + NE, (size_t) NE * sizeof(void*), cudaMemcpyHostToDevice, link, "a layer's expert table");
+    if (!behind) routed_products(l, rows, out, st);
+    else if (cudaEventRecord(behind_ev_, link) == cudaSuccess) behind_layer_ = l, behind_rows_ = rows;
+    else throw std::runtime_error("mistral5 prompt: a layer's experts cannot be waited for");
     ++r_layers_, r_copies_ += (uint64_t) copies, r_cpu_ += (uint64_t) cpu_n_ + late_.size(), r_off_ += (uint64_t) off;
+    (void) cudaStreamQuery(link);   // submit what is queued: the copies ahead must not hold back the event before them
+    copy_ahead(l + 1);
+}
+
+// The card's rows of layer `l`, whose experts and tables are on the card.
+void PromptPath::routed_products(int l, int rows, float* out, cudaStream_t st) {
+    const Geometry& g = m_.geo();
+    const bk::cpu::NativeFmt& f = m_.tier()->fmt(l);
+    const size_t at = (size_t) l * g.n_expert;
+    expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + at), reinterpret_cast<const unsigned long long*>(dn_ptrs_ + at),
+                    route_act_, rows, ids_d_, rows, (int64_t) rows * g.n_used, out, st, f.sparse_down, f.down_sectors);
+    if (cudaEventRecord(products_ev_, st) == cudaSuccess) products_layer_ = l, products_rows_ = rows;
+    (void) cudaStreamQuery(st);   // submit the products: the host waits for the pool next
 }
 
 void PromptPath::pool_turn() {
@@ -406,6 +493,10 @@ void PromptPath::pool_pair(const PoolPair& p) {
 }
 
 void PromptPath::cpu_merge(float* out, cudaStream_t st) {
+    if (behind_layer_ >= 0) {
+        cudaStreamWaitEvent(st, behind_ev_, 0);
+        routed_products(std::exchange(behind_layer_, -1), behind_rows_, out, st);
+    }
     if (!cpu_pending_) return;
     cpu_pending_ = false;
     const double ms = cpu_fut_.get();
