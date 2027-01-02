@@ -205,6 +205,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         const bool ok1 = tp_peer_->run_end(nullptr, err1);
         if (!ok0) return false;
         if (!ok1) { err = err1; return false; }
+        // Both ranks' windows are complete (run_end synchronizes each stream): mark both drained so the watch does
+        // not fire on the peer, whose serve_poll this path never calls.
+        ring_watch_.note_drain();
+        tp_peer_->ring_watch_.note_drain();
         return true;
     }
     bool one_card = false;
@@ -355,12 +359,6 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         if (tail) { release_gpu_waits(5000); (void) peer_released(); }
         return false;
     }
-    // a window must not launch before the previous window's CPU experts drained the expert rings.
-    ++window_seq_;
-    if (window_seq_ > 1 && cpu_drain_seq_ != window_seq_ - 1)
-        basalt::log::warn("basalt verify",
-                          "window %u launched before window %u's CPU experts drained the rings: ring-slot reuse races",
-                          window_seq_, window_seq_ - 1);
     progress_at("verify window: launching graph at position", pos0);
     const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[T] : exec_[T], cs_);
     if (le == cudaSuccess) progress_at("verify window: post-launch work at position", pos0);
@@ -373,6 +371,14 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         err = std::string("verify: launch: ") + cudaGetErrorString(le);
         return false;
     }
+    // Detection-only tripwire: it fires if this window launches before the previous window's CPU experts drained the
+    // expert rings - the ring-slot reuse would race the route kernel's next write into x_m.  Counted only after a
+    // successful launch; the watch warns at most once per stall episode.
+    if (ring_watch_.note_launch())
+        basalt::log::warn("basalt verify",
+                          "window %u launches before window %u's rings drained: a ring-slot reuse may race the route "
+                          "kernel's next write",
+                          ring_watch_.launched, ring_watch_.launched - 1);
     lz_pending_ = false;   // the window applies the lazy layers (lazy_on) before their GDN kernels
     // tensor mode raises the zero-doorbell hand-off right after the graph's launch (before any host-side launch such as
     // taps_hook_ or post_launch), so a lazy module load in those hooks cannot deadlock behind a rank spinning on m_flag_
@@ -463,7 +469,7 @@ bool Verifier::run_serve(PoolMultiFn pool, void* user, std::string& err) {
 
 int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
     using namespace basalt::kernels;
-    if (ar_on()) { cpu_drain_seq_ = window_seq_; return 1; }   // the graph plans every layer on the device
+    if (ar_on()) { ring_watch_.note_drain(); return 1; }   // the graph plans every layer on the device
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
@@ -569,7 +575,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
         ++fl_.k;
     }
     if (tail_on() && T <= dm_rows_ && dm_->warm != nullptr) warm_pool_->idle_stop();
-    cpu_drain_seq_ = window_seq_;
+    ring_watch_.note_drain();
     return 1;
 }
 

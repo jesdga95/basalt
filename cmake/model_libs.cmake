@@ -223,6 +223,13 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_meta_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_meta_test PRIVATE artifact warnings)
   basalt_cpu_test(NAME qwen4exp_meta_test COMMAND qwen4exp_meta_test)
+  # the detection-only ring-drain tripwire's state machine: the first window and a steady launch/drain sequence are
+  # silent, a launch before the previous window drained flags once and latches, and the latch re-arms once the rings
+  # drain (host only, no GPU)
+  add_executable(qwen4exp_ring_drain_watch_test tests/models/qwen4exp/ring_drain_watch_test.cpp)
+  target_include_directories(qwen4exp_ring_drain_watch_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_ring_drain_watch_test PRIVATE warnings)
+  basalt_cpu_test(NAME qwen4exp_ring_drain_watch_test COMMAND qwen4exp_ring_drain_watch_test)
 
   # which card holds each int8 projection (meta.dense_i8) and where in its block (host only)
   add_executable(qwen4exp_dense_i8_test tests/models/qwen4exp/dense_i8_test.cpp)

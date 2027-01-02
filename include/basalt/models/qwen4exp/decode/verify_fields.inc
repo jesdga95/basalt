@@ -19,10 +19,10 @@ private:
     ExpertSource* warm_src_ = nullptr;
     DecMoe* dm_ = nullptr;   // the device-planned MoE tail (null: off)
     int dm_rows_ = 0;        // the rows of a window it holds
-    // window_seq_ counts this verifier's launched windows; cpu_drain_seq_ records the last window
-    // whose CPU experts finished reading the expert rings.  run_begin warns when a window launches before the previous
-    // one drained - the ring-slot reuse would then race the route kernel's next write into x_m.
-    uint32_t window_seq_ = 0, cpu_drain_seq_ = 0;
+    // Detection-only tripwire for ring-slot reuse: it fires when a window launches before the previous window's CPU
+    // experts drained the expert rings (ring_drain_watch.hpp).  Tracked on the solo and TP paths; batch windows
+    // (run_slot_segs_one) run their own drain loop and are not tracked here.
+    RingDrainWatch ring_watch_;
     /// The rows a window holds when `init` is asked for `max_t`: at most as many as fit their entries in the device plan.
     static int plan_rows(const ModelGeometry& g, int64_t k, int max_t);
     // the window's sizes that the arena's layout reads: the vocabulary, the selection width, the index blocks, the plan
