@@ -114,11 +114,20 @@ class ServiceLoad:
             finally:
                 self.booting = False
                 self.loading = False
-        self.load_kind, self.loading = "weights", True      # from the first poll, not from when the thread gets the fifo
-        threading.Thread(target=run, daemon=True).start()
+        with self.vram_cv:  # serialize the boot handoff with stop()
+            if self.stopping.is_set():
+                return
+            self.load_kind, self.loading = "weights", True
+            try:
+                threading.Thread(target=run, daemon=True).start()
+            except (RuntimeError, OSError):
+                self.loading = False
+                raise
         # The registration thread can build these while the single engine loads.
         # Leave each wrapper in place so a concurrent request uses the same lock.
         for obj in (self._tok, self._template):
+            if self.stopping.is_set():
+                break
             if isinstance(obj, Lazy):
                 try:
                     obj.get()
@@ -659,8 +668,7 @@ class ServiceLoad:
             print(f"[server] {name or 'model'} sleeps after {self.idle_sleep_s:g} s idle", flush=True)
 
         def loop():
-            while True:
-                time.sleep(max(1.0, min(30.0, self.idle_sleep_s / 4)))
+            while not self._sleep_until_stop(max(1.0, min(30.0, self.idle_sleep_s / 4))):
                 try:
                     self.sleep(idle_for=self.idle_sleep_s)
                 except EngineDied as e:                 # the next request starts it again
