@@ -382,41 +382,44 @@ static void test_unbuffered_descriptor() {
 #endif
 
 /// `close` must not return while a read can still write: a caller that abandons a prefill releases its buffers as
-/// soon as close returns. No read here is ever waited on, so all of them are still queued or in flight when close
-/// runs.
-static void test_close_with_reads_in_flight(ReadScheduling scheduling) {
-    const uint32_t page = DirectFile::alignment();
-    const unsigned pages = 128;   // more than the issuers can have finished by the time close runs
-    Fixture fx(pages, 'x');
+/// soon as close returns. The caller closes the file before collecting any completions.
+static void test_close_with_reads_in_flight(ReadScheduling scheduling, uint32_t read_size) {
+    constexpr unsigned reads = 128;
+    const unsigned pages_per_read = read_size / DirectFile::alignment();
+    Fixture fx(reads * pages_per_read, 'x');
     DirectFile f;
     std::string error;
     call_ok(f.open(fx.name, error, 0, FileCache::Bypass, -1, scheduling), error, "open");
-    for (unsigned i = 0; i < pages; ++i)
-        call_ok(f.submit((uint64_t) i * page, fx.at(i), page, i, error), error, "submit");
+    for (unsigned i = 0; i < reads; ++i)
+        call_ok(f.submit((uint64_t) i * read_size, fx.at(i * pages_per_read), read_size, i, error), error, "submit");
     f.close();
     check(!f.is_open(), "close left the file open");
     // No write, late completion or otherwise, may land in the caller's buffer once close has returned.
-    std::memset(fx.memory, 0, (size_t) pages * page);
+    std::memset(fx.memory, 0, (size_t) reads * read_size);
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    for (unsigned i = 0; i < pages; ++i)
-        check(fx.at(i)[0] == 0 && fx.at(i)[page - 1] == 0, "a read wrote into the buffer after close");
+    for (unsigned i = 0; i < reads; ++i) {
+        const char* data = fx.at(i * pages_per_read);
+        check(data[0] == 0 && data[read_size - 1] == 0, "a read wrote into the buffer after close");
+    }
     // close() reaped the requests back into the free list, so these cycles reuse them: a request handed out
     // twice would put two reads on one slot and lose or repeat a completion.
     for (int cycle = 0; cycle < 3; ++cycle) {
         call_ok(f.open(fx.name, error), error, "reopen");
-        for (unsigned i = 0; i < pages; ++i)
-            call_ok(f.submit((uint64_t) i * page, fx.at(i), page, i, error), error, "submit after reopen");
-        std::vector<bool> seen(pages, false);
+        for (unsigned i = 0; i < reads; ++i)
+            call_ok(f.submit((uint64_t) i * read_size, fx.at(i * pages_per_read), read_size, i, error), error,
+                    "submit after reopen");
+        std::vector<bool> seen(reads, false);
         unsigned got = 0;
-        while (got < pages) {
+        while (got < reads) {
             Completion c[16];
             const int n = f.wait(c, 16, 5000);
             check(n > 0, "completion timeout after reopen");
             for (int i = 0; i < n; ++i) {
-                check(c[i].tag < pages && !seen[c[i].tag], "wrong or repeated completion after reopen");
+                check(c[i].tag < reads && !seen[c[i].tag], "wrong or repeated completion after reopen");
                 seen[c[i].tag] = true; ++got;
-                check(c[i].ok && c[i].bytes == page, "incorrect completion after reopen");
-                check(fx.at(c[i].tag)[0] == 'x' && fx.at(c[i].tag)[page - 1] == 'x', "read data mismatch after reopen");
+                check(c[i].ok && c[i].bytes == read_size, "incorrect completion after reopen");
+                const char* data = fx.at(c[i].tag * pages_per_read);
+                check(data[0] == 'x' && data[read_size - 1] == 'x', "read data mismatch after reopen");
             }
         }
         f.close();

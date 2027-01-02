@@ -69,8 +69,9 @@ int main(int argc, char** argv) {
         test_bounded_opens();
         test_mapped_elsewhere();
         test_failed_read_names_error();
-        test_close_with_reads_in_flight(ReadScheduling::Automatic);
-        test_close_with_reads_in_flight(ReadScheduling::InlineOnPhysical);
+        test_close_with_reads_in_flight(ReadScheduling::Automatic, DirectFile::alignment());
+        // At the large-read threshold, Automatic would use shards on physical storage.
+        test_close_with_reads_in_flight(ReadScheduling::InlineOnPhysical, 256u << 10);
         const unsigned maxes[] = {1u, 2u, 3u, 7u, 17u};   // one slot and a batch across the boundary
         for (unsigned max : maxes) test_wait_bounds_and_wakes(max);
         test_indefinite_idle_after_reads(false);
