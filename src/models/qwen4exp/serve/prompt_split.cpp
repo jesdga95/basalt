@@ -316,7 +316,7 @@ bool PromptRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
         const int64_t I = std::max<int64_t>(rt_.g.qsa_interval, 1);
         for (PromptStage* st : run)
             for (int64_t q = st->l0 / I; q < st->l1 / I; ++q)
-                basalt::kernels::kv_stream_reset(view->qsa_states[q].map, nullptr);
+                basalt::core::qsa_state_evict(view->qsa_states[q], nullptr);
         if (cudaStreamSynchronize(nullptr) != cudaSuccess && ok) {
             ok = false;
             e = "prompt split: resetting the streamed K/V's residency";

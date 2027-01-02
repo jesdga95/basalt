@@ -105,7 +105,7 @@ A file name, an object, or a list of these. A list is added up into one adapter.
 | `scale` | How strongly it applies. `1` by default; not `0` |
 | `layers` | `[first, last]`: only these layers. All by default |
 | `mode` | For a control vector, and required unless its file names one: `add` adds it to the residual stream, `project` removes its direction from it. A LoRA takes none |
-| `decode-only` | For a control vector only (`false` by default). When `true`, prompts run neutrally on the base model so KV, RAM, and disk caches are shared with the base model, and the vector steers only decode; the neutral prompt state is restored when the reply ends. Refused on weight or embedding LoRAs |
+| `decode-only` | For a control vector only (`false` by default). When `true`, prompts run neutrally on the base model so KV, RAM, and disk caches are shared with the base model, and the vector steers only decode; the neutral prompt state is restored when the reply ends. A vector that has to act on the prompt, such as a refusal direction, loses most of its effect this way. Refused on weight or embedding LoRAs |
 
 Two strengths of one adapter are two entries.
 
@@ -130,15 +130,20 @@ doesn't tell you how well the LoRA transfers. Compare answers on held-out prompt
 | DeepSeek 4.1 | The attention's latent, query and output projections, the shared expert, the routed experts' down projection, the Engram projection |
 | Hy4-flash, Hy4.1-flash | The attention projections with their gate, the dense MLP, the shared expert, the routed experts' two latent projections, the Engram projection |
 
-A control vector changes the residual stream, on every one of them. One with several directions a layer takes `mode` `project`,
-and they must stand at right angles to each other.
+A control vector changes the residual stream, on every one of them. On DeepSeek 4.1, a `direction.<layer>` tensor may be either
+one hidden width (`5120`, applied to each Hyper-Connection stream independently) or four concatenated streams (`20480`, projected or
+added across all four streams jointly). One with several directions a layer takes `mode` `project`,
+and they must stand at right angles to each other. The start checks this within one file. Two files in one `adapter` list are not
+checked against each other. Their projections are added up, so directions that overlap are subtracted too much; the same direction
+twice at scale 1 is reversed, not removed.
 
 An edit published as `abliteration-edit.npz` or a `.safetensors` file of directions and strengths changes what a projection writes, not
 its weights. For Mistral 5 Nano, DeepSeek 4.1 and Hy4-flash / Hy4.1-flash, `python3 tools/edit_to_gguf.py EDIT PACK.basalt OUT.gguf` makes an adapter of it.
 
 A file that changes anything else stops the start with a line that names it: the router, the routed experts' gate and up
 projections, the hyper-connection matrices, normalization layers, the vision encoder. So do DoRA, a trained bias, whole modules
-saved beside the factors, a rank above 256, pickled files (`.bin`, `.pt`) and an adapter made for another model. Nothing is skipped silently.
+saved beside the factors, a rank above 256, pickled files (`.bin`, `.pt`) and an adapter made for another model. A control vector
+says which model it is for in `controlvector.model_hint`; without that key only its width is checked. Nothing is skipped silently.
 
 `basalt config check FILE` finds a wrong entry without starting anything: an unknown `base`, a `base` that is an adapter entry, an
 engine setting in an adapter entry, a wrong value under `adapter`. The adapter files themselves are read at the start.

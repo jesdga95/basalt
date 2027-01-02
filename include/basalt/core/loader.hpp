@@ -16,6 +16,7 @@
 // copy streams are made before the start sizes anything (prepare).
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -142,6 +143,9 @@ public:
     /// The RAM the expert tiers of this start have planned into pinned memory: each tier adds its estimate when it
     /// plans, the split's tiers one after another, so the sum is what the load will commit against one machine's RAM.
     uint64_t planned_ram_bytes = 0;
+    /// The bytes of the host items whose memory was taken when it was allocated (host VMM): the free RAM already leaves
+    /// them out, so the page cache check must not count them again.
+    uint64_t committed_host_bytes = 0;
 
 private:
     std::vector<File> files_;
@@ -185,11 +189,19 @@ private:
 /// Minimum range and free-RAM margin required before a load uses and retains the OS page cache.
 inline constexpr uint64_t kPageCacheMinBytes = 1ull << 30;
 inline constexpr uint64_t kPageCacheMarginBytes = 32ull << 30;
+inline constexpr uint64_t kPageCacheMarginMinBytes = 4ull << 30;
+
+/// The margin on a machine with `total_bytes` of RAM: a sixteenth of it, from kPageCacheMarginMinBytes up to
+/// kPageCacheMarginBytes (512 GiB and above, or an unknown total).
+constexpr uint64_t page_cache_margin(uint64_t total_bytes) {
+    if (total_bytes == 0) return kPageCacheMarginBytes;
+    return std::clamp(total_bytes / 16, kPageCacheMarginMinBytes, kPageCacheMarginBytes);
+}
 
 /// Pure headroom predicate: true when `file_bytes` is at least kPageCacheMinBytes and both `available_bytes` and
-/// `cgroup_limit_bytes` cover `file_bytes + extra_host_bytes + kPageCacheMarginBytes` without overflow.
-bool page_cache_fits(uint64_t file_bytes, uint64_t extra_host_bytes,
-                     uint64_t available_bytes, uint64_t cgroup_limit_bytes);
+/// `cgroup_limit_bytes` cover `file_bytes + extra_host_bytes + margin_bytes` without overflow.
+bool page_cache_fits(uint64_t file_bytes, uint64_t extra_host_bytes, uint64_t available_bytes,
+                     uint64_t cgroup_limit_bytes, uint64_t margin_bytes = kPageCacheMarginBytes);
 
 /// Live host-memory check using `platform::host_available_memory()`: the file pages against the free RAM above
 /// `platform::ram_reserve()`, since they take no commit charge. Optionally writes that usable RAM to `available_bytes_out`.

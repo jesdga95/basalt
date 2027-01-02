@@ -1,5 +1,6 @@
 // src/platform/mapped_file.cpp - see include/basalt/platform/mapped_file.hpp.
 #include "basalt/platform/mapped_file.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include "basalt/platform/file.hpp"
 

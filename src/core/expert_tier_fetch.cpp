@@ -77,8 +77,11 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
         }
     };
     if (homes_.main == 0 ||
-        (homes_too && (direct_vram_ssd_ || (tiered_ram(layer) ? max_out_cap > 0 : free_place(layer, need_bytes) >= 0))))
-        scan(base_lo_[(size_t) layer], live_n(layer), /*same_size=*/homes_.main > 0 && exact_places(layer));
+        (homes_too && (direct_vram_ssd_ || (tiered_ram(layer) ? max_out_cap > 0 : free_place(layer, need_bytes) >= 0)))) {
+        // A small expert may occupy a large slot needed by a lent home. Preserve the size mix until it returns.
+        const bool lent = !homes_out_.empty() && !homes_out_[(size_t) layer].empty();
+        scan(base_lo_[(size_t) layer], live_n(layer), /*same_size=*/homes_.main > 0 && (exact_places(layer) || lent));
+    }
     if (ext_per_layer_) scan(base_slots() + ext_lo(layer), ext_live_n(layer), /*same_size=*/false);
     if (slot < 0 && vram_by_use()) best = tick_;
     return slot;
@@ -103,6 +106,7 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
     const bool home = homes_.main > 0 && slot < base_slots();
     if (home && need_stage) return -1;   // pageable RAM has no pinned swap spare; homes stay pinned
     const int32_t o = owner_[(size_t) slot];
+    if (home && o < 0) return -1;   // an unfilled home has no outgoing expert to exchange
     const uint64_t home_bytes = o >= 0 ? blob_bytes_at(layer, o) : s_.layers[(size_t) layer].blob_bytes;
     const int32_t place = home ? take_home_place(layer, e, home_bytes) : -1;
     if (home && place < 0) return -1;   // nowhere for the home to go: it stays
@@ -111,7 +115,7 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
     busy_[(size_t) slot] = 1;
     stamp_[(size_t) layer * n_expert_ + e] = tick_;
     uint8_t* dst = const_cast<uint8_t*>(slot_ptr(slot));
-    uint8_t* const home_to = home ? place_ptr(layer, place) : nullptr;
+    uint8_t* const home_to = home ? place_ptr(layer, place, o) : nullptr;
     cudaError_t ce = cudaSuccess;
     const auto pieces = [&](uint8_t* to, const uint8_t* from, uint64_t len, cudaMemcpyKind kind) {
         const uint64_t piece = whole ? len : core::policy::kPieceBytes;
@@ -352,7 +356,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     const bool spilling = reads_.is_open();
     const bool use_scratch = fetch_scratch_ != nullptr && fetch_scratch_banks_ > 0 && fetch_scratch_bank_bytes_ > 0;
     // with the RAM tier caching the file the bus stays with the reads and the promotions unless fetch_spill_hits
-    // can stage ready RAM hits into non-evicting fetch scratch without evicting warm VRAM slots
+    // can stage ready RAM hits into fetch scratch or copy slots
     if (spilling && (!s_.fetch_spill_hits || !use_scratch)) return 0;
     int np = 0, nf = 0;
     // Without scratch a fetch needs a permanent slot. The read-ahead path chooses those fetches by use,
@@ -470,20 +474,22 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         const uint64_t e_bytes = blob_bytes_at(layer, lk.experts[i]);
         const bool admit = !use_scratch
                                ? true
-                               : ((spilling || defer_home_promo)
+                               : (defer_home_promo
                                       ? false
                                       : (single_miss_scratch ? (lk.again[i] && earns_slot(i))
                                                              : (!protect_lru || earns_slot(i))));
         if (far > 0 && pc->scratch_fits(e_bytes)) {
             // A read-ahead miss can use peer scratch on its first visit. Only pay for a second transfer
             // to the main card after the expert has earned a slot.
+            bool claimed = false;
             if (admit && (!warm || earns_slot(i))) {
                 const int32_t slot = claim(layer, lk.experts[i], lk.host[i], copy_stream_, false, false, /*later=*/true);
                 if (slot < 0 && !use_scratch) continue;
+                claimed = slot >= 0;
             }
             lk.peer[i] = pc->fetch(lk.experts[i], lk.host[i], e_bytes);
             if (!lk.peer[i]) continue;
-            if (spilling || defer_home_promo) promote_pinned(layer, lk, i);
+            if (!claimed && (spilling || defer_home_promo)) promote_pinned(layer, lk, i);
             --far;
             ++far_started;
         } else {

@@ -71,6 +71,9 @@ void Engine::make_view(basalt::core::SessionState& v, int b, size_t stage) {
     v = stage == 0 ? ss : stages[stage - 1]->ss;
     v.gdn_state = t.gdn_state;
     v.qsa_states = t.qsa_states;
+    v.kv_disk = t.kv_disk;
+    v.kv_disk_slot = t.kv_disk_slot;
+    v.owns_kv_disk = false;
     if (stage > 0) return;   // the PLE block runs on the stage that holds layer 1
     v.ple_hist = t.ple_hist;
     v.ple.hist = t.ple_hist;
@@ -106,6 +109,7 @@ int64_t Engine::slot_backed_cells(int b) {
 Result Engine::ensure_slot_backed(int b, int64_t end_pos) {
     if (std::string e; !slot_kv_usable_all(b, e)) return {Status::Error, e};
     if (kv_floor <= 0 || end_pos <= 0) return {};
+    if (std::string le; !prompt_loan_return(le)) return {Status::Error, le};
     bool short_cells = false;
     for (size_t k = 0; k <= stages.size(); ++k) {
         const int64_t have = basalt::core::session_kv_cells(stage_state(k, b));
@@ -285,9 +289,11 @@ int64_t Engine::slot_cells(const basalt::core::SessionState& u, int64_t position
     return std::min<int64_t>(std::max<int64_t>(cells_needed(u, positions), grown), u.max_cells);
 }
 
-Result Engine::slot_kv_back(int b, int64_t positions) { return slot_kv_back_floor(b, positions, 0); }
+Result Engine::slot_kv_back(int b, int64_t positions, bool allow_reloan) {
+    return slot_kv_back_floor(b, positions, 0, allow_reloan);
+}
 
-Result Engine::slot_kv_back_floor(int b, int64_t positions, int64_t min_backed_cells) {
+Result Engine::slot_kv_back_floor(int b, int64_t positions, int64_t min_backed_cells, bool allow_reloan) {
     // the slot backs cells again: a trim still held back for it would take them; the others' free room first
     if ((size_t) b < trim_due_.size()) trim_due_[(size_t) b] = -1;
     trims_due_apply();
@@ -331,7 +337,7 @@ Result Engine::slot_kv_back_floor(int b, int64_t positions, int64_t min_backed_c
         before[(size_t) k] = {&u, held, k == 0 ? home_dev() : stages[(size_t) k - 1]->dev};
         const int64_t target = std::min<int64_t>(std::max<int64_t>(need, positions >= 0 ? slot_cells(u, positions) : 0), u.max_cells);
         std::string ke;
-        if (!kv_fit_side(kv_side(k), u, target, ke, true, need)) return rollback(ke, kv_short);
+        if (!kv_fit_side(kv_side(k), u, target, ke, true, need, allow_reloan && k == 0)) return rollback(ke, kv_short);
     }
     // kv_fit_side may trim a side to min_cells, so the sides can hold different cells: give the extra back on the larger
     // ones so every side holds the least one granted (no regrow here: room_take maps the freed room later)
