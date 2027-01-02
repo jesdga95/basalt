@@ -71,7 +71,11 @@ int main() {
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) return 77;
     cudaStreamCreate(&S0);
     // the widths dec_gdn_rec is built for, with the value heads each of them is used with
-    const Geo geos[] = {{2048, 16, 32}, {2560, 16, 32}, {3072, 16, 64}, {5120, 16, 48}};
+    const Geo geos[] = {{2048, 16, 32}, {2560, 16, 32}, {3072, 16, 64}, {4096, 16, 32}, {5120, 16, 48}};
+    if (!dec_gdn_rec_supported(4096)) {
+        std::printf("dec_gdn_rec_supported(4096) is false\n");
+        return 1;
+    }
     // a window of kSegMaxT rows against a window of more rows: the rows both hold must match bitwise
     const int short_rows = kSegMaxT, long_rows = kSegMaxT + 4;
     for (const Geo& g : geos) {
