@@ -449,6 +449,10 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     };
     const int chunks = shared ? std::min(pass_limit(), (total_rows + rows_ - 1) / rows_) : 1;
     const uint64_t extra_per_row = (chunks - 1) * pass_row_bytes(g);
+    // A layer's K/V staged from the host lies in savings(). Groups on a tight card leave those out, so they ask for its bytes.
+    const uint64_t kv_b = m_.kv_host_vmm() ? kv_stage_loan_bytes((uint64_t) std::max<int64_t>(0, kv_end > 0 ? kv_end : m_.context()),
+                                                                kv_row_bytes(m_.kv_fmt()), UINT64_MAX, 0) : 0;
+    uint64_t counted = 0;   // what of savings() the need below leaves out already
     uint64_t extra = shared ? ((uint64_t) (std::min(pass_limit(), whole()) - 1) * rows_ + (uint64_t) tail_rows) * pass_row_bytes(g) : 0;
     for (int round = 0;; ++round) {
         size_t free_b = 0, total_b = 0;
@@ -493,8 +497,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         // Groups on a card without room for the placement's budget: count what the buffers take (their shared layout). Where the
         // budget fits it stays free, because a system that pages device memory slows down before the card is full.
         const bool tight = group_ > 0 && !direct_staging && room < tier->free_floor() + own + staging + kStageRoom;
-        const uint64_t asks = tight && own > sav ? own - sav : own;
-        const uint64_t need = prompt_need(asks, sav, loan_extra, staging, most > 0 ? staging + kStageRoom : 0, avail,
+        counted = tight && sav > kv_b ? std::min(own, sav - kv_b) : 0;
+        const uint64_t need = prompt_need(own - counted, sav, loan_extra, staging, most > 0 ? staging + kStageRoom : 0, avail,
                                           lent_b, tier->free_floor(), direct_staging);
         if (avail >= need) break;
         if (boundary_ < 0 && m_.reclaim_idle_kv(nullptr, 0, idle_kv_prompt_need_vram(need, lent_b), tier->free_floor(), false)) {
@@ -546,7 +550,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         // The launch margin stays outside the buffers. Keep displaced copies there too,
         // subject to the untouched range after the actual allocations.
         const bool lent = can_lend && round < 8 && tier->partial_lend() &&
-                          (boundary_ >= 0 ? tier->lend_bytes(short_b) : tier->lend(need, true, sav + kMargin, staged_layers));
+                          (boundary_ >= 0 ? tier->lend_bytes(short_b) : tier->lend(need, true, sav - counted + kMargin, staged_layers));
         if (tier->tier_failed()) {
             err = "could not move the expert copies for the prompt";
             return false;
@@ -619,7 +623,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     // If sharing saves the entire loan (and, with direct peer staging, outside VRAM holds staging, work, and pass
     // streams above the floor), the allocations fit outside it. Protect even its last slot.
     const uint64_t loan = tier->lent_bytes();
-    const uint64_t sav = savings();
+    const uint64_t sav = savings() - counted;
     off_most_ = most;
     stage_n_ = stage_of(most);
     routed_stage_.slots = 2 * stage_n_;
