@@ -318,6 +318,39 @@ class Server(unittest.TestCase):
 
 
 class PoolCounters(unittest.TestCase):
+    def test_a_pools_decode_windows_and_gaps_include_each_replica(self):
+        from serve.engine.console import ConsoleLines
+        from serve.prometheus import prom_entries
+        from serve.router import Router
+        from serve.tests.test_console_lines import XGAP
+
+        tok = ByteTokenizer()
+        tpl = ChatTemplate.from_file(ROOT / "serve/chat_template.jinja")
+        first, second = [Service(MockEngine(tok, ["ok"], batch=3), tok, tpl, model_name="M") for _ in range(2)]
+        first.gpu_index, second.gpu_index = 0, 1
+        second.share_model_state(first)
+        router = Router([first], pools={first: [first, second]})
+        first.engine.console, second.engine.console = ConsoleLines(), ConsoleLines()
+
+        def scrape():
+            return render_prometheus(prom_entries(router, [first]))
+
+        self.assertNotIn("basalt_engine_decode_tokens_total", scrape())
+        second.engine.console.feed(XGAP.replace("12.5", "24.5").replace("812", "100"))
+        text = scrape()
+        self.assertEqual(sample(text, "basalt_engine_decode_tokens_total" + M), 100)
+        self.assertEqual(sample(text, 'basalt_decode_gap_last_ms{model_name="M",slot="3"}'), 24.5)
+        self.assertNotIn('basalt_decode_gap_last_ms{model_name="M",slot="0"}', text)
+        first.engine.console.feed(XGAP)
+        text = scrape()
+        self.assertEqual(sample(text, "basalt_engine_decode_tokens_total" + M), 912)
+        self.assertEqual(sample(text, "basalt_engine_decode_busy_seconds_total" + M), 6.5)
+        self.assertEqual(sample(text, 'basalt_decode_gaps_over_bar_total{model_name="M",cause="kv"}'), 14)
+        self.assertEqual(sample(text, "basalt_decode_gap_max_ms" + M), 24.5)
+        for slot, ms in ((0, 12.5), (2, 9), (3, 24.5), (5, 9)):
+            self.assertEqual(sample(text, f'basalt_decode_gap_last_ms{{model_name="M",slot="{slot}"}}'), ms)
+        self.assertEqual(router.metrics(first)["gaps"], first.engine.console.gaps())
+
     def test_a_pools_replicas_sum_preemptions_once(self):
         from serve.router import Router
         tok = ByteTokenizer()

@@ -360,17 +360,18 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
         if (lat_bf16) lat_sl_bf16 = bk::tp_sliced_begin_bf16(w.lat, nr, LT, sync, st, noop);
         else lat_sl = bk::tp_sliced_begin_f32(w.lat, w.latn, nr, LT, sync, st, noop);
     };
-    auto experts = [&](cudaStream_t es) {
+    auto experts = [&](cudaStream_t es, float* ex_out) {
         const int l = b.moe.layer;
         if (p.staging) cudaStreamWaitEvent(es, p.copied[l & 1], 0);
-        // p.eb.xq_h = w.proj (dead after gdp_conv or sdsa_attend_rows); fused weighted scatter-add directly into w.lat.
+        // p.eb.xq_h = w.proj; write raw expert outputs into ex_out and sum deterministically in slot order.
         expert_products(g, p.eb, reinterpret_cast<const unsigned long long*>(p.up_ptrs + (size_t) l * NE),
                         reinterpret_cast<const unsigned long long*>(p.dn_ptrs + (size_t) l * NE), p.xq_lat, nr,
-                        p.ids_mine, nr, (int64_t) nr * k, w.lat, es, colmajor_dn, false, w.rw);
+                        p.ids_mine, nr, (int64_t) nr * k, ex_out, es, colmajor_dn);
         if (p.staging && !c.hold_stage) {
             cudaEventRecord(p.done[l & 1], es);
             if (l + 2 < g.n_moe) issue_rank_pf(m, p, l + 2);
         }
+        latent_peer_sum(ex_out, w.rw, p.ids_mine, nr, k, LT, w.lat, es);
     };
     const int half_lt = LT / 2;
     auto finish_lat = [&] {
@@ -430,10 +431,10 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
         };
         if (defer_gdp_moe) {
             // Routed experts on p.moe_st beside gdp_scan_tc_tp2; w.proj holds xq_h (conv is done, gate is in w.routed)
-            // and W_down scatters directly into w.lat, freeing ~500 MiB/card vs dead_pool aliases.
+            // and sp_ex_gdp aliases [w.xr .. sp_plane[1]] (all dead until p.moe_done; peer waits on sl_used_ev after it).
             cudaEventRecord(p.fork_ev, st);
             cudaStreamWaitEvent(p.moe_st, p.fork_ev, 0);
-            experts(p.moe_st);
+            experts(p.moe_st, p.sp_ex_gdp);
             cudaEventRecord(p.moe_done, p.moe_st);
             gdp_scan_tc_tp2(w.conv, w.ab, lab, st_ptr, st_ptr, nr, gs, w.go, st, w.gn, gn_bytes);
             cudaStreamWaitEvent(st, p.moe_done, 0);
@@ -461,7 +462,7 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
             // `issue_rank_pf(l + 2)` on H2D-bound single-chunk prefill and latent AR hides behind qkv + attention.
             sp_flush_pending(c);
             split_peer_ids(w.ids, p.pf_mask + (size_t) b.moe.layer * NE, p.ids_skip, p.ids_mine, nr * k, st);
-            experts(st);
+            experts(st, w.ex_rows);
             start_lat_ar();
             each_slice([&](int r0, int sn, const void* act) { mx8_pf_act(p, sw.qkv, act, sn, qkv_buf + (size_t) r0 * ld, st); });
         } else {
@@ -492,7 +493,7 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
         auto sdsa_out = [&](int r0, int sn) { mx8_pf(p, sw.out, w.att + (size_t) r0 * qd, sn, w.upd + (size_t) r0 * E, st); };
         const bool deferred_sdsa_moe = has_moe && !qkv_in_routed;
         if (deferred_sdsa_moe) {
-            experts(st);
+            experts(st, p.sp_ex_sdsa);
             start_lat_ar();
             for (int s = 0; s < c.plan.slices; ++s) sdsa_out(c.plan.r0[s], c.plan.nr[s]);
         }

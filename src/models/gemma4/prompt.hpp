@@ -68,6 +68,8 @@ private:
     int32_t* io_h_ = nullptr;          // pinned: tokens [kChunk], positions [kChunk]
     cudaEvent_t staged_ = nullptr;     // the last chunk's staging read
     int32_t* io_ = nullptr;            // device: the same
+    // tmp_ is mlp_, and the experts' rows and codes (xn_, a4x_, gsx_, a4h_, gsh_, mxx_, mxh_, h_, ex_) lie over the
+    // attention's (q_, qp_, k_, v_): see layout()
     float *x_ = nullptr, *tmp_ = nullptr, *mlp_ = nullptr, *xn_ = nullptr;   // [C][E]
     float *q_ = nullptr, *k_ = nullptr, *v_ = nullptr, *qp_ = nullptr, *att_ = nullptr;
     float *g_ = nullptr, *u_ = nullptr;                                       // [C][n_ff_pad]

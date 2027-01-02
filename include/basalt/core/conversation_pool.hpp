@@ -3,9 +3,14 @@
 
 #include "basalt/platform/clock.hpp"
 
+#include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
+#include <memory>
 #include <new>
+#include <utility>
 #include <vector>
 
 namespace basalt::core {
@@ -71,6 +76,8 @@ struct CheckpointPool {
     static size_t reserved_bytes();
     /// How many simultaneous allocations of `bytes` fit in the pool's free reserved pieces (matching `take`).
     static size_t reserved_states(size_t bytes);
+    /// Whether `ptr` lies in a reserved block: its bytes stay with the pool when their holder is gone.
+    static bool is_reserved(const void* ptr);
     /// The bytes of the blocks page-locked now, in the pool or held by checkpoints.
     static size_t locked_bytes();
 };
@@ -100,6 +107,66 @@ struct PooledAlloc : CheckpointPool {
     template <class U>
     bool operator!=(const PooledAlloc<U>&) const noexcept { return false; }
 };
-using CheckpointBytes = std::vector<uint8_t, PooledAlloc<uint8_t>>;
+
+/// A checkpoint's running-state bytes.  A copy holds the same block, so a park and a restore copy no checkpoint
+/// state.  `data()` is the address every holder has; `edit()`, `resize` and `assign` first give a holder that shares
+/// its block one of its own.
+class CheckpointBytes {
+public:
+    using allocator_type = PooledAlloc<uint8_t>;
+    using value_type = uint8_t;
+
+    CheckpointBytes() = default;
+    explicit CheckpointBytes(size_t n, uint8_t value = 0) { assign(n, value); }
+
+    size_t size() const noexcept { return block_ ? block_->size() : 0; }
+    size_t capacity() const noexcept { return block_ ? block_->capacity() : 0; }
+    bool empty() const noexcept { return size() == 0; }
+    const uint8_t* data() const noexcept { return block_ ? block_->data() : nullptr; }
+    const uint8_t* begin() const noexcept { return data(); }
+    const uint8_t* end() const noexcept { return data() + size(); }
+    const uint8_t& operator[](size_t i) const { return (*block_)[i]; }
+    /// The bytes to write.
+    uint8_t* edit() { return block_ ? own(size()).data() : nullptr; }
+
+    /// New bytes are left as they are.
+    void resize(size_t n) { if (n != size()) own(n).resize(n); }
+    void resize(size_t n, uint8_t value) { if (n != size()) own(n).resize(n, value); }
+    void assign(size_t n, uint8_t value) { fresh().assign(n, value); }
+    template <class It, class = typename std::iterator_traits<It>::iterator_category>
+    void assign(It first, It last) { Block b(first, last); fresh().swap(b); }
+
+    /// How many hold this block, and which block it is (null: no bytes).
+    long holders() const noexcept { return block_.use_count(); }
+    const void* block() const noexcept { return block_.get(); }
+
+    friend bool operator==(const CheckpointBytes& a, const CheckpointBytes& b) {
+        return a.block_ == b.block_ || (a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin()));
+    }
+
+private:
+    using Block = std::vector<uint8_t, allocator_type>;
+    bool sole() const noexcept {
+        if (!block_ || block_.use_count() != 1) return false;
+        std::atomic_thread_fence(std::memory_order_acquire);   // another thread may have just let go
+        return true;
+    }
+    Block& fresh() {
+        if (!sole()) block_ = std::make_shared<Block>();
+        return *block_;
+    }
+    /// This holder's own block, with the first `n` bytes of a shared one.
+    Block& own(size_t n) {
+        if (sole()) return *block_;
+        auto b = std::make_shared<Block>();
+        if (block_) {
+            b->reserve(n);
+            b->assign(block_->begin(), block_->begin() + (std::ptrdiff_t) std::min(n, block_->size()));
+        }
+        block_ = std::move(b);
+        return *block_;
+    }
+    std::shared_ptr<Block> block_;
+};
 
 }  // namespace basalt::core

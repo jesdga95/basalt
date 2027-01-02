@@ -33,6 +33,23 @@ constexpr int kWidth = 2560, kFF = 640, NJ = 4;
 
 int main(int argc, char** argv) {
     const int iters = argc > 1 ? std::atoi(argv[1]) : 40;
+    // Even at one 16-row block per task, every worker has a nonempty range to claim.
+    for (int rows : {256, 640, 2048, 2560}) {
+        for (int parts = 1; parts <= rows / 16; ++parts) {
+            for (int tail : {0, 1, 8, 24}) {
+                int prev = 0;
+                for (int i = 0; i <= parts; ++i) {
+                    const int cut = cpu::ExpertPool::part_row_tail(i, parts, rows, tail);
+                    if (cut % 16 || (i == 0 ? cut != 0 : cut <= prev) || (i == parts && cut != rows)) {
+                        std::printf("pool_shared_test: FAILED rows=%d parts=%d tail=%d cut[%d]=%d after %d\n",
+                                    rows, parts, tail, i, cut, prev);
+                        return 1;
+                    }
+                    prev = cut;
+                }
+            }
+        }
+    }
     {   // the tuning's schedule and pick, no threads
         using P = cpu::ExpertPool;
         const int R = P::kTuneRuns;

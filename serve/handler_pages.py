@@ -41,6 +41,8 @@ def page_routes(router, shared):
                     "loaded": shown.loaded(), "loading": shown.loading, "service": "basalt",
                     "percent": load.get("percent") if load else None, "swap": router.swap_status(),
                     **router.extra_fields()}
+            if router.limited_context(shown) is not None:
+                body["context_limited"] = True
             if shown.loading and getattr(shared, "health_loading_503", False):
                 # --health-loading 503: a proxy in front takes any 200 as ready; this is the load, in the shape it reads
                 pct = body["percent"]
@@ -78,7 +80,18 @@ def page_routes(router, shared):
             self._json(200, s)
 
         def _v1_status(self):
-            status = router.shown().v1_status() if router.services else {"service": "basalt"}
+            svc = router.shown() if router.services else None
+            status = svc.v1_status() if svc is not None else {"service": "basalt"}
+            if svc in router.pools:
+                vram = status["vram"]
+                for replica in router.pools[svc]:
+                    if replica is svc:
+                        continue
+                    peer = replica.vram_state()
+                    if peer["pending"] is not None and vram["pending"] is None:
+                        vram["pending"] = peer["pending"]
+                    if peer["error"] and not vram["error"]:
+                        vram["error"] = f"GPU {replica.gpu_index}: {peer['error']}"
             startup = {"startup": router.registry.status()} if router.registry is not None else {}
             build = router.build()
             self._json(200, {**status, "engine": build["version"] if build else None, "models": router.models(), "swap": router.swap_status(), **startup,
@@ -137,10 +150,12 @@ def page_routes(router, shared):
             timeout = self.connection.gettimeout()
             try:
                 self.connection.settimeout(2.0)
+                self.rfile.raw.deadline = time.monotonic() + 2.0
                 if chunked:
                     self._read_chunked(CONTROL_BODY_MAX, keep=False)
                     complete = True
                 else:
+                    self._send_continue()
                     complete = len(self.rfile.read(length)) == length
             except BadBody as e:
                 self.close_connection = True
@@ -149,6 +164,7 @@ def page_routes(router, shared):
             except OSError:
                 complete = False
             finally:
+                self.rfile.raw.deadline = None
                 self.connection.settimeout(timeout)
             if not complete:
                 self.close_connection = True

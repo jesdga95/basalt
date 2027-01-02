@@ -6,7 +6,9 @@
 #include "models/deepseek41/prefill.hpp"
 #include "models/deepseek41/prefill_ffn_internal.hpp"
 
+#include "basalt/adapter/apply.hpp"
 #include "basalt/artifact/dequant.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -120,7 +122,7 @@ struct Synthetic {
         }
         ok = ok && m.bank_.upload(err) && m.bank_.holds(0, 1, true, err);
         fs::remove_all(dir);
-        g.adapter_rank = m.bank_.max_rank();
+        g.adapter_rank = std::max(1, m.bank_.max_rank());
         return ok;
     }
 
@@ -136,6 +138,8 @@ struct Synthetic {
         const std::vector<uint8_t> q = q8_0(w);
         dstest::check(core::device_copy(m.dev_.at(x.name).ptr, q.data(), q.size(), cudaMemcpyHostToDevice), "merge");
     }
+
+    static void test_expert_down(dstest::Verdict& v);
 };
 
 /// The shared expert of the prompt path without the experts' tier it opens with.
@@ -160,6 +164,194 @@ std::vector<float> step(const Matrix& x, const std::vector<float>& in, std::vect
             for (int j = 0; j < x.out; ++j) y[(size_t) t * x.out + j] += (float) (z * x.b[(size_t) r * x.out + j]);
         }
     return y;
+}
+
+void Synthetic::test_expert_down(dstest::Verdict& v) {
+    constexpr int kExp = 4, kUsed = 2, kTok = 4, kPairs = kTok * kUsed;
+    constexpr float kClamp = 10.f;
+    const int E = kAttnEmbd, F = 2304;
+    cudaStream_t st = nullptr;
+    dstest::check(cudaStreamCreate(&st), "expert stream");
+    DsModel m;
+    Geometry& g = m.pack_.geo;
+    g.n_layers = 1, g.n_embd = E, g.n_ff_exp = F, g.n_shared = 1, g.n_used = kUsed, g.n_expert = kExp;
+    g.compress_ratio = {0}, g.clamp_shexp = {kClamp}, g.clamp_exp = {kClamp};
+    m.ctx_ = 1024;
+    m.kv_pool_[0].pool.set_budget(64ull << 20);
+
+    // Two distinct routed-expert LoRA adapters in GGUF format: [experts][rank][in] and [experts][out][rank]
+    std::vector<float> a_dat[2], b_dat[2];
+    const fs::path dir = fs::temp_directory_path() / ("ds41_exp_parity_" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+    std::vector<adapter::Named> named;
+    for (int ad = 0; ad < 2; ++ad) {
+        a_dat[ad] = dstest::randn((size_t) kExp * kRank * F, 700 + 10 * ad, 1.f / std::sqrt((float) F));
+        b_dat[ad] = dstest::randn((size_t) kExp * kRank * E, 701 + 10 * ad, 0.5f);
+        std::vector<float> b_file(b_dat[ad].size());
+        for (int e = 0; e < kExp; ++e)
+            for (int r = 0; r < kRank; ++r)
+                for (int j = 0; j < E; ++j)
+                    b_file[((size_t) e * E + j) * kRank + r] = b_dat[ad][((size_t) e * kRank + r) * E + j];
+        const fs::path f = dir / ("exp_" + std::to_string(ad) + ".gguf");
+        write(f, {{"general.architecture", "deepseek41"}, {"general.type", "adapter"}, {"adapter.type", "lora"}},
+              {{"blk.0.ffn_down_exps.weight.lora_a", {(uint64_t) F, (uint64_t) kRank, (uint64_t) kExp}, a_dat[ad]},
+               {"blk.0.ffn_down_exps.weight.lora_b", {(uint64_t) kRank, (uint64_t) E, (uint64_t) kExp}, b_file}});
+        named.push_back({"exp_" + std::to_string(ad), {{f.string()}}});
+    }
+    std::string err;
+    bool ok = m.bank_.read(m.places(), named, err) && m.bank_.experts() && m.bank_.upload(err) &&
+              m.bank_.upload_experts(0, 1, err) && m.bank_.holds(0, 1, true, err);
+    fs::remove_all(dir);
+    v.expect(ok, "At::ExpertDown reads and uploads to device");
+    if (!ok) {
+        std::printf("expert bank: %s\n", err.c_str());
+        cudaStreamDestroy(st);
+        return;
+    }
+    g.adapter_rank = std::max(1, m.bank_.max_rank());
+
+    // Synthetic Q8_0 routed experts (gate/up large enough to hit clamp_exp = 10.f)
+    const kernels::NativeExpertLayout L = kernels::native_expert_layout(kQ8, kQ8, E, F);
+    std::vector<uint8_t> blobs((size_t) kExp * L.bytes);
+    std::vector<std::vector<float>> wg(kExp), wu(kExp), wd(kExp);
+    for (int e = 0; e < kExp; ++e) {
+        wg[e] = dstest::randn((size_t) F * E, 800 + 3 * e, 4.f / std::sqrt((float) E));
+        wu[e] = dstest::randn((size_t) F * E, 801 + 3 * e, 4.f / std::sqrt((float) E));
+        wd[e] = dstest::randn((size_t) E * F, 802 + 3 * e, 1.f / std::sqrt((float) F));
+        const auto qg = q8_0(wg[e]), qu = q8_0(wu[e]), qd = q8_0(wd[e]);
+        uint8_t* p = blobs.data() + (size_t) e * L.bytes;
+        std::memcpy(p, qg.data(), qg.size());
+        std::memcpy(p + L.up_off, qu.data(), qu.size());
+        std::memcpy(p + L.down_off, qd.data(), qd.size());
+    }
+    dstest::Dev<uint8_t> d_blobs(blobs);
+    const std::vector<float> x = dstest::randn((size_t) kTok * E, 850, 2.5f);
+    dstest::Dev<float> dx(x);
+    const size_t xq_bytes = kernels::native_q8_1_bytes(E, kTok);
+    dstest::Dev<uint8_t> d_xq(xq_bytes);
+    kernels::native_quantize_q8_1(dx.p, d_xq.p, E, kTok, st);
+
+    // 4 tokens x 2 experts, mixed adapters: tok0 -> ad0, tok1 -> plain(-1), tok2 -> ad1, tok3 -> ad0
+    const int32_t ids[kPairs] = {0, 2, 1, 0, 2, 3, 3, 1};
+    const int32_t ad_rows[kTok] = {0, -1, 1, 0};
+    unsigned long long ptrs[kExp];
+    for (int e = 0; e < kExp; ++e) ptrs[e] = (unsigned long long) (d_blobs.p + (size_t) e * L.bytes);
+    const int32_t start[kExp + 1] = {0, 2, 4, 6, 8};
+    const int32_t ng = kExp;
+    const int32_t dst[kPairs] = {0, 3, 2, 7, 1, 4, 5, 6};
+    const int32_t tok[kPairs] = {0, 1, 1, 3, 0, 2, 2, 3};
+    dstest::Dev<unsigned long long> d_ptr(std::vector<unsigned long long>(ptrs, ptrs + kExp));
+    dstest::Dev<int32_t> d_start(std::vector<int32_t>(start, start + kExp + 1));
+    dstest::Dev<int32_t> d_ng(std::vector<int32_t>{ng});
+    dstest::Dev<int32_t> d_dst(std::vector<int32_t>(dst, dst + kPairs));
+    dstest::Dev<int32_t> d_tok(std::vector<int32_t>(tok, tok + kPairs));
+    dstest::Dev<int32_t> d_ids(std::vector<int32_t>(ids, ids + kPairs));
+    dstest::Dev<int32_t> d_ad(std::vector<int32_t>(ad_rows, ad_rows + kTok));
+    dstest::Dev<uint8_t> d_scr(kernels::native_expert_scratch_bytes(kPairs, F));
+    dstest::Dev<float> d_base((size_t) kPairs * E), d_rows((size_t) kPairs * E);
+
+    kernels::native_expert_grouped_clamped(L, kClamp, d_ptr.p, d_start.p, d_ng.p, d_dst.p, d_tok.p, kExp, kPairs,
+                                           d_xq.p, d_scr.p, d_base.p, st);
+    dstest::check(cudaMemcpyAsync(d_rows.p, d_base.p, (size_t) kPairs * E * 4, cudaMemcpyDeviceToDevice, st), "copy base");
+    kernels::NativeExpertLayout lim = L;
+    lim.swiglu_limit = kClamp;
+    const float* d_h = kernels::native_expert_hidden(lim, d_scr.p, kPairs, st);
+    v.expect(d_h != nullptr, "native_expert_hidden returns non-null for clamped Q8_0");
+    const int place = place_of(0, At::ExpertDown);
+    kernels::adapter::WindowExperts wp{d_start.p, d_ng.p, d_dst.p, d_ids.p, kPairs, kUsed, kExp};
+    kernels::adapter::window_experts(m.bank_.slots(place, 0), {d_ad.p, 1, m.bank_.stride()}, wp, d_h,
+                                     kernels::adapter::Num::F32, false, F, d_rows.p, E, st);
+    dstest::check(cudaStreamSynchronize(st), "window_experts sync");
+
+    // Verify against CPU adapter::add_expert on the extracted hidden rows (and plain rows bitwise unchanged)
+    const std::vector<float> h_base = d_base.down(), h_got = d_rows.down();
+    std::vector<float> h_hid((size_t) kPairs * F);
+    dstest::check(core::device_copy(h_hid.data(), d_h, h_hid.size() * 4, cudaMemcpyDeviceToHost), "copy hidden");
+    std::vector<float> h_ref = h_base;
+    const adapter::Place& pdesc = m.bank_.places().list[(size_t) place];
+    for (int i = 0; i < kPairs; ++i) {
+        const int pair = dst[i], t = pair / kUsed, ad = ad_rows[t];
+        if (const adapter::Factors* f = m.bank_.host(place, ad))
+            adapter::add_expert(*f, pdesc, ids[pair], &h_hid[(size_t) i * F], &h_ref[(size_t) pair * E]);
+    }
+    const double win_off = dstest::compare(h_got, h_ref).rms_rel;
+    const double win_moved = dstest::compare(h_base, h_ref).rms_rel;
+    bool plain_bits = true;
+    for (int k = 0; k < kUsed; ++k)
+        plain_bits &= std::memcmp(&h_got[(size_t) (1 * kUsed + k) * E], &h_base[(size_t) (1 * kUsed + k) * E], E * 4) == 0;
+    std::printf("At::ExpertDown decode window: gpu vs cpu %.2g (delta %.2g)\n", win_off, win_moved);
+    v.expect(win_off < 1e-5 && win_moved > 0.2 && plain_bits, "At::ExpertDown decode window matches CPU & leaves plain rows bitwise intact");
+
+    // Verify prefill adapt_chunk_experts (both FP32 and FP16 hidden inputs) against CPU reference
+    KernelOps ops(m, 0);
+    if (!ops.init(0, err)) {
+        v.expect(false, "ops.init for chunk_experts");
+        cudaStreamDestroy(st);
+        return;
+    }
+    ops.set_adapter(0);
+    const std::vector<int32_t> eids = {0, 1, 2, 3};
+    std::vector<float> chunk_ref((size_t) kPairs * E, 0.f);
+    for (int q = 0; q < kExp; ++q)
+        for (int r = start[q]; r < start[q + 1]; ++r)
+            adapter::add_expert(*m.bank_.host(place, 0), pdesc, q, &h_hid[(size_t) r * F], &chunk_ref[(size_t) r * E]);
+    dstest::Dev<float> d_c32((size_t) kPairs * E), d_c16((size_t) kPairs * E);
+    cudaMemsetAsync(d_c32.p, 0, (size_t) kPairs * E * 4, st);
+    cudaMemsetAsync(d_c16.p, 0, (size_t) kPairs * E * 4, st);
+    ops.adapt_chunk_experts(0, eids.data(), kExp, kPairs, d_start.p, d_h, adapter::Num::F32, d_c32.p, nullptr, st);
+    std::vector<uint16_t> h_f16(h_hid.size());
+    for (size_t i = 0; i < h_hid.size(); ++i) h_f16[i] = __half_as_ushort(__float2half_rn(h_hid[i]));
+    dstest::Dev<uint16_t> d_hf16(h_f16);
+    ops.adapt_chunk_experts(0, eids.data(), kExp, kPairs, d_start.p, d_hf16.p, adapter::Num::F16, d_c16.p, nullptr, st);
+    dstest::check(cudaStreamSynchronize(st), "chunk_experts sync");
+    const double c32_off = dstest::compare(d_c32.down(), chunk_ref).rms_rel;
+    const double c16_off = dstest::compare(d_c16.down(), chunk_ref).rms_rel;
+    std::printf("At::ExpertDown prefill chunk: fp32 %.2g, fp16 %.2g\n", c32_off, c16_off);
+    v.expect(c32_off < 1e-5 && c16_off < 1e-3, "At::ExpertDown prefill chunk matches CPU for FP32 and FP16 hidden");
+
+    // Multi-slice prefill check (> ChunkExperts::kMax = 128): 129 experts with 1 row in slots 0..127 and 64 rows in
+    // slot 128, exercising the second slice's nonzero bounds offset and multiple grid-stride iterations.
+    constexpr int kSliceExp = kernels::adapter::ChunkExperts::kMax + 1;
+    constexpr int kTailRows = 64;
+    constexpr int kSliceRows = (kSliceExp - 1) + kTailRows;
+    std::vector<int32_t> eids_s((size_t) kSliceExp), bounds_s((size_t) kSliceExp + 1);
+    for (int q = 0; q < kSliceExp; ++q) {
+        eids_s[(size_t) q] = q == kSliceExp - 1 ? (kExp - 1) : (q % (kExp - 1));
+        bounds_s[(size_t) q] = q;
+    }
+    bounds_s[(size_t) kSliceExp] = kSliceRows;
+    const std::vector<float> h_s = dstest::randn((size_t) kSliceRows * F, 888, 1.f);
+    std::vector<uint16_t> h_s16(h_s.size());
+    for (size_t i = 0; i < h_s.size(); ++i) h_s16[i] = __half_as_ushort(__float2half_rn(h_s[i]));
+    std::vector<float> slice_ref((size_t) kSliceRows * E, 0.f);
+    for (int q = 0; q < kSliceExp; ++q)
+        for (int r = bounds_s[(size_t) q]; r < bounds_s[(size_t) q + 1]; ++r)
+            adapter::add_expert(*m.bank_.host(place, 0), pdesc, eids_s[(size_t) q], &h_s[(size_t) r * F],
+                                &slice_ref[(size_t) r * E]);
+    dstest::Dev<int32_t> d_bs(bounds_s);
+    dstest::Dev<float> d_hs(h_s), d_s32((size_t) kSliceRows * E), d_s16((size_t) kSliceRows * E);
+    dstest::Dev<uint16_t> d_hs16(h_s16);
+    cudaMemsetAsync(d_s32.p, 0, (size_t) kSliceRows * E * 4, st);
+    cudaMemsetAsync(d_s16.p, 0, (size_t) kSliceRows * E * 4, st);
+    ops.adapt_chunk_experts(0, eids_s.data(), kSliceExp, kSliceRows, d_bs.p, d_hs.p, adapter::Num::F32, d_s32.p,
+                            nullptr, st);
+    ops.adapt_chunk_experts(0, eids_s.data(), kSliceExp, kSliceRows, d_bs.p, d_hs16.p, adapter::Num::F16, d_s16.p,
+                            nullptr, st);
+    dstest::check(cudaStreamSynchronize(st), "chunk_experts multi-slice sync");
+    const std::vector<float> got_s32 = d_s32.down(), got_s16 = d_s16.down();
+    const double s32_off = dstest::compare(got_s32, slice_ref).rms_rel;
+    const double s16_off = dstest::compare(got_s16, slice_ref).rms_rel;
+    const size_t tail_off = (size_t) (kSliceExp - 1) * E;
+    const std::vector<float> t32(got_s32.begin() + (ptrdiff_t) tail_off, got_s32.end());
+    const std::vector<float> t16(got_s16.begin() + (ptrdiff_t) tail_off, got_s16.end());
+    const std::vector<float> tref(slice_ref.begin() + (ptrdiff_t) tail_off, slice_ref.end());
+    const double t32_off = dstest::compare(t32, tref).rms_rel;
+    const double t16_off = dstest::compare(t16, tref).rms_rel;
+    std::printf("At::ExpertDown prefill 129-expert slice: all fp32 %.2g fp16 %.2g | tail(64) fp32 %.2g fp16 %.2g\n",
+                s32_off, s16_off, t32_off, t16_off);
+    v.expect(s32_off < 1e-5 && s16_off < 1e-3 && t32_off < 1e-5 && t16_off < 1e-3,
+             "At::ExpertDown 129-expert multi-slice chunk matches CPU including second-slice offset");
+    cudaStreamDestroy(st);
 }
 
 int run() {
@@ -296,6 +488,7 @@ int run() {
         v.expect(s.m.shared_attn_batch(0) == nullptr && s.m.shared_attn_batch_cap(0) == 0,
                  "clear_shared_prefill releases shared AttnBatch");
     }
+    Synthetic::test_expert_down(v);
     std::printf(v.failures ? "FAILED (%d)\n" : "PASS\n", v.failures);
     return v.failures ? 1 : 0;
 }

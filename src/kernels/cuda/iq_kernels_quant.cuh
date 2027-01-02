@@ -73,5 +73,14 @@ __global__ void swiglu_entries_kernel(const float* __restrict__ gate, const floa
     h[i] = (g / (1.0f + __expf(-g))) * up[i];
 }
 
+__global__ void swiglu_clamp_entries_kernel(const float* __restrict__ gate, const float* __restrict__ up, float* __restrict__ h,
+                                            long long n, float limit) {
+    const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float g = fminf(gate[i], limit);
+    const float u = fmaxf(fminf(up[i], limit), -limit);
+    h[i] = __fmul_rn(g / (1.0f + expf(-g)), u);
+}
+
 }  // namespace
 }  // namespace basalt::kernels

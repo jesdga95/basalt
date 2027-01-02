@@ -11,7 +11,7 @@
 
 #define BASALT_IQ_VNNI 1
 #define BASALT_IQ_SIGNED 1
-#define BASALT_IQ_EXPORT(name) name##_vnni_int8
+#define BASALT_IQ_EXPORT(name) name##_signed
 
 namespace basalt::kernels::cpu {
 namespace {

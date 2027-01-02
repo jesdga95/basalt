@@ -14,10 +14,11 @@
 
 namespace basalt::kernels {
 
-/// One layer's residency tables, one per GPU tier ([n_expert]: the expert's slot, or -1). A GPU holds an expert
-/// when any table has a slot for it.
+/// One layer's residency tables, one per GPU tier ([n_expert]: the expert's slot, -1 in RAM, or kInFile on disk).
+/// A GPU holds an expert when any table has a slot for it.
 struct ResidentTabs {
     static constexpr int kMax = 4;
+    static constexpr int32_t kInFile = -2;
     const int32_t* t[kMax] = {};
     int n = 0;
     void add(const int32_t* tab) { if (tab != nullptr && n < kMax) t[n++] = tab; }
@@ -44,7 +45,7 @@ ROUTE_LOSSY_HD inline int route_weight_rank(const float* w, int i, int k) {
 }
 
 /// Whether entry i is dropped: its expert `miss`es every GPU and every entry of the window naming that expert is in its
-/// token's tail (`tail[j]`: rank R or lower).
+/// token's tail (`tail[j]`).
 ROUTE_LOSSY_HD inline bool route_tail_drop(const int32_t* ids, const uint8_t* tail, int n, int i, bool miss) {
     bool drop = miss;
     for (int j = 0; drop && j < n; ++j)
@@ -52,11 +53,55 @@ ROUTE_LOSSY_HD inline bool route_tail_drop(const int32_t* ids, const uint8_t* ta
     return drop;
 }
 
-/// --route-tail-skip: an entry whose expert no GPU holds and that every entry naming that expert ranks `rank` or lower by
-/// router weight in its token (0-based, of k) gets id -1 and weight 0; the other weights are kept. n_entries <= 128;
-/// rank outside 1..k-1 leaves the window as it is.
+/// Derive (ram_cap, static_single, static_budget, ssd_scale) for progressive SSD-aware --route-tail-skip R when a
+/// fraction `file_frac` in (0, 1] of off-GPU experts sit on disk (kInFile). When file_frac <= 0 (RAM-only),
+/// route_tail_skip runs exact rank >= R.
+///
+/// Built from a single conservative constant (`kHalf = 0.5f`, zero per-model tuning):
+/// - Independent expert outputs combine in L2 (E[||dh||^2] ~ sum w_i^2), so Pass 1 bounds both single-expert
+///   (`w_i^2 <= ssd_scale * w_R^2`) and cumulative (`sum w_i^2 <= ssd_scale * W_tail2`) dropped SSD energy alongside
+///   the flat-token linear caps `w_i <= static_single * W_sum` and `sum w_i <= static_budget * W_sum`, where
+///   `ssd_scale = 1 + 0.5 * f`, `static_budget = min(0.5, 0.5 * ssd_scale * tail)`, and
+///   `static_single = min(static_budget, (0.5 + tail) / k)`.
+/// - RAM tail drops (`rank >= R`) tighten smoothly via `ram_cap = (1 - f)^2 / (R + 1)` and back off after SSD drops
+///   (`ssd_used + cum_ram <= static_budget * W_sum` and `ssd_used2 + cum_ram2 <= W_tail2`), shifting KLD budget from
+///   fast RAM misses to slow disk misses.
+ROUTE_LOSSY_HD inline void route_ssd_tail_params(int rank, int k, float file_frac, float& ram_cap,
+                                                 float& static_single, float& static_budget, float& ssd_scale) {
+    constexpr float kHalf = 0.5f;
+    const float f = file_frac < 0.0f ? 0.0f : (file_frac > 1.0f ? 1.0f : file_frac);
+    const float u = 1.0f - f;
+    const float tail = (float) (k - rank) / (float) k;
+    ram_cap = (u * u) / (float) (rank + 1);
+    ssd_scale = 1.0f + kHalf * f;
+    static_budget = kHalf * ssd_scale * tail;
+    if (static_budget > kHalf) static_budget = kHalf;
+    static_single = (kHalf + tail) / (float) k;
+    if (static_single > static_budget) static_single = static_budget;
+}
+
+/// Sum the k router weights of the token starting at `base` into `wsum`; returns true iff base + k <= n and every weight
+/// in the token is finite and non-negative with a positive finite sum.
+ROUTE_LOSSY_HD inline bool route_token_weight_sum(const float* w, int base, int k, int n, float& wsum) {
+    wsum = 0.0f;
+    if (base < 0 || base + k > n) return false;
+    bool ok = true;
+    for (int j = 0; j < k; ++j) {
+        const float wj = w[base + j];
+        ok = ok && (wj - wj == 0.0f) && wj >= 0.0f;
+        wsum += wj;
+    }
+    return ok && (wsum > 0.0f) && (wsum - wsum == 0.0f);
+}
+
+/// --route-tail-skip: an entry whose expert no GPU holds and that every entry naming that expert is in its token's tail
+/// gets id -1 and weight 0; the other weights are kept. n_entries <= 128; rank outside 1..k-1 leaves the window as it is.
+/// When `file_frac <= 0` (RAM-only, no disk spill), tail is exactly `rank(i) >= rank` (bit-exact to rank-only skip).
+/// When `file_frac > 0` (disk-spilling experts marked ResidentTabs::kInFile in any held table), progressively shifts a unified
+/// per-token cumulative weight budget from RAM misses (`rank(i) >= rank`) to slow disk misses (`rank(i) > 0`, lightest
+/// first), always keeping rank 0 and capping total dropped weight per token at `budget * wsum`.
 /// counts (device, optional): [0] entries, [1] entries no GPU holds, [2] entries dropped (added to).
 void route_tail_skip(int32_t* ids, float* weights, const ResidentTabs& held, int n_entries, int k, int rank, int n_expert,
-                     unsigned long long* counts, void* stream);
+                     unsigned long long* counts, void* stream, float file_frac = 0.0f);
 
 }  // namespace basalt::kernels
