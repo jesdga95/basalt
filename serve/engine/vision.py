@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -61,6 +62,8 @@ def _run_probe(cmd: list[str]) -> subprocess.CompletedProcess:
             # Waiting on each flag cannot fix a bad engine path or missing execute permission.
             raise
         except (OSError, subprocess.SubprocessError) as e:
+            if isinstance(e, OSError) and e.errno == errno.ENOEXEC:
+                raise  # Retrying the same binary cannot fix its executable format.
             last = e
             if attempt + 1 < PROBE_ATTEMPTS:
                 time.sleep(PROBE_RETRY_DELAY_S * (attempt + 1))
