@@ -3,6 +3,7 @@
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/platform/clock.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/program/image_loan.hpp"
 #include "models/qwen4exp/cli/kv_batch.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -548,6 +549,11 @@ int cache_fill(Context& context) {
                             }
                             slice_nvfp4_expert(full, stage0[buf] + (size_t) k * half_bytes,
                                                stage1[buf] + (size_t) k * half_bytes, lay.fmt[(size_t) l]);
+                            // Its mapped pages go back now: kept until the load ends, they count as used RAM on Windows.
+                            if (srcp->resident_blob(l, e) == nullptr) {
+                                const uint64_t read = 2 * (uint64_t) lay.fmt[(size_t) l].bytes - lay.fmt[(size_t) l].tail;
+                                (void) basalt::platform::drop_mapped_view(full, read, 0, read);
+                            }
                         }
                         {
                             std::lock_guard<std::mutex> lk(mu);

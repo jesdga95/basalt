@@ -1,0 +1,38 @@
+{
+  "submitter": "puiul",
+  "date": "2026-12-26",
+  "commit": "14a54d7236",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Gemma-4-26B-A4B",
+  "gpus": [
+    {
+      "name": "RTX 5080",
+      "vram_gib": 16,
+      "power_w": 360,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 28.3,
+      "sm_mhz": 2887,
+      "mem_mhz": 14801
+    }
+  ],
+  "ram_gib": 504,
+  "cpu": "AMD EPYC 7663, 48 cores",
+  "ram_gbps": 154.8,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "fp16",
+  "prefill_16k_tps": 11079.3,
+  "prefill_64k_tps": 6345.8,
+  "decode_tps": 388.8,
+  "decode_conv_tps": 286.1,
+  "decode_struct_tps": 438.8,
+  "decode_prose_tps": 255.8,
+  "accept_conv_pct": 55.1,
+  "accept_struct_pct": 97.6,
+  "accept_prose_pct": 58.6,
+  "draft_len_conv": 4.0,
+  "draft_len_struct": 6.0,
+  "draft_len_prose": 2.0,
+  "engine_args": "--gpu 0 --max-context 65361"
+}

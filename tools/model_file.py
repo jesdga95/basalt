@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import struct
+import uuid
 
 MAGIC = b"BASALTMF"
 VERSION = 3                                    # what a writer writes for a pack in parts
@@ -407,17 +408,21 @@ class ModelFile:
     def verify(self, name: str, chunk_bytes: int = COPY_CHUNK) -> bool:
         digest = self.sections[name][2]
         path, off, size = self.at(name)
-        h = hashlib.sha256()
-        with open(path, "rb") as f:
-            f.seek(off)
-            left = size
-            while left > 0:
-                b = f.read(min(chunk_bytes, left))
-                if not b:
-                    return False
-                h.update(b)
-                left -= len(b)
-        return h.digest() == digest
+        return _verify_section(path, off, size, digest, chunk_bytes)
+
+
+def _verify_section(path, off, size, digest, chunk_bytes):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        f.seek(off)
+        left = size
+        while left > 0:
+            b = f.read(min(chunk_bytes, left))
+            if not b:
+                return False
+            h.update(b)
+            left -= len(b)
+    return h.digest() == digest
 
 
 # ---------------------------------------------------------------------------------------------------------------- parts
@@ -604,17 +609,115 @@ def _sync_dir(folder: str) -> None:
         os.close(fd)
 
 
+def _rename_part(src: str, dst: str) -> None:
+    """Move a part atomically only if its name is still free."""
+    if os.name == "nt":
+        os.rename(src, dst)
+        return
+    import ctypes
+    import errno
+    import sys
+    libc = ctypes.CDLL(None, use_errno=True)
+    err = errno.ENOSYS
+    if sys.platform == "darwin":
+        rename = getattr(libc, "renamex_np", None)
+        args = (os.fsencode(src), os.fsencode(dst), 4)  # RENAME_EXCL
+    else:
+        # Linux renameat2(AT_FDCWD, src, AT_FDCWD, dst, RENAME_NOREPLACE)
+        rename = getattr(libc, "renameat2", None)
+        args = (-100, os.fsencode(src), -100, os.fsencode(dst), 1)
+    if rename is not None:
+        if rename(*args) == 0:
+            return
+        err = ctypes.get_errno()
+    if err not in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
+        raise OSError(err, os.strerror(err), dst)
+    # Some mounts support exclusive link creation but no rename flags.
+    os.link(src, dst)
+    _sync_dir(os.path.dirname(dst) or ".")
+    os.unlink(src)
+
+
+def _write_all(f, data: bytes) -> None:
+    remaining = memoryview(data)
+    while remaining:
+        written = f.write(remaining)
+        if not written:
+            raise OSError(f"{f.name}: short write")
+        remaining = remaining[written:]
+
+
+def _check_first_header(path, head: bytes) -> None:
+    import mmap
+    with mmap.mmap(-1, len(head)) as buf:
+        if _chunk_read_back(path, 0, len(head), buf) != head:
+            raise OSError(f"{path}: first header did not read back correctly")
+
+
+def _finish_header(src, head: bytes) -> None:
+    src.seek(0)
+    _write_all(src, head)
+    _sync(src)
+    _check_first_header(src.name, head)
+
+
+def _publish_part(path: str, head: bytes) -> None:
+    """Publish a complete, synced header without replacing an existing part."""
+    tmp = path + "." + uuid.uuid4().hex + ".tmp"
+    staged = open(tmp, "xb")
+    try:
+        with staged as f:
+            _write_all(f, head)
+            _sync(f)
+        _rename_part(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
 def split_in_place(path: str, limit: int, chunk: int = 256 << 20) -> list[str]:
     """Cuts the one-file pack at `path` into parts of at most `limit` bytes without a second copy of it: the sections
     of the later parts move out of the file's tail into their new files, chunk by chunk, and each chunk is read back
     from the disk and compared before the file is shortened past it. The head of the file stays where it is as part 1.
     A crash loses nothing: the journal NAME.split keeps what resumes the work (run it again), and a chunk is in the old
     file or in a verified new one. Returns the files. Sections in part 1 must stay at their original offsets."""
-    folder = os.path.dirname(os.path.abspath(path))
+    path = os.path.abspath(path)
+    journal = os.path.join(os.path.dirname(path), stem_of(path) + ".split")
+    if not os.path.lexists(journal):
+        return _split_in_place(path, limit, chunk, journal, None)
+    # A second resumer could truncate the same input at a stale offset. Lock the
+    # published journal for the entire mutation, automatically releasing on crash.
+    with open(journal, "r+b") as j:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(j.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(j, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not os.path.samestat(os.fstat(j.fileno()), os.lstat(journal)):
+            raise OSError(f"{journal}: split journal changed")
+        state = json.load(j)
+        if state["limit"] != limit:
+            raise ValueError(f"{journal}: belongs to another split of this file")
+        paths = _split_in_place(path, limit, chunk, journal, state)
+        if os.name != "nt":
+            os.remove(journal)  # retire this inode before releasing its lock
+            _sync_dir(os.path.dirname(journal))
+    if os.name == "nt":
+        os.remove(journal)  # Windows requires closing the handle first
+    return paths
+
+
+def _split_in_place(path, limit, chunk, journal, state):
+    folder = os.path.dirname(path)
     stem = stem_of(path)
     first = os.path.join(folder, stem + FIRST_SUFFIX)
-    journal = os.path.join(folder, stem + ".split")
-    head = _read_head(path)
+    # After the rename the same command still names the original, now absent file.
+    renamed = state is not None and not os.path.lexists(path)
+    current = _read_head(first if renamed else path)
+    head = bytes.fromhex(state["header"]) if state is not None else current
+    if len(head) != HEADER_BYTES:
+        raise ValueError(f"{path}: incomplete header")
     magic, version, n, file_bytes, part, extra, _, _pid = HEADER.unpack_from(head, 0)
     if magic != MAGIC or version not in (LEGACY_VERSION, VERSION) or part != 0:
         raise ValueError(f"{path}: not part 1 of a version {VERSION} pack")
@@ -624,25 +727,66 @@ def split_in_place(path: str, limit: int, chunk: int = 256 << 20) -> list[str]:
         entries.append((raw.rstrip(b"\0").decode(), off, size, digest, pt))
     info = {e[0]: (e[2], e[3]) for e in entries}
     src_off = {e[0]: e[1] for e in entries}
-    if extra > 0:                                # the new header is in: only the rename and the journal are left
-        if not os.path.exists(journal):
-            raise ValueError(f"{path}: already in parts")
-        if path != first:
-            os.rename(path, first)
-        os.remove(journal)
-        return [first] + [part_path(first, k) for k in range(1, extra + 1)]
-    if os.path.exists(journal):
-        with open(journal) as j:
-            state = json.load(j)
-        if state["limit"] != limit or state["header"] != head.hex():
-            raise ValueError(f"{journal}: belongs to another split of this file")
+    if extra > 0:
+        raise ValueError(f"{path}: already in parts")
+    if state is not None:
         glue = set(state["glue"])
     else:
         if os.path.getsize(path) != file_bytes:
             raise ValueError(f"{path}: {os.path.getsize(path)} bytes, its table says {file_bytes}")
         glue = glue_names(ModelFile(path).read("meta"), info) if "meta" in info else set()
     plan = PartPlan(info, plan_parts([(e[0], e[2]) for e in entries], limit, glue))
+    if renamed or current != head:
+        # The new header is in. Match every part to the original journal before
+        # completing a rename or consuming the only record of the split.
+        paths = plan.paths(folder, stem)
+        expected = plan.header(0)
+        torn = current != expected
+        if len(paths) < 2 or (renamed and torn):
+            raise ValueError(f"{journal}: belongs to another split of this file")
+        if torn:
+            # Sectors can persist out of order. Within each, a short write
+            # leaves a prefix of the final bytes and the original suffix.
+            if len(current) != HEADER_BYTES:
+                raise ValueError(f"{journal}: belongs to another split of this file")
+            for start in range(0, HEADER_BYTES, 512):
+                end = start + 512
+                prefix = len(os.path.commonprefix([current[start:end], expected[start:end]]))
+                if current[start + prefix:end] != head[start + prefix:end]:
+                    raise ValueError(f"{journal}: belongs to another split of this file")
+        actual = [first if renamed else path, *paths[1:]]
+        for k, p in enumerate(actual):
+            if os.path.getsize(p) != plan.sizes[k] or (k and _read_head(p) != plan.header(k)):
+                raise ValueError(f"{p}: not what this split wrote")
+        if torn:
+            for name, k, off, size, digest in plan.table:
+                if not _verify_section(actual[k], off, size, digest, chunk):
+                    raise ValueError(f"{actual[k]}: damaged section {name}")
+            with open(path, "r+b", buffering=0) as src:
+                _finish_header(src, expected)
+        else:
+            # A complete header can still be cached if the writer stopped
+            # between writing it and syncing it. Rename follows a successful sync.
+            if not renamed:
+                with open(path, "r+b", buffering=0) as src:
+                    _sync(src)
+            _check_first_header(actual[0], expected)
+        if not renamed and path != first:
+            linked = False
+            if os.name == "posix" and os.path.lexists(first):
+                source = os.lstat(path)
+                linked = source.st_ino != 0 and os.path.samestat(source, os.lstat(first))
+            if linked:
+                # The link fallback published the verified pack before interruption.
+                _sync_dir(folder)
+                os.unlink(path)
+            else:
+                _rename_part(path, first)
+        _sync_dir(folder)
+        return paths
     if len(plan.plan) == 1:
+        if state is not None:
+            raise ValueError(f"{journal}: belongs to another split of this file")
         if file_bytes > limit:
             raise ValueError(f"{path}: pack is {file_bytes} bytes, above the {limit}-byte limit. Use tools/resplit.py --out")
         return [path]
@@ -654,21 +798,39 @@ def split_in_place(path: str, limit: int, chunk: int = 256 << 20) -> list[str]:
     for name in plan.plan[0]:
         if plan.where[name][1] != src_off[name]:
             raise ValueError(f"{path}: part 1 would move section {name}. Use tools/resplit.py --out")
-    if not os.path.exists(journal):
-        for p in paths[1:] + ([first] if first != path else []):
-            if os.path.exists(p):
+    if path != first and os.path.lexists(first):
+        raise FileExistsError(first)
+    if state is None:
+        for p in paths[1:]:
+            if os.path.lexists(p):
                 raise FileExistsError(p)
-        with open(journal + ".tmp", "w") as j:
-            json.dump({"limit": limit, "header": head.hex(), "glue": sorted(glue)}, j)
-            _sync(j)
-        os.replace(journal + ".tmp", journal)
+        data = json.dumps({"limit": limit, "header": head.hex(), "glue": sorted(glue)})
+        _publish_part(journal, data.encode())
+        _sync_dir(folder)
+        # Enter the same locked path as a restart, rechecking the current files.
+        return split_in_place(path, limit, chunk)
+    if os.path.getsize(path) > file_bytes:
+        raise ValueError(f"{path}: source grew during the split")
     for k in range(1, len(paths)):
-        if not os.path.exists(paths[k]):
-            with open(paths[k], "xb") as f:
-                f.write(plan.header(k))
-                _sync(f)
-        elif _read_head(paths[k]) != plan.header(k):
+        if not os.path.lexists(paths[k]):
+            if os.path.getsize(path) != file_bytes:
+                raise ValueError(f"{paths[k]}: missing after the source was shortened")
+            _publish_part(paths[k], plan.header(k))
+        elif os.path.getsize(paths[k]) > plan.sizes[k] or _read_head(paths[k]) != plan.header(k):
             raise ValueError(f"{paths[k]}: not what this split wrote")
+    # A moved suffix no longer exists in the source. Check every destination
+    # before copying more data, which could extend a short file over the loss.
+    cut = os.path.getsize(path)
+    if cut < plan.sizes[0]:
+        raise ValueError(f"{path}: source is shorter than part 1")
+    if cut < file_bytes:
+        lengths = {k: os.path.getsize(paths[k]) for k in range(1, len(paths))}
+        for name in moved:
+            size = info[name][0]
+            k, dst = plan.where[name]
+            if size and src_off[name] + size > cut and lengths[k] < dst + size:
+                raise ValueError(f"{paths[k]}: truncated after the source was shortened ({name})")
+    _sync_dir(folder)  # the journal and all destinations must survive the first source truncation
     import mmap
     buf = mmap.mmap(-1, chunk + 4096)
     src = open(path, "r+b", buffering=0)
@@ -688,7 +850,7 @@ def split_in_place(path: str, limit: int, chunk: int = 256 << 20) -> list[str]:
                 if len(data) != end - a:
                     raise IOError(f"{path}: short read in {name}")
                 dsts[k].seek(dst + a)
-                dsts[k].write(data)
+                _write_all(dsts[k], data)
                 _sync(dsts[k])
                 if _chunk_read_back(paths[k], dst + a, len(data), buf) != data:
                     raise IOError(f"{paths[k]}: {name} was not written as read; {path} is not shortened")
@@ -701,18 +863,15 @@ def split_in_place(path: str, limit: int, chunk: int = 256 << 20) -> list[str]:
             _sync(dsts[k])
         src.truncate(plan.sizes[0])
         _sync(src)
-        src.seek(0)
-        src.write(plan.header(0))
-        _sync(src)
+        _finish_header(src, plan.header(0))
     finally:
         buf.close()
         src.close()
         for f in dsts.values():
             f.close()
     if path != first:
-        os.rename(path, first)
+        _rename_part(path, first)
     _sync_dir(folder)
-    os.remove(journal)
     return paths
 
 

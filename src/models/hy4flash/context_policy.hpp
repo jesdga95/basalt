@@ -23,6 +23,60 @@ constexpr int kPoolRowBytes = kPoolDim * 2;   ///< a pooled key, fp16
 constexpr int kStqChunkRows = 2048;           ///< row sub-chunk for the STQ prompt's FP16 GEMMs (fits stq_gu_)
 constexpr int kStqDqSlots = 4;                ///< FP16 dequant ring depth (per-slot events overlap dequant with GEMMs)
 
+/// What the shared scratch of a prompt chunk is sized from.
+struct PromptScratchDims {
+    int64_t rows = 0;        ///< the chunk's rows
+    int64_t step_rows = 0;   ///< the rows of one attention or Engram step, at most `rows`
+    int64_t heads = 0;       ///< the most heads of a layer
+    int64_t qk_dim = 0, v_dim = 0, rank = 0;
+    int64_t n_embd = 0, n_used = 0, n_latent = 0;
+};
+/// One buffer's bytes inside the scratch.
+struct PromptSlice {
+    uint64_t at = 0, bytes = 0;
+    constexpr uint64_t end() const { return at + bytes; }
+};
+constexpr uint64_t kPromptSliceAlign = 256;
+/// Where a prompt chunk's buffers lie in one allocation. A layer's Engram, attention and routed experts run one after the
+/// other on the card's stream and hand nothing on through these buffers, so each of the three starts at 0. Inside the
+/// attention two more pairs take turns: `olat` goes over `qabs` (a row's latent is written once its query row was made, in
+/// the same place) and `vout` over `q` (written once every query row was). `gate` has its own bytes: the query products may
+/// write it. A second card's rows land in `pair_rows` from its own streams, so a tier with one keeps the buffers apart.
+struct PromptScratch {
+    PromptSlice erows, ekv;                          ///< the Engram step
+    PromptSlice q, vout, qabs, olat, qcur, gate;     ///< the attention step
+    PromptSlice pair_rows;                           ///< the routed experts' output rows
+    uint64_t bytes = 0;                              ///< the whole allocation
+};
+inline PromptScratch prompt_scratch(const PromptScratchDims& d) {
+    const auto size = [](int64_t rows, int64_t width) { return (uint64_t) rows * (uint64_t) width * sizeof(float); };
+    const auto place = [](uint64_t& end, uint64_t bytes) {
+        const uint64_t at = end;
+        end = (at + bytes + kPromptSliceAlign - 1) / kPromptSliceAlign * kPromptSliceAlign;
+        return at;
+    };
+    const int64_t head_rows = d.step_rows * d.heads;
+    PromptScratch s;
+    s.erows.bytes = size(d.step_rows, d.n_embd);
+    s.ekv.bytes = size(d.step_rows, 5 * d.n_embd);   // a key for each of the four streams and the value
+    s.q.bytes = size(head_rows, d.qk_dim);
+    s.vout.bytes = size(head_rows, d.v_dim);
+    s.qabs.bytes = s.olat.bytes = size(head_rows, d.rank);
+    s.qcur.bytes = size(head_rows, kRowWidth);
+    s.gate.bytes = size(head_rows, d.v_dim);
+    s.pair_rows.bytes = size(d.rows, d.n_used * d.n_latent);
+    uint64_t engram = 0, attention = 0, experts = 0;
+    s.erows.at = place(engram, s.erows.bytes);
+    s.ekv.at = place(engram, s.ekv.bytes);
+    s.q.at = s.vout.at = place(attention, std::max(s.q.bytes, s.vout.bytes));
+    s.qabs.at = s.olat.at = place(attention, s.qabs.bytes);
+    s.qcur.at = place(attention, s.qcur.bytes);
+    s.gate.at = place(attention, s.gate.bytes);
+    s.pair_rows.at = place(experts, s.pair_rows.bytes);
+    s.bytes = std::max({engram, attention, experts});
+    return s;
+}
+
 /// Device bytes the STQ prompt FP16 dequant ring maps on one card: each slot allocates gate/up (2*F*L*2) and down
 /// (L*F*2) separately, rounded to CUDA's allocation granule (core::cuda_malloc_bytes).
 constexpr uint64_t stq_dequant_ring_bytes(int64_t n_latent, int64_t n_ff_exp, int slots = kStqDqSlots) {

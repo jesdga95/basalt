@@ -24,7 +24,7 @@ void check(bool ok, const char* what) {
 // overwrite: a split pipeline's stage 1 reads the card-1 hand-off buffer when its rows are kept, so a stage 0 that runs
 // beside it (the overlapped pass) has already overwritten the buffer, and the stage 1 rows differ. The staged pass, with
 // no stage 0 in between, reads its own values and stays bitwise the company pass.
-enum class Mode { Sound, LateCommit, LateAfterBatch, Overwrite };
+enum class Mode { Sound, Narrow, LateCommit, LateAfterBatch, Overwrite };
 
 constexpr int kVocab = 32;
 constexpr int kCap = 4;
@@ -49,6 +49,7 @@ public:
     Fake(Engine& e, int id) : e_(e), id_(id) {}
 
     int batch_rows() const override { return kCap; }
+    int max_window() const override { return e_.mode == Mode::Narrow && id_ < 2 ? id_ + 1 : 3; }
     bool split_pipeline_capable() const override { return true; }
     bool split_pipeline_overlap_check() const override { return true; }
 
@@ -85,6 +86,7 @@ public:
     }
 
     Result decode_window(const DecodeRequest& r) override {
+        if (r.n_tokens > max_window()) return {Status::Error, "window exceeds the session's limit"};
         apply_pending();
         e_.last_batch = false;
         compute(r);
@@ -193,6 +195,13 @@ int main() {
         check(out.staged_differ == 0, "staged: stage 0 then stage 1 equals decode_batch (0 differ)");
         check(contains(out.report, "overlapped pass (stage 0 beside"), "staged: the overlapped pass runs");
         check(out.overlap_differ == 0, "staged: the overlapped pass is bitwise the alone run");
+    }
+    {
+        BatchCheck out;
+        const Result r = run(Mode::Narrow, out);
+        check(r.ok() && !out.failed(), "narrow: every window fits its own session");
+        check(contains(out.report, " 0:1x1") && contains(out.report, " 1:1x2") && contains(out.report, " 2:0x3"),
+              "narrow: the one-row slot leaves the two- and three-row slots at their own widths");
     }
     {
         BatchCheck out;

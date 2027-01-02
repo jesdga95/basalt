@@ -3,6 +3,7 @@
 // gives back what it mapped. Needs a CUDA device; skips (77) without one.
 #include "basalt/core/device.hpp"
 #include "basalt/core/elastic_array.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/kv_reservoir.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/vmm.hpp"
@@ -52,7 +53,11 @@ int main() {
     check(a.backed() == 0 && a.capacity() >= step * 12 + 12345, "nothing is backed after open");
     check(a.growth(1) == step && a.growth(step) == step && a.growth(step + 1) == 2 * step, "growth rounds up to whole steps");
     check(a.growth(a.capacity() + 1) == 0, "growth of more than the range is 0 (ensure refuses it)");
-    check(a.ensure(step / 3, 0, err) && a.backed() == step, "the first ensure backs one step");
+    check(!a.ensure(step / 3, UINT64_MAX, err) && err.find("VRAM reserve") != std::string::npos,
+          "a reserve larger than the card refuses growth");
+    check(a.backed() == 0 && a.usable() && !a.out_of_memory(), "reserve refusal leaves the array unchanged");
+    err.clear();
+    check(a.ensure(step / 3, 64ull << 20, err) && a.backed() == step, "a modest reserve allows the first step");
     check(a.growth(step / 3) == 0, "growth of what is backed is 0");
     uint8_t* const base = a.data();
     std::vector<uint8_t> want(step);
@@ -91,6 +96,18 @@ int main() {
     check(a.backed() == step * 6, "trim inside a tail extent retains that extent");
     a.trim(step * 3);
     check(a.backed() == step * 3, "trim at the grow boundary returns it");
+    if (basalt::platform::gpu_memory_pages()) {
+        // Exercise the gap between process and card budgets when present, allowing for movement between reads.
+        size_t free_b = 0, total = 0, avail = 0;
+        constexpr size_t margin = 64ull << 20;
+        check(basalt::core::gpu_mem_info(&free_b, &total) == cudaSuccess, "read free memory before growth");
+        const size_t reserve = free_b + margin;
+        check(basalt::core::gpu_mem_info_after_reserve(reserve, &avail, nullptr) == cudaSuccess, "read growth budget");
+        if (avail >= step + margin) {
+            check(a.ensure(step * 4, reserve, err) && a.backed() == step * 4, "growth uses the reported budget above the reserve");
+            a.trim(step * 3);
+        }
+    }
     {   // a large single-shot grow (e.g. a slot's first prompt of 150k+ tokens) must still trim cleanly when a shorter
         // prompt arrives, both with default step_granules and with PooledKv's step_granules=1
         ElasticArray big;

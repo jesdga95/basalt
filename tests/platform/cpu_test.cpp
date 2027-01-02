@@ -11,6 +11,8 @@
 
 #if defined(_WIN32)
 #include "basalt/platform/win.hpp"
+#elif defined(__linux__)
+#include <sched.h>
 #endif
 
 namespace {
@@ -121,6 +123,7 @@ int main() {
         observed = current_cpu();
     });
     check(!pin_thread_to_cpus(worker, {}), "Windows rejects an empty processor set");
+    check(!pin_thread_to_cpus(worker, {-1}), "Windows rejects a negative processor index");
     check(!pin_thread_to_cpus(worker, {cpu, cpu + 64}), "Windows rejects a set spanning processor groups");
     check(pin_thread_to_cpus(worker, {cpu}), "Windows pins a worker to the requested logical processor");
     GROUP_AFFINITY actual{};
@@ -133,6 +136,17 @@ int main() {
 #endif
 
 #if defined(__linux__)
+    {
+        std::promise<void> start;
+        auto ready = start.get_future();
+        std::thread worker([&] { ready.wait(); });
+        check(!pin_thread_to_cpus(worker, {}), "Linux rejects an empty CPU set");
+        check(!pin_thread_to_cpus(worker, {-1}), "Linux rejects a negative CPU index");
+        check(!pin_thread_to_cpus(worker, {CPU_SETSIZE}), "Linux rejects a CPU index at CPU_SETSIZE");
+        check(!pin_thread_to_cpus(worker, {0, CPU_SETSIZE}), "Linux rejects a set containing an out-of-range CPU index");
+        start.set_value();
+        worker.join();
+    }
     {
         const auto host_groups = cpu_l3_groups();
         const auto target = std::find_if(all.worker_cores.begin(), all.worker_cores.end(), [&](int cpu) {

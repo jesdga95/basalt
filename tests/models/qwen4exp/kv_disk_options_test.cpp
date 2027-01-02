@@ -63,18 +63,27 @@ int main() {
     // Valid INT8 single-GPU configuration.
     if (!expect_null(base_valid(), false, "valid int8 single GPU")) ++fail;
 
-    // Unquantized FP16 KV is accepted with --kv-disk too (the disk tier stores FP16 blocks).
+    // Unquantized FP16 KV and packed NVFP4 KV are accepted with --kv-disk too (the disk tier stores both).
     {
         Options o = base_valid();
         o.kv = "fp16";
         if (!expect_null(o, false, "valid fp16 single GPU")) ++fail;
     }
+    {
+        Options o = base_valid();
+        o.kv = "nvfp4";
+        if (!expect_null(o, false, "valid nvfp4 single GPU")) ++fail;
+        o.kv_resident = 0;
+        if (!expect_err(o, false, "positive --kv-resident", "nvfp4 zero resident")) ++fail;
+        o.kv_resident = 16384;
+        if (!expect_err(o, false, "20480", "nvfp4 below min resident")) ++fail;
+    }
 
-    // Other KV formats rejected when --kv-disk is set.
-    for (const char* kv : {"nvfp4", "k8v4", "k8v5"}) {
+    // KV formats without a disk store stay rejected when --kv-disk is set.
+    for (const char* kv : {"k8v4", "k8v5"}) {
         Options o = base_valid();
         o.kv = kv;
-        if (!expect_err(o, false, "--kv int8 or fp16", kv)) ++fail;
+        if (!expect_err(o, false, "--kv int8", kv)) ++fail;
     }
 
     // Missing or too-small --kv-resident rejected (no implicit default).
@@ -190,16 +199,18 @@ int main() {
         if (!expect_err(o, false, "single active conversation", "batch=2")) ++fail;
     }
 
-    // Conversation parking/restoration is supported with --kv-disk (streaming disk & RAM snapshots).
-    {
-        Options o = base_valid();
-        o.conversation_cache_mib = 512;
-        if (!expect_null(o, false, "ram parking")) ++fail;
-    }
-    {
-        Options o = base_valid();
-        o.conversation_cache_disk_mib = 1024;
-        if (!expect_null(o, false, "disk parking")) ++fail;
+    // Only INT8 and FP16 have disk snapshot readers and writers.
+    for (const char* kv : {"int8", "fp16", "nvfp4"}) {
+        for (const bool disk : {false, true}) {
+            Options o = base_valid();
+            o.kv = kv;
+            if (disk) o.conversation_cache_disk_mib = 1024;
+            else o.conversation_cache_mib = 512;
+            const char* label = disk ? "disk parking" : "RAM parking";
+            if (o.kv == "nvfp4") {
+                if (!expect_err(o, false, "conversation parking", label)) ++fail;
+            } else if (!expect_null(o, false, label)) ++fail;
+        }
     }
 
     // Split mode and diag_gpu_same rejected.

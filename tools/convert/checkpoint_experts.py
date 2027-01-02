@@ -487,7 +487,7 @@ class CheckpointExperts:
             for r in range(3):
                 for s in range(0, self.n_expert, self.batch):
                     ex = range(s, min(s + self.batch, self.n_expert))
-                    xs = list(pool.imap(_source_matrix, [self.entries[l][e][r] for e in ex]))
+                    xs = list(pool.map(_source_matrix, [self.entries[l][e][r] for e in ex]))
                     for x in xs:
                         if isinstance(x, str):
                             raise S.ConvertError(x)

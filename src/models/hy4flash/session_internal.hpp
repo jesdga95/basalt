@@ -52,6 +52,7 @@
 #include "basalt/platform/memory.hpp"
 #include "basalt/models/hy4flash/kernels.hpp"
 #include "models/hy4flash/context_policy.hpp"
+#include "models/hy4flash/handoff.hpp"
 #include "models/hy4flash/dfly.hpp"   // DFLY HOOK
 #include "models/hy4flash/engram.hpp"
 #include "models/hy4flash/model.hpp"
@@ -777,12 +778,7 @@ private:
 
     // The X of the last layer card 0 ran, handed to card 1's first layer through pinned host memory (a GeForce pair has
     // no peer access): two slots, so the next chunk's copy-out needs no wait for this one's copy-in.
-    struct Handoff {
-        float* h[2] = {nullptr, nullptr};
-        float* last = nullptr;
-        int64_t floats = 0;
-        int slot = 0;
-    } hand_;
+    Handoff hand_;
     // session.cpp
     void store_card(CardState& a);
     void load_card(CardState& b);

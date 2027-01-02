@@ -154,8 +154,8 @@ std::optional<int> validate_kv_streaming(const Options& o) {
 
 const char* kv_disk_error(const Options& o, bool split_mode) {
     if (o.kv_disk.empty()) return nullptr;
-    if (o.kv != "int8" && o.kv != "fp16")
-        return "--kv-disk requires --kv int8 or fp16";
+    if (o.kv != "int8" && o.kv != "fp16" && o.kv != "nvfp4")
+        return "--kv-disk requires --kv int8, fp16 or nvfp4";
     // The floor is the run's own window: the normalized width's resolves (whole top-k selections per query,
     // kv_stream.hpp) must fit resident at once. 8-row windows - main's widest - keep the old 20,480 cells.
     const int64_t min_cells = basalt::core::qsa_kv_resident_min_for_rows(kv_stream_window_rows(o));
@@ -171,6 +171,8 @@ const char* kv_disk_error(const Options& o, bool split_mode) {
     }
     if (o.max_running > 1 || o.batch > 1)
         return "--kv-disk currently supports only a single active conversation (--max-running 1)";
+    if (o.kv == "nvfp4" && (o.conversation_cache_mib > 0 || o.conversation_cache_disk_mib > 0))
+        return "--kv-disk with --kv nvfp4 does not support conversation parking/restoration";
     if (split_mode || o.diag_gpu_same) return "--kv-disk does not support --gpu-mode split";
     if (o.gpus.mode == basalt::program::GpuMode::Peer && o.gpus.cards.size() > 1 && !o.no_prompt_split)
         return "--kv-disk with --gpu-mode peer requires --no-prompt-split";

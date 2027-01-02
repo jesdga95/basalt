@@ -1,0 +1,40 @@
+{
+  "submitter": "KoliaNik",
+  "date": "2027-01-02",
+  "commit": "92f363924e",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "RTX 5070",
+      "vram_gib": 12,
+      "power_w": 250,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 57.8,
+      "sm_mhz": 3075,
+      "mem_mhz": 16801
+    }
+  ],
+  "ram_gib": 31,
+  "cpu": "AMD Ryzen 7 7700, 8 cores",
+  "ram_gbps": 61.5,
+  "os": "Windows",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 2241.2,
+  "prefill_64k_tps": 3117.1,
+  "decode_tps": 98.9,
+  "decode_conv_tps": 35.8,
+  "decode_struct_tps": 172.7,
+  "decode_prose_tps": 52.2,
+  "accept_conv_pct": 62.0,
+  "accept_struct_pct": 97.7,
+  "accept_prose_pct": 56.8,
+  "draft_len_conv": 1.1,
+  "draft_len_struct": 16.4,
+  "draft_len_prose": 1.1,
+  "ssd_experts": 10788,
+  "ssd_experts_gib": 33.6,
+  "engine_args": "--gpu 0 --max-context 59375 --kv int8"
+}

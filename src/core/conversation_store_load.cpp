@@ -160,21 +160,23 @@ void ConversationStore::drop_read(const std::string& name, uint64_t entry_id, co
 }
 
 bool ConversationStore::load(const Match& m, SavedConversation& out, std::string& error,
-                             std::unique_ptr<ConversationKvRead>* kv_read) {
+                             std::unique_ptr<ConversationKvRead>* kv_read, DiskBlocks* blocks_out) {
+    if (blocks_out) *blocks_out = {};
     try {
-        return load_checked(m, out, error, kv_read);
+        return load_checked(m, out, error, kv_read, blocks_out);
     } catch (const std::bad_alloc&) {
         // Windows refuses an allocation once the commit limit is reached, whatever RAM is free: the image is not
         // read, its files stay, and the request reads its prompt.
         out = SavedConversation{};
         if (kv_read) kv_read->reset();
+        if (blocks_out) *blocks_out = {};
         error = "conversation store: allocation failed";
         return false;
     }
 }
 
 bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std::string& error,
-                                     std::unique_ptr<ConversationKvRead>* kv_read) {
+                                     std::unique_ptr<ConversationKvRead>* kv_read, DiskBlocks* blocks_out) {
     std::shared_lock<std::shared_mutex> publication(publish_mu_);   // the files are the indexed ones while they open
     std::shared_ptr<Job> job;
     std::string name;
@@ -331,11 +333,21 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
     img.layer_hi = h.layer_hi;
     const uint64_t adapter = (uint64_t) h.position;
     img.adapter = adapter;
+    const bool has_valid_blocks =
+        h.n_blocks > 0 && h.block_cells > 0 && (int64_t) blocks.size() == h.n_blocks &&
+        h.n_blocks <= std::numeric_limits<int64_t>::max() / h.block_cells &&
+        h.n_blocks * h.block_cells <= h.n_ids && (size_t) h.n_ids == all_ids.size();
+    PrefixKeyCursor prefix_keys(all_ids, all_imgs, adapter, cut.root >= 0 ? checks[(size_t) cut.root] : -1,
+                                has_valid_blocks ? h.block_cells : 0, has_valid_blocks ? h.n_blocks : 0);
     // a block or state file checks out against the token prefix it belongs to as well as its bytes
     auto open_part = [&](char kind, uint64_t key, int64_t prefix_tokens, int64_t position) -> bool {
         if (!open_file(part_name(identity_, kind, key), kind == 'b' ? kBlockFile : kStateFile, key)) return false;
         const Opened& f = opened.back();
-        const uint64_t prefix = key_of(all_ids.data(), (size_t) prefix_tokens, all_imgs, adapter);
+        if (prefix_tokens < 0 || (size_t) prefix_tokens > all_ids.size()) {
+            error = "its tokens are out of range";
+            return false;
+        }
+        const uint64_t prefix = prefix_keys.at(prefix_tokens);
         if (f.h.prefix_key != prefix || f.h.position != position ||
             content_key(f.tab, f.hashes, prefix) != key) {
             error = "its bytes or its tokens do not match its key";
@@ -558,6 +570,11 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
         at.state_a = img.live.state_a; at.state_b = img.live.state_b; at.state_c = img.live.state_c; at.state_d = img.live.state_d;
         at.state_e = img.live.state_e;
         img.checkpoints.push_back(std::move(at));
+    }
+    if (blocks_out && h.n_blocks > 0 && B == kBlockCells) {
+        const size_t n_whole = std::min<size_t>(blocks.size(), (size_t) (P / kBlockCells));
+        blocks_out->keys.assign(blocks.begin(), blocks.begin() + (std::ptrdiff_t) n_whole);
+        blocks_out->stored_tokens = P;
     }
     out = std::move(img);
     if (kv_read) {
