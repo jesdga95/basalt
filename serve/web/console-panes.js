@@ -277,7 +277,12 @@ function cacheList(conv, live) {
   let rows = ramOff ? kv(esc(BTI18N.t('requests.ramTier')), esc(BTI18N.t('requests.tierOff')), "off")
                     : kv(esc(BTI18N.t('requests.ramTier')), esc(BTI18N.t('requests.ramTierLine', {
                         n: ram, gib: gib(conv.bytes), budget: gib((conv.cache_mib || 0) * 1024 * 1024) })));
-  if (!ramOff && retained) rows += kv(esc(BTI18N.t('requests.kvRetained')), esc(BTI18N.t('requests.kvRetainedLine', { gib: gib(retained) })));
+  // A single slot can park its displaced conversation even with both tiers off.
+  // The engine includes separately retained K/V in bytes, so count it only once.
+  if (ramOff && ram && num(conv.bytes) && conv.bytes > retained)
+    rows += kv(esc(BTI18N.t('requests.parkedRam')), esc(BTI18N.t('requests.kvRetainedLine', { gib: gib(conv.bytes - retained) })));
+  if (retained && (!ramOff || conv.bytes >= retained))
+    rows += kv(esc(BTI18N.t('requests.kvRetained')), esc(BTI18N.t('requests.kvRetainedLine', { gib: gib(retained) })));
   // both tiers' evictions say the same pair: what left the tier, and what of that was lost rather than handed down
   if (evicted || dropped) rows += kv(esc(BTI18N.t('requests.ramEvictions')), esc(BTI18N.t('requests.ramEvictionsLine', { evicted: fmt(evicted), dropped: fmt(dropped) })));
   if (refused) rows += `<div title="${esc(BTI18N.t('requests.ramTierDeclinesTip'))}"><dt>${esc(BTI18N.t('requests.ramTierDeclines'))}</dt><dd>${fmt(refused)}</dd></div>`;

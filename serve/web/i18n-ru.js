@@ -84,6 +84,7 @@ window.BASALT_LOCALES.ru = {
   "requests.tierOff": "выключен",
   "requests.ramTierLine": "{n} чат(ов) · {gib} ГиБ / {budget} ГиБ",
   "requests.diskTierLine": "{n} чат(ов) · {gib} ГиБ / {budget} ГиБ",
+  "requests.parkedRam": "Диалоги в ОЗУ",
   "requests.kvRetained": "Удерживаемый K/V",
   "requests.kvRetainedLine": "{gib} ГиБ",
   "requests.ramEvictions": "Вытеснение уровня RAM",

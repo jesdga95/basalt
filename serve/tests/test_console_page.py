@@ -185,6 +185,18 @@ class MissingFieldsHide(unittest.TestCase):
         old = {k: v for k, v in conv.items() if k != "disk_counted"}
         self.assertIn("127.3 GiB / 128.0 GiB", self.draw(self.slot, self.gpu, old)["cache"])   # an older engine
 
+    def test_a_displaced_conversation_uses_ram_even_with_the_tier_off(self):
+        conv = {"cache_mib": 0, "disk_mib": 0, "parked": 1, "bytes": 4389 << 20, "retained": 0}
+        row = self.draw(self.slot, self.gpu, conv)["cache"]
+        self.assertIn("RAM tier</dt>", row)
+        self.assertIn("Parked in RAM</dt><dd>4.3 GiB", row)
+        self.assertNotIn("/ 0.0 GiB", row)
+        mixed = self.draw(self.slot, self.gpu, {**conv, "retained": 1024 << 20})["cache"]
+        self.assertIn("Parked in RAM</dt><dd>3.3 GiB", mixed)
+        self.assertIn("Retained K/V</dt><dd>1.0 GiB", mixed)
+        empty = self.draw(self.slot, self.gpu, {**conv, "parked": 0, "bytes": 0})["cache"]
+        self.assertNotIn("Parked in RAM", empty)
+
     def test_the_ram_tier_says_what_its_occupied_gib_is(self):
         """`bytes` is what the tier's budget is charged, and the retained K/V of a live session is part of it without
         being a parked conversation: an emptied tier must not read as 0 chats holding 0.3 GiB."""

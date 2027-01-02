@@ -84,6 +84,7 @@ window.BASALT_LOCALES.es = {
   "requests.tierOff": "desactivado",
   "requests.ramTierLine": "{n} chat · {gib} GiB / {budget} GiB",
   "requests.diskTierLine": "{n} chat · {gib} GiB / {budget} GiB",
+  "requests.parkedRam": "Conversaciones en RAM",
   "requests.kvRetained": "K/V retenido",
   "requests.kvRetainedLine": "{gib} GiB",
   "requests.ramEvictions": "Expulsiones del nivel de RAM",

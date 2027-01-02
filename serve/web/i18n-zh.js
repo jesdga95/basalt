@@ -84,6 +84,7 @@ window.BASALT_LOCALES.zh = {
   "requests.tierOff": "关闭",
   "requests.ramTierLine": "{n} 条对话 · {gib} GiB / {budget} GiB",
   "requests.diskTierLine": "{n} 条对话 · {gib} GiB / {budget} GiB",
+  "requests.parkedRam": "暂存于内存的对话",
   "requests.kvRetained": "保留 K/V",
   "requests.kvRetainedLine": "{gib} GiB",
   "requests.ramEvictions": "RAM 层逐出",

@@ -84,6 +84,7 @@ window.BASALT_LOCALES.ko = {
   "requests.tierOff": "꺼짐",
   "requests.ramTierLine": "대화 {n}개 · {gib} GiB / {budget} GiB",
   "requests.diskTierLine": "대화 {n}개 · {gib} GiB / {budget} GiB",
+  "requests.parkedRam": "RAM에 보관된 대화",
   "requests.kvRetained": "보유 K/V",
   "requests.kvRetainedLine": "{gib} GiB",
   "requests.ramEvictions": "RAM 계층 내보냄",

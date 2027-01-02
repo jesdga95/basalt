@@ -84,6 +84,7 @@ window.BASALT_LOCALES.ar = {
   "requests.tierOff": "متوقف",
   "requests.ramTierLine": "{n} محادثة · {gib} GiB / {budget} GiB",
   "requests.diskTierLine": "{n} محادثة · {gib} GiB / {budget} GiB",
+  "requests.parkedRam": "محادثات محفوظة في RAM",
   "requests.kvRetained": "K/V محتفظ به",
   "requests.kvRetainedLine": "{gib} GiB",
   "requests.ramEvictions": "إزالة مستوى RAM",

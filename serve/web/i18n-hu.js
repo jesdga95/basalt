@@ -84,6 +84,7 @@ window.BASALT_LOCALES.hu = {
   "requests.tierOff": "kikapcsolva",
   "requests.ramTierLine": "{n} beszélgetés · {gib} GiB / {budget} GiB",
   "requests.diskTierLine": "{n} beszélgetés · {gib} GiB / {budget} GiB",
+  "requests.parkedRam": "RAM-ban tárolt beszélgetések",
   "requests.kvRetained": "Visszatartott K/V",
   "requests.kvRetainedLine": "{gib} GiB",
   "requests.ramEvictions": "RAM-szint kiszorítás",

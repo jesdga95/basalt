@@ -84,6 +84,7 @@ window.BASALT_LOCALES.fr = {
   "requests.tierOff": "désactivé",
   "requests.ramTierLine": "{n} conversation · {gib} Gio / {budget} Gio",
   "requests.diskTierLine": "{n} conversation · {gib} Gio / {budget} Gio",
+  "requests.parkedRam": "Conversations en RAM",
   "requests.kvRetained": "K/V conservé",
   "requests.kvRetainedLine": "{gib} Gio",
   "requests.ramEvictions": "Évictions palier RAM",

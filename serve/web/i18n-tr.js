@@ -76,6 +76,7 @@ window.BASALT_LOCALES.tr = {
   "requests.tierOff": "kapalı",
   "requests.ramTierLine": "{n} sohbet · {gib} GiB / {budget} GiB",
   "requests.diskTierLine": "{n} sohbet · {gib} GiB / {budget} GiB",
+  "requests.parkedRam": "RAM’de tutulan sohbetler",
   "requests.kvRetained": "Alıkonulan K/V",
   "requests.kvRetainedLine": "{gib} GiB",
   "requests.ramEvictions": "RAM katmanı tahliyesi",

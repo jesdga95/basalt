@@ -84,6 +84,7 @@ window.BASALT_LOCALES.en = {
   "requests.tierOff": "off",
   "requests.ramTierLine": "{n} chat · {gib} GiB / {budget} GiB",
   "requests.diskTierLine": "{n} chat · {gib} GiB / {budget} GiB",
+  "requests.parkedRam": "Parked in RAM",
   "requests.kvRetained": "Retained K/V",
   "requests.kvRetainedLine": "{gib} GiB",
   "requests.ramEvictions": "RAM tier eviction",
