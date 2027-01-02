@@ -40,8 +40,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             const bool kept = open_prompt_path(plan_tokens);
             // the caches take their memory before lending the tier and allocating the prompt workspaces
             if (!ensure_positions(r.pos + r.n_tokens, err)) return positions_failed(err);
-            if (!prefill_ && !kept && plan_tokens >= kLendTierTokens)
-                lend_tiers(prefill_lend_bytes(plan_tokens, r.rows_after));
+            if (!prefill_ && !kept && plan_tokens > prefillp::kShortPrompt)
+                lend_tiers(prefill_lend_bytes(std::min(plan_tokens, r.n_tokens), r.rows_after));
             if (!prefill_ && !make_prefill_fit(plan_tokens, err, r.rows_after)) {
                 // a long context's caches left no room: a short prompt/tail runs decode windows
                 // beside the hot VRAM tier without lending it; a longer read borrows the tier's memory
@@ -60,7 +60,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                 }
                 err.clear();
                 short_prompt_ = false;
-                lend_tiers(prefill_lend_bytes(plan_tokens, r.rows_after));
+                lend_tiers(prefill_lend_bytes(std::min(plan_tokens, r.n_tokens), r.rows_after));
                 if (!make_prefill_fit(plan_tokens, err, r.rows_after)) {
                     err.clear();
                     lend_tiers();

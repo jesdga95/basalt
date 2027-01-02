@@ -127,6 +127,34 @@ void prompt_windows() {
         check(b.end == 16384 && b.between, "the least chunk leaves a read beside running slots on its grid");
     }
     {
+        // A finer first grid (8192) before wide parts (16384): a short request behind a long one keeps its first BYIELD
+        // turn at the old 8192 boundary, while later parts hold the wider STQ chunk.
+        const auto plan = [](int64_t at, int64_t end, bool first, int alone_rows = 16384) {
+            return plan_prompt_grid(at, end, true, false, 4096, alone_rows, kInf, false, 0, 0, 8192, first);
+        };
+        const PromptGridSlice a = plan(0, 15434, true), b = plan(8192, 15434, false);
+        check(a.end == 8192 && a.next_n == 7242,
+              "the first solo STQ part ends at 8192 and looks ahead to the 7242-token remainder");
+        check(b.end == 15434 && b.next_n == 0,
+              "the remainder behind the first solo STQ part is read as the second part");
+        const PromptGridSlice c = plan(0, 40000, true), d = plan(8192, 40000, false), e = plan(24576, 40000, false);
+        check(c.end == 8192 && c.next_n == 16384, "the first solo STQ part ends on the 8192 line");
+        check(d.end == 24576 && d.next_n == 40000 - 24576, "a later solo STQ part holds the 16384 grid");
+        check(e.end == 40000 && e.next_n == 0, "the last part ends with the text");
+        const PromptGridSlice r = plan_prompt_grid(0, 40000, true, true, 4096, 16384, kInf, false, 0, 0, 8192, true);
+        check(r.end == 4096 && r.between, "beside running slots the first-grid rule does not change the window grid");
+        // With both grids equal every read is cut the same wherever it starts.
+        bool same = true;
+        for (int64_t at = 0; at < 40000; at += 509)
+            for (int64_t end : {at + 1, at + 8192, at + 16384, int64_t{40000 + 8192}})
+                for (bool first : {false, true}) {
+                    const PromptGridSlice x = plan_prompt_grid(at, end, true, false, 4096, 8192, kInf);
+                    const PromptGridSlice y = plan_prompt_grid(at, end, true, false, 4096, 8192, kInf, false, 0, 0, 8192, first);
+                    same = same && x.grid == y.grid && x.end == y.end && x.next_n == y.next_n;
+                }
+        check(same, "an equal first grid changes no part");
+    }
+    {
         // Beside running slots with a least chunk: every read is covered, no chunk is short unless the read is, none grows.
         bool covered = true, least = true, bounded = true, tiled = true;
         for (int64_t from : {0, 1, 100, 6143, 6144, 6145, 8000, 8191, 8192, 12000})

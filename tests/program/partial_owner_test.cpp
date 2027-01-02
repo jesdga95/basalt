@@ -250,6 +250,7 @@ struct MediaYieldSession final : basalt::model::ModelSession {
     bool as_text = false;
     bool mixed = false;
     int grid = 128;
+    int first_grid = 0;
     int mixed_rows = 128;
     int img_calls = 0;
     static constexpr int64_t kWindow = 16;   // window width including the current row
@@ -261,6 +262,7 @@ struct MediaYieldSession final : basalt::model::ModelSession {
 
     int prefill_window_rows() const override { return grid; }
     int prefill_alone_rows() const override { return grid; }
+    int prefill_alone_first_rows() const override { return first_grid; }
     bool prefill_pictures_as_text() const override { return as_text; }
     bool prefill_mixed_images() const override { return mixed; }
     int prefill_mixed_chunk_rows() const override { return mixed_rows; }
@@ -472,6 +474,22 @@ void test_a_picture_after_a_part_keeps_its_limit() {
 
 }  // namespace
 
+void test_first_solo_part_keeps_its_yield_boundary() {
+    MediaYieldHarness h(/*as_text=*/false, /*mixed=*/false, /*img_at=*/400, /*img_rows=*/2, /*total=*/512, "first_grid");
+    h.s0->first_grid = 64;   // alone grid stays 128; the first solo part ends at 64
+    bool sent = false;
+    h.s0->on_chunk = [&](int64_t pos, int) {
+        if (!sent && pos == 0) {
+            sent = true;
+            std::lock_guard<std::mutex> lk(h.rt->in_mu);
+            h.rt->in_lines.push_back("BYIELD 0");
+        }
+    };
+    CHECK(h.run_bgeni(0) == Flow::next);
+    CHECK(h.rt->bs[0].partial && h.rt->bs[0].ids.size() == 64);
+    CHECK(!h.s0->chunks.empty() && h.s0->chunks.front().first == 0 && h.s0->chunks.front().second == 64);
+}
+
 int main() {
     test_a_request_takes_the_cells_a_read_has_not_reached();
     test_a_read_keeps_its_cells_while_the_pool_has_room();
@@ -487,6 +505,7 @@ int main() {
     test_media_yield_mixed_images();
     test_media_yield_skips_mid_image_boundary();
     test_a_picture_after_a_part_keeps_its_limit();
+    test_first_solo_part_keeps_its_yield_boundary();
     if (g_fail) return 1;
     std::printf("partial_owner_test: ok\n");
     return 0;

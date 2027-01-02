@@ -279,12 +279,11 @@ int main() {
         }
         CHECK(file_pieces(0, page) == kRingPieces);
         CHECK(file_pieces(UINT64_MAX, page) == kRingPieces);
-        // All-STQ packs use the banked file reader on one card and on a layer split; peer and non-STQ packs stay off it.
-        CHECK(stq_file_reader_allowed(1, false, true));
-        CHECK(stq_file_reader_allowed(2, false, true));
-        CHECK(!stq_file_reader_allowed(1, true, true));
-        CHECK(!stq_file_reader_allowed(1, false, false));
-        CHECK(!stq_file_reader_allowed(0, false, true));
+        // All-STQ packs use the banked file reader on one card, a layer split and a peer tier; non-STQ packs stay off it.
+        CHECK(stq_file_reader_allowed(1, true));
+        CHECK(stq_file_reader_allowed(2, true));
+        CHECK(!stq_file_reader_allowed(1, false));
+        CHECK(!stq_file_reader_allowed(0, true));
         // Single-card and peer-tier main cards (cards == 1) may use moe_iq on uniform non-STQ layers;
         // split mode (cards > 1), invalid card counts, EXL3/STQ layers, and per-expert layers retain MMQ.
         CHECK(iq_prefill_allowed(1, false, false));
