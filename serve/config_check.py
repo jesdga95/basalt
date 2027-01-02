@@ -57,7 +57,8 @@ def draft_vocab_file_problems(models: list[ModelEntry]) -> list[str]:
             part, offset, size = model.at("meta")
             if offset + size > os.path.getsize(part):
                 continue
-            meta = json.loads(model.read("meta"))
+            from serve.pack_meta import serving_metadata
+            meta = serving_metadata(model)
             arch = meta["gguf_kv"]["general.architecture"]
         except (OSError, ValueError, KeyError, TypeError, OverflowError, struct.error):
             continue  # model-file errors belong to the engine start
