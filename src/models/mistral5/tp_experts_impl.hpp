@@ -450,14 +450,15 @@ struct TpExpertStore::Impl {
         int32_t vs[2];
         uint16_t vl[2];
         uint64_t vt[2];
-        bool em[2] = {false, false}, has[2] = {false, false};
+        bool em[2] = {false, false}, got_v[2] = {false, false}, has[2] = {false, false};
         const bool use_a[2] = {async[0].uses_async(), async[1].uses_async()};
+        const bool async_any = use_a[0] || use_a[1];
         size_t q_len[2] = {0, 0};
         for (int r = 0; r < 2; ++r) {
             q_len[r] = use_a[r] ? async[r].total_pending() : pending[r].size();
-            const bool room = use_a[r] ? !async[r].ring_full() : ((int) q_len[r] < max_per_card);
-            has[r] = room && victim(r, l, pass0, vs[r], vl[r], vt[r], em[r]);
-            if (has[r] && use_a[r] && !async[r].can_queue(em[r])) has[r] = false;
+            const bool sync_room = use_a[r] || (int) q_len[r] < max_per_card;
+            got_v[r] = (async_any || sync_room) && victim(r, l, pass0, vs[r], vl[r], vt[r], em[r]);
+            has[r] = got_v[r] && (use_a[r] ? async[r].can_queue(em[r]) : sync_room);
         }
         if (!has[0] && !has[1]) return false;
         int r = has[0] ? 0 : 1;
@@ -470,6 +471,12 @@ struct TpExpertStore::Impl {
                 const double ms1 = cfg.reproducible ? 0.0 : async[1].dma_ms_per_item;
                 r = tp_pick_promo_rank(em[0], em[1], vl[0], vt[0], q_len[0], ms0, vl[1], vt[1], q_len[1], ms1);
             }
+        } else if (async_any) {
+            // Wait for the blocked card when it holds a strictly colder victim instead of evicting a hotter resident
+            // on the other card or wiping uses[idx_e] on a margin rejection against that hotter victim.
+            const int o = 1 - r;
+            if (got_v[o] && (em[o] || (!em[r] && core::policy::yields_before(vl[o], vt[o], vl[r], vt[r]))))
+                return false;
         }
         if (!em[r] && (int) looks[idx_e] < (int) vl[r] + kAdmitMargin) {
             if (deferred_use_reset) uses[idx_e] = 0;

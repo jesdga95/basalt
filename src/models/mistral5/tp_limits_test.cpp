@@ -104,12 +104,13 @@ int main() {
         CHECK(tp_pick_promo_rank(false, false, 0, 0, 0, 0.6, 0, 0, 0, 1.2) == 0);
         CHECK(tp_pick_promo_rank(false, false, 0, 0, 2, 0.6, 0, 0, 0, 1.2) == 1);
         CHECK(tp_pick_promo_rank(false, false, 2, 10, 1, 1.0, 2, 10, 0, 1.0) == 1);
-        // Distinct live stamps: symmetric fast links preserve LRU recency even when queue lengths differ by 1..4.
+        // Distinct live stamps: always preserve strict LRU recency even under asymmetric DMA latency/backlog.
         CHECK(tp_pick_promo_rank(false, false, 2, 10, 2, 0.25, 2, 200, 0, 0.25) == 0);
         CHECK(tp_pick_promo_rank(false, false, 2, 200, 0, 0.25, 2, 10, 2, 0.25) == 1);
-        // Distinct live stamps: genuinely heavy backlog (>= kPromoDrainOverrideMs and >1.5x drain) steers off slow card.
-        CHECK(tp_pick_promo_rank(false, false, 2, 200, 0, 0.5, 2, 10, 4, 1.0) == 0);
-        CHECK(tp_pick_promo_rank(false, false, 2, 10, 4, 1.0, 2, 200, 0, 0.5) == 1);
+        CHECK(tp_pick_promo_rank(false, false, 2, 200, 0, 0.5, 2, 10, 4, 1.0) == 1);
+        CHECK(tp_pick_promo_rank(false, false, 2, 10, 4, 1.0, 2, 200, 0, 0.5) == 0);
+        CHECK(tp_pick_promo_rank(false, false, 2, 10, 8, 2.0, 2, 11, 0, 0.2) == 0);
+        CHECK(tp_pick_promo_rank(false, false, 2, 11, 0, 0.2, 2, 10, 8, 2.0) == 1);
         // Unmeasured DMA rates (including --reproducible) always break ties by older stamp then shorter queue.
         CHECK(tp_pick_promo_rank(false, false, 2, 10, 0, 0.0, 2, 5, 0, 0.0) == 1);
         CHECK(tp_pick_promo_rank(false, false, 2, 10, 1, 0.0, 2, 10, 0, 0.0) == 1);

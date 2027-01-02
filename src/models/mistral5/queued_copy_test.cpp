@@ -69,6 +69,33 @@ void check_ring_fifo() {
         [&](int, int) { ++evs; }, [&](int, int, int32_t) { ++asg; }, [](const std::string&) {});
     check(ok1 && evs == 2 && asg == 2 && !a.busy() && a.retiring_slots.size() == 2 && busy[5] == 0,
           "second batch commits cleanly and retires its old slot");
+    // Ring holds kAsyncMaxBatches (16) concurrent single-item batches without stalling at 4.
+    tp_ex_async::AsyncState full;
+    constexpr int n = tp_ex_async::kAsyncMaxBatches;
+    full.init(n, 2 * n);
+    std::vector<uint8_t> fbusy(2 * n);
+    std::vector<std::vector<int32_t>> fslots(1);
+    std::vector<int32_t> flayer(2 * n, -1), fexp(2 * n, -1);
+    for (int i = 0; i < n; ++i) {
+        fslots[0].push_back(n + i);
+        flayer[(size_t) (n + i)] = 0;
+        fexp[(size_t) (n + i)] = i;
+        tp_ex_async::queue_promo(full, 0, n + i, 2 * n, false, n + i, i, 4, nullptr, fbusy);
+        full.batches[i].items.swap(full.queued);
+        full.ring_count = i + 1;
+        if (i == 3) check(!full.ring_full() && full.can_queue(false), "ring does not stall at 4 in-flight batches");
+    }
+    check(n == 16 && full.ring_full() && !full.can_queue(false) && full.inflight_items() == (size_t) n,
+          "ring fills only at kAsyncMaxBatches (16)");
+    int f_ev = 0, f_asg = 0;
+    for (int i = 0; i < n; ++i) {
+        const bool ok = tp_ex_async::commit_front(0, 2 * n, full, fbusy, fslots, flayer, fexp,
+            [](int32_t) { return true; }, [&](int, int) { ++f_ev; }, [&](int, int, int32_t) { ++f_asg; },
+            [](const std::string&) {});
+        check(ok && f_ev == i + 1 && f_asg == i + 1 && fbusy[(size_t) (n + i)] == 0,
+              "16-batch FIFO ring commits in order");
+    }
+    check(!full.busy() && full.retiring_slots.size() == (size_t) n, "all 16 batches retired cleanly");
 }
 
 /// The message `queue` throws, empty when it does not. `used`: what follows it, a read of the copy's bytes, was reached.

@@ -103,14 +103,10 @@ inline double tp_ema_dma_ms(double prev_ms, double elapsed_ms, size_t items) {
     return prev_ms > 0.0 ? 0.75 * prev_ms + 0.25 * per : per;
 }
 
-// Minimum projected drain-time advantage (ms) required before DMA asymmetry overrides LRU victim recency.
-constexpr double kPromoDrainOverrideMs = 2.0;
-
 // Selects the destination card for a promotion when both cards have a valid victim.
 // Empty slots win first, then strictly fewer looks, then untouched profile seeds (vt == 0) over live-used
 // residents (vt > 0). On equal stamps (including both untouched), measured copy-drain time breaks ties within a
-// 15% band; on distinct live stamps, LRU recency wins unless one card has a genuinely heavy DMA backlog
-// (>= kPromoDrainOverrideMs slower and > 1.5x drain time), preventing LRU thrashing on symmetric fast-PCIe hosts.
+// 15% band (falling back to shorter queue); on distinct live stamps, strict LRU recency always wins.
 inline int tp_pick_promo_rank(bool em0, bool em1, uint16_t vl0, uint64_t vt0, size_t q0, double ms0,
                               uint16_t vl1, uint64_t vt1, size_t q1, double ms1) {
     if (em0 != em1) return em0 ? 0 : 1;
@@ -124,12 +120,6 @@ inline int tp_pick_promo_rank(bool em0, bool em1, uint16_t vl0, uint64_t vt0, si
             if (e1 < e0 * 0.85) return 1;
         }
         return q0 <= q1 ? 0 : 1;
-    }
-    if (ms0 > 0.0 && ms1 > 0.0) {
-        const double e0 = (double) (q0 + 1) * ms0;
-        const double e1 = (double) (q1 + 1) * ms1;
-        if (e0 + kPromoDrainOverrideMs <= e1 && e0 < e1 * 0.65) return 0;
-        if (e1 + kPromoDrainOverrideMs <= e0 && e1 < e0 * 0.65) return 1;
     }
     return vt0 < vt1 ? 0 : 1;
 }

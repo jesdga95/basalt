@@ -13,7 +13,7 @@
 
 namespace basalt::models::mistral5::tp_ex_async {
 
-constexpr int kAsyncMaxBatches = 4;   // concurrent in-flight sub-batches tracked in FIFO ring per card
+constexpr int kAsyncMaxBatches = 16;  // concurrent in-flight sub-batches tracked in FIFO ring per card (matches kAsyncStageSlots)
 constexpr size_t kAsyncChunkItems = 4; // progressive sub-batch granularity so early copies publish without waiting for tail
 
 struct InflightPromo {
