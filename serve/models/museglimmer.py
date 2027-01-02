@@ -753,6 +753,17 @@ class MuseGlimmer(Dialect):
             return " to="
         return " to=" + name + MESSAGE + CALLS + '\n<atem:invoke name="' + name + '">\n'
 
+    def required_opening(self, tools, encode):
+        # A recipient can start with a token like "=find". Leave the '=' to the grammar if forcing
+        # it separately would change how the model writes any of the offered names.
+        head = self.forced_opening(None)
+        prefix = encode(head)
+        for tool in tools:
+            name = tool.get("name")
+            if isinstance(name, str) and encode(head + name)[:len(prefix)] != prefix:
+                return head[:-1]
+        return head
+
     def answer_lead_for(self, tools) -> str:
         # without tools the only answer recipient is user; with tools the model still chooses user, commentary, or a tool
         return "" if tools else " to=user" + MESSAGE
