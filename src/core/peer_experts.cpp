@@ -532,9 +532,9 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
         // the slot is refilled at apply_pending, once the copy has landed
         for (const Swap& s : swaps) {
             const int32_t slot = res_[(size_t) (s.layer * n_expert_ + s.out)];
-            if (slot < 0 || !fsrc_->has_resident(s.layer, s.in)) continue;
+            if (slot < 0 || !fsrc_->has_resident_logical(s.layer, s.in)) continue;
             uint64_t off = kHasPlace;
-            if (!fsrc_->has_resident(s.layer, s.out)) {
+            if (!fsrc_->has_resident_logical(s.layer, s.out)) {
                 uint8_t* dst = fsrc_->spare_take(s.layer, off);
                 if (dst == nullptr) continue;
                 if (!ck(cudaMemcpyAsync(dst, cache_.device_slot(slot), (size_t) lay.blob_bytes(s.layer),
@@ -789,7 +789,8 @@ bool PeerExperts::issue_pending(bool wait) {
     for (const Evict& x : evicting_) {
         const bool placed = x.off == kHasPlace;
         // the slot may have been reassigned or its victim promoted since the round was planned
-        if (res_[(size_t) (x.layer * n_expert_ + x.out)] != x.slot || (placed && !fsrc_->has_resident(x.layer, x.out))) {
+        if (res_[(size_t) (x.layer * n_expert_ + x.out)] != x.slot ||
+            (placed && !fsrc_->has_resident_logical(x.layer, x.out))) {
             if (!placed) fsrc_->spare_return(x.layer, x.off);
             continue;
         }

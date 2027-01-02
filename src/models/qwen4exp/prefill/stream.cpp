@@ -124,7 +124,7 @@ bool Prefill::Run::Chunk::start_stream() {
                 {
                     b = m.src->blob(l, e);
                     if (!b) { err = "prefill: expert source has no blob"; return false; }
-                    if (!m.src->pinned(l, e)) {
+                    if (!m.src->pinned_logical(l, e)) {
                         job = (int) js.size();
                         js.push_back(make_job(*m.src, l, e, b, (size_t) lay0.blob_size(l, e)));
                     }

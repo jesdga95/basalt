@@ -1,4 +1,5 @@
 #include "basalt/core/expert_source.hpp"
+#include "basalt/core/loader.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -716,6 +717,10 @@ struct FileExpertSourceTestAccess {
         s.complement_pin_limit_ = pin_limit;
         s.unpinned_ = unpinned;
     }
+    static void set_logical(FileExpertSource& s, std::vector<uint64_t> places) {
+        s.logical_mode_ = !places.empty();
+        s.logi_off_ = std::move(places);
+    }
     static void set_top(FileExpertSource& s, const uint8_t* device, uint64_t bytes, bool pinned) {
         s.top_device_ = device;
         s.top_bytes_ = bytes;
@@ -766,6 +771,12 @@ void test_sliced_complement_device_alias_and_pcie_layer() {
             "slice 0 device_alias mismatch");
     require(src.device_alias(1, 0) == dev_slice1 && src.device_alias(1, 1) == dev_slice1 + kBlob,
             "slice 1 device_alias mismatch");
+
+    // A replica's packed plan can leave expert zero out even when the layer has mapped experts.
+    Access::set_logical(src, {0, 1, 0, 2, 3, 0});
+    require(src.pcie_layer_logical(0) && src.pinned_logical(0, 1) && !src.pinned_logical(0, 2),
+            "a sliced replica must keep mapped experts eligible according to its own packed plan");
+    Access::set_logical(src, {});
 
     // 2) Partially pinned sliced complement: only slice 0 [0, 2*kBlob) is within complement_pin_limit_.
     Access::set_complement(src, host_buf, 4 * kBlob, offsets, /*device=*/nullptr,
@@ -866,6 +877,13 @@ int main() {
         test_arena_v8_mixed_layout();
         test_v8_spare_best_fit();
         test_shared_complement_pool();
+        test_shared_complement_heterogeneous();
+        test_shared_canonical_adaptive_backing();
+        test_shared_canonical_logical_parity();
+        test_shared_packed_gate();
+        test_shared_canonical_clears_victim_quota();
+        test_shared_packed_fallback_sharing();
+        test_shared_canonical_lend_only_attach();
         std::cout << "file_expert_source_test: PASS\n";
         return 0;
     } catch (const std::exception& error) {

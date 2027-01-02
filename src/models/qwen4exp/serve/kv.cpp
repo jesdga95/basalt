@@ -39,7 +39,7 @@ bool Engine::move_routed_below(int64_t first, const char* why, std::string& e,
         if (lay.has_per_expert(l)) continue;   // v8 per-expert slots have distinct byte sizes; skip tail trades
         const float* u = drive.d.usage.data() + (size_t) (l * g.n_expert);
         int32_t* r = host_res.data() + (size_t) (l * g.n_expert);
-        for (int64_t ex = 0; ex < g.n_expert; ++ex) in_ram[(size_t) ex] = src.has_resident(l, ex) ? 1 : 0;
+        for (int64_t ex = 0; ex < g.n_expert; ++ex) in_ram[(size_t) ex] = src.has_resident_logical(l, ex) ? 1 : 0;
         trades.clear();
         routed += serve_loans::plan_routed_trades(u, r, in_ram.data(),
                                                   out_of.empty() ? nullptr : out_of.data() + (size_t) (l * g.n_expert),
@@ -215,7 +215,8 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
         // no GPU holds it, no refill of this pass takes it already, and RAM has it
         auto usable = [&](int64_t j) {
             const int64_t l = j / g.n_expert, ex = j % g.n_expert;
-            return host_res[(size_t) j] < 0 && !queued[(size_t) j] && (!src.complement_ready() || src.has_resident(l, ex));
+            return host_res[(size_t) j] < 0 && !queued[(size_t) j] &&
+                   (!src.complement_ready() || src.has_resident_logical(l, ex));
         };
         const int64_t layer = i / g.n_expert;
         // A slot's own evicted expert may refill its slot from RAM or the mapped pack (matching memory.cpp).

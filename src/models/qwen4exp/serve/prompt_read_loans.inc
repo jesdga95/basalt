@@ -87,7 +87,7 @@ bool Engine::begin_loan_return(PfPart& p, const std::vector<uint32_t>& hist) {
     for (const auto& [expert, slot] : entries) {
         const int64_t layer = expert / g.n_expert, id = expert % g.n_expert;
         const uint8_t* blob = src.resident_blob(layer, id);
-        if (blob == nullptr || !src.pinned(layer, id) || xcache.device_slot(slot) == nullptr ||
+        if (blob == nullptr || !src.pinned_logical(layer, id) || xcache.device_slot(slot) == nullptr ||
             host_res[(size_t) expert] != basalt::core::kNotResident)
             return false;   // pageable or file-backed copies keep the synchronous path
         blobs[(size_t) expert] = blob;
@@ -250,7 +250,7 @@ PromptHead Engine::prompt_head(bool beside) const {
     const bool overlap_ple = !o.reproducible && shape_index() == kA3bShape &&
         ss.ple.ready() && ss.ple.table && ss.ple.table->mode() == basalt::kernels::PleIo::Direct &&
         xcache.slots() < g.n_layers * g.n_expert && src.complement_ready() && !pf_parts.empty() &&
-        can_overlap_ple(o.gpus.mode, src.resident_bytes(), src.pinned_bytes(), src.resident_backed_top(),
+        can_overlap_ple(o.gpus.mode, src.resident_bytes(), src.pinned_bytes_logical(), src.resident_backed_top(),
                         xcache.full_slots() - pf_parts.front().first) && sp.uses_fused_fp4(kHeadChunk / 2);
     return overlap_ple ? PromptHead::OverlapPle : PromptHead::LongOnly;
 }

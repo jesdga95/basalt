@@ -15,7 +15,7 @@ using namespace detail;
 
 // set_ring_remote: an expert with no pinned host copy that the other card's cache holds (its blob there), or null
 const uint8_t* Prefill::Run::remote_blob(int64_t l, int32_t e) {
-    if (m.remote_res == nullptr || m.src == nullptr || m.src->pinned(l, e)) return nullptr;
+    if (m.remote_res == nullptr || m.src == nullptr || m.src->pinned_logical(l, e)) return nullptr;
     const int32_t s = m.remote_res[(size_t) l * m.g->n_expert + e];
     return s >= 0 ? m.remote_cache->device_slot(s) : nullptr;
 }
@@ -41,7 +41,7 @@ bool Prefill::Run::Chunk::Experts::Group::start_staging() {
             const int32_t e = order[j];
             if (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) continue;
             if (other_card(e) != nullptr) continue;
-            if (m.src->pinned(l, e)) continue;
+            if (m.src->pinned_logical(l, e)) continue;
             job_of[j] = (int) js.size();
             const uint8_t* b = m.src->blob(l, e);
             if (!b) { err = "prefill: expert source has no blob"; return false; }
@@ -65,7 +65,7 @@ bool Prefill::Run::Chunk::Experts::Group::stage_one(size_t j) {
     stage_next = (stage_next + 1) % STAGE;
     const auto th = Clock::now();
     const uint8_t* via = other_card(e);
-    const bool pinned = via == nullptr && m.src->pinned(l, e);
+    const bool pinned = via == nullptr && m.src->pinned_logical(l, e);
     const uint8_t* b = pinned ? m.src->blob(l, e) : nullptr;
     if (pinned && !b) { err = "prefill: expert source has no blob"; return false; }
     const size_t ebytes = (size_t) lay.blob_size(l, e);

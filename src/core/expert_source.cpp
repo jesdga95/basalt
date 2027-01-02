@@ -403,6 +403,14 @@ void FileExpertSource::close() {
     exchanges_ = 0;
     spare_free_.clear();
     spare_cap_.clear();
+    std::free(logi_scratch_);
+    logi_scratch_ = nullptr;
+    logical_mode_ = false;
+    logi_off_.clear();
+    logi_free_.clear();
+    logi_cap_.clear();
+    logi_home_region_.clear();
+    logi_home_off_.clear();
     file_reads_.store(0);
     complement_arena_ = nullptr;
     complement_host_ = nullptr;
@@ -410,6 +418,7 @@ void FileExpertSource::close() {
     complement_slice_at_.clear();
     complement_slice_dev_.clear();
     complement_bytes_ = 0;
+    arena_kind_ = ArenaKind::PrivatePacked;   // no backing selected any more
     complement_offsets_.clear();
     complement_pinned_ = false;
     unpinned_ = false;
@@ -572,6 +581,14 @@ bool FileExpertSource::file_extent(int64_t layer, int64_t expert, int& fd, uint6
     return true;
 }
 
+bool FileExpertSource::file_extent_logical(int64_t layer, int64_t expert, int& fd, uint64_t& offset) const {
+    if (!logical_mode_) return file_extent(layer, expert, fd, offset);
+    if (layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
+    // The mirror holds no place: counts as file-served, as a private replica's packed plan would.
+    // (fd/offset are left untouched; policy callers consult this only as the served-from predicate.)
+    return !has_resident_logical(layer, expert);
+}
+
 const uint8_t* FileExpertSource::mapped_blob(int64_t layer, int64_t expert) const {
     if (base_ == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return nullptr;
     const size_t i = (size_t) layer;
@@ -595,6 +612,71 @@ bool FileExpertSource::pin_cache_complement(
         return false;
     }
     return finish_complement(loader.unbuffered(), err);
+}
+
+void FileExpertSource::pin_landed_complement() {
+    PendingComplement& pc = pending_complement_;
+    if (!pc.pin_after_reads) return;
+    pc.pin_after_reads = false;
+    void* arena = complement_arena_;
+    const uint64_t bytes = complement_bytes_;
+    const uint8_t* device = nullptr;
+    uint64_t partial_pin = 0, locked = 0, lock_off = 0;
+    std::vector<uint64_t> slice_at;
+    std::vector<const uint8_t*> slice_dev;
+    std::string& note = pc.note;
+    const auto reg_t0 = std::chrono::steady_clock::now();
+    if (pc.register_arena) {
+        // The private complement pins slice-first: a single whole-range registration of a multi-GiB arena can
+        // stall inside the driver under memory pressure, while the ~1 GiB slices in pc.bounds progress one by
+        // one. The shared arena keeps the whole-range attempt.
+        RamPin rp = complement_shared_.valid()
+                        ? pin_ram(arena, complement_shared_.capacity(), bytes, pc.bounds, /*mapped=*/true, &device)
+                        : pin_ram(complement_allocation_, pc.bounds, /*mapped=*/true, &device, /*slice_first=*/true);
+        if (rp.allocation_backed) {
+            partial_pin = bytes;
+            note = "CUDA-pinned through host VMM";
+        } else {
+            partial_pin = std::min(bytes, rp.registered_bytes);
+            lock_off = rp.lock_off;
+            locked = rp.locked_bytes;
+            slice_at = std::move(rp.slice_starts);
+            slice_dev = std::move(rp.slice_devices);
+            if (rp.sliced || rp.capped) {
+                note = "registered " + std::to_string(partial_pin >> 20) + " MiB in " +
+                       std::to_string(slice_at.size()) + " ranges";
+                if (rp.capped) note += "; " + rp.cap_why;
+                if (!rp.refused.empty()) note += "; CUDA registration refused (" + rp.refused + ")";
+            } else if (device != nullptr) {
+                note = "page-locked and mapped";
+            } else {
+                note = "page-locking refused (" + rp.refused + ")";
+            }
+            if (!rp.lock_note.empty()) note += "; " + rp.lock_note;
+        }
+    } else {
+        // no memory the driver could register: the copy is locked in the working set instead
+        const basalt::platform::LockResult lr = basalt::platform::lock_resident((uint8_t*) arena, bytes);
+        locked = lr.locked_bytes;
+        note += (note.empty() ? "" : "; ") + lr.note;
+    }
+    pc.register_arena = false;
+    pc.reg_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - reg_t0).count();
+    complement_device_ = device;
+    complement_slice_at_ = std::move(slice_at);
+    complement_slice_dev_ = std::move(slice_dev);
+    complement_pinned_ = partial_pin > 0 && bytes > 0;
+    complement_pin_limit_ = partial_pin;
+    complement_partial_ = partial_pin > 0;
+    complement_locked_ = locked;
+    complement_lock_off_ = lock_off;
+}
+
+uint64_t FileExpertSource::pin_pending() const {
+    const PendingComplement& pc = pending_complement_;
+    if (!pc.pin_after_reads || !pc.register_arena) return 0;
+    if (complement_shared_.valid()) return complement_shared_.capacity();
+    return complement_allocation_.needs_registration() ? complement_allocation_.capacity() : 0;
 }
 
 const uint8_t* FileExpertSource::host_at(uint64_t off, uint64_t bytes) const {
@@ -703,6 +785,39 @@ bool FileExpertSource::pinned(int64_t layer, int64_t expert) const {
     // a partial pin (CS-T): only the registered prefix
     return !complement_partial_ ||
            complement_offsets_[index] + bytes <= complement_pin_limit_;
+}
+
+bool FileExpertSource::pinned_logical(int64_t layer, int64_t expert) const {
+    if (!logical_mode_) return pinned(layer, expert);
+    // The private packed place is pinned only under a whole-arena pin (pin limit covering the
+    // arena; complement_partial_ merely marks that some pinning is present). Partial pins prefix
+    // the packed and canonical layouts differently, so they report unpinned: the conservative
+    // answer wherever this gates a DMA (post-launch copies, async loan returns, PCIe eligibility).
+    if (unpinned_ || !complement_pinned_ || complement_pin_limit_ < complement_bytes_ ||
+        complement_host_ == nullptr)
+        return false;
+    // Membership alone must not authorize a DMA: the actual backing place (canonical, home or
+    // top-up) has to be pinned too, exactly as pinned() checks the private place.
+    return has_resident_logical(layer, expert) && pinned(layer, expert);
+}
+
+bool FileExpertSource::pcie_layer_logical(int64_t layer) const {
+    // The first expert may be absent from the packed plan even when other experts have mapped slices.
+    if (logical_mode_ && (unpinned_ || !complement_pinned_ || complement_pin_limit_ < complement_bytes_)) return false;
+    return pcie_layer(layer);
+}
+
+uint64_t FileExpertSource::pinned_bytes_logical() const {
+    if (!logical_mode_) return pinned_bytes();
+    // Whole-pin: the private gate compares arena spans (pinned span vs resident span), padding
+    // included, so answer with the canonical arena span; partial pins pin nothing logically.
+    if (complement_pinned_ && !unpinned_ && complement_pin_limit_ >= complement_bytes_)
+        return resident_bytes();
+    uint64_t total = 0;
+    for (int64_t l = 0; l < n_layers_; ++l)
+        for (int64_t e = 0; e < n_expert_; ++e)
+            if (pinned_logical(l, e)) total += blob_bytes_at(l, e);
+    return total;
 }
 
 const uint8_t* FileExpertSource::device_alias(int64_t layer, int64_t expert) const {

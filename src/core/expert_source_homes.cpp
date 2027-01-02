@@ -113,8 +113,16 @@ bool FileExpertSource::homes_take(const std::vector<std::pair<int32_t, int32_t>>
 }
 
 void FileExpertSource::homes_commit() {
-    for (const auto& [i, off] : homes_pending_)
+    for (const auto& [i, off] : homes_pending_) {
         if (i < complement_offsets_.size()) complement_offsets_[i] = off;
+        if (logical_mode_ && i < logi_off_.size()) {
+            const uint64_t id = logi_next_id_++;
+            logi_off_[i] = id;
+            for (const auto& r : homes_)
+                if (off >= r.base && off - r.base < r.bytes) logi_home_region_[id] = r.base;
+            logi_home_off_[id] = off;
+        }
+    }
     homes_pending_.clear();
 }
 
@@ -126,6 +134,36 @@ void FileExpertSource::homes_abort() {
 bool FileExpertSource::home_release(int64_t layer, int64_t expert) {
     if (!complement_ready_ || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
     const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    if (logical_mode_) {
+        // Both maps must agree: a logical home place reused as a spare has a canonical physical
+        // offset, and a physical home offset always carries a logical home place.
+        const bool logi_home =
+            i < logi_off_.size() && logi_off_[i] != 0 && logi_home_region_.count(logi_off_[i]);
+        const bool phys_home = i < complement_offsets_.size() && complement_offsets_[i] != kNoComplement &&
+                               complement_offsets_[i] >= homes_start();
+        if (!logi_home && !phys_home) return false;
+        if (logi_home) {
+            const uint64_t id = logi_off_[i];
+            uint64_t cap = blob_bytes_at(layer, expert);
+            if (auto it = logi_cap_.find(id); it != logi_cap_.end()) {
+                cap = it->second;
+                logi_cap_.erase(it);
+            }
+            logi_free_.emplace_back(id, cap);
+            logi_off_[i] = 0;
+        }
+        if (phys_home) {
+            const uint64_t off = complement_offsets_[i];
+            uint64_t cap = blob_bytes_at(layer, expert);
+            if (auto it = spare_cap_.find(off); it != spare_cap_.end()) {
+                cap = it->second;
+                spare_cap_.erase(it);
+            }
+            spare_free_.emplace_back(off, cap);
+            complement_offsets_[i] = kNoComplement;
+        }
+        return true;
+    }
     if (i >= complement_offsets_.size() || complement_offsets_[i] == kNoComplement || complement_offsets_[i] < homes_start())
         return false;
     const uint64_t off = complement_offsets_[i];
@@ -144,6 +182,14 @@ uint64_t FileExpertSource::homes_reclaim() {
     for (size_t k = homes_.size(); k-- > 0;) {
         const detail::HomeRegion r = homes_[k];
         if (detail::home_region_used(r, complement_offsets_)) continue;
+        if (logical_mode_) {   // a logical member landed on a released home place keeps the region live
+            bool live_logical = false;
+            for (const uint64_t id : logi_off_) {
+                const auto h = id ? logi_home_region_.find(id) : logi_home_region_.end();
+                if (h != logi_home_region_.end() && h->second == r.base) { live_logical = true; break; }
+            }
+            if (live_logical) continue;
+        }
         bool pending = false;
         for (const auto& p : homes_pending_) pending = pending || (p.second >= r.base && p.second - r.base < r.bytes);
         if (pending) continue;
@@ -155,6 +201,27 @@ uint64_t FileExpertSource::homes_reclaim() {
         for (auto it = spare_cap_.begin(); it != spare_cap_.end();) {
             if (it->first >= r.base && it->first - r.base < r.bytes) it = spare_cap_.erase(it);
             else ++it;
+        }
+        if (logical_mode_) {
+            const auto in_region = [&](uint64_t id) {
+                const auto h = logi_home_region_.find(id);
+                return h != logi_home_region_.end() && h->second == r.base;
+            };
+            logi_free_.erase(std::remove_if(logi_free_.begin(), logi_free_.end(),
+                                             [&](const std::pair<uint64_t, uint64_t>& f) { return in_region(f.first); }),
+                             logi_free_.end());
+            for (auto it = logi_cap_.begin(); it != logi_cap_.end();) {
+                if (in_region(it->first)) it = logi_cap_.erase(it);
+                else ++it;
+            }
+            for (auto it = logi_home_off_.begin(); it != logi_home_off_.end();) {
+                if (in_region(it->first)) it = logi_home_off_.erase(it);
+                else ++it;
+            }
+            for (auto it = logi_home_region_.begin(); it != logi_home_region_.end();) {
+                if (it->second == r.base) it = logi_home_region_.erase(it);
+                else ++it;
+            }
         }
         if (r.pinned) (void) cudaFreeHost(r.arena);
         else {
@@ -172,7 +239,10 @@ uint64_t FileExpertSource::homes_compact() {
     std::vector<std::pair<int32_t, int32_t>> live;
     uint64_t used = 0;
     for (size_t i = 0; i < complement_offsets_.size(); ++i) {
-        if (complement_offsets_[i] == kNoComplement || complement_offsets_[i] < homes_start()) continue;
+        const bool live_home =
+            logical_mode_ ? (i < logi_off_.size() && logi_off_[i] != 0 && logi_home_region_.count(logi_off_[i]))
+                          : (complement_offsets_[i] != kNoComplement && complement_offsets_[i] >= homes_start());
+        if (!live_home) continue;
         const int32_t l = (int32_t) (i / (size_t) n_expert_);
         const int32_t e = (int32_t) (i % (size_t) n_expert_);
         live.emplace_back(l, e);
@@ -223,7 +293,7 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
     uint64_t want = 0;
     for (int32_t l = 0; l < (int32_t) n_layers_; ++l)
         for (int32_t e = 0; e < (int32_t) n_expert_; ++e)
-            if (complement_offsets_[(size_t) l * (size_t) n_expert_ + (size_t) e] == kNoComplement && !skip(l, e))
+            if (!has_resident_logical(l, e) && !skip(l, e))
                 want += blob_bytes_at(l, e);
     const uint64_t keep = file_cache_keep(hm, ram_res, pin, extra, want, file_cache_);
     const uint64_t room =
@@ -238,7 +308,7 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
         const size_t i = (size_t) l * (size_t) n_expert_ + (size_t) e;
         if (seen[i]) return true;
         seen[i] = 1;
-        if (complement_offsets_[i] != kNoComplement || skip(l, e)) return true;
+        if (has_resident_logical(l, e) || skip(l, e)) return true;
         const uint64_t b = blob_bytes_at(l, e);
         if (b > room - total) return false;
         pick.emplace_back(l, e);
@@ -297,8 +367,11 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
     top_bytes_ = total;
     top_locked_ = locked;
     top_pinned_ = pinned_ok;
-    for (size_t k = 0; k < pick.size(); ++k)
+    for (size_t k = 0; k < pick.size(); ++k) {
         complement_offsets_[(size_t) pick[k].first * (size_t) n_expert_ + (size_t) pick[k].second] = complement_bytes_ + at[k];
+        if (logical_mode_)
+            logi_off_[(size_t) pick[k].first * (size_t) n_expert_ + (size_t) pick[k].second] = logi_next_id_++;
+    }
     count = (int64_t) pick.size();
     return total;
 }
@@ -307,6 +380,13 @@ bool FileExpertSource::has_resident(int64_t layer, int64_t expert) const {
     if (!complement_ready_ || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     return index < complement_offsets_.size() && complement_offsets_[index] != kNoComplement;
+}
+
+bool FileExpertSource::has_resident_logical(int64_t layer, int64_t expert) const {
+    if (!logical_mode_) return has_resident(layer, expert);
+    if (!complement_ready_ || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
+    const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    return index < logi_off_.size() && logi_off_[index] != 0;
 }
 
 bool FileExpertSource::resident_in_top_up(int64_t layer, int64_t expert) const {
@@ -352,6 +432,44 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err) {
 uint8_t* FileExpertSource::spare_take(int64_t layer, uint64_t& off, int64_t expert) {
     if (!complement_ready_ || layer < 0 || layer >= n_layers_) return nullptr;
     const uint64_t need = (expert >= 0 && expert < n_expert_) ? blob_bytes_at(layer, expert) : layer_blob_bytes_[(size_t) layer];
+    if (logical_mode_) {   // best-fit over the logical free list, preferring non-home places exactly as
+                           // the physical take does (a released home place keeps its region tag); the copy
+                           // itself lands in the scratch buffer and is never read back -- the canonical
+                           // place already holds the payload
+        size_t pick = logi_free_.size();
+        bool pick_non_home = false;
+        uint64_t pick_cap = ~uint64_t{0};
+        for (size_t i = logi_free_.size(); i-- > 0;) {
+            const uint64_t cap = logi_free_[i].second;
+            if (cap < need) continue;
+            const bool non_home = !logi_home_region_.count(logi_free_[i].first);
+            if (pick == logi_free_.size() || (non_home && !pick_non_home) ||
+                (non_home == pick_non_home && cap < pick_cap)) {
+                pick = i;
+                pick_non_home = non_home;
+                pick_cap = cap;
+                if (non_home && cap == need) break;
+            }
+        }
+        if (pick == logi_free_.size() || logi_scratch_ == nullptr) return nullptr;
+        off = logi_free_[pick].first;
+        uint8_t* dst = logi_scratch_;
+        if (const auto home_off = logi_home_off_.find(off); home_off != logi_home_off_.end()) {
+            // a recycled home place: the copy-back DMA writes the real private region, so the
+            // physical map stays coherent for reclaim/compact and blob() reads
+            dst = (uint8_t*) host_at(home_off->second, need);
+            if (dst == nullptr) return nullptr;
+            const auto phys = std::find_if(spare_free_.begin(), spare_free_.end(),
+                                           [&](const std::pair<uint64_t, uint64_t>& f) {
+                                               return f.first == home_off->second;
+                                           });
+            if (phys != spare_free_.end()) spare_free_.erase(phys);
+        }
+        logi_free_[pick] = logi_free_.back();
+        logi_free_.pop_back();
+        logi_cap_[off] = pick_cap;
+        return dst;
+    }
     size_t pick = spare_free_.size();
     bool pick_non_home = false;
     uint64_t pick_cap = ~uint64_t{0};
@@ -384,6 +502,19 @@ bool FileExpertSource::spare_land(int64_t layer, int64_t out, uint64_t off) {
     if (!complement_ready_ || layer < 0 || out < 0 || layer >= n_layers_ || out >= n_expert_) return false;
     const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) out;
     const uint64_t need = blob_bytes_at(layer, out);
+    if (logical_mode_) {
+        if (auto it = logi_cap_.find(off); it != logi_cap_.end() && it->second < need) return false;
+        if (i >= logi_off_.size() || logi_off_[i] != 0) return false;
+        logi_off_[i] = off;
+        if (const auto home_off = logi_home_off_.find(off);
+            home_off != logi_home_off_.end() && i < complement_offsets_.size())
+            complement_offsets_[i] = home_off->second;
+        else if (i < canonical_offsets_.size() && canonical_offsets_[i] != kNoComplement &&
+                 i < complement_offsets_.size())
+            complement_offsets_[i] = canonical_offsets_[i];   // payload resolves through the canonical place
+        ++exchanges_;
+        return true;
+    }
     if (auto it = spare_cap_.find(off); it != spare_cap_.end() && it->second < need) return false;
     if (i >= complement_offsets_.size() || complement_offsets_[i] != kNoComplement ||
         host_at(off, need) == nullptr) return false;
@@ -395,6 +526,29 @@ bool FileExpertSource::spare_land(int64_t layer, int64_t out, uint64_t off) {
 bool FileExpertSource::spare_release(int64_t layer, int64_t in) {
     if (!complement_ready_ || layer < 0 || in < 0 || layer >= n_layers_ || in >= n_expert_) return false;
     const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) in;
+    if (logical_mode_) {
+        if (i >= logi_off_.size() || logi_off_[i] == 0) return false;
+        const uint64_t id = logi_off_[i];
+        uint64_t cap = blob_bytes_at(layer, in);
+        if (auto it = logi_cap_.find(id); it != logi_cap_.end()) {
+            cap = it->second;
+            logi_cap_.erase(it);
+        }
+        logi_free_.emplace_back(id, cap);
+        logi_off_[i] = 0;
+        if (i < complement_offsets_.size() && complement_offsets_[i] != kNoComplement &&
+            complement_offsets_[i] >= homes_start()) {
+            const uint64_t poff = complement_offsets_[i];
+            uint64_t pcap = blob_bytes_at(layer, in);
+            if (auto it = spare_cap_.find(poff); it != spare_cap_.end()) {
+                pcap = it->second;
+                spare_cap_.erase(it);
+            }
+            spare_free_.emplace_back(poff, pcap);
+            complement_offsets_[i] = kNoComplement;
+        }
+        return true;
+    }
     if (i >= complement_offsets_.size() || complement_offsets_[i] == kNoComplement) return false;
     const uint64_t off = complement_offsets_[i];
     if (complement_shared_.valid() && off < complement_bytes_) return false;
@@ -416,6 +570,15 @@ bool FileExpertSource::equals_file(int64_t layer, int64_t expert, const uint8_t*
 
 void FileExpertSource::spare_return(int64_t layer, uint64_t off) {
     if (layer < 0 || layer >= n_layers_) return;
+    if (logical_mode_) {
+        uint64_t cap = layer_blob_bytes_[(size_t) layer];
+        if (auto it = logi_cap_.find(off); it != logi_cap_.end()) {
+            cap = it->second;
+            logi_cap_.erase(it);
+        }
+        logi_free_.emplace_back(off, cap);
+        return;
+    }
     uint64_t cap = layer_blob_bytes_[(size_t) layer];
     if (auto it = spare_cap_.find(off); it != spare_cap_.end()) {
         cap = it->second;
