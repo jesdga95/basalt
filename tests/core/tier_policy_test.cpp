@@ -507,6 +507,19 @@ int main() {
         CHECK(halvings == 10);
         CHECK(!use_half_life(0, kUseHalfLife - 1));
         CHECK(use_half_life(kUseHalfLife - 1, 1));
+        // kPromoteUses gate stays active on single-card/peer spilling tiers and plain-LRU splits;
+        // only use-gated layer-split stages (split_stage && victim_half_life > 0 && admit_margin > 0) bypass it.
+        for (bool split : {false, true}) {
+            CHECK(!spill_uses_promote_gate(false, 0, 0, 0, split));
+            CHECK(!spill_uses_promote_gate(false, 0, 256, 2, split));
+            CHECK(!spill_uses_promote_gate(true, 2, 0, 0, split));
+            CHECK(!spill_uses_promote_gate(true, 2, 256, 2, split));
+            CHECK(spill_uses_promote_gate(true, 0, 0, 0, split));
+            CHECK(spill_uses_promote_gate(true, 0, 256, 0, split));
+            CHECK(spill_uses_promote_gate(true, 0, 0, 2, split));
+        }
+        CHECK(spill_uses_promote_gate(true, 0, 256, 2, false));
+        CHECK(!spill_uses_promote_gate(true, 0, 256, 2, true));
     }
 
     // victims by use: the counts saturate and halve once per period however the tokens come in windows; fewer lookups give

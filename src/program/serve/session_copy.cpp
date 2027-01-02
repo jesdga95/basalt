@@ -27,6 +27,7 @@ bool SessionRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string
             return false;
         }
         ckd_finish();
+        if (conversations) conversations->limit_reuse(0, &session());
         limit_disk_prefix(active_slot(), 0);
         const Result r = session().copy_idle_end(*sessions_[(size_t) b], pos);
         if (!r.ok()) { e = r.message; return false; }
@@ -45,6 +46,7 @@ bool SessionRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string
     auto& source = *sessions_[(size_t) b];
     Result result{Status::NotImplemented, "the sessions cannot copy these cells directly"};
     if (session().can_copy_cells_from(source, pos)) {
+        if (conversations) conversations->limit_reuse(0, &session());
         limit_disk_prefix(active_slot(), 0);
         result = session().copy_cells_from(source, pos);
     }

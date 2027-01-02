@@ -482,30 +482,4 @@ bool cost(const Places& places, const std::vector<Named>& named, Cost& out, std:
     return true;
 }
 
-void add_expert(const Factors& f, const Place& p, int expert, const float* h, float* y) {
-    const size_t in = (size_t) p.in, out = (size_t) p.out, R = (size_t) f.rank, unit = detail::size_of(f.type);
-    const auto widened = [&](const std::vector<uint8_t>& m, size_t row, size_t n, float* v) {   // one rank's values
-        const uint8_t* at = m.data() + ((size_t) expert * R + row) * n * unit;
-        if (f.type == Num::F32) { std::memcpy(v, at, n * 4); return; }
-        for (size_t i = 0; i < n; ++i) {
-            uint16_t u;
-            std::memcpy(&u, at + i * 2, 2);
-            if (f.type == Num::F16) { v[i] = fp16_to_fp32(u); continue; }
-            const uint32_t w = (uint32_t) u << 16;
-            std::memcpy(v + i, &w, 4);
-        }
-    };
-    thread_local std::vector<float> row;
-    row.resize(std::max(in, out));
-    for (size_t r = 0; r < R; ++r) {
-        widened(f.a, r, in, row.data());
-        float lane[16] = {}, z = 0.0f;   // sixteen sums, which a compiler keeps in registers
-        for (size_t i = 0; i < in; ++i) lane[i % 16] += row[i] * h[i];
-        for (const float l : lane) z += l;
-        z *= f.scale;
-        widened(f.b, r, out, row.data());
-        for (size_t j = 0; j < out; ++j) y[j] += z * row[j];
-    }
-}
-
 }  // namespace basalt::adapter
