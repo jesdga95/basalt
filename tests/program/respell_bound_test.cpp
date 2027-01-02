@@ -5,6 +5,7 @@
 #include "request.hpp"
 
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/platform/system.hpp"
 
 #include <cstdio>
@@ -875,7 +876,11 @@ int main() {
             return !h.rt.sess.pool_short;
         };
         CHECK(h.req.prepare_prompt() == Flow::proceed);
+        // Mode 4 must read the tiny checkpoint even when the host is below the default RAM reserve.
+        const uint64_t reserve = basalt::platform::ram_reserve();
+        if (mode == 4) basalt::platform::set_ram_reserve(0);
         CHECK(h.req.restore() == (mode == 2 ? Flow::next : Flow::proceed));
+        if (mode == 4) basalt::platform::set_ram_reserve(reserve);
         CHECK(order == (mode == 0 ? "ca" : mode == 1 ? "cac" : "ca"));
         if (mode != 2) CHECK(h.req.resume == (mode == 5 ? 0 : 3));
         if (mode < 3) CHECK(h.rt.bs[0].cached && !h.rt.bs[0].checks.empty());
