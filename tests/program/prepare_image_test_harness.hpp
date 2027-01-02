@@ -40,6 +40,9 @@ struct RecordedEmbed {
 struct ImageError {};
 
 struct FakeSession final : basalt::model::ModelSession {
+    int fold = 1;
+    int prompt_fold_window() const override { return fold; }
+    bool prompt_fold_with_company() const override { return fold > 1; }
     bool mixed = false, as_text = false;
     std::vector<RecordedEmbed> embeds;
     std::vector<RecordedEmbed> mixed_spans;

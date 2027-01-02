@@ -290,13 +290,13 @@ def history_problems(version: str, entry: str, old_toml: str, new_toml: str, aut
 
 
 def run(*cmd: str) -> str:
-    return subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
+    return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=True).stdout
 
 
 def pr_author(repo: str, number: int) -> tuple[str, str] | None:
     """(login, account type) of pull request `number`, or None when the number is an issue."""
     r = subprocess.run(["gh", "api", f"repos/{repo}/pulls/{number}", "--jq", "[.user.login, .user.type] | @tsv"],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
     if r.returncode != 0:
         if "HTTP 404" in r.stderr:
             return None
@@ -328,7 +328,7 @@ def merged_authors(repo: str, commits: list[str]) -> dict[int, tuple[str, str]]:
           }
         }"""
         r = subprocess.run(["gh", "api", "graphql", "-f", f"owner={owner}", "-f", f"name={name}", "-f", f"query={query}"],
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
         if r.returncode:
             raise ChangelogError(f"gh api graphql for {repo} at {batch[0]}: {r.stderr.strip()}")
         try:

@@ -35,6 +35,7 @@
 
 #include "basalt/models/qwen4exp/kernels/gr.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_stream_shared.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/kernels/ple.hpp"
 
@@ -246,6 +247,9 @@ struct QsaState {
     int64_t n_slots = 0;
     basalt::kernels::KvHostPools host;
     basalt::kernels::KvStreamMap map;
+    basalt::kernels::KvSharedMap shared_map;   ///< non-null `ctl` when batch slots share one VRAM pool per QSA layer
+    int32_t shared_owner = -1;                 ///< this slot's owner index in `shared_map` (`0..n_owners-1`), or -1
+    bool owns_shared_pool = false;             ///< true for slot 0 (allocated the shared VRAM pool & map)
     int64_t idx_pooled_rows = 0;     ///< rows of `idx_pooled` (a ring, which has no indexer, keeps 2)
 
     float* idx_tail = nullptr;       ///< (idx_block - 1, idx_dim): the raw tail of the block being filled
@@ -295,7 +299,9 @@ inline int qsa_kv_mode_code(const QsaState& st) {
 /// builds it once, in the first QSA layer).
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope = true, int64_t ring_cells = 0);
 /// The same with the elastic KV on (`elastic_kv`, where the state's layout allows it) or off, whatever is set now.
-uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells, bool elastic_kv);
+/// `shared_borrow`: true for extra batch slots (`1..B-1`) that borrow slot 0's shared VRAM pool under `kv_mode == 1`.
+uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells, bool elastic_kv,
+                         bool shared_borrow = false);
 /// The page-locked host memory such a state takes, in the format set now: every cell's K/V when the state streams it or
 /// keeps a ring, else 0.
 uint64_t qsa_state_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t ring_cells = 0);
@@ -318,6 +324,9 @@ int64_t qsa_kv_resident_min_for_rows(int rows);
 /// 0 restores main's 8). qsa_kv_resident_min() and --kv-disk's staging follow it.
 void qsa_set_kv_window_rows(int rows);
 int qsa_kv_window_rows();
+/// Number of batch slots sharing one streamed VRAM KV pool per QSA layer (1: solo/private pool, the default).
+void qsa_set_kv_shared_slots(int slots);
+int qsa_kv_shared_slots();
 /// Pinned host bytes the streamed states hold (their host copies).
 uint64_t qsa_kv_host_bytes();
 /// What the elastic K/V of `states` QSA layers of a session of `max_cells` cells maps to back `cells` cells, as their
@@ -387,9 +396,12 @@ inline int qsa_kv_format(const QsaState& st) {
 }
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
                         const QsaState* share_rope = nullptr, int64_t ring_cells = 0,
-                        basalt::kernels::KvDiskBacking* kv_disk = nullptr, int kv_disk_layer = -1);
+                        basalt::kernels::KvDiskBacking* kv_disk = nullptr, int kv_disk_layer = -1,
+                        const QsaState* share_pool = nullptr, int shared_owner = -1);
 /// KV streaming: the pools a reader sees (the VRAM slots) and, when streamed, make the selection's blocks resident.
 basalt::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st);
+/// Evicts ONLY `st`'s blocks from VRAM residency (preserving peer slots when `st` shares a VRAM pool).
+bool qsa_state_evict(const QsaState& st, void* stream, std::string* err = nullptr, bool clear_page_table = true);
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,
                     int64_t cap, void* stream);
 /// Zeroes the pools AND the indexer, so a fresh sequence matches the reference's own `zeros()`.  The KV pool

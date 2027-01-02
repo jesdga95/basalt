@@ -129,6 +129,7 @@ public:
     bool capture(basalt::core::SavedConversation& image, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                  const std::vector<ConvCheckpoint>& cks, uint64_t adapter, std::string& e,
                  basalt::core::ConversationSegmentPool* pool = nullptr, bool reuse_restored = false);
+    size_t park_capture_need(size_t peak, size_t warm_credit = 0);
     bool slot_park_fits(size_t bytes, std::vector<ConvCheckpoint>& cks, bool merge_solo, size_t warm_credit = 0,
                         std::optional<size_t>* tier_charge = nullptr);
     bool write_from_session(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
@@ -164,7 +165,9 @@ public:
     bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) override;
     bool copy_to_slot(int b, const std::vector<int32_t>&, std::string& e) override;
     bool slots_share_cells() const override { return false; }
-    int64_t idle_copy_limit() const override { return sessions_[0]->idle_copy_limit(); }
+    int64_t idle_copy_limit(int64_t at, int64_t rows) const override {
+        return sessions_[0]->prompt_fold_at(at, rows) ? sessions_[0]->idle_copy_limit() : 0;
+    }
     bool slots_copy_checkpoints() const override {
         return sessions_[0]->copies_cells() || (conversations && conversations->enabled());
     }
@@ -488,7 +491,6 @@ private:
     Flow restore_image() override;
     void retain_image() override;
     void lend_image() override;
-    void drop_stale_reuse() override { rt_.conversations->drop_reuse_unless(&rt_.session()); }
     void adopt_checkpoints() override { runtime_.checks = std::move(incoming->checkpoints); }
     bool slot_leave() override { rt_.set_active(0); return true; }
     void slot_set_sampling(int slot) override { rt_.set_slot_sampling(slot, req_sp); }

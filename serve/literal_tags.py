@@ -213,12 +213,16 @@ def _escape_deep(v, table: dict[int, str]):
 
 
 def _has_tag_with(v, pat, prefix: str) -> bool:
-    if isinstance(v, str):
-        return (not prefix or prefix in v) and pat.search(v) is not None
-    if isinstance(v, dict):
-        return any(_has_tag_with(x, pat, prefix) for k, x in v.items() if not _is_source(v, k))
-    if isinstance(v, list):
-        return any(_has_tag_with(x, pat, prefix) for x in v)
+    left = [v]
+    while left:
+        v = left.pop()
+        if isinstance(v, str):
+            if (not prefix or prefix in v) and pat.search(v) is not None:
+                return True
+        elif isinstance(v, dict):
+            left.extend([x for k, x in v.items() if not _is_source(v, k)] if "source" in v else v.values())
+        elif isinstance(v, list):
+            left.extend(v)
     return False
 
 

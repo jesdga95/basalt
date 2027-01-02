@@ -126,13 +126,16 @@ class Parking(Base):
             svc.park_need_mib = lambda n=n: self.HELD[n]
             svc.held_mib = lambda n=n: self.HELD[n]
             svc.park_refusal = lambda floor, n=n: self.REFUSE.get(n)
-        self.router = Router(list(self.svcs.values()), self.BUDGET, self.FLOOR)
+        self.router = self.make_router()
         self.out = io.StringIO()
         self.printing = mock.patch("builtins.print", lambda *a, **k: self.out.write(" ".join(map(str, a)) + "\n"))
         self.printing.start()
         from serve.handler import serve
         self.httpd = serve(self.router, port=0)
         self.port = self.httpd.server_address[1]
+
+    def make_router(self):
+        return Router(list(self.svcs.values()), self.BUDGET, self.FLOOR)
 
     def tearDown(self):
         self.printing.stop()
@@ -353,6 +356,80 @@ class Parking(Base):
         self.engines["C"].close.assert_not_called()
         self.assertEqual(self.parked(), [])
         self.assertIs(self.router.current, self.svcs["B"])
+
+
+class PooledParkingIdleUnload(Base):
+    NAMES = ("A", "B")
+    BUDGET = 10_000
+    FLOOR = 3072
+
+    def setUp(self):
+        tok = ByteTokenizer()
+        self.events = []
+        self.engines = {n: ParkEngine(tok, n, self.events) for n in self.NAMES}
+        self.svcs = {n: Service(e, tok, ChatTemplate.from_file(TEMPLATE), model_name=n) for n, e in self.engines.items()}
+        primary = self.svcs["A"]
+        second = ParkEngine(tok, "A2", self.events)
+        self.engines["A2"] = second
+        replica = Service(second, tok, primary.template, model_name="A")
+        for n, svc in (("A", primary), ("A2", replica), ("B", self.svcs["B"])):
+            self.engines[n].model_path = f"/packs/{svc.model}.basalt"
+            svc.park_need_mib = svc.held_mib = lambda: 3000
+            svc.park_refusal = lambda floor: None
+        primary.gpu_index, primary.gpu_indices = 0, [0]
+        replica.gpu_index, replica.gpu_indices = 1, [1]
+        replica.share_model_state(primary)
+        self.router = Router(list(self.svcs.values()), self.BUDGET, self.FLOOR, pools={primary: [primary, replica]})
+        self.out = io.StringIO()
+        self.printing = mock.patch("builtins.print", lambda *a, **k: self.out.write(" ".join(map(str, a)) + "\n"))
+        self.printing.start()
+        from serve.handler import serve
+        self.httpd = serve(self.router, port=0)
+        self.port = self.httpd.server_address[1]
+
+    def tearDown(self):
+        self.printing.stop()
+        super().tearDown()
+
+    def test_idle_tick_prunes_a_parked_replica_that_exited(self):
+        self.assertEqual(self.chat("A")[0], 200)
+        self.assertEqual(self.chat("B")[0], 200)
+        primary, second = self.router.pools[self.svcs["A"]]
+        second.engine.up = False
+        self.assertEqual(self.router.unload(second, idle_for=60), "not loaded")
+        self.assertEqual(self.router.cache.keys(), [primary])
+        self.assertNotIn(("evict", "A2"), self.events)
+        self.assertIs(self.router.current, self.svcs["B"])
+
+    def test_idle_unload_evicts_parked_pool_replicas_without_waking(self):
+        self.assertEqual(self.chat("A")[0], 200)
+        self.assertEqual(self.chat("B")[0], 200)
+        primary, second = self.router.pools[self.svcs["A"]]
+        self.assertEqual(self.router.cache.keys(), [primary, second])
+        with mock.patch.object(self.engines["A"], "unload", side_effect=AssertionError("unload must not resume a parked model")) as u1, \
+                mock.patch.object(self.engines["A"], "close", side_effect=AssertionError("close must not resume a parked model")) as c1, \
+                mock.patch.object(self.engines["A2"], "unload", side_effect=AssertionError("unload must not resume a parked model")) as u2, \
+                mock.patch.object(self.engines["A2"], "close", side_effect=AssertionError("close must not resume a parked model")) as c2:
+            primary.last_request_at = time.time()
+            second.last_request_at = time.time() - 120
+            self.assertEqual(self.router.unload(primary, idle_for=60), "busy")
+            self.assertEqual(self.router.unload(second, idle_for=60), "unloaded")
+            self.assertIn(("evict", "A2"), self.events)
+            self.assertEqual(self.router.cache.keys(), [primary])
+            rows = {m["id"]: m for m in self.get("/v1/models")[1]["data"]}
+            self.assertEqual(rows["A"]["parked_mib"], 3000)
+
+            primary.idle_unload_s = 1
+            primary.last_request_at = time.time() - 10
+            primary.start_idle_unload(unloader=lambda idle_for=None, r=primary: self.router.unload(r, idle_for=idle_for))
+            self.wait_until(lambda: ("evict", "A") in self.events)
+            self.assertEqual(self.router.cache.keys(), [])
+            rows = {m["id"]: m for m in self.get("/v1/models")[1]["data"]}
+            self.assertIsNone(rows["A"]["parked_mib"])
+            self.assertEqual(self.router.unload(primary, idle_for=60), "not loaded")
+            for fn in (u1, c1, u2, c2):
+                fn.assert_not_called()
+            self.assertIs(self.router.current, self.svcs["B"])
 
 
 class FloorRefusal(unittest.TestCase):
