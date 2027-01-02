@@ -521,7 +521,7 @@ def main() -> int:
     from serve.engine import modelfile
     router = Router([], shared=shared, registry=registry, max_loaded=a.max_loaded_models, max_queue=a.max_queue,
                     queue_timeout=a.queue_timeout, pool_spread=a.pool_spread,
-                    session_dates_path=modelfile.cache_root() / "session-dates.json")
+                    session_dates_path=modelfile.cache_root() / "session-dates.json", allow_shared=a.co_resident)
     httpd = serve(router, host=a.host, port=a.port, web_host=web_host, web_port=a.web_port, sock=listen)
     page_host, page_port = (web_host, a.web_port) if split else (a.host, a.port)
     here, page = url_host(a.host), f"http://{url_host(page_host)}:{page_port}/"
@@ -650,13 +650,15 @@ def main() -> int:
         if not services:
             return no_models()
         cards = {s.model: router.cards(s) for s in services}
-        refusal = co_resident_refusal(a.max_loaded_models, cards)
+        co_resident = a.co_resident
+        refusal = None if co_resident else co_resident_refusal(a.max_loaded_models, cards)
         if refusal:
             return give_up(refusal)
         if a.max_loaded_models > 1:
-            print(tagged("models", f"up to {a.max_loaded_models} loaded at once, one per card; the least recently used "
-                                   f"idle one makes room"), flush=True)
-            note = co_resident_conflicts(a.max_loaded_models, cards)
+            print(tagged("models", f"up to {a.max_loaded_models} loaded at once, "
+                                   f"{'models may share a card' if co_resident else 'one per card'}; the least recently "
+                                   f"used idle one makes room"), flush=True)
+            note = co_resident_conflicts(a.max_loaded_models, cards, a.co_resident)
             if note:
                 print(tagged("models", note), flush=True)
         try:

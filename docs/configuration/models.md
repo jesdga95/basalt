@@ -111,13 +111,16 @@ Clients wait through a swap; they do not get a 503 for it. A streamed response s
 - A request for a model that is not loaded loads it. The models on any of its cards end first (or [park](#parking-models-in-ram)).
   With the count still full, the least recently used idle model ends too. A busy model is never ended mid-request: when one has to
   go, its running requests finish first, and its new requests wait behind the one that needs it gone.
-- Two loaded models never share a card, as no engine setting caps how much of a card's VRAM an engine takes: a second engine would
-  take the room the first needs for its requests. A model's cards are its `gpu` cards (every card of a `pool`) and a numbered
-  `vision` card. A setting above `1` with no two models on separate cards stops the start; when a valid configuration still
-  has models that share a card, startup notes the pairs that cannot load together. `min-free-vram-mib` still applies to
-  each load.
+- Two loaded models never share a card - unless the co-resident flag is specifically set - as no engine setting caps how much of a
+  card's VRAM an engine takes: a second engine would take the room the first needs for its requests. A model's cards are its `gpu`
+  cards (every card of a `pool`) and a numbered `vision` card. A setting above `1` with no two models on separate cards stops the
+  start; when a valid configuration still has models that share a card, startup notes the pairs that cannot load together.
+  `min-free-vram-mib` still applies to each load.
 - One model loads at a time; the others serve meanwhile. The console prints `[server] swap A -> C (1 waiting)` for a load that ends
   `A`, and `[server] loading C` for one that ends nothing.
+- If the `co-resident` flag is set to true and `max-loaded-models` is above 1, a second model loads beside the first on the same card
+  instead of swapping it out; size the models (max-context) so together they fit - a load that does not fit is refused with the
+  engine's numbers.
 - `/v1/models` shows each model's own `status`, `running` (its requests granted, running or waiting for a slot) and `queued`
   (its requests waiting for a swap). `/health`, `/v1/status` and `/metrics` add `loaded_models`, the loaded models from
   the least recently used to the most; the rest of `/health` describes the model used last.
