@@ -170,6 +170,9 @@ def _schemas() -> dict:
             "stream": {"type": "boolean", "description": "the reply as server-sent events: one `chat.completion.chunk` per step, a final `usage` chunk under `stream_options`"},
             "stream_options": {"type": "object", "properties": {"include_usage": {"type": "boolean"}}},
             "stream_tool_args": {"type": "boolean", "description": "Mistral 5: stream tool argument deltas while the call is generated; only JSON true enables streaming; the final call is still validated"},
+            "timings_per_token": {"type": ["boolean", "null"],
+                                  "description": "With `stream` enabled, true adds live `timings` after the first token. "
+                                                 "The finish chunk uses the engine's final timings when available."},
             "temperature": {"type": "number"}, "top_p": {"type": "number"}, "top_k": {"type": "integer"},
             "min_p": {"type": "number"}, "seed": {"type": "integer"},
             "max_tokens": {"type": "integer"}, "max_completion_tokens": {"type": "integer"},

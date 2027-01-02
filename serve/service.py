@@ -402,6 +402,10 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                     notified = True
                                     on_taken()               # the engine has the prompt: it is answering it
                                 n += 1
+                                if live is not None:
+                                    live.decoded = n
+                                    if live.t_decode is None:
+                                        live.t_decode = time.monotonic()
                                 if t in self.stop_ids:
                                     for _ev in _drain_pending():
                                         yield "event", _ev
@@ -643,6 +647,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                         if reused0 is None and isinstance(run_last, dict) and run_last is not engine_last0 \
                                 and run_last.get("reused") is not None:
                             reused0 = min(int(run_last["reused"]), len(ids))    # later passes extend this reply
+                            if live is not None:
+                                live.reused0 = reused0                          # the live timings keep this first split
                             prompt_ms0 = run_last.get("prompt_ms")    # the prompt is read in that run only
                             if prompt_ms0 is not None:
                                 with self.status_lock:
@@ -754,6 +760,10 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                             wrap_up = wrap_up or ("loop" if looped else "budget")
                         for t in extra:
                             n += 1
+                            if live is not None:
+                                live.decoded = n
+                                if live.t_decode is None:
+                                    live.t_decode = time.monotonic()
                             raw_ids.append(t)
                             thinking_n += parser.state == "reasoning"
                             state0 = parser.state

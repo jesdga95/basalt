@@ -20,6 +20,9 @@ class LiveRequest:
         self.client_id = client_id
         self.state = "queued"
         self.thinking = None                     # whether the reply thinks; None until the prompt is rendered
+        self.decoded = 0                         # tokens generated so far; Service.run counts them (timings_per_token)
+        self.t_decode = None                     # monotonic time of the first generated token; None before it
+        self.reused0 = None                      # the first engine pass's reused prefix, once the run has it (timings_per_token)
         self.answer_now = threading.Event()
 
 

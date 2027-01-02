@@ -43,6 +43,19 @@ def _refs(node, seen):
 
 
 class Spec(unittest.TestCase):
+    def test_timings_per_token_is_an_optional_chat_stream_setting(self):
+        schemas = openapi.spec()["components"]["schemas"]
+        chat = schemas["ChatRequest"]
+        field = chat["properties"]["timings_per_token"]
+        self.assertNotIn("timings_per_token", chat["required"])
+        self.assertNotIn("timings_per_token", schemas["CompletionRequest"]["properties"])
+        self.assertIn("stream", field["description"])
+        check = Draft202012Validator(field)
+        for value in (True, False, None):
+            check.validate(value)
+        for value in (1, "true", {}):
+            self.assertFalse(check.is_valid(value), value)
+
     def test_the_document_is_a_whole_openapi_one(self):
         s = openapi.spec("1.2.3")
         self.assertEqual(s["openapi"], "3.1.0")
