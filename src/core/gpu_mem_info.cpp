@@ -72,21 +72,25 @@ void carveout_integrated_memory(size_t runtime_free, size_t runtime_total, size_
     out_free = (size_t) bound;
 }
 
-cudaError_t gpu_mem_info(size_t* free_bytes, size_t* total_bytes) {
+size_t effective_free_for_reserve(size_t runtime_free, size_t total, std::optional<size_t> paged_free,
+                                  size_t base_reserve, size_t runtime_floor) {
+    if (!paged_free) return runtime_free;
+    const size_t card = std::min(*paged_free, total);
+    if (runtime_free >= card) return card;
+    const size_t overlap = base_reserve - std::min(base_reserve, runtime_floor);
+    return runtime_free + std::min(overlap, card - runtime_free);
+}
+
+cudaError_t gpu_mem_info_for_reserve(size_t base_reserve, size_t* free_bytes, size_t* total_bytes) {
     const cudaError_t e = cudaMemGetInfo(free_bytes, total_bytes);
     if (e != cudaSuccess) return e;
+    size_t own_free = 0, own_total = 0;
     if (!current_device_integrated()) {
-        if (basalt::platform::gpu_memory_pages()) {
-            size_t nvml_free = 0, nvml_total = 0;
-            if (nvml_device_memory(nvml_free, nvml_total)) {
-                // WDDM's per-process budget is the runtime reading; NVML reports the card's free memory and can be
-                // larger than what this process may still allocate.  Never plan above either figure.
-                *free_bytes = std::min({*free_bytes, nvml_free, *total_bytes});
-            }
-        }
+        std::optional<size_t> paged_free;
+        if (basalt::platform::gpu_memory_pages() && nvml_device_memory(own_free, own_total)) paged_free = own_free;
+        *free_bytes = effective_free_for_reserve(*free_bytes, *total_bytes, paged_free, base_reserve);
         return e;
     }
-    size_t own_free = 0, own_total = 0;
     if (nvml_device_memory(own_free, own_total)) {
         carveout_integrated_memory(*free_bytes, *total_bytes, own_free, own_total, basalt::platform::available_memory(),
                                    basalt::platform::total_physical_memory(), basalt::platform::available_commit(),
@@ -97,31 +101,24 @@ cudaError_t gpu_mem_info(size_t* free_bytes, size_t* total_bytes) {
     return e;
 }
 
+cudaError_t gpu_mem_info(size_t* free_bytes, size_t* total_bytes) {
+    return gpu_mem_info_for_reserve(0, free_bytes, total_bytes);
+}
+
+static size_t after_reserve(size_t free_bytes, size_t reserve) {
+    return free_bytes > reserve ? free_bytes - reserve : 0;
+}
+
 size_t paged_free_after_reserve(size_t runtime_free, size_t nvml_free, size_t total, size_t reserve,
                                 size_t runtime_floor) {
-    const size_t card_free = std::min(nvml_free, total);
-    const size_t after_reserve = card_free > reserve ? card_free - reserve : 0;
-    const size_t rt_reserve = std::min(reserve, runtime_floor);
-    const size_t after_rt = runtime_free > rt_reserve ? runtime_free - rt_reserve : 0;
-    return std::min({after_rt, after_reserve, total});
+    return after_reserve(effective_free_for_reserve(runtime_free, total, nvml_free, reserve, runtime_floor), reserve);
 }
 
 cudaError_t gpu_mem_info_after_reserve(size_t reserve, size_t* avail_bytes, size_t* total_bytes) {
-    size_t rt_free = 0, total = 0;
-    if (basalt::platform::gpu_memory_pages() && !current_device_integrated()) {
-        size_t nvml_free = 0, nvml_total = 0;
-        if (nvml_device_memory(nvml_free, nvml_total)) {
-            const cudaError_t e = cudaMemGetInfo(&rt_free, &total);
-            if (e != cudaSuccess) return e;
-            *avail_bytes = paged_free_after_reserve(rt_free, nvml_free, total, reserve);
-            if (total_bytes) *total_bytes = total;
-            return e;
-        }
-    }
-    size_t free_b = 0;
-    const cudaError_t ge = gpu_mem_info(&free_b, &total);
+    size_t free_b = 0, total = 0;
+    const cudaError_t ge = gpu_mem_info_for_reserve(reserve, &free_b, &total);
     if (ge != cudaSuccess) return ge;
-    *avail_bytes = free_b > reserve ? free_b - reserve : 0;
+    *avail_bytes = after_reserve(free_b, reserve);
     if (total_bytes) *total_bytes = total;
     return ge;
 }
