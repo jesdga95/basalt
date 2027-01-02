@@ -366,8 +366,10 @@ def input_messages(req: dict, late_system: bool = False) -> list[dict]:
         items = [{"type": "message", "role": "user", "content": items}]
     if not isinstance(items, list):
         raise ResponsesError("input must be a string or an array of input items", "input")
-    thinking = []                                    # reasoning waiting for the assistant turn it belongs to
-    open_turn = None                                 # the assistant message the next function_call joins
+    thinking: list[str] = []                         # reasoning waiting for the assistant turn it belongs to
+    open_turn: dict | None = None                    # the assistant message the next function_call joins
+    turn_content: list = []                          # open_turn's content fragments, joined once on close
+    turn_thinking: list[str] = []                    # open_turn's thinking groups, joined once on close
     skipped_compaction = False
     skipped_agent_history = False
     deferred_by_name = None
@@ -399,45 +401,100 @@ def input_messages(req: dict, late_system: bool = False) -> list[dict]:
         charge(len(content.encode()))
         return content
 
-    def join_text(a: str, b: str) -> str:
-        if not a or not b:
-            return a + b
-        return a + ("" if a.endswith("\n") or b.startswith("\n") else "\n") + b
+    def join_texts(chunks: list[str]) -> str:
+        if not chunks:
+            return ""
+        if len(chunks) == 1:
+            return chunks[0]
+        parts: list[str] = []
+        prev = ""
+        for chunk in chunks:
+            if not chunk:
+                continue
+            if prev and not prev.endswith("\n") and not chunk.startswith("\n"):
+                parts.append("\n")
+            parts.append(chunk)
+            prev = chunk
+        return "".join(parts)
 
-    def flush_thinking(target: dict) -> None:
+    def merge_contents(fragments: list):
+        if not fragments:
+            return ""
+        if len(fragments) == 1:
+            return fragments[0]
+        if all(isinstance(f, str) for f in fragments):
+            return join_texts(fragments)
+        out_parts: list[dict] = []
+        text_run: list[str] = []
+
+        def flush_text_run() -> None:
+            if text_run:
+                out_parts.append({"type": "text", "text": join_texts(text_run)})
+                text_run.clear()
+
+        for frag in fragments:
+            if isinstance(frag, str):
+                if frag:
+                    text_run.append(frag)
+                continue
+            if not frag:
+                continue
+            start = 0
+            if frag[0].get("type") == "text":
+                if frag[0].get("text"):
+                    text_run.append(frag[0]["text"])
+                elif not text_run:
+                    out_parts.append(dict(frag[0]))
+                start = 1
+            if start < len(frag):
+                flush_text_run()
+                end = len(frag)
+                if frag[-1].get("type") == "text":
+                    end -= 1
+                out_parts.extend(frag[start:end])
+                if end < len(frag):
+                    if frag[-1].get("text"):
+                        text_run.append(frag[-1]["text"])
+                    else:
+                        out_parts.append(dict(frag[-1]))
+        flush_text_run()
+        return out_parts
+
+    def claim_thinking() -> None:
         if thinking:
-            extra = "".join(thinking)
+            turn_thinking.append("".join(thinking))
             thinking.clear()
-            target["reasoning_content"] = join_text(target.get("reasoning_content", ""), extra)
 
-    def append_content(target: dict, content) -> None:
-        if not content:
+    def close_turn() -> None:
+        nonlocal open_turn
+        if open_turn is None:
             return
-        prev = target["content"]
-        if not prev:
-            target["content"] = content
-        elif isinstance(prev, str) and isinstance(content, str):
-            target["content"] = join_text(prev, content)
-        else:
-            left = list(prev) if isinstance(prev, list) else [{"type": "text", "text": prev}]
-            right = list(content) if isinstance(content, list) else [{"type": "text", "text": content}]
-            if left[-1].get("type") == "text" and right[0].get("type") == "text":
-                left[-1] = {**left[-1], "text": join_text(left[-1]["text"], right[0]["text"])}
-                right = right[1:]
-            target["content"] = left + right
+        if open_turn.get("tool_calls"):
+            claim_thinking()
+        open_turn["content"] = merge_contents(turn_content)
+        if turn_thinking:
+            open_turn["reasoning_content"] = join_texts(turn_thinking)
+        turn_content.clear()
+        turn_thinking.clear()
+        open_turn = None
+
+    def clear_turn() -> None:
+        close_turn()
+        thinking.clear()
 
     def turn(content=""):
         nonlocal open_turn
-        open_turn = {"role": "assistant", "content": content}
-        if thinking:
-            open_turn["reasoning_content"] = "".join(thinking)
-            thinking.clear()
+        close_turn()
+        open_turn = {"role": "assistant", "content": ""}
+        if content:
+            turn_content.append(content)
+        claim_thinking()
         messages.append(open_turn)
         return open_turn
 
     def call_turn() -> dict:
         if open_turn is not None:
-            flush_thinking(open_turn)
+            claim_thinking()
             return open_turn
         return turn()
 
@@ -453,22 +510,20 @@ def input_messages(req: dict, late_system: bool = False) -> list[dict]:
             content = _content(item.get("content"), param + ".content")
             if role == "assistant":
                 if open_turn is not None and open_turn.get("tool_calls"):
-                    flush_thinking(open_turn)
-                    append_content(open_turn, content)
+                    claim_thinking()
+                    if content:
+                        turn_content.append(content)
                 else:
                     turn(content)
             else:
-                open_turn = None
-                thinking.clear()
+                clear_turn()
                 messages.append({"role": "system" if role == "developer" else role, "content": content})
         elif kind == "reasoning":
             text = _reasoning_text(item, param)
             if text:
-                if open_turn is not None and not open_turn.get("tool_calls") and open_turn["content"]:
-                    open_turn = None                 # thinking after a finished text turn starts a new model turn
+                if open_turn is not None and not open_turn.get("tool_calls") and turn_content:
+                    close_turn()                     # thinking after a finished text turn starts a new model turn
                 thinking.append(text)
-                if open_turn is not None and open_turn.get("tool_calls"):
-                    flush_thinking(open_turn)
         elif kind in ("function_call", "custom_tool_call"):
             name = item.get("name")
             if not isinstance(name, str) or not name:
@@ -492,9 +547,8 @@ def input_messages(req: dict, late_system: bool = False) -> list[dict]:
             call_id = item.get("call_id")
             if call_id is not None and not isinstance(call_id, str):
                 raise ResponsesError("call_id must be a string", param + ".call_id")
+            clear_turn()
             messages.append({"role": "tool", "content": _tool_output(item, param), "_call_id": call_id})
-            open_turn = None
-            thinking.clear()
         elif kind == "tool_search_call":
             # replayed history: the model's own tool_search call, which the client executed itself
             call_id = item.get("call_id")
@@ -512,9 +566,8 @@ def input_messages(req: dict, late_system: bool = False) -> list[dict]:
             if call_id is not None and not isinstance(call_id, str):
                 raise ResponsesError("call_id must be a string", param + ".call_id")
             content = search_result(item.get("tools"), param)
+            clear_turn()
             messages.append({"role": "tool", "content": content, "_call_id": call_id})
-            open_turn = None
-            thinking.clear()
         elif kind == "item_reference":
             raise ResponsesError("item references need stored responses, and this server keeps none: send the items "
                                  "themselves", param, "unsupported_parameter")
@@ -522,19 +575,18 @@ def input_messages(req: dict, late_system: bool = False) -> list[dict]:
             continue                                # replayed tool declarations; the request's tools are the live set
         elif kind == "agent_message":
             content = _agent_history(item, param)
-            open_turn = None
-            thinking.clear()
+            clear_turn()
             if content:
                 messages.append({"role": "assistant", "content": content})
             else:
                 skipped_agent_history = True
         elif kind in COMPACTION_ITEMS:
             skipped_compaction = True
-            open_turn = None
-            thinking.clear()
+            clear_turn()
         else:
             raise ResponsesError(f"input items of type {kind!r} are not supported", param + ".type",
                                  "unsupported_parameter")
+    close_turn()
     if (skipped_compaction or skipped_agent_history) and not any(m["role"] != "system" and (m["content"] or m.get("tool_calls"))
                                       for m in messages):
         omitted = "compaction history" if skipped_compaction else "inter-agent history"
