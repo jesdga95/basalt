@@ -327,7 +327,7 @@ bool Session::split_window(int rows, int head, float* logits, uint64_t shape, st
         }
         if (!tree) continue;
         // a tree window: each later card's layers read their own copy of the key tables and depths
-        const auto t = cudaMemcpyAsync(cd.sh->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, cd.stream);
+        const auto t = cudaMemcpyAsync(cd.sh->tree, tree_h_, (size_t) cd.sh->R * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, cd.stream);
         if (t != cudaSuccess) {
             err = std::string("split tree copy: ") + cudaGetErrorString(t);
             return false;

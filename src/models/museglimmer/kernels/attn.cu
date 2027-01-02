@@ -248,19 +248,34 @@ __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) 
 }
 
 // grid (layer, k / v): a block copies its cache's cells of the path in order
-__global__ void __launch_bounds__(256) tree_compact_kernel(TreeCompact t) {
-    const SegKv& c = t.c[blockIdx.x];
+__device__ void compact_cells(const SegKv& c, int cb, int64_t w0, int len, const int* path) {
     uint8_t* base = static_cast<uint8_t*>(blockIdx.y ? c.v : c.k);
-    const int cb = t.cell_bytes[blockIdx.x];
     const int64_t stride = (blockIdx.y ? c.vcs : c.cs) ? (blockIdx.y ? c.vcs : c.cs) : cb;
     const int n4 = cb / 4;
-    for (int k = 1; k < t.len; ++k) {
-        if (t.path[k] == k) continue;
-        const uint32_t* src = reinterpret_cast<const uint32_t*>(base + ((t.w0 + t.path[k]) % c.cap) * stride);
-        uint32_t* dst = reinterpret_cast<uint32_t*>(base + ((t.w0 + k) % c.cap) * stride);
+    for (int k = 1; k < len; ++k) {
+        if (path[k] == k) continue;
+        const uint32_t* src = reinterpret_cast<const uint32_t*>(base + ((w0 + path[k]) % c.cap) * stride);
+        uint32_t* dst = reinterpret_cast<uint32_t*>(base + ((w0 + k) % c.cap) * stride);
         for (int i = threadIdx.x; i < n4; i += blockDim.x) dst[i] = src[i];
         __syncthreads();
     }
+}
+
+__global__ void __launch_bounds__(256) tree_compact_kernel(TreeCompact t) {
+    compact_cells(t.c[blockIdx.x], t.cell_bytes[blockIdx.x], t.w0, t.len, t.path);
+}
+
+__global__ void __launch_bounds__(128) tree_compact_batch_kernel(const __grid_constant__ TreeCompactBatch t) {
+    const int i = blockIdx.z;
+    compact_cells(t.dev_kv[blockIdx.x * t.kv_stride + t.seg_idx[i]], t.cell_bytes[blockIdx.x], t.w0[i], t.len[i], t.path[i]);
+}
+
+__global__ void __launch_bounds__(128) gather_kept_kernel(const float4* src, float4* dst, int width, const __grid_constant__ KeptRows kept,
+                                   int32_t* pos, int32_t* triples) {
+    const int r = blockIdx.y;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < width) dst[(size_t) r * width + i] = src[(size_t) kept.row[r] * width + i];
+    if (i == 0) pos[r] = triples[3*r] = triples[3*r+1] = triples[3*r+2] = kept.pos[r];
 }
 
 // Coalesced host NUMA VMM -> VRAM copy of global KV keys and values into device staging so attention reads from VRAM
@@ -272,7 +287,7 @@ __device__ __forceinline__ void stage_host_kv_body(const StageHostKv& s) {
         c1 = s.max_cells;
     } else {
         int64_t first = 0, last = 0;
-        if (s.tree) {
+        if (s.tree && s.tree[0] < INT32_MAX) {
             first = (int64_t) s.tree[0];
             last = first + s.rows - 1;
         } else {
@@ -349,6 +364,31 @@ void rope_tables(int hd, int rot, double base, int64_t positions, float* lo, flo
             hi[((size_t) a * h + i) * 2 + 1] = (float) std::sin((double) (a * 256) * f);
         }
     }
+}
+
+void tree_compact_batch(const TreeCompactBatch& t, void* stream) {
+    if (!t.n_slots) return;
+    if (!t.dev_kv || t.n_slots < 0 || t.n_slots > kTreeBatchMaxSlots || t.n_layers <= 0 || t.n_layers > kTreeLayers)
+        basalt::throw_invalid("museglimmer tree_compact_batch: invalid shape");
+    for (int l = 0; l < t.n_layers; ++l)
+        if (t.cell_bytes[l] <= 0 || t.cell_bytes[l] % 4) basalt::throw_invalid("museglimmer tree_compact_batch: invalid cell");
+    for (int s = 0; s < t.n_slots; ++s)
+        if (t.len[s] < 1 || t.len[s] > 32 || t.seg_idx[s] < 0 || t.seg_idx[s] >= t.kv_stride)
+            basalt::throw_invalid("museglimmer tree_compact_batch: invalid segment");
+    tree_compact_batch_kernel<<<dim3(t.n_layers, 2, t.n_slots), 128, 0, (cudaStream_t) stream>>>(t);
+    check("tree_compact_batch");
+}
+
+void gather_f32_rows(const float* src, float* dst, int width, int src_rows, const KeptRows& kept, int n, int32_t* pos, int32_t* triples,
+                     void* stream) {
+    if (width <= 0 || width % 4 || n < 0 || n > kBatchRows) basalt::throw_invalid("museglimmer gather: invalid shape");
+    if (!n) return;
+    if (!src || !dst || !pos || !triples) basalt::throw_invalid("museglimmer gather: missing buffer");
+    for (int i = 0; i < n; ++i)
+        if (kept.row[i] < 0 || kept.row[i] >= src_rows) basalt::throw_invalid("museglimmer gather: invalid source row");
+    gather_kept_kernel<<<dim3((width - 1) / 512 + 1, n), 128, 0, (cudaStream_t) stream>>>(
+        (const float4*) src, (float4*) dst, width / 4, kept, pos, triples);
+    check("gather_kept");
 }
 
 void tree_compact(const TreeCompact& t, void* stream) {

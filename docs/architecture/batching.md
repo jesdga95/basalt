@@ -64,9 +64,15 @@ With more slots than rows each may take the cap and the windows are packed first
 one for batch windows, whose rounds cost differently. A runtime may hold a slot out of a round (`slot_ready`, Flash-Next's
 elastic KV beside a prompt read); it keeps its place.
 
-With four active slots, single-card Muse Glimmer with NVFP4 weights and KV and a full DFlash block packs up to eight
-rows per slot. With three active slots on the same start, each can use up to ten rows. This keeps both rounds within
-32 rows. A reading slot keeps the ordinary planner.
+Single-card Muse Glimmer with NVFP4 weights, NVFP4, INT8 or FP16 KV and a full DFlash block budgets eight rows
+per slot for four active slots, ten for three and sixteen for two (INT8 and FP16 only). A reading slot keeps the ordinary planner.
+
+With device-resident INT8 or FP16 KV and no adapters, an unconstrained slot can verify a tree with up to
+sixteen nodes at two slots, ten at three or eight at four, including the anchor. Grammar and penalty slots can share the window with linear drafts. The attention table
+maps a node's ancestors to their cache cells. Sampling counters follow depth. After the draw, the accepted
+path selects the borrowed logits and the rows the server keeps. A single grid compacts those cache cells
+across layers and slots, then the drafter projects the kept rows together. Linear-only rounds still project
+the whole window inside the verify graph.
 
 In a packed round, a slot can skip its next neural draft if a matching suffix of at least 16 committed tokens
 supplies its entire share. A tool grammar must accept every proposed token in a preview that leaves the parse

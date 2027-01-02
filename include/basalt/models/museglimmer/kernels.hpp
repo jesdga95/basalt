@@ -189,6 +189,24 @@ struct TreeCompact {
     int len = 0;
 };
 void tree_compact(const TreeCompact& t, void* stream);
+
+constexpr int kTreeBatchMaxSlots = 16;
+/// Accepted paths share the layer-major segment table staged for verification.
+struct TreeCompactBatch {
+    const SegKv* dev_kv = nullptr;
+    int n_layers = 0, kv_stride = 0, n_slots = 0;
+    int32_t cell_bytes[kTreeLayers] = {};
+    int64_t w0[kTreeBatchMaxSlots] = {};
+    int seg_idx[kTreeBatchMaxSlots] = {}, len[kTreeBatchMaxSlots] = {}, path[kTreeBatchMaxSlots][32] = {};
+};
+void tree_compact_batch(const TreeCompactBatch& t, void* stream);
+
+struct KeptRows {
+    int row[kBatchRows] = {};
+    int32_t pos[kBatchRows] = {};
+};
+void gather_f32_rows(const float* src, float* dst, int width, int src_rows, const KeptRows& kept, int n, int32_t* pos, int32_t* triples,
+                     void* stream);
 /// Stages contiguous global KV cells from host NUMA VMM into device VRAM staging buffers before `attn_decode` or
 /// `attn_prompt`, reading `[first, last]` on-device from `pos` (or `tree[0] + rows - 1`) when `pos` / `tree` are set,
 /// or `[0..max_cells-1]` when both are null.
