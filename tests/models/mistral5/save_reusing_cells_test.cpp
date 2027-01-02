@@ -387,6 +387,23 @@ static int run() {
         reuse.unchanged_tokens = 961;
         run_reuse_case(s, "unchanged > captured falls back", 960, 0, reuse, check);
 
+        // A kv_trim clamps the live range below the requested positions: capture budgeting must refuse the
+        // reuse plan (SIZE_MAX, so park_current falls back to a fresh capture) instead of planning a reuse
+        // that save_reusing_cells() then refuses.
+        check(s.restore_cells(reuse.kv, 960).ok(), "restore for kv_trim budgeting");
+        reuse.captured_tokens = reuse.unchanged_tokens = 960;
+        // What kv_trim(500) does to the fields reusable_prefix reads (the synthetic model has no expert
+        // tier, so kv_trim itself cannot run here): clamp the live extent and the restored identity.
+        s.keep_restored(500);
+        s.cells_valid_ = 500;
+        s.backed_ = 500;
+        check(s.cells_capture_bytes(960, &reuse) == SIZE_MAX, "reuse plan refused past trimmed cells_valid_");
+        check(s.cells_capture_bytes(500, &reuse) != SIZE_MAX, "reuse plan still offered at the trimmed extent");
+        std::vector<core::ConversationKv> trimmed_out;
+        check(!s.save_reusing_cells(trimmed_out, 960, reuse, nullptr).ok(), "save past trimmed cells_valid_ is refused");
+        // The fields above only simulated the trim's bookkeeping; put them back so the next case starts clean.
+        s.cells_valid_ = s.backed_ = 960;
+
         check(s.restore_cells(reuse.kv, 960).ok(), "restore for non-empty stages");
         reuse.stages.emplace_back();
         run_reuse_case(s, "non-empty stages falls back", 960, 0, reuse, check);

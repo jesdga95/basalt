@@ -266,7 +266,7 @@ endif()
 # library is the honest shape of the dependency graph: core knows about devices and weights, kernels know
 # about arithmetic, and this one knows the ORDER the arithmetic happens in.
 # ---- tiers: the storage and transfer tier shared by the models (VRAM slots, RAM and file source, peer card) ----
-add_library(tiers STATIC src/core/expert_source.cpp src/core/expert_source_complement.cpp src/core/expert_source_homes.cpp src/core/arena_expert_source.cpp src/core/expert_cache.cpp src/core/peer_experts.cpp src/core/peer_experts_run.cpp src/core/conversation_store.cpp src/core/conversation_store_format.cpp src/core/conversation_store_load.cpp src/core/conversation_store_write.cpp)
+add_library(tiers STATIC src/core/expert_source.cpp src/core/expert_source_complement.cpp src/core/expert_source_homes.cpp src/core/arena_expert_source.cpp src/core/expert_cache.cpp src/core/peer_experts.cpp src/core/peer_experts_run.cpp src/core/conversation_store.cpp src/core/conversation_store_format.cpp src/core/conversation_store_load.cpp src/core/conversation_store_write.cpp src/core/conversation_kv_stream.cpp)
 target_include_directories(tiers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(tiers PUBLIC core kernels kernels_cpu ${_gpu_runtime_target})
 # the routed-expert tier: slots, per-layer LRU, RAM tier with CPU compute, file reads, second cards
@@ -399,6 +399,16 @@ if(BUILD_TESTING)
   target_link_libraries(region_copy_test PRIVATE core)
   basalt_gpu_test(NAME region_copy_test COMMAND region_copy_test)
   set_tests_properties(region_copy_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  # the shared streamed K/V restore driver: geometry, strided landing, mid-delivery failure, device guards
+  add_executable(conversation_kv_stream_test tests/core/conversation_kv_stream_test.cpp)
+  target_link_libraries(conversation_kv_stream_test PRIVATE tiers)
+  basalt_gpu_test(NAME conversation_kv_stream_test COMMAND conversation_kv_stream_test)
+  set_tests_properties(conversation_kv_stream_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  # the driver's validation-before-first-write, checkable with no device present
+  add_executable(conversation_kv_stream_geometry_test tests/core/conversation_kv_stream_geometry_test.cpp)
+  target_link_libraries(conversation_kv_stream_geometry_test PRIVATE tiers)
+  basalt_cpu_test(NAME conversation_kv_stream_geometry_test COMMAND conversation_kv_stream_geometry_test)
+  set_tests_properties(conversation_kv_stream_geometry_test PROPERTIES TIMEOUT 60)
   if(BASALT_MODEL_QWEN4EXP)
   add_executable(conversation_validation_test tests/core/conversation_validation_test.cpp)
   target_link_libraries(conversation_validation_test PRIVATE model_qwen4exp_engine)

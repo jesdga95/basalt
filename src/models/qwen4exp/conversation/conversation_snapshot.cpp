@@ -1,5 +1,6 @@
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/conversation_kv_stream.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
@@ -173,8 +174,11 @@ bool paged_transfer(bool to_dev, void* dev, size_t page, size_t stride, void* im
     const auto copy2d = [&](size_t first, size_t offset, size_t width, size_t height, size_t done) {
         uint8_t* d = static_cast<uint8_t*>(dev) + first * stride + offset;
         uint8_t* h = static_cast<uint8_t*>(image) + done;
-        const cudaError_t e = to_dev ? cudaMemcpy2D(d, stride, h, page, width, height, cudaMemcpyDefault)
-                                     : cudaMemcpy2D(h, page, d, stride, width, height, cudaMemcpyDefault);
+        // The explicit kind matters: device_copy_2d synchronizes the default stream only for a host-to-device
+        // copy on an integrated GPU, and a cudaMemcpyDefault here would take that barrier for D2H too.
+        const cudaError_t e =
+            to_dev ? device_copy_2d(d, stride, h, page, width, height, cudaMemcpyHostToDevice)
+                   : device_copy_2d(h, page, d, stride, width, height, cudaMemcpyDeviceToHost);
         if (e == cudaSuccess) return true;
         error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e);
         return false;
@@ -425,23 +429,13 @@ bool conversation_kv_restore(ConversationKvRead& kv, const std::vector<Conversat
     }
     int device = 0;
     if (cudaGetDevice(&device) != cudaSuccess) { error = "conversation snapshot: no current device"; return false; }
-    const ConversationKvSink sink = [&](size_t layer, int part, uint64_t offset, const uint8_t* src, uint64_t bytes) {
-        if (layer >= n || part < 0 || part >= 5) return false;
-        const size_t size = sizes[layer][(size_t) part];
-        if (offset > size || bytes > size - offset) return false;
-        progress_beat();   // the serve watchdog: a long conversation's K/V is still arriving
-        // the read's threads copy into this device's buffers
-        std::string e;   // the sink reports a failed copy alone
-        const size_t p = (size_t) part;
-        return cudaSetDevice(device) == cudaSuccess &&
-               paged_transfer(true, dst[layer][p], page[layer][p], stride[layer][p], const_cast<uint8_t*>(src), bytes,
-                              offset, e);
-    };
-    if (!kv.read(sink, error)) return false;
-    if (const cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) {
-        error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e);
-        return false;
-    }
+    // the read's threads copy into this device's buffers; the shared driver holds the sink contract (sizes, beats,
+    // checked device selection, landing guard, completion barrier) - settle_resident below is qwen's own bookkeeping.
+    std::vector<ConversationKvLayer> layers(n);
+    for (size_t j = 0; j < n; ++j)
+        for (size_t i = 0; i < layers[j].parts.size(); ++i)
+            layers[j].parts[i] = {dst[j][i], sizes[j][i], page[j][i], stride[j][i], device};
+    if (!conversation_kv_stream_restore(kv, layers, error)) return false;
     for (size_t j = 0; j < n; ++j)
         if (!settle_resident(*targets[j].state, g, upto, error)) return false;
     return true;
@@ -495,7 +489,8 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
         if (from_stride == page && to_stride == page) {
             if (!transfer(d_at, s_at, rem_pages * page, error)) return false;
         } else {   // pages of the shared ranges are apart: the pages copy as one 2-D copy
-            const cudaError_t e = cudaMemcpy2D(d_at, to_stride, s_at, from_stride, page, rem_pages, cudaMemcpyDefault);
+            const cudaError_t e =
+                device_copy_2d(d_at, to_stride, s_at, from_stride, page, rem_pages, cudaMemcpyDeviceToDevice);
             if (e != cudaSuccess) { error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e); return false; }
         }
     }

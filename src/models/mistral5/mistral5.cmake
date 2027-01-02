@@ -18,6 +18,7 @@ add_library(model_mistral5 STATIC src/models/mistral5/adapter.cpp src/models/mis
   src/models/mistral5/session_tp2.cpp
   src/models/mistral5/session_tp2_settle.cpp src/models/mistral5/session_tp2_draft.cpp
   src/models/mistral5/session_forward.cpp src/models/mistral5/session_mtp.cpp src/models/mistral5/session_batch.cpp src/models/mistral5/session_state.cpp
+  src/models/mistral5/session_cells.cpp
   src/models/mistral5/session_prompt.cpp src/models/mistral5/session_image_group.cpp src/models/mistral5/memory_plan.cpp
   src/models/mistral5/vision.cpp)
 target_include_directories(model_mistral5 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -162,4 +163,14 @@ if(BUILD_TESTING)
   target_link_libraries(mistral5_tp2_parity PRIVATE model_mistral5 ${_gpu_runtime_target})
   basalt_gpu_test(NAME mistral5_tp2_parity COMMAND mistral5_tp2_parity)
   set_tests_properties(mistral5_tp2_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+  add_executable(mistral5_cells_stream_test tests/models/mistral5/cells_stream_test.cpp)
+  target_include_directories(mistral5_cells_stream_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+  target_link_libraries(mistral5_cells_stream_test PRIVATE model_mistral5 tiers ${_gpu_runtime_target})
+  basalt_gpu_test(NAME mistral5_cells_stream COMMAND mistral5_cells_stream_test)
+  set_tests_properties(mistral5_cells_stream PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+  add_executable(mistral5_write_beside_test tests/models/mistral5/write_beside_test.cpp)
+  target_include_directories(mistral5_write_beside_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_BINARY_DIR}/generated ${_gpu_include_directories})
+  target_link_libraries(mistral5_write_beside_test PRIVATE model_mistral5 serve_shared ${_gpu_runtime_target})
+  basalt_gpu_test(NAME mistral5_write_beside COMMAND mistral5_write_beside_test)
+  set_tests_properties(mistral5_write_beside PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
 endif()

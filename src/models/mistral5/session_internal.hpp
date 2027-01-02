@@ -307,6 +307,13 @@ public:
     model::Result save_park_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
                                   core::ConversationSegmentPool* pool) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
+    // A single-card or peer session streams both ways: its cells are contiguous ranges on the main card,
+    // one entry per layer (plus the indexer's) exactly as the whole-image serializer writes them.
+    // A tensor pair writes both cards through the single-slot TpWorker and stays gated to copies.
+    bool streams_cells() const override { return !m_.tp2(); }
+    model::Result cells_source(std::vector<core::ConversationKvSource>& kv, int64_t positions) override;
+    model::Result restore_cells_read(const std::vector<core::ConversationKv>& shapes, core::ConversationKvRead& kv,
+                                     int64_t positions) override;
     int batch_rows() const override { return m_.batch_rows(); }
 
     // session_mtp.cpp
@@ -379,6 +386,7 @@ private:
     // session_state.cpp
     bool evict_graphs(int64_t keep_keys = -1);
     bool clear_tail_tags();
+    model::Result begin_cell_restore(int64_t positions);
     // session.cpp
     void* alloc(size_t bytes, bool& ok);
     bool settle(int64_t pos, std::string& err);
