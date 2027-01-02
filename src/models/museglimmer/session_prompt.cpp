@@ -18,17 +18,17 @@
 namespace basalt::models::museglimmer {
 
 void Session::drain_split_prompt_error(const char* reason) const {
-    if (!m_.cut().split()) return;
+    if (!m_.multi_card()) return;
     // A failed submission may leave peer work without a fence on the primary stream.
     const auto drain = [this] {
         const cudaError_t primary = cudaStreamSynchronize(stream_);
-        return split_sync() && primary == cudaSuccess;
+        return split_sync() && tensor_sync() && primary == cudaSuccess;
     };
     if (drain()) return;
     (void) cudaGetLastError();
     if (drain()) return;
     try {
-        basalt::log::error("basalt museglimmer", "cannot drain the split after a prompt error (%s)", reason);
+        basalt::log::error("basalt museglimmer", "cannot drain the cards after a prompt error (%s)", reason);
     } catch (...) {
         // Error reporting must not prevent retirement.
     }
@@ -84,6 +84,18 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         if (stop && !staged) break;
         const int64_t at = r.pos + t0;
         const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / grid + 1) * grid - at);
+        if ((at + n - 1) % grid >= kRows && m_.tensor()) {   // every prompt-path piece from here
+            try {
+                t0 += tensor_read(r, t0);
+            } catch (const std::exception& e) {
+                drain_split_prompt_error(e.what());
+                return {model::Status::Error, std::string("museglimmer: the prompt: ") + e.what()};
+            }
+            if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
+            cells_valid_ = r.pos + t0;
+            head_rows_ = 0;     // no logits for these rows
+            continue;
+        }
         pics.clear();
         for (int i = 0; i < r.n_images; ++i) {
             const model::PrefillImageSpan& s = r.images[i];
@@ -142,6 +154,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     }
     if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess)
         return {model::Status::Error, core::cuda_error_message("museglimmer", "the prompt failed at the final sync", e)};
+    if (!cards_met()) return {model::Status::Error, "museglimmer: the prompt failed"};
     if (m_.kv_host_vmm()) sh_->prompt.free_kv_prefetch();
     stale_ = false;
     return {};
@@ -517,7 +530,7 @@ model::Result Session::encode_video(const std::string& path, double fps, int max
 
 // The encoder holds the prompt path's buffers. A window uses those only when it stages keys and values from host memory.
 model::ModelSession::EncodeTurns Session::encode_turns() const {
-    const bool apart = m_.sessions() > 1 && !m_.kv_host_vmm() && !m_.cut().split();
+    const bool apart = m_.sessions() > 1 && !m_.kv_host_vmm() && !m_.multi_card();
     return apart ? EncodeTurns::InsideImage : EncodeTurns::None;
 }
 
@@ -552,9 +565,10 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         const int64_t at = pos + t0;
         const int n = (int) std::min<int64_t>(n_rows - t0, (at / grid + 1) * grid - at);
         try {
-            if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at, true, false);
+            if (m_.tensor()) tensor_prompt(nullptr, rows + (size_t) t0 * E, n, at);
+            else if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at, true, false);
             else sh_->prompt.picture(rows + (size_t) t0 * E, n, at, caches_, stream_, -1, adapter_);
-            if (ds_) sh_->prompt.draft_commit(*ds_, n, at, stream_);
+            if (ds_ && !m_.tensor()) sh_->prompt.draft_commit(*ds_, n, at, stream_);   // (tensor_prompt commits its own)
         } catch (const std::exception& e) {
             drain_split_prompt_error(e.what());
             return {model::Status::Error, std::string("museglimmer: the picture: ") + e.what()};

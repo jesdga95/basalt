@@ -15,6 +15,7 @@
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "models/museglimmer/pack.hpp"
 #include "models/museglimmer/split.hpp"
+#include "models/museglimmer/tensor.hpp"
 #include "models/museglimmer/vision/encoder.hpp"
 
 #include <algorithm>
@@ -102,7 +103,7 @@ inline bool peer_heads_eligible(const Pack& pack, const CardCut& cut, int sessio
 // the others in its unused projection matrix, kCheckpointGrid rows of each (prompt_grid below). STQ and MXFP8 use the
 // second sum buffer for layer inputs, so only their plain reads overlap.
 inline bool split_ahead(const Pack& pack, const CardCut& cut, bool draft) {
-    if (pack.mx8 || cut.cards() != 2 || cut.device_of(0) == cut.device_of(1)) return false;
+    if (pack.geo.tensor || pack.mx8 || cut.cards() != 2 || cut.device_of(0) == cut.device_of(1)) return false;
     if (pack.stq_trunk()) return !draft;
     if (!draft) return true;
     if (!pack.drafter_blas) return false;   // pure STQ drafter skips wb_
@@ -139,6 +140,7 @@ struct LayerWeights {
     const float *attn_norm = nullptr, *post_attn = nullptr, *ffn_norm = nullptr, *post_ffw = nullptr;
     Mat qgkv, o, gate, up, down;          ///< qgkv: rows q [n_head hd], gate [n_head hd], k [n_kv hd], v [n_kv hd]
     Mat gate_up;                          ///< an 8-bit pack's MLP input matrices as one: gate's n_ff rows, then up's
+    Mat o_half[2];                        ///< [tensor] o for card 0's heads and for card 1's, both on this card (o is its own)
     StqMat stq_qgkv, stq_o, stq_gate, stq_up, stq_down;   ///< non-null blob when that projection is STQ_PAIR1
     /// the release's static activation scales of the MLP (device fp32 scalars), for the prompt path's W4A4 MLP: gate's
     /// (the release gives up the same one) and down's
@@ -176,7 +178,7 @@ struct LayerSlab {
 /// Whether layer `l`'s projections can be packed into one device slab, and its layout.
 bool make_layer_slab(const Pack& pack, int l, LayerSlab& out);
 /// One device slab holds the NVFP4 and STQ_PAIR1 drafter projections at 4 KiB offsets, avoiding per-matrix 2 MiB
-/// rounding.
+/// rounding. Not the MLPs' of a tensor pair, whose halves each card loads on its own (draft_mlp_shared).
 struct DraftSlab {
     std::map<std::string, uint64_t> offsets;
     uint64_t slab_bytes = 0;
@@ -296,16 +298,19 @@ public:
     model::Result attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) override;
     const model::ModelDesc& desc() const override { return desc_; }
     int64_t context() const override { return ctx_; }
-    std::string gpu_report(int card) const override { return card < 0 ? std::string() : split_report((size_t) card); }
+    std::string gpu_report(int card) const override {
+        return card < 0 ? std::string() : tensor_ ? tensor_report(card) : split_report((size_t) card);
+    }
 
     const Pack& pack() const { return pack_; }
     /// The adapters served beside the weights; null: none.
     const adapter::Bank* adapters() const { return pack_.geo.adapter_rank > 0 ? &bank_ : nullptr; }
     const float* ones() const { return ones_; }               ///< [n_embd], with an adapter on the embedding: its norm has no weight
     const Geometry& geo() const { return pack_.geo; }
-    const LayerWeights& layer(int l) const { return layers_[(size_t) l]; }
+    const LayerWeights& layer(int l, int rank = 0) const { return rank == 0 ? layers_[(size_t) l] : tensor_layers_[(size_t) l]; }
     const Mat& embedding() const { return embd_; }            ///< [vocab_rows][n_embd], NVFP4 or MXFP8 (Pack::mx8)
     const Mat& head() const { return head_; }                 ///< [vocab_rows][n_embd], the same
+    const Mat& draft_head1() const { return draft_head1_; }   ///< [tensor] card 1's rows of the drafts' head (tensor.hpp), else empty
     const float* output_norm() const { return output_norm_; }
     KvType kv_type() const { return kv_; }
     bool kv_host_vmm() const { return kv_host_vmm_; }
@@ -334,8 +339,11 @@ public:
     int window_rows() const { return std::max(verify_rows(), museglimmer::window_rows(sessions())); }
     /// [split] Where the layers run (split.hpp): one card unless gpu-mode split.
     const CardCut& cut() const { return cut_; }
+    bool tensor() const { return tensor_; }
+    bool multi_card() const { return cut_.split() || tensor_; }
+    int cards() const { return tensor_ ? kTensorCards : cut_.cards(); }
     int card_of(int l) const { return cut_.card_of(l); }
-    int device_of(int card) const { return cut_.device_of(card); }
+    int device_of(int card) const { return tensor_ ? tensor_devs_[(size_t) card] : cut_.device_of(card); }
     /// Card `card`'s KV pool: the cells of its layers (and on the main card the sessions' fixed regions).
     core::SharedKvPool& kv_pool(int card = 0) { return *pools_[(size_t) card]; }
     const core::SharedKvPool& kv_pool(int card = 0) const { return *pools_[(size_t) card]; }
@@ -391,6 +399,21 @@ private:
     int split_rows_ = kRows;
     int64_t split_want_ = 0;
     uint64_t split_vision_ = 0;
+    // [tensor] tensor.cpp: two-card tensor parallelism
+    bool tensor_open(const model::GpuCards& cards, std::string& err);
+    bool mat_row_slices(const std::string& name, int64_t full_rows, int64_t K,
+                        const std::vector<std::pair<int64_t, int64_t>>& slices, core::LoadPlan& reads, int file, Mat& m,
+                        std::string& err);
+    /// A matrix's halves by K: to[card][half] takes a half onto a card (null: that card goes without it).
+    bool mat_k_shard(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,
+                     std::vector<uint8_t>& host_tmp, std::vector<uint8_t>& host_shard, Mat* const (&to)[2][2], std::string& err);
+    bool tensor_load_layer(int l, core::LoadPlan& reads, int file, std::vector<uint8_t>& host_tmp,
+                           std::vector<uint8_t>& host_shard, std::string& err);
+    model::Result tensor_fit(int64_t want, uint64_t vision_extra, uint64_t vision_modules);
+    std::string tensor_report(int card) const;
+    bool tensor_ = false;
+    std::vector<int> tensor_devs_;
+    std::vector<LayerWeights> tensor_layers_;
 
     Pack pack_;
     model::ModelDesc desc_;
@@ -402,6 +425,7 @@ private:
     uint64_t host_selector_bytes_ = 0;
     int load_dev_ = 0;                       ///< the device mat()/norm()/device_buf() allocate on (the layer's card)
     Mat embd_, head_;
+    Mat draft_head1_;                        ///< [tensor] the head's rows from draft_head_rows0 on, on card 1: its share of the drafts' head
     std::unique_ptr<DraftWeights> draft_;
     float* output_norm_ = nullptr;
     std::vector<RopeTab> rope_swa_;          ///< per card
@@ -463,7 +487,9 @@ uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int session
 /// a tile's cells never wrap.
 inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + g.chunk + 95) / 96 * 96; }
 /// A cell of a window layer (`window`) or a global one under --kv `kv`.
-inline uint64_t cell_bytes(const Geometry& g, KvType kv, bool window) { return (uint64_t) kv_cell_bytes(layer_kv(kv, window), g.n_kv, g.hd); }
+inline uint64_t cell_bytes(const Geometry& g, KvType kv, bool window, int n_kv_override = 0) {
+    return (uint64_t) kv_cell_bytes(layer_kv(kv, window), n_kv_override > 0 ? n_kv_override : g.n_kv, g.hd);
+}
 /// The prompt path's two prefetch planes (prompt.cpp's kv_k_ and kv_v_): the keys and the values of one spilled global layer
 /// over `cells` positions. It makes them only while they leave kPrefetchKeep (or the card's spare, if larger) free, and
 /// otherwise reads the host cells directly, which is slower.
@@ -488,7 +514,7 @@ inline size_t host_vmm_alias_bytes(const Geometry& g, int64_t context, KvType kv
 /// the global layers' K and V in `full` (over the context), the window layers' in `ring` (over `ring_cap` positions,
 /// ring_cells). Layers [l0, l1) (l1 -1: to the last), the cells a card of a split holds.
 void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::vector<uint64_t>& ring, int64_t& ring_cap,
-                int l0 = 0, int l1 = -1);
+                int l0 = 0, int l1 = -1, int n_kv_override = 0);
 /// The device bytes the start's attach allocates for `sessions` slots beside the pool: the forward's scratch and the
 /// prompt path's buffers the first session makes, and every session's own buffers.
 uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter, int rows = kRows,
@@ -505,7 +531,7 @@ void pool_draft_rings(const Geometry& g, int rows, uint8_t* at, std::vector<uint
 /// Layers [l0, l1) only, and the fixed region only on the `main` card: a card of a split.
 core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, int sessions, bool drafter, int rows, uint64_t gran,
                                   int l0 = 0, int l1 = -1, bool main = true, bool kv_host_vmm = false,
-                                  int resident_globals = -1);
+                                  int resident_globals = -1, int n_kv_override = 0);
 /// [split] A later card's device bytes beside its layers and pool: its forward scratch (no head) and its prompt path's
 /// buffers (session.cpp).
 uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool has_stq = false, bool mx8 = false,

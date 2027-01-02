@@ -120,8 +120,8 @@ group's scale is its largest magnitude divided by 6 rounded to E4M3, and each ch
 (0, 0.5, 1, 1.5, 2, 3, 4 or 6, ties to the even code) against that scale; a decoded value is exact in fp16. `fp8` and `int8`
 quantize the rings too. Every reader decodes the cells to fp16 tiles for the same attention: a decode window, a prompt chunk
 (the same tensor-core kernel), the slots' batch windows, a split's cards, a parked conversation's cells (stored as
-quantized) and a tree window's kept path. A conversation on disk belongs to the cut that saved it: under another one its rings would lie
-in another order, so it is not used there and the prompt is read again.
+quantized) and a tree window's kept path. A conversation on disk belongs to the cards that saved it: under another `--gpu-mode`
+or another cut of the layers its rings would lie in another order, so it is not used there and the prompt is read again.
 
 For late corrections to a long tool result, `--late-edit-checkpoint` (off by default) saves the last complete
 4,096-token chunk boundary before the turn when it is still in the sliding rings. The boundary must cover at least
@@ -146,7 +146,7 @@ Sliding windows are saved in full. Global KV is also saved in full if the retain
 
 A batch reads the weights once per window of up to 64 rows. Greedy tokens and log probabilities match a lone request. Draft blocks include the anchor and round up to even widths.
 On one card with NVFP4 weights, the original DFlash 2 drafter at `--spec 16`, device FP16 KV and no adapters, 16 running slots can each verify three drafts and 17–24 slots can each verify one.
-From 25 slots (16 on other single-card layouts, 32 on a pipelined split), a round takes only anchors and skips the drafter's context.
+From 25 slots (16 on other single-card layouts and in tensor mode, 32 on a pipelined split), a round takes only anchors and skips the drafter's context.
 
 ## Drafter
 
@@ -160,7 +160,7 @@ When a repeated passage and neural drafts differ, the drafts keep a window if th
 `--vision dynamic` (the only mode) reads pictures and video with the release's vision tower (a 50-layer ViT: its attention and
 second MLP products MXFP8 as released, the first MLP's NVFP4 codes widened to BF16 on the card). The tower's weights stay in page-locked RAM (or 4 KiB-aligned pageable RAM if CUDA refuses pinning) and
 stream in two layers at a time, once for as many pictures or frame pairs as fit the largest picture's room; each gets the rows it
-gets alone. The text model reads their rows inside the text's chunks. The encoder reuses the idle prompt buffers in place when the picture or frame pair fits.
+gets alone. The text model reads their rows inside the text's chunks (with two cards, as a read of their own). The encoder reuses the idle prompt buffers in place when the picture or frame pair fits.
 For a larger picture the prompt buffers go back to the driver while the encoder uses their space and the room kept free
 beside the caches. The tower holds no weights in VRAM between requests. What staging its kernels leaves on the
 card comes out of the card's spare (at most half of it), so `--gpu-plan` and the start size the same context. Pictures
@@ -171,7 +171,8 @@ one picture with its time in the prompt, each 2 x 2 square of its patches averag
 The main card normally reads the pictures. With a single session split across two cards, two consecutive
 pictures that each need a separate pass can run at the same time, one per card. Both cards read the same
 weights from host RAM. If either card lacks room, the main card takes both passes. Pictures that fit in
-one pass stay together. Video keeps its usual grouping on the main card.
+one pass stay together. Video keeps its usual grouping on the main card. With `--gpu-mode tensor` the main
+card reads every picture.
 
 ## Several cards
 
@@ -194,6 +195,21 @@ card that owns the layer. This applies from position 65,536 for 5–16 rows and 
 Copying a full prefix needs at least 512 reply tokens left in the request budget. With half the prefix
 already present, 256 suffice. A current copy or one behind by at most 16 positions stays usable even
 at the end of a reply. Rewinding discards the copy from the first rewritten position onward.
+
+The release NVFP4 pack runs tensor with `--gpu 0,1 --gpu-mode tensor` on exactly two cards; STQ-Trellis and 8-bit (MXFP8)
+packs, packs with an STQ_PAIR1 drafter and `--kv-resident host` run on one card or with `--gpu-mode split` only. The shard is 50/50 (an explicit `--gpu-share` is refused):
+each card holds half the attention heads, KV heads and MLP width, and half of every layer's KV cache; the norms, input scales
+and the attention's output projection are whole on both. The embedding, head, final norm and drafter stay on the main card, but
+for half of the drafter's MLPs and of the head it scores its candidates with, which the second card holds and runs (0.86 GiB);
+the image encoder runs on the main card. Decode windows run both cards (the drafter's tree is verified over both halves) and
+prompt chunks run two at a time over the sharded W4A4 projections. They stay at 2,048 positions (and the rings at 4,096): with two
+sets of buffers on each card, 4,096 took 1.3 GiB from the KV pool and read prompts no faster. Partial sums cross as 10-bit codes with a BF16
+scale per 32 values, a prompt's attention as NVFP4 rows: straight into the other card's memory when CUDA peer access works both
+ways, through page-locked memory otherwise. Weights stay the pack's NVFP4, and decode stays A16. It takes the same `--kv`
+values (`fp16`, `int8`, `fp8` and
+`nvfp4`); the halves' partial sums meet with a different rounding, so it is not bitwise against one card. The sharded
+projections need NVFP4 tile boundaries: the heads, KV heads and MLP width must divide in half, and `n_embd`, the local query
+width (`(n_head / 2) * hd`) and the local feed-forward width (`n_ff / 2`) must be multiples of 256; other shapes are refused.
 
 ## Chat
 
@@ -301,4 +317,4 @@ Prompt read, tok/s (`-p`, one run):
 
 ## Not supported
 
-- `--gpu-mode peer`: a dense model has no experts to lend; it runs split.
+- `--gpu-mode peer`: a dense model has no experts to lend; it runs split or tensor.

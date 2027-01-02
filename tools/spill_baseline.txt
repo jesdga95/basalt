@@ -473,6 +473,8 @@
 8	void basalt::models::museglimmer::(anonymous namespace)::attn_prompt_kernel<0, 48, 4, 0, false, false>(basalt::models::museglimmer::(anonymous namespace)::PromptArgs, int)
 104	void basalt::models::museglimmer::(anonymous namespace)::attn_prompt_kernel<0, 48, 4, 0, false, true>(basalt::models::museglimmer::(anonymous namespace)::PromptArgs, int)
 104	void basalt::models::museglimmer::(anonymous namespace)::attn_prompt_kernel<0, 48, 4, 0, true, true>(basalt::models::museglimmer::(anonymous namespace)::PromptArgs, int)
+72	void basalt::models::museglimmer::(anonymous namespace)::tp_sum_rows_kernel<false>(basalt::models::museglimmer::(anonymous namespace)::RowSum, int, int, basalt::models::museglimmer::TpLink)
+136	void basalt::models::museglimmer::(anonymous namespace)::tp_sum_rows_kernel<true>(basalt::models::museglimmer::(anonymous namespace)::RowSum, int, int, basalt::models::museglimmer::TpLink)
 32	void basalt::prefill::(anonymous namespace)::norm_rope_kernel<false, float, float>(float const*, long, long, float*, long, long, float const*, long, float, long, float, float, float, float, float, float, int const*, basalt::kernels::RopeTab, int, unsigned int)
 32	void basalt::prefill::(anonymous namespace)::norm_rope_kernel<false, unsigned short, unsigned short>(unsigned short const*, long, long, unsigned short*, long, long, float const*, long, float, long, float, float, float, float, float, float, int const*, basalt::kernels::RopeTab, int, unsigned int)
 32	void basalt::prefill::(anonymous namespace)::norm_rope_kernel<true, float, float>(float const*, long, long, float*, long, long, float const*, long, float, long, float, float, float, float, float, float, int const*, basalt::kernels::RopeTab, int, unsigned int)

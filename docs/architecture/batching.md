@@ -85,8 +85,9 @@ the server says another request waits (`BGEN ... more=1`) or another slot still 
 arrives alone reads in one go as before. Only a read that goes to a batch slot folds, and only a prompt that the model's
 own read cuts into windows too (`prompt_fold_read_limit`; Mistral 5 returns the rows its read runs as windows, so a
 longer prompt keeps reading as chunks). `prompt_fold_at` answers for the rows themselves (Muse Glimmer reads a chunk's
-first 16 rows as windows, so only a tail that ends among them folds). A model whose forced rows' picks are never used
-(`prompt_fold_headless`) asks for no head on them, so a window made only of such rows skips the head.
+first 16 rows as windows, so only a tail that ends among them folds; in tensor mode every prompt is read apart). A model
+whose forced rows' picks are never used (`prompt_fold_headless`) asks for no head on them, so a window made only of such
+rows skips the head.
 A tail past the turn checkpoint that fits the model's `first_window_rows` (`tail_in_first_window`) is not read apart: the
 first decode window holds it whole, its rows before the last forced and the last one giving the first token.
 

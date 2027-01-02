@@ -181,15 +181,28 @@ bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string
         return false;
     if (w->stq_sel_h.blob) w->has_stq = true;
     w->layers.assign((size_t) d.layers, DraftLayer{});
+    std::vector<uint8_t> tmp, shard;
     for (int l = 0; l < d.layers; ++l) {
         DraftLayer& L = w->layers[(size_t) l];
         const std::string b = "dflash.blk." + std::to_string(l) + ".";
         if (!load_proj(b + "attn_q", qd, E, L.q, L.stq_q) || !load_proj(b + "attn_k", kd, E, L.k, L.stq_k) ||
-            !load_proj(b + "attn_v", kd, E, L.v, L.stq_v) || !load_proj(b + "attn_output", E, qd, L.o, L.stq_o) ||
-            !load_proj(b + "ffn_gate", d.n_ff, E, L.gate, L.stq_gate) ||
-            !load_proj(b + "ffn_up", d.n_ff, E, L.up, L.stq_up) ||
-            !load_proj(b + "ffn_down", E, d.n_ff, L.down, L.stq_down))
+            !load_proj(b + "attn_v", kd, E, L.v, L.stq_v) || !load_proj(b + "attn_output", E, qd, L.o, L.stq_o))
             return false;
+        if (draft_mlp_shared(g)) {   // [tensor] each card half of the width
+            const int64_t half = d.n_ff / 2;
+            for (int c = 0; c < kTensorCards; ++c) {
+                load_dev_ = device_of(c);
+                if (!mat_row_slices(b + "ffn_gate", d.n_ff, E, {{c * half, half}}, reads, file, c == 0 ? L.gate : L.gate1, err) ||
+                    !mat_row_slices(b + "ffn_up", d.n_ff, E, {{c * half, half}}, reads, file, c == 0 ? L.up : L.up1, err))
+                    return false;
+            }
+            if (!mat_k_shard(b + "ffn_down", E, d.n_ff, reads, file, tmp, shard, {{&L.down, nullptr}, {nullptr, &L.down1}}, err)) return false;
+            load_dev_ = device_;
+        } else if (!load_proj(b + "ffn_gate", d.n_ff, E, L.gate, L.stq_gate) ||
+                   !load_proj(b + "ffn_up", d.n_ff, E, L.up, L.stq_up) ||
+                   !load_proj(b + "ffn_down", E, d.n_ff, L.down, L.stq_down)) {
+            return false;
+        }
         if ((L.stq_gate.blob != nullptr) != (L.stq_up.blob != nullptr)) {
             err = b + "ffn: mixed STQ_PAIR1 and NVFP4 between gate and up is not supported";
             return false;
@@ -210,8 +223,8 @@ bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string
                           d.layers, d.block, (double) w->bytes / (double) (1ull << 30),
                           w->has_nvfp4 ? "STQ_PAIR1 + NVFP4" : "STQ_PAIR1");
     } else {
-        basalt::log::info("basalt museglimmer", "drafter: DFlash 2, %d layers, blocks of %d, %.2f GiB on the card as the release stores it",
-                          d.layers, d.block, (double) w->bytes / (double) (1ull << 30));
+        basalt::log::info("basalt museglimmer", "drafter: DFlash 2, %d layers, blocks of %d, %.2f GiB%s as the release stores it",
+                          d.layers, d.block, (double) w->bytes / (double) (1ull << 30), tensor_ ? "" : " on the card");
     }
     draft_ = std::move(w);
     return true;

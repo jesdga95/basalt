@@ -32,6 +32,7 @@ void bench_call(const char* name, wg::Format fmt, int64_t rows, int64_t K, bool 
     wg::pack(d_x, K, K, R, act, nullptr);
     wg::Call c;
     c.fmt = fmt;
+    c.rounds = rounds;
     c.K = K;
     if (swiglu) {
         c.n = 2;

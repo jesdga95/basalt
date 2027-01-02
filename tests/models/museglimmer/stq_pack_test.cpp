@@ -400,6 +400,22 @@ int main(int argc, char** argv) {
             const auto one = native.tensors.at("dflash.fc.0.weight").bytes;
             check(slab.slab_bytes == 5 * one && mg::drafter_card_bytes(native) ==
                       core::cuda_malloc_bytes(5 * one) + core::cuda_malloc_bytes(4), "native projections round once");
+            // [tensor] each card loads its half of the drafter's MLPs on its own: the slab keeps no room for the whole ones
+            mg::Pack pair = native;
+            pair.geo.n_embd = 6656, pair.geo.draft.layers = 1, pair.geo.draft.n_ff = 2 * 6656;
+            for (const char* m : {"ffn_gate", "ffn_up", "ffn_down"}) {
+                mg::TensorRef t = native.tensors.at("dflash.fc.0.weight");
+                t.name = "dflash.blk.0." + std::string(m) + ".weight";
+                t.bytes = 2 * one;
+                pair.tensors[t.name] = t;
+            }
+            check(!mg::draft_mlp_shared(pair.geo) && mg::make_draft_slab(pair, slab) && slab.slab_bytes == 11 * one,
+                  "one card's slab holds the drafter's MLPs");
+            pair.geo.tensor = true;
+            check(mg::draft_mlp_shared(pair.geo) && mg::make_draft_slab(pair, slab) && slab.offsets.size() == 5 && slab.slab_bytes == 5 * one,
+                  "a tensor pair's slab leaves the MLPs out");
+            check(mg::drafter_card_bytes(pair) == core::cuda_malloc_bytes(5 * one) + 3 * core::cuda_malloc_bytes(2 * one) + core::cuda_malloc_bytes(4),
+                  "and its plan counts them beside the slab");
             native.tensors["dflash.fc.0.weight"] = big.tensors.at("dflash.fc.0.weight");
             native.has_stq = native.has_stq_drafter = true;
             check(mg::make_draft_slab(native, slab) && slab.offsets.size() == 5 &&

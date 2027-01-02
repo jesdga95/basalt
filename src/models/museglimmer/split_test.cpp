@@ -514,6 +514,16 @@ int main() {
     check(!split_ahead(pack, cut, true) && prompt_grid(pack, cut, 0) == 2048,
           "one row short disables drafted overlap but keeps the plain split grid");
     pack.geo.n_embd = 6656;
+    pack.geo.tensor = true, pack.geo.chunk = kSmallChunk;
+    check(!split_ahead(pack, cut, true) && !split_ahead(pack, cut, false), "a tensor pair is no split");
+    check(prompt_grid(pack, cut, 0) == 2048 && prompt_grid(pack, cut, 2048) == 2048 && prompt_grid(pack, cut, 8192) == 2048 &&
+              prompt_grid(pack, one, 0) == 2048, "tensor mode keeps its chunks at every checkpoint interval");
+    Pack stq;
+    stq.has_stq = stq.has_stq_drafter = true;
+    check(tensor_refusal(stq, false) != nullptr && std::string(tensor_refusal(stq, false)).find("drafter") != std::string::npos,
+          "tensor mode refuses an STQ drafter by name");
+    check(tensor_refusal(pack, false) == nullptr && tensor_refusal(pack, true) != nullptr, "and takes an NVFP4 pack with its KV on the cards");
+    pack.geo.tensor = false, pack.geo.chunk = kChunk;
     cut.first[1] = 1;
     check(!split_ahead(pack, cut, true) && split_ahead(pack, cut, false), "without projection room only plain reads overlap");
     check(prompt_grid(pack, cut, 0) == 2048 && prompt_grid(pack, cut, 8192) == 2048, "chunks that overlap on two cards are half as long");

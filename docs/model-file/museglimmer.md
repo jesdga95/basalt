@@ -102,7 +102,7 @@ token embedding, output head, norms, vision tower, drafter norms, convolution ba
 
 - **Trunk-format independence:** STQ drafter tensors are detected per tensor independently of the trunk format and work
   with NVFP4, MXFP8, and STQ trunks alike (no new CLI flags). Within a drafter layer, `ffn_gate` and `ffn_up` must use
-  the same format (`STQ_PAIR1` or NVFP4). Existing packs with stock NVFP4/BF16 drafters incur zero extra VRAM or runtime
+  the same format (`STQ_PAIR1` or NVFP4). `--gpu-mode tensor` takes NVFP4 drafters only. Existing packs with stock NVFP4/BF16 drafters incur zero extra VRAM or runtime
   overhead.
 - **Section & types:** STQ projection tensors live in the `stq` section under the same tensor names (`<name>.weight`)
   with type IDs `192..212` corresponding to `rate_n = 24..64` (step 2, 1.50 to 4.00 bpw) and shape `[K, rows]`.

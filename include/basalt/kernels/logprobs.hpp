@@ -35,4 +35,16 @@ inline size_t row_logprobs_scratch_floats(int n_rows, int n_vocab) {
 void row_logprobs(const float* logits, int n_rows, int n_vocab, const int32_t* picks, int top, float* out, float* scratch,
                   void* stream, int64_t ld = 0);
 
+/// Floats of one chunk's result in the two steps below: its max, its exp sum, its `top` likeliest.
+LOGPROBS_HD inline constexpr int logprob_part_floats(int top) { return 4 + 2 * top; }
+
+/// row_logprobs in two steps, for rows whose logits lie on two cards. First each card's own chunks: `logits` holds the rows
+/// from token first_chunk * kLogprobChunk on (`ld` floats from row to row), and row t's chunk first_chunk + c goes to parts +
+/// (t * part_chunks + c) * logprob_part_floats(top).
+void row_logprob_parts(const float* logits, int n_rows, int n_vocab, int first_chunk, int chunks, int top, float* parts,
+                       int part_chunks, void* stream, int64_t ld);
+/// Then every chunk's results side by side ([row][row_logprobs_chunks(n_vocab)]) into `out`: row_logprobs' bits, but for the
+/// pick's, which the parts do not hold (-inf).
+void row_logprobs_from_parts(const float* parts, int n_rows, int n_vocab, int top, float* out, void* stream);
+
 }  // namespace basalt::kernels

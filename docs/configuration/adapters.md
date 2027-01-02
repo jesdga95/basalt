@@ -182,7 +182,8 @@ all replicas, not just requests for that adapter.
 - **Speculative decoding stays on.** Drafts come from the plain model, so an adapter that changes the text a lot has fewer of them
   accepted. The output is the adapted model's either way.
 - **Muse Glimmer 1.5** takes adapters on one card with an NVFP4 or STQ pack. The gate, up and down projections
-  within a single MLP cannot mix STQ and NVFP4. An 8-bit pack or a split across cards cannot use adapters.
+  within a single MLP cannot mix STQ and NVFP4. An 8-bit pack cannot use adapters, nor can `gpu-mode`
+  `split` or `tensor`.
 - **Mistral 5 Nano** takes them on one card and with `gpu-mode` `peer`, not with `tensor`.
 - **Mistral 5 Nano** and **Hy4-flash / Hy4.1-flash** do not take factors for routed experts yet: a file that has them stops the start.
 - **Conversations are kept per adapter.** A chat that goes on under another name is read again from its start, except for `decode-only` control vectors, which share the base model's prompt caches and restore the neutral prompt state after each reply.

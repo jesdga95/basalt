@@ -77,11 +77,20 @@ struct Call {
     int n = 1;
     Epilogue epi = Epilogue::Store;
     void* act_out = nullptr;   // SwiGLU: h also as bf16 rows for the next product ([16][rows], act_bytes(rows)); m[0].y may be null
+    // NVFP4: the 128-row tiles that fill whole rounds of the card's blocks go over the whole K each and only the rest is cut into
+    // slices; without it every tile is cut alike. Faster for a matrix of few tiles, the sums in another order.
+    bool rounds = false;
+    // One NVFP4 matrix, Store, T up to kRows: rows 128 t .. 128 t + 127 of y are out once ready[t] == ready_seq (a release at
+    // device scope), for a kernel that takes them while the product still runs. Device memory, one word per 128 rows.
+    uint32_t* ready = nullptr;
+    uint32_t ready_seq = 0;
 };
 
 /// The device whose SM count plans every call (its K slices, so its rounding); -1 (the default): the current one.  A card
 /// that runs some of the main card's layers plans as the main card, so its rows are the main card's.
 void plan_device(int device);
+/// Plans every call as a card of so many SMs would (0, the default: plan_device's count), so a test sees the plans of cards it does not have.
+void plan_sms(int sms);
 
 /// The workspace a call needs for each group of kRows rows (its shape and the planning device).
 void workspace_need(const Call& c, std::size_t& partial_floats, std::size_t& tickets);
@@ -91,6 +100,11 @@ void workspace_need(const Call& c, std::size_t& partial_floats, std::size_t& tic
 /// groups takes the slices of one group: a row's bits do not depend on how many rows the call holds.  F8: K a multiple of
 /// 128, W 16-byte aligned.  NVFP4: W in planes, rows a multiple of 128.  K a multiple of k_chunk(fmt).
 void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stream);
+
+/// The first rows of a Call::ready product, which come well before the rest (0: all come at its end): the tiles that go over the
+/// whole K in whole rounds of the card's blocks, before those cut into slices; where every tile is cut into slices, the tiles whose
+/// slices all run before the last round.
+int64_t early_rows(const Call& c);
 
 /// The smallest multiple of K a call in format f can take (its kernels' narrowest chunk).
 int k_chunk(Format f);

@@ -38,7 +38,7 @@ public:
     ~PromptPath();
     bool init(const MuseGlimmerModel& m, std::string& err);
     /// The device bytes init takes for a model of geometry `g` (with `drafter` when the drafter runs, plus STQ prompt scratch
-    /// when `has_stq`; with `mx8` an 8-bit pack's MXFP8 planes in place of the FP4 ones; `split`: the model spans cards).
+    /// when `has_stq`; with `mx8` an 8-bit pack's MXFP8 planes in place of the FP4 ones; `split`: the layers are divided over cards).
     static uint64_t bytes(const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false,
                           size_t min_stage_bytes = 0, bool split = false, bool has_stq_drafter = false,
                           bool drafter_blas = true);
@@ -58,7 +58,7 @@ public:
                int l1 = -1, int adapter = -1, bool taps = true, bool kv_only = false, std::span<const PictureRows> pics = {});
     /// [vision] A picture's rows in place of embedded tokens: `rows` fp32 [n][n_embd] (host memory, staged before the call
     /// returns; the projector's rows enter the residual stream as they are) at positions pos0.., at most kChunk and not past
-    /// the next multiple of kChunk, through every layer as chunk() runs them (`l1` >= 0: layers 0 .. l1 - 1).
+    /// the next multiple of it, through every layer as chunk() runs them (`l1` >= 0: layers 0 .. l1 - 1).
     void picture(const float* rows, int n, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, int l1 = -1,
                  int adapter = -1);
     /// The positions pos0 .. pos0 + rows - 1 on the card for forward() (staged before the call returns), queued on `st`.
@@ -94,10 +94,32 @@ public:
     /// these and no tap taken here follows it, ends at its keys and values, and x_rows() is then not the residual.
     void forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches, cudaStream_t st,
                  bool paced, int adapter = -1, bool taps = true, bool kv_only = false);
-    float* x_rows() const { return x_; }       ///< the residual rows [kChunk][E] (fp32)
-    float* xn_rows() const { return tmp_; }    ///< the next STQ or 8-bit layer's normed input rows [kChunk][E] (fp32)
+    float* x_rows() const { return x_; }       ///< the residual rows [chunk][E] (fp32)
+    float* xn_rows() const { return tmp_; }    ///< the next STQ or 8-bit layer's normed input rows [chunk][E] (fp32)
     void* a4_rows() const { return a4_; }      ///< a product's input rows as NVFP4 (fp4_dense::act_bytes(rows, cols))
-    float* gs_rows() const { return gs_; }     ///< and their token scales [kChunk]
+    float* gs_rows() const { return gs_; }     ///< and their token scales [chunk]
+    // [tensor] two-card sharded prompt chunk helpers (tensor_forward.cpp)
+    const int32_t* tensor_embed(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
+    const int32_t* tensor_picture(const float* rows, int n, int64_t pos0, cudaStream_t st);
+    void tensor_attn_input(int l, int rank, int rows, cudaStream_t st);
+    /// Layer l's attention up to its heads' rows as the output product takes them (NVFP4 codes, then the token scales), in
+    /// outbox(true). The keys and values go to their cells after `before` (the chunk before has read the layer's cells);
+    /// `read` is recorded once this chunk has.
+    /// `kv_only`: the layer ends at its keys and values.
+    void tensor_attn(int l, int rank, int rows, int64_t pos0, const int32_t* pos, const SegKv& cache, cudaEvent_t before,
+                     cudaEvent_t read, bool kv_only, cudaStream_t st);
+    /// Its MLP up to this card's partial sum, packed into outbox(false): of `rows` rows from row r0 on (a row's result does
+    /// not depend on the others').
+    void tensor_mlp(int l, int rank, int r0, int rows, cudaStream_t st);
+    /// The sublayer's output into the residual, from this card's outbox and the other's rows in inbox: the attention's product
+    /// over both cards' heads (each card runs all of it), then the MLP's two partial sums of rows r0 ...
+    void tensor_attn_sum(int l, int rank, int rows, cudaStream_t st);
+    void tensor_mlp_sum(int l, int rank, int r0, int rows, cudaStream_t st);
+    /// What a card sends the other: the attention's rounded heads or the MLP's packed partial sums (tp_pack_rows10), in the
+    /// projection output the sublayer leaves unused, and its bytes.
+    uint8_t* outbox(bool attn) const { return reinterpret_cast<uint8_t*>(attn ? mlp_ : tmp_); }
+    size_t outbox_bytes(bool attn, int rows) const;
+    uint8_t* inbox(bool attn) const;
     void* stage_k() const { return base_ ? tmp_ : nullptr; }
     void* stage_v() const { return base_ ? mlp_ : nullptr; }
     size_t stage_bytes() const { return stage_bytes_; }
@@ -135,7 +157,7 @@ private:
     uint64_t range_bytes_ = 0;
     bool map_pieces(size_t bytes);
     void free_base();
-    int32_t* io_h_ = nullptr;          // pinned: tokens [kChunk], positions [kChunk]
+    int32_t* io_h_ = nullptr;          // pinned: tokens [chunk], positions [chunk]
     cudaEvent_t staged_ = nullptr;     // the last chunk's staging read
     int32_t* io_ = nullptr;            // device: the same
     float *x_ = nullptr, *tmp_ = nullptr, *mlp_ = nullptr;     // [C][E]

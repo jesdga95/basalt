@@ -275,7 +275,6 @@ std::string gpu_start_line(const GpuCards& c) {
     Shares sh;
     if (c.mode == program::GpuMode::Peer) sh = shares_for(c, ShareUse::Stages);
     else if (c.mode == program::GpuMode::Split) sh = shares_for(c, ShareUse::Split);
-    else if (!c.given.empty()) sh = shares_for(c, ShareUse::Split);
     else sh = {std::vector<double>(c.cards.size(), 1.0 / (double) c.cards.size()), "equal"};
     std::string line = std::string("gpus: ") + mode;
     if (c.mode == program::GpuMode::Split && c.main_first && c.given.empty()) {   // the cut comes with the layers' bytes

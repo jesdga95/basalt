@@ -34,6 +34,7 @@ struct Geometry {
     DraftGeometry draft;                          ///< the pack's drafter (draft.layers 0: none)
     int chunk = kChunk;                           ///< a start's prompt chunk (kMinChunk to kChunk): its rings hold the window and one
     int adapter_rank = 0;                         ///< the highest rank of a start's adapters (at least 1); 0: it has none
+    bool tensor = false;                          ///< the start runs --gpu-mode tensor: two cards hold half of every layer each
 
     /// Layer l's attention shape: a window layer rotates every pair, a global layer none.
     LayerShape shape(int l) const {
