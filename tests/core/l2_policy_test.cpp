@@ -171,15 +171,18 @@ int run_gpu_tests() {
     const L2Caps caps_cached = query_l2_caps(0);
     check(caps.l2_bytes == caps_cached.l2_bytes && caps.max_persist_bytes == caps_cached.max_persist_bytes,
           "query_l2_caps(0) returns stable cached values");
+    size_t initial_limit = 0;
+    check(cudaDeviceGetLimit(&initial_limit, cudaLimitPersistingL2CacheSize) == cudaSuccess,
+          "cudaDeviceGetLimit reads context initial limit");
 
     void* slab_small = nullptr;
     void* slab_large = nullptr;
     cudaStream_t st1 = nullptr;
     cudaStream_t st2 = nullptr;
     constexpr size_t kSmallBytes = mib(2);
-    constexpr size_t kLargeBytes = mib(8);
+    constexpr size_t kLargeBytes = mib(16);
     check(cudaMalloc(&slab_small, kSmallBytes) == cudaSuccess, "cudaMalloc 2 MiB slab");
-    check(cudaMalloc(&slab_large, kLargeBytes) == cudaSuccess, "cudaMalloc 8 MiB slab");
+    check(cudaMalloc(&slab_large, kLargeBytes) == cudaSuccess, "cudaMalloc 16 MiB slab");
     check(cudaStreamCreateWithFlags(&st1, cudaStreamNonBlocking) == cudaSuccess, "cudaStreamCreateWithFlags st1");
     check(cudaStreamCreateWithFlags(&st2, cudaStreamNonBlocking) == cudaSuccess, "cudaStreamCreateWithFlags st2");
 
@@ -213,8 +216,21 @@ int run_gpu_tests() {
         assigned.reset();
         assigned.reset();
         check(!assigned.active(), "double reset leaves guard inactive");
+        if (persist_supported) {
+            size_t lim_after_single = 0;
+            check(cudaDeviceGetLimit(&lim_after_single, cudaLimitPersistingL2CacheSize) == cudaSuccess,
+                  "cudaDeviceGetLimit after single guard reset");
+            check(lim_after_single == initial_limit,
+                  "single guard teardown restores context initial persisting limit");
 
-        // Two concurrent guards on device 0 with different slab sizes.
+            // Reset to 0 explicitly to verify zero-baseline two-guard lifecycle.
+            check(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0) == cudaSuccess,
+                  "cudaDeviceSetLimit reset to 0 for zero-baseline test");
+            (void) cudaCtxResetPersistingL2Cache();
+            (void) cudaGetLastError();
+        }
+
+        // Two concurrent guards on device 0 with different slab sizes (from zero baseline).
         L2PersistGuard g_small(0, st1, slab_small, kSmallBytes);
         size_t lim_small = 0;
         if (persist_supported) {
@@ -246,6 +262,96 @@ int run_gpu_tests() {
             check(cudaDeviceGetLimit(&lim, cudaLimitPersistingL2CacheSize) == cudaSuccess,
                   "cudaDeviceGetLimit after resetting all guards");
             check(lim == 0, "device persisting limit resets to 0 when last guard releases");
+
+            // Pre-existing nonzero device limit: teardown and failed first-attach rollback must preserve it.
+            const size_t want_pre = std::min(mib(4), std::max(kL2PersistAlign, caps.max_persist_bytes / 4));
+            check(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, want_pre) == cudaSuccess,
+                  "cudaDeviceSetLimit pre-existing nonzero baseline");
+            size_t pre_lim = 0;
+            check(cudaDeviceGetLimit(&pre_lim, cudaLimitPersistingL2CacheSize) == cudaSuccess,
+                  "cudaDeviceGetLimit readback of pre-existing nonzero baseline");
+            check(pre_lim > 0, "pre-existing nonzero baseline limit is > 0");
+
+            if (pre_lim > 0) {
+                // (a) Teardown preservation after larger attach.
+                L2PersistGuard g_bigger(0, st1, slab_large, kLargeBytes);
+                check(g_bigger.active(), "larger guard activates atop pre-existing limit");
+                size_t lim_bigger = 0;
+                check(cudaDeviceGetLimit(&lim_bigger, cudaLimitPersistingL2CacheSize) == cudaSuccess,
+                      "cudaDeviceGetLimit after larger attach");
+                check(lim_bigger >= pre_lim && lim_bigger >= g_bigger.plan().persist_bytes,
+                      "device limit covers larger attach atop pre-existing limit");
+                g_bigger.reset();
+                size_t lim_after_bigger = 0;
+                check(cudaDeviceGetLimit(&lim_after_bigger, cudaLimitPersistingL2CacheSize) == cudaSuccess,
+                      "cudaDeviceGetLimit after resetting larger guard");
+                check(lim_after_bigger == pre_lim,
+                      "teardown after larger attach restores pre-existing nonzero limit");
+
+                // (b) Teardown preservation after smaller attach (<= pre_lim).
+                const size_t smaller_bytes = std::min(kSmallBytes, pre_lim);
+                L2PersistGuard g_smaller(0, st1, slab_small, smaller_bytes);
+                check(g_smaller.active(), "smaller guard activates atop pre-existing limit");
+                g_smaller.reset();
+                size_t lim_after_smaller = 0;
+                check(cudaDeviceGetLimit(&lim_after_smaller, cudaLimitPersistingL2CacheSize) == cudaSuccess,
+                      "cudaDeviceGetLimit after resetting smaller guard");
+                check(lim_after_smaller == pre_lim,
+                      "teardown after smaller attach preserves pre-existing nonzero limit");
+
+                // (c) Two concurrent guards atop pre-existing nonzero limit: releasing the larger guard
+                // clamps to pre_lim (respecting baseline while smaller guard stays active), and releasing
+                // the smaller guard preserves pre_lim.
+                L2PersistGuard g_lo(0, st1, slab_small, smaller_bytes);
+                L2PersistGuard g_hi(0, st2, slab_large, kLargeBytes);
+                check(g_lo.active() && g_hi.active(), "two concurrent guards activate atop pre-existing limit");
+                g_hi.reset();
+                size_t lim_mid = 0;
+                check(cudaDeviceGetLimit(&lim_mid, cudaLimitPersistingL2CacheSize) == cudaSuccess,
+                      "cudaDeviceGetLimit after releasing larger guard atop pre-existing limit");
+                check(lim_mid == pre_lim,
+                      "releasing larger guard respects pre-existing nonzero limit while smaller guard stays active");
+                g_lo.reset();
+                size_t lim_after_two = 0;
+                check(cudaDeviceGetLimit(&lim_after_two, cudaLimitPersistingL2CacheSize) == cudaSuccess,
+                      "cudaDeviceGetLimit after releasing both guards atop pre-existing limit");
+                check(lim_after_two == pre_lim,
+                      "final release of two guards preserves pre-existing nonzero limit");
+
+                // (d) Failed first stream attachment rollback preservation.
+                cudaStream_t cap_st = nullptr;
+                check(cudaStreamCreateWithFlags(&cap_st, cudaStreamNonBlocking) == cudaSuccess,
+                      "cudaStreamCreateWithFlags cap_st");
+                if (cap_st != nullptr) {
+                    check(cudaStreamBeginCapture(cap_st, cudaStreamCaptureModeRelaxed) == cudaSuccess,
+                          "cudaStreamBeginCapture relaxed for rollback test");
+                    // Invalidate capture on cap_st so cudaStreamSetAttribute fails deterministically
+                    // while cudaStreamCaptureModeRelaxed still allows cudaDeviceSetLimit to execute first.
+                    (void) cudaStreamSynchronize(cap_st);
+                    (void) cudaGetLastError();
+
+                    L2PersistGuard g_fail_attach;
+                    check(!g_fail_attach.attach(0, cap_st, slab_large, kLargeBytes),
+                          "first attach fails cleanly on invalidated capturing stream");
+                    check(!g_fail_attach.active(), "failed first attach leaves guard inactive");
+
+                    cudaGraph_t cap_graph = nullptr;
+                    (void) cudaStreamEndCapture(cap_st, &cap_graph);
+                    (void) cudaGetLastError();
+                    if (cap_graph != nullptr) (void) cudaGraphDestroy(cap_graph);
+                    (void) cudaStreamDestroy(cap_st);
+
+                    size_t lim_after_fail = 0;
+                    check(cudaDeviceGetLimit(&lim_after_fail, cudaLimitPersistingL2CacheSize) == cudaSuccess,
+                          "cudaDeviceGetLimit after failed first attach rollback");
+                    check(lim_after_fail == pre_lim,
+                          "failed first attach rollback preserves pre-existing nonzero limit");
+                }
+            }
+
+            (void) cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, initial_limit);
+            if (initial_limit == 0) (void) cudaCtxResetPersistingL2Cache();
+            (void) cudaGetLastError();
         } else {
             g_large.reset();
             g_small.reset();

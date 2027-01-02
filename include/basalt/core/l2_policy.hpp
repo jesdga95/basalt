@@ -52,7 +52,8 @@ L2Caps query_l2_caps(int device) noexcept;
 /// maximum active set-aside on `device` and applies a `cudaAccessPropertyPersisting` /
 /// `cudaAccessPropertyNormal` access policy window on `stream`.
 /// On `reset()` or destruction, clears the stream's window and adjusts `cudaLimitPersistingL2CacheSize`
-/// to the remaining active maximum (or resets to 0 + `cudaCtxResetPersistingL2Cache()` when empty).
+/// to the remaining active maximum (or restores the pre-existing device limit when empty, calling
+/// `cudaCtxResetPersistingL2Cache()` only when that pre-existing limit was 0).
 /// Call `reset()` before destroying `stream` if the guard outlives the stream destruction step.
 class L2PersistGuard {
 public:

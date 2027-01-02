@@ -31,6 +31,7 @@ size_t align_up_clamped(size_t value, size_t granule, size_t ceiling) noexcept {
 struct DevicePersistState {
     std::multiset<size_t> active_bytes;
     size_t applied_limit = 0;
+    size_t baseline_limit = 0;
 };
 
 std::mutex& persist_state_mu() {
@@ -175,7 +176,15 @@ bool L2PersistGuard::attach(int device, cudaStream_t stream, void* base_ptr, siz
     if (!on_dev.ok()) return false;
 
     DevicePersistState& st = persist_states()[device];
-    const size_t prev_limit = st.applied_limit;
+    size_t prev_limit = st.applied_limit;
+    if (st.active_bytes.empty()) {
+        size_t cur_limit = 0;
+        if (cudaDeviceGetLimit(&cur_limit, cudaLimitPersistingL2CacheSize) != cudaSuccess) {
+            (void) cudaGetLastError();
+            cur_limit = 0;
+        }
+        prev_limit = cur_limit;
+    }
     const size_t next_limit = std::max(prev_limit, plan.persist_bytes);
 
     if (next_limit > prev_limit) {
@@ -194,17 +203,18 @@ bool L2PersistGuard::attach(int device, cudaStream_t stream, void* base_ptr, siz
     if (cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr) != cudaSuccess) {
         (void) cudaGetLastError();
         if (next_limit != prev_limit) {
-            if (st.active_bytes.empty()) {
-                (void) cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0);
+            (void) cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, prev_limit);
+            if (st.active_bytes.empty() && prev_limit == 0) {
                 (void) cudaCtxResetPersistingL2Cache();
-            } else {
-                (void) cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, prev_limit);
             }
             (void) cudaGetLastError();
         }
         return false;
     }
 
+    if (st.active_bytes.empty()) {
+        st.baseline_limit = prev_limit;
+    }
     st.active_bytes.insert(plan.persist_bytes);
     st.applied_limit = next_limit;
     device_ = device;
@@ -238,20 +248,33 @@ void L2PersistGuard::reset() noexcept {
     const auto bit = st.active_bytes.find(released_bytes);
     if (bit != st.active_bytes.end()) st.active_bytes.erase(bit);
 
-    const size_t next_limit = st.active_bytes.empty() ? 0 : *st.active_bytes.rbegin();
     const OnDevice on_dev(dev);
-    if (!on_dev.ok()) return;
+    if (!on_dev.ok()) {
+        if (st.active_bytes.empty()) {
+            st.applied_limit = 0;
+            st.baseline_limit = 0;
+        }
+        return;
+    }
 
-    if (next_limit == 0) {
-        (void) cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0);
-        (void) cudaCtxResetPersistingL2Cache();
+    if (st.active_bytes.empty()) {
+        if (st.applied_limit != st.baseline_limit) {
+            (void) cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, st.baseline_limit);
+        }
+        if (st.baseline_limit == 0) {
+            (void) cudaCtxResetPersistingL2Cache();
+        }
         (void) cudaGetLastError();
         st.applied_limit = 0;
-    } else if (next_limit != st.applied_limit) {
-        if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, next_limit) == cudaSuccess) {
-            st.applied_limit = next_limit;
-        } else {
-            (void) cudaGetLastError();
+        st.baseline_limit = 0;
+    } else {
+        const size_t next_limit = std::max(st.baseline_limit, *st.active_bytes.rbegin());
+        if (next_limit != st.applied_limit) {
+            if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, next_limit) == cudaSuccess) {
+                st.applied_limit = next_limit;
+            } else {
+                (void) cudaGetLastError();
+            }
         }
     }
 #else
