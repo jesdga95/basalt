@@ -34,6 +34,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
     stage(w_, tokens, rows, pos0);
     const int64_t keys = keys_of(pos0 + rows - 1);
     bool ok = true;
+    const auto main = stream_;
     try {
         const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
         auto* share = !embeds && rows >= 1 && rows <= 4 && !adapted_ && head == rows ? m_.stripe.get() : nullptr;
@@ -46,12 +47,15 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
             const auto shape = single_window_graph_key(keys, resident, head, rows, vhead, adapted_);
             const int profile = share ? share->choose(rows, shape) : 0;
             const uint64_t key = single_window_graph_key(keys, resident, head, rows, vhead, adapted_, profile);
+            const auto run = [&] {
+                embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
+                body(w_, rows, head, keys, true, -1, vhead);
+            };
             auto it = graphs_.find(key);
             if (it != graphs_.end()) {
                 ok = share ? share->replay(it->second, rows, stream_, err) : it->second.launch(stream_, err);
             } else if (direct_.insert(key).second || nocapture_.count(key) != 0) {   // a shape's first window runs direct, as does one whose graph found no device memory
-                embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
-                body(w_, rows, head, keys, true, -1, vhead);
+                run();
             } else {
                 // Keep only the active keys bucket's captured graphs so dead past buckets never pin VRAM.
                 bool stale_bucket = false;
@@ -59,29 +63,20 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
                     if (single_window_graph_keys(kv.first) != keys) { stale_bucket = true; break; }
                 if (stale_bucket && cudaStreamSynchronize(stream_) == cudaSuccess) evict_graphs(keys);
                 core::CapturedGraph gr;
-                ok = gr.begin(stream_, err);
-                if (ok) {
-                    embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
-                    body(w_, rows, head, keys, true, -1, vhead);
-                    using Priority = core::CapturedGraph::Priority;
-                    ok = gr.end(stream_, err, Priority::Captured) && gr.launch(stream_, err);
-                }
-                if (ok) {
-                    graphs_.emplace(key, std::move(gr));
-                } else if (gr.status() == cudaErrorMemoryAllocation) {   // the graph found no device memory and nothing ran: run the window direct
-                    (void) cudaGetLastError();
-                    err.clear();
-                    (void) cudaStreamSynchronize(stream_);
+                const auto recover = [&](std::string& e) {
+                    if (!core::capture_dropped(main, e)) return false;
                     evict_graphs();
                     if (share) share->disable(rows);
                     nocapture_.insert(key);
-                    embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
-                    body(w_, rows, head, keys, true, -1, vhead);
-                    ok = true;
-                }
+                    return true;
+                };
+                const auto ran = core::capture_or_direct(gr, main, run, recover, err, core::CapturedGraph::Priority::Captured);
+                ok = ran != core::CaptureRun::Failed;
+                if (ran == core::CaptureRun::Captured) graphs_.emplace(key, std::move(gr));
             }
         }
     } catch (const std::exception& e) {
+        if (stream_ != main) std::swap(stream_, side_);   // the routed branch threw before the join
         err = e.what();
         ok = false;
     }

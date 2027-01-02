@@ -22,6 +22,7 @@ void check(bool ok, const char* what) {
 std::string calls;   // b begin, w the work, e end, l launch, r recover
 
 struct FakeGraph {
+    using Priority = basalt::core::CapturedGraph::Priority;
     bool begins = true, ends = true, launches = true, recovers = true;
     cudaError_t code = cudaSuccess;
     bool step(char c, bool ok, std::string& err) {
@@ -31,7 +32,7 @@ struct FakeGraph {
     }
     bool begin(int, std::string& err) { return step('b', begins, err); }
     void discard() noexcept { calls += 'd'; }
-    bool end(int, std::string& err) { return step('e', ends, err); }
+    bool end(int, std::string& err, Priority priority) { return step(priority == Priority::Captured ? 'p' : 'e', ends, err); }
     bool launch(int, std::string& err) { return step('l', launches, err); }
     cudaError_t status() const { return code; }
 };
@@ -80,6 +81,11 @@ int main(int argc, char** argv) {
     std::string err;
     FakeGraph g;
     check(run(g, err) == CaptureRun::Captured && calls == "bwel" && err.empty(), "a capture with room runs as its graph, once");
+
+    calls.clear();
+    const auto ran = capture_or_direct(g, 0, [] { calls += 'w'; }, [](std::string&) { return false; }, err,
+                                       FakeGraph::Priority::Captured);
+    check(ran == CaptureRun::Captured && calls == "bwpl", "the verifier keeps each captured stream's priority");
 
     g.ends = false;
     g.code = cudaErrorMemoryAllocation;

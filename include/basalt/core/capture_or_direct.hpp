@@ -13,7 +13,8 @@ enum class CaptureRun { Captured, Direct, Failed };
 /// memory at its start or end, so nothing of it ran; `recover` cleared up and `body` ran without a graph. Failed: `err` says
 /// why. A launch that fails stays a failure, whatever its code: its work may have been submitted.
 template <class Graph, class Stream, class Body, class Recover>
-CaptureRun capture_or_direct(Graph& graph, Stream stream, Body&& body, Recover&& recover, std::string& err) {
+CaptureRun capture_or_direct(Graph& graph, Stream stream, Body&& body, Recover&& recover, std::string& err,
+                             typename Graph::Priority priority = Graph::Priority::Launch) {
     bool captured = graph.begin(stream, err);
     if (captured) {
         try {
@@ -23,7 +24,7 @@ CaptureRun capture_or_direct(Graph& graph, Stream stream, Body&& body, Recover&&
             graph.discard();
             throw;
         }
-        captured = graph.end(stream, err);
+        captured = graph.end(stream, err, priority);
     }
     if (captured) return graph.launch(stream, err) ? CaptureRun::Captured : CaptureRun::Failed;
     if (graph.status() != cudaErrorMemoryAllocation) return CaptureRun::Failed;
