@@ -3,10 +3,12 @@
 // RAM guard.
 #include "memory_internal.hpp"
 
+#include <cerrno>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <sstream>
+#include <cwchar>
 
 namespace basalt::platform {
 
@@ -51,12 +53,210 @@ uint64_t arc_evictable_memory(const std::string& path_arg) {
 
 #if defined(_WIN32)
 namespace {
+constexpr uint64_t kUInt64Max = std::numeric_limits<uint64_t>::max();
+
+// An MB count as bytes, saturating: a registry value past 2^44 MB would wrap the shift.
+uint64_t mb_to_bytes(unsigned long long mb) { return mb > (kUInt64Max >> 20) ? kUInt64Max : mb << 20; }
+uint64_t saturating_add(uint64_t a, uint64_t b) { return b > kUInt64Max - a ? kUInt64Max : a + b; }
+
+// A whole "<n>" field, false when it carries anything else (a partial read would credit a bogus size).
+bool parse_mb(const std::wstring& s, unsigned long long& out) {
+    if (s.empty()) return false;
+    for (const wchar_t c : s)
+        if (c < L'0' || c > L'9') return false;   // a sign or a stray character is not a size
+    wchar_t* end = nullptr;
+    errno = 0;
+    const unsigned long long v = wcstoull(s.c_str(), &end, 10);
+    if (errno == ERANGE) return false;   // a size past 2^64 is not a size the registry writes
+    if (end != s.c_str() + s.size()) return false;
+    out = v;
+    return true;
+}
+
+// One "<path> <size MB>" entry's volume root ("C:\") and its free bytes, 0 when unreadable. Page-file paths are
+// drive-letter paths; a \\?\ or UNC form yields no root and no credit.
+uint64_t volume_free_bytes(const std::wstring& path) {
+    if (path.size() < 3 || path[1] != L':' || path[2] != L'\\') return 0;
+    wchar_t root[4] = {path[0], L':', L'\\', L'\0'};
+    ULARGE_INTEGER free_bytes{};
+    return GetDiskFreeSpaceExW(root, &free_bytes, nullptr, nullptr) ? free_bytes.QuadPart : 0;
+}
+
+// "<path> <n>" or "<path> <n> <m>": the sizes are the trailing tokens, so a path with spaces survives.
+// False when the entry carries no number at all.
+bool split_sizes(const std::wstring& s, std::wstring& path, std::vector<std::wstring>& nums) {
+    nums.clear();
+    size_t end = s.size();
+    while (nums.size() < 2 && end > 0) {
+        const size_t sp = s.find_last_of(L" \t", end - 1);
+        if (sp == std::wstring::npos) break;
+        const std::wstring token = s.substr(sp + 1, end - sp - 1);
+        if (!token.empty()) nums.insert(nums.begin(), token);   // stray separators leave no empty size
+        end = sp;
+    }
+    if (nums.empty()) return false;
+    path = s.substr(0, end);
+    return true;
+}
+
+// ExistingPageFiles names files with an NT prefix ("\??\C:\..." or "\\?\C:\..."); drop it so the path
+// compares with the drive-letter form PagingFiles uses.
+std::wstring normalize_pagefile_path(const std::wstring& path) {
+    if (path.size() > 4 && (path.compare(0, 4, L"\\??\\") == 0 || path.compare(0, 4, L"\\\\?\\") == 0))
+        return path.substr(4);
+    return path;
+}
+
+// Trailing separators leave blanks on the path split_sizes returns; matching and dedup need the clean form.
+void trim_path(std::wstring& path) {
+    while (!path.empty() && (path.back() == L' ' || path.back() == L'\t')) path.pop_back();
+}
+
+// PagingFiles is the *pending* configuration: a page-file change applies at the next boot, so a maximum
+// raised since then is not yet a ceiling Windows will honor, and crediting it would overstate the commit
+// headroom. No API exposes the active maximum; the Memory Management key's last-write time is the only
+// signal, and the boot's own writes land within the first minutes, so a write later than the grace means
+// the configuration may be pending and no growth is credited (the raw ullAvailPageFile still counts).
+// Unknown (the key or its write time unreadable) is treated the same: no credit rather than a guess.
+bool pagefile_config_pending() {
+    constexpr unsigned long long kBootWriteGraceSeconds = 300;
+    HKEY k = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management", 0,
+                      KEY_QUERY_VALUE, &k) != ERROR_SUCCESS)
+        return true;
+    FILETIME ft{};
+    const LSTATUS rc = RegQueryInfoKey(k, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                      nullptr, nullptr, &ft);
+    RegCloseKey(k);
+    if (rc != ERROR_SUCCESS) return true;
+    ULARGE_INTEGER w{};
+    w.LowPart = ft.dwLowDateTime;
+    w.HighPart = ft.dwHighDateTime;
+    const unsigned long long write_unix = (w.QuadPart - 116444736000000000ull) / 10000000ull;
+    FILETIME now_ft{};
+    GetSystemTimeAsFileTime(&now_ft);
+    ULARGE_INTEGER now{};
+    now.LowPart = now_ft.dwLowDateTime;
+    now.HighPart = now_ft.dwHighDateTime;
+    const unsigned long long now_unix = (now.QuadPart - 116444736000000000ull) / 10000000ull;
+    const unsigned long long boot_unix = now_unix - GetTickCount64() / 1000ull;
+    return write_unix > boot_unix + kBootWriteGraceSeconds;
+}
+
+// The page file's growth headroom in bytes: GlobalMemoryStatusEx's ullAvailPageFile counts the file as it is
+// now, but Windows grows a page file with room left on demand - when the disk has the room. The credit is the
+// configured maximum minus the current size (ExistingPageFiles, else the initial size as a floor), per file,
+// capped by the free bytes of the volume it lives on, shared between the files of one volume, and bounded in
+// aggregate by the sum of the maxima minus the current page-file total (ullTotalPageFile - ullTotalPhys),
+// which covers the case where a file has already grown past its initial size and ExistingPageFiles carries
+// no size at all, and the whole credit is withheld while the Memory Management key was written after
+// boot (a page-file change that has not been restarted through may name maxima Windows does not honor
+// yet). 0 when the registry is unreadable or every file is already at its maximum or its disk is
+// full. A system-managed file (no sizes in PagingFiles) gets no credit: the registry hides its maximum.
+uint64_t pagefile_growth_bytes(uint64_t current_pagefile_bytes) {
+    wchar_t buf[8192];
+    DWORD cb = sizeof buf;
+    if (RegGetValueW(HKEY_LOCAL_MACHINE,
+                     L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management", L"PagingFiles",
+                     RRF_RT_REG_MULTI_SZ, nullptr, buf, &cb) != ERROR_SUCCESS)
+        return 0;
+    if (pagefile_config_pending()) return 0;   // the maxima may not be active yet
+    // the files' current sizes, "<path> <MB>" each; a file missing here keeps its initial size as the floor
+    std::vector<std::pair<std::wstring, uint64_t>> current;
+    wchar_t ebuf[8192];
+    DWORD ecb = sizeof ebuf;
+    if (RegGetValueW(HKEY_LOCAL_MACHINE,
+                     L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management", L"ExistingPageFiles",
+                     RRF_RT_REG_MULTI_SZ, nullptr, ebuf, &ecb) == ERROR_SUCCESS) {
+        for (const wchar_t* s = ebuf; *s; s += wcslen(s) + 1) {
+            std::wstring path;
+            std::vector<std::wstring> nums;
+            unsigned long long mb = 0;
+            if (!split_sizes(s, path, nums) || nums.size() != 1 || !parse_mb(nums[0], mb)) continue;
+            path = normalize_pagefile_path(path);
+            trim_path(path);
+            current.emplace_back(path, mb_to_bytes(mb));
+        }
+    }
+    // what each volume can still hold, so two page files on one volume share its free bytes
+    std::vector<std::pair<std::wstring, uint64_t>> vol_free;
+    std::vector<std::wstring> seen;   // duplicate entries credit one file once
+    uint64_t sum_max_bytes = 0;
+    uint64_t growth = 0;
+    for (const wchar_t* s = buf; *s; s += wcslen(s) + 1) {
+        // each entry: "<path> <initial MB> [<maximum MB>]"; a missing or zero maximum means no growth, and a
+        // malformed field means no credit rather than a bogus one
+        std::wstring path;
+        std::vector<std::wstring> nums;
+        if (!split_sizes(s, path, nums)) continue;
+        path = normalize_pagefile_path(path);
+        trim_path(path);
+        // a bare number left at the path's end means the entry carried three or more sizes: the last two
+        // were taken as init/max and the first is really part of the path's numbers - not a registry shape,
+        // so no credit rather than a misread maximum
+        {
+            const size_t sp = path.find_last_of(L" \t");
+            unsigned long long tail = 0;
+            if (sp != std::wstring::npos && parse_mb(path.substr(sp + 1), tail)) continue;
+        }
+        if (path.size() < 3 || path[1] != L':' || path[2] != L'\\') continue;   // not a drive-letter path
+        unsigned long long init_mb = 0, max_mb = 0;
+        if (!parse_mb(nums[0], init_mb)) continue;
+        if (nums.size() > 1 && !parse_mb(nums[1], max_mb)) continue;
+        if (nums.size() < 2 || max_mb == 0) continue;
+        bool duplicate = false;
+        for (const auto& p : seen)
+            if (_wcsicmp(p.c_str(), path.c_str()) == 0) { duplicate = true; break; }
+        if (duplicate) continue;
+        seen.push_back(path);
+        sum_max_bytes = saturating_add(sum_max_bytes, mb_to_bytes(max_mb));
+        uint64_t cur_bytes = mb_to_bytes(init_mb);
+        for (const auto& c : current)
+            if (_wcsicmp(c.first.c_str(), path.c_str()) == 0) cur_bytes = std::max(cur_bytes, c.second);
+        const uint64_t cur_mb = cur_bytes >> 20;
+        const uint64_t want = max_mb > cur_mb ? mb_to_bytes(max_mb - cur_mb) : 0;
+        if (want == 0) continue;
+        const std::wstring root = path.substr(0, 3);   // "C:\" for a drive-letter path
+        uint64_t* disk = nullptr;
+        for (auto& v : vol_free)
+            if (_wcsicmp(v.first.c_str(), root.c_str()) == 0) { disk = &v.second; break; }
+        if (!disk) {
+            vol_free.emplace_back(root, volume_free_bytes(path));
+            disk = &vol_free.back().second;
+        }
+        const uint64_t take = want < *disk ? want : *disk;
+        *disk -= take;
+        growth = saturating_add(growth, take);
+    }
+    // The per-file floors use the initial size, which understates a file that has already grown; the
+    // system-wide current total bounds the credit by what the maxima can still add. A missing total
+    // (current_pagefile_bytes == 0) leaves the per-file credit as it stands.
+    if (current_pagefile_bytes > 0 && sum_max_bytes > current_pagefile_bytes) {
+        const uint64_t bound = sum_max_bytes - current_pagefile_bytes;
+        if (growth > bound) growth = bound;
+    } else if (current_pagefile_bytes > 0) {
+        growth = 0;   // the files already hold at least the sum of their maxima
+    }
+    return growth;
+}
+
 // The OS's own reading, before a container limit lowers it (available_memory). A failed query returns zeros.
 HostMemory os_memory() {
     MEMORYSTATUSEX ms{};
     ms.dwLength = sizeof ms;
     if (!GlobalMemoryStatusEx(&ms)) return {};
-    return commit_limited_memory((uint64_t) ms.ullAvailPhys, (uint64_t) ms.ullAvailPageFile);
+    // ullAvailPageFile counts the page file as it is now; add what it can still grow to, so the commit
+    // bound does not strangle allocations the OS would satisfy by growing the file (the RAM bound then
+    // applies through capped_commit_available as before).
+    // ullTotalPageFile is the RAM plus the page files as they are now; the difference is the current
+    // page-file total, which bounds how much more the configured maxima can still add.
+    const uint64_t current_pagefile = ms.ullTotalPageFile > ms.ullTotalPhys
+                                          ? (uint64_t) (ms.ullTotalPageFile - ms.ullTotalPhys)
+                                          : 0;
+    const uint64_t avail_commit = saturating_add((uint64_t) ms.ullAvailPageFile,
+                                                 pagefile_growth_bytes(current_pagefile));
+    return commit_limited_memory((uint64_t) ms.ullAvailPhys, avail_commit);
 }
 uint64_t os_available_memory() { return os_memory().available; }
 uint64_t os_pinnable_memory() { return os_available_memory(); }
