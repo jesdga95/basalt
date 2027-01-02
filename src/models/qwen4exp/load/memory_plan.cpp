@@ -635,8 +635,9 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             for (int64_t e = 0; e < g.n_expert; ++e)
                 profile_blobs.push_back((int64_t) lay.blob_size((int32_t) l, (int32_t) e));
     }
+    const int peer_dev = peer && ask.cards.size() > 1 ? ask.cards[1].device : -1;
     const auto peer_prompt = o.serve && peer && r.prefill_chunk > 0
-        ? prefill::Prefill::peer_memory(g, r.prefill_chunk)
+        ? prefill::Prefill::peer_memory(g, r.prefill_chunk, peer_dev)
         : prefill::Prefill::PeerMemory{};
     const core::Json* tensors = meta.get("tensors");
 

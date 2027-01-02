@@ -93,7 +93,7 @@ int cache_size(Context& context) {
     // what the peer's prompt buffers take on its card: they are allocated after its tier is filled, so the tier leaves them
     // free.  A peer computes a balanced share of routed-only chunks (below kStreamAllMinPeer), no streamed chunk.
     const auto peer_prompt = o.serve && o.peer_device >= 1
-        ? basalt::prefill::Prefill::peer_memory(g, o.prefill_chunk)
+        ? basalt::prefill::Prefill::peer_memory(g, o.prefill_chunk, o.peer_device)
         : basalt::prefill::Prefill::PeerMemory{};
     auto peer_prompt_bytes = [&]() -> uint64_t { return peer_prompt.peer; };
     // the GDN mixer split is priced once, before either card sizes its experts: its peer reserve displaces experts

@@ -122,7 +122,7 @@ struct Prefill::Run::Chunk::Experts {
     // STQ-PAIR1 experts: fused on-the-fly FP16->FP16 block-MMA kernels at every chunk size (expert_stq.cpp)
     const bool stq_l = mmq_plan().stq_any && mmq_plan().stq[(size_t) l];
     const bool stq_flat_l = stq_l && stream_all && !ppc && fused::built();
-    bool peer_now = false;                // multi-GPU: the peer computed rows of this layer (MMQ path only)
+    bool peer_now = false;                // multi-GPU: the peer computed rows of this layer (MMQ or MXFP8 peer path)
     const float* peer_acc = nullptr;      // non-null when PeerShare::Reduce wrote [T, N] sum into Dm
     int32_t peer_lo = 0, peer_hi = 0;     // [peer_lo, peer_hi): slot range covered by peer_acc
     // CPU results form the last rows_cpu rows of Dm.

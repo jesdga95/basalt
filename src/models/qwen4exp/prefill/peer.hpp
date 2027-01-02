@@ -32,6 +32,7 @@ using namespace detail;
 struct PeerPrefill {
     core::PeerExperts* peer = nullptr;
     int dev = -1;
+    bool mx8 = false;
     int64_t cap_rows = 0, T_max = 0;
     // per-launch row cap on the peer card: groups pack up to MMQ_GROUP experts within G rows (PeerShare splits larger experts across launches)
     int64_t G = 0;

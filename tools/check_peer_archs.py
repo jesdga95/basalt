@@ -20,7 +20,7 @@ NOT_THERE = {
     "src/kernels/cuda/adapter_experts.cu": "the start refuses factors for routed experts beside an older peer",
     "src/kernels/cuda/moe_tile.cu": "PeerExperts takes the tiles on Blackwell only (tile_layer)",
     "src/models/qwen4exp/kernels/dec_moe_peer_tile.cu": "dec_moe_peer_tile_ok asks the card",
-    "src/prefill/moe_mxfp8.cu": "Prefill::set_peer keeps MXFP8 prompts on the main card",
+    "src/prefill/moe_mxfp8.cu": "main-card MXFP8 prompt kernel (peer runs src/prefill/moe_mxfp8_peer.cu)",
     "src/prefill/moe_stq.cu": "StqPeerPrefill enables PAIR1 block-MMA on sm_120+ peers only",
     "src/prefill/q8_gemm.cu": "the main card's prompt products",
 }

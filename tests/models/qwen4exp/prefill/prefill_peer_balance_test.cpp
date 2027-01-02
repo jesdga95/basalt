@@ -384,6 +384,31 @@ void test_peer_reduce_fixed_assignment() {
     check(rand_reduced > 10 && rand_raw > 10, "random sweep must exercise both reduced and raw decisions");
 }
 
+void test_mx8_peer_and_p2p_1hop() {
+    const PeerRates mx8 = analytical_peer_rates(
+        28e9, 4e11, 1.8e12, 26e9, 3.2e11, 1.0e12, false, true, 2048, 512, 3'522'560, /*mx8_peer=*/true);
+    const PeerRates mmq = analytical_peer_rates(
+        28e9, 4e11, 1.8e12, 26e9, 3.2e11, 1.0e12, false, true, 2048, 512, 3'522'560, /*mx8_peer=*/false);
+    check(mx8.valid(), "mx8_peer analytical rates must be valid");
+    check(mx8.main_mmq_b < mmq.main_mmq_b, "mx8_peer main FP8 tensor-core per-row cost must be below MMQ");
+    check(std::fabs(mx8.peer_mmq_b - mmq.peer_mmq_b) < 1e-12,
+          "mx8_peer BF16 tile per-row cost must match the 128/128 MACs/SM-cycle ratio against MMQ");
+    check(mx8.peer_mmq_a < mmq.peer_mmq_a, "mx8_peer zero-copy per-expert read cost must be below staged MMQ");
+    check(std::fabs(mx8.peer_fixed - mmq.peer_fixed) < 1e-12, "mx8_peer must keep the shared peer_fixed overhead");
+
+    std::vector<PeerCand> c_no_p2p, c_p2p;
+    for (int i = 0; i < 48; ++i) c_no_p2p.push_back({i, 8 + (i % 12), 3'522'560});
+    c_p2p = c_no_p2p;
+    const PeerDecision d_2hop =
+        balance_peer_layer(mx8, false, false, 32768, 120, 120 * 16, 0, 2048 * 4, 2048ull * 4096ull, c_no_p2p, 0.0, 2048,
+                           /*p2p_1hop=*/false);
+    const PeerDecision d_1hop =
+        balance_peer_layer(mx8, false, false, 32768, 120, 120 * 16, 0, 2048 * 4, 2048ull * 4096ull, c_p2p, 0.0, 2048,
+                           /*p2p_1hop=*/true);
+    check(d_1hop.take > 0 && d_1hop.best_s < d_1hop.none_s, "mx8_peer must offload experts to the peer and beat k=0");
+    check(d_1hop.best_s < d_2hop.best_s, "1-hop P2P return/activation pricing must strictly lower modeled peer time");
+}
+
 }  // namespace
 
 int main() {
@@ -397,6 +422,7 @@ int main() {
     test_non_fp4_main_mmq_path();
     test_peer_exclusive_and_cpu_share();
     test_peer_reduce_fixed_assignment();
+    test_mx8_peer_and_p2p_1hop();
     if (g_fail > 0) {
         std::fprintf(stderr, "prefill_peer_balance_test: %d failure(s)\n", g_fail);
         return 1;

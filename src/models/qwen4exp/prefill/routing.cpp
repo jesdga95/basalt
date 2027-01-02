@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/prefill/moe_fused.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
+#include "basalt/prefill/moe_mxfp8_peer.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/log.hpp"
@@ -131,7 +132,7 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
     }
     // multi-GPU: balance the peer's resident experts against main GPU compute + PCIe streaming; the peer's rows go
     // last (before any CPU rows) as one contiguous block [rows_local, rows_local + rows_peer).
-    if (ppc && pre_mmq) {
+    if (ppc && (pre_mmq || (mx8_l && ppc->mx8))) {
         on_peer.assign((size_t) m.g->n_expert, 0);
         int64_t n_main_exp = 0, main_comp_rows = 0;
         uint64_t ram_bytes = 0;
@@ -160,9 +161,12 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
             }
         }
         const int64_t red_cap = (ppc->share && ppc->share->can_reduce((int) T)) ? T : 0;
+        const uint64_t act_b = mx8_l ? (uint64_t) T * (uint64_t) mxfp8_peer::row_bytes(N)
+                                     : peer_act_payload_bytes(T, N);
+        const bool p2p_1hop = mx8_l && ppc->mx8 && ppc->share && ppc->share->p2p_active();
         const PeerDecision dec = balance_peer_layer(
             ppc->rates, fp4_l, peer_excl, ppc->cap_rows, n_main_exp, main_comp_rows, ram_bytes,
-            N * (int64_t) sizeof(float), peer_act_payload_bytes(T, N), cands, cpu_share, red_cap);
+            N * (int64_t) sizeof(float), act_b, cands, cpu_share, red_cap, p2p_1hop);
         for (int i = 0; i < dec.take; ++i) {
             on_peer[(size_t) cands[(size_t) i].expert] = 1;
             rows_peer += cands[(size_t) i].rows;
