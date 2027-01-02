@@ -280,6 +280,8 @@ uint64_t Session::release_idle_kv_locked() {
     keep_restored(0);
     const uint64_t had = pk_.backing();
     pk_.trim(0, m_.kv_pool());
+    if (!clear_tail_tags())
+        basalt::log::warn("basalt mistral5", "failed to clear host-VMM KV VRAM cache tags on idle release");
     idle_kept_ = false;
     backed_ = 0;
     const uint64_t freed = had > pk_.backing() ? had - pk_.backing() : 0;
@@ -296,7 +298,11 @@ void Session::kv_trim(int64_t positions) {
     positions = std::max<int64_t>(positions, 0);
     cells_valid_ = std::min(cells_valid_, positions);
     if (m_.vram_loan()) {
-        if (positions == 0) stale_ = false;
+        if (positions == 0) {
+            if (!clear_tail_tags())
+                basalt::log::warn("basalt mistral5", "failed to clear host-VMM KV VRAM cache tags on loaned trim");
+            stale_ = false;
+        }
         return;   // keep the backing promised to this slot for the duration of the loan
     }
     if (positions >= backed_) return;
@@ -308,6 +314,8 @@ void Session::kv_trim(int64_t positions) {
             // Keep fixed state and the first cell granule mapped for immediate slot reuse;
             // excess cell granules return now, and reclaim_idle_kv() releases the rest on pressure.
             pk_.trim(1, m_.kv_pool());
+            if (!clear_tail_tags())
+                basalt::log::warn("basalt mistral5", "failed to clear host-VMM KV VRAM cache tags on idle trim");
             backed_ = 0;
             idle_kept_ = pk_.backed() > 0;
             stale_ = false;
@@ -320,9 +328,29 @@ void Session::kv_trim(int64_t positions) {
         idle_kept_ = false;
     }
     pk_.trim(positions, m_.kv_pool());
+    if (!clear_tail_tags())
+        basalt::log::warn("basalt mistral5", "failed to clear host-VMM KV VRAM cache tags on trim");
     backed_ = positions;
     if (positions == 0) stale_ = false;   // the conversation left the card: the next starts at 0 or is restored
     if (pk_.backing() < had && m_.experts()) m_.experts()->rearm_copies();
+}
+
+bool Session::clear_tail_tags() {
+    bool has_any = mtp_cache_.tail_tags != nullptr;
+    for (const auto& c : caches_) has_any = has_any || c.tail_tags != nullptr;
+    if (!has_any) return true;
+    const core::OnDevice on(m_.device());
+    bool ok = true;
+    const auto clr = [&](int32_t* tags) {
+        if (!tags) return;
+        if (cudaMemsetAsync(tags, 0xff, (size_t) kKvTailTagInts * sizeof(int32_t), stream_) != cudaSuccess) {
+            (void) cudaGetLastError();
+            ok = false;
+        }
+    };
+    for (const auto& c : caches_) clr(c.tail_tags);
+    clr(mtp_cache_.tail_tags);
+    return ok;
 }
 
 bool Session::evict_graphs(int64_t keep_keys) {
@@ -718,6 +746,27 @@ model::Result Session::save_reusing_cells(std::vector<core::ConversationKv>& kv,
     return save_cells_from(kv, positions, copy_from, nullptr, reused_bytes);
 }
 
+// Both image and streamed restores replace the cells behind the same host-VMM attention cache.
+model::Result Session::begin_cell_restore(int64_t positions) {
+    if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) return r;
+    // ensured() may return early when positions <= backed_ without re-checking usability: a failed trim can
+    // leave the ranges unmapped while backed_ still claims them. Refuse before invalidating anything.
+    if (!pk_.usable() || positions > backed_) return {model::Status::Error, "mistral5: the cell range is not backed"};
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
+    if (m_.tp2()) {
+        bool ok1 = false;
+        m_.tp_worker().run([&] { ok1 = cudaStreamSynchronize(r1_.stream) == cudaSuccess; });
+        if (!ok1) return {model::Status::Error, "mistral5: the second card's stream failed"};
+    }
+    cells_valid_ = 0;
+    keep_restored(0);
+    if (!kv_layers_.empty() && !clear_tail_tags()) {
+        stale_ = true;
+        return {model::Status::Error, "mistral5: clearing the host-VMM KV VRAM cache tags failed"};
+    }
+    return {};
+}
+
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "mistral5: positions past the context"};
     const size_t want_n = !kv_layers_.empty() ? kv_layers_.size() + (idx_cells_ ? 1 : 0) : 1;
@@ -740,18 +789,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     } else if (!check_one(0, cs_)) {
         return {model::Status::Error, "mistral5: a parked conversation has other cells"};
     }
-    if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) return r;
-    // ensured() may return early when positions <= backed_ without re-checking usability: a failed trim can
-    // leave the ranges unmapped while backed_ still claims them. Refuse before invalidating anything.
-    if (!pk_.usable() || positions > backed_) return {model::Status::Error, "mistral5: the cell range is not backed"};
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
-    if (m_.tp2()) {
-        bool ok1 = false;
-        m_.tp_worker().run([&] { ok1 = cudaStreamSynchronize(r1_.stream) == cudaSuccess; });
-        if (!ok1) return {model::Status::Error, "mistral5: the second card's stream failed"};
-    }
-    cells_valid_ = 0;
-    keep_restored(0);
+    if (model::Result r = begin_cell_restore(positions); !r.ok()) return r;
     const size_t workers = copy_workers(pk_.host_vmm(kv_layers_.size()), positions);
     auto load = [&](size_t idx, uint8_t* ptr, int64_t stride, bool host_rows) {
         return kv[idx].k.visit(0, (size_t) positions * (size_t) stride, [&](const uint8_t* p, size_t n, size_t at) {
@@ -765,10 +803,14 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     };
     if (!kv_layers_.empty()) {
         if (!each_layer(kv_layers_.size(), workers,
-                        [&](size_t i) { return load(i, kv_layers_[i], kv_layer_cs_[i], workers > 1); }))
+                        [&](size_t i) { return load(i, kv_layers_[i], kv_layer_cs_[i], workers > 1); })) {
+            stale_ = true;
             return {model::Status::Error, "mistral5: writing the cells back failed"};
-        if (idx_cells_ && !load(kv_layers_.size(), idx_cells_, idx_cs_, false))
+        }
+        if (idx_cells_ && !load(kv_layers_.size(), idx_cells_, idx_cs_, false)) {
+            stale_ = true;
             return {model::Status::Error, "mistral5: writing the indexer cells back failed"};
+        }
         cells_valid_ = positions;
         restored_image_ = reinterpret_cast<uintptr_t>(kv.data());
         restored_tokens_ = positions;
@@ -845,13 +887,7 @@ model::Result Session::restore_cells_read(const std::vector<core::ConversationKv
     } else if (!shape_ok(shapes[0], cs_)) {
         return {model::Status::Error, "mistral5: a parked conversation has other cells"};
     }
-    if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) return r;
-    if (!pk_.usable() || positions > backed_) return {model::Status::Error, "mistral5: the cell range is not backed"};
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
-    cells_valid_ = 0;  // nothing may serve from a range mid-restore
-    // A streamed restore leaves the K/V in shapes only: drop the whole-image restore's identity so a later
-    // save_reusing_cells cannot reuse a prefix that did not come from that image.
-    keep_restored(0);
+    if (model::Result r = begin_cell_restore(positions); !r.ok()) return r;
     std::vector<core::ConversationKvLayer> layers(want_n);
     auto dest_one = [&](core::ConversationKvLayer& l, uint8_t* ptr, int64_t stride) {
         l.parts[0] = {ptr, (uint64_t) positions * (uint64_t) stride, 0, 0, (int) m_.device()};
@@ -864,7 +900,10 @@ model::Result Session::restore_cells_read(const std::vector<core::ConversationKv
         dest_one(layers[0], cells_, cs_);
     }
     std::string e;
-    if (!core::conversation_kv_stream_restore(kv, layers, e)) return {model::Status::Error, "mistral5: " + e};
+    if (!core::conversation_kv_stream_restore(kv, layers, e)) {
+        if (!kv_layers_.empty()) stale_ = true;
+        return {model::Status::Error, "mistral5: " + e};
+    }
     cells_valid_ = positions;
     return {};
 }

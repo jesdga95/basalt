@@ -12,6 +12,7 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/platform/system.hpp"
 #include "models/mistral5/model.hpp"
+#include "models/mistral5/session_internal.hpp"
 
 #include <cuda_runtime.h>
 
@@ -32,6 +33,27 @@ namespace m5 = basalt::models::mistral5;
 namespace basalt::models::mistral5 {  // the model's own factory (declared as tp2_parity.cpp does)
 std::unique_ptr<basalt::model::ModelAdapter> make_adapter();
 }
+
+// Tag zero is a live hit for position zero. Plant it explicitly so a restore cannot pass merely
+// because this particular prefill left the host-VMM cache cold.
+struct HostKvCopyTestAccess {
+    static bool tags(bm::ModelSession& session, bool seed) {
+        auto& s = dynamic_cast<m5::Session&>(session);
+        if (s.caches_.empty() || cudaStreamSynchronize(s.stream_) != cudaSuccess) return false;
+        std::vector<int32_t> values(m5::kKvTailTagInts);
+        const auto one = [&](int32_t* tags) {
+            if (!tags) return false;
+            const size_t bytes = values.size() * sizeof(int32_t);
+            if (seed) return cudaMemsetAsync(tags, 0, bytes, s.stream_) == cudaSuccess;
+            return cudaMemcpy(values.data(), tags, bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                   std::all_of(values.begin(), values.end(), [](int32_t tag) { return tag == -1; });
+        };
+        for (const auto& c : s.caches_)
+            if (!one(c.tail_tags)) return false;
+        return !s.mtp_cache_.tail_tags || one(s.mtp_cache_.tail_tags);
+    }
+    static bool stale(bm::ModelSession& session) { return dynamic_cast<m5::Session&>(session).stale_; }
+};
 
 namespace {
 
@@ -206,7 +228,12 @@ void run(const std::string& pack, const char* kv, std::string& identity, bool ho
         Chunked fake;
         fake.data = m;
         fake.fail_after = 3;  // the fourth piece never arrives
+        if (host_vmm) check(HostKvCopyTestAccess::tags(s, true), "seed host cache before failed restore");
         check(!s.restore_cells_read(shape_of(img, n), fake, n).ok(), "a mid-delivery failure is refused" + at_kv);
+        if (host_vmm) {
+            check(HostKvCopyTestAccess::tags(s, false), "failed restore clears stale host cache tags");
+            check(HostKvCopyTestAccess::stale(s), "failed host restore poisons the session");
+        }
         check(!s.cells_source(src, n).ok(), "the half-restored range serves nothing");
         std::vector<bc::ConversationKv> invalid;
         check(!s.save_cells(invalid, n).ok(), "whole-image save refuses a half-restored range" + at_kv);
@@ -214,7 +241,13 @@ void run(const std::string& pack, const char* kv, std::string& identity, bool ho
     {
         Chunked fake;
         fake.data = m;
+        if (host_vmm) check(HostKvCopyTestAccess::tags(s, true), "seed host cache before successful restore");
         need(s.restore_cells_read(shape_of(img, n), fake, n), "streamed restore");
+        if (host_vmm) {
+            check(HostKvCopyTestAccess::tags(s, false), "successful restore clears stale host cache tags");
+            // The running state stayed in place during the injected failure. Finish the restore at its original position.
+            need(s.running_restored(n, nullptr), "finish host recovery after streamed restore");
+        }
     }
     std::vector<bc::ConversationKv> unrun;
     check(!s.save_cells(unrun, n + 1).ok(), "whole-image save refuses backed but unrun positions" + at_kv);
@@ -245,6 +278,7 @@ void run(const std::string& pack, const char* kv, std::string& identity, bool ho
         check(!s.save_cells(invalid, n).ok(), "failed streamed restore leaves the range unserveable" + at_kv);
         auto imgA2 = img;
         need(s.restore_cells(imgA2, n), "whole-image restore A again");
+        if (host_vmm) need(s.running_restored(n, nullptr), "finish host recovery after whole-image restore");
         bc::ConversationKvReuse reuseA2{std::move(imgA2), n, n, {}};
         size_t reused2 = SIZE_MAX;
         std::vector<bc::ConversationKv> out2;
