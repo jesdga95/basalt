@@ -66,6 +66,12 @@ Basalt is a local inference engine for NVIDIA Blackwell GPUs. Every rule below e
 - Performance evidence includes the candidate and baseline revisions, command and configuration, the ABBA measurements in run order, power limit and expert placement, plus raw output or a durable artifact link.
 - For changed numerics, include the full quality-suite results (not only `--smoke`): exact command, candidate and baseline revisions, reference name and checksum, mean KLD, top-1 agreement and PPL ratio with error bars, and raw output or a durable artifact link. The [Basalt quality dataset](https://huggingface.co/datasets/jesdga/basalt-quality-v2/tree/main) and [KLD bases dataset](https://huggingface.co/datasets/jesdga/basalt-kld-bases) hold the published quality data and reference bases.
 
+## Reporting issues
+
+Use the [issue forms](https://github.com/jesdga95/basalt/issues/new/choose). If you use the CLI or API, keep the matching form's headings, required answers, dropdown choices and checked confirmations. The workflow checks issues when opened, edited or reopened. Authors with Write, Maintain or Admin access are exempt.
+
+If a report is incomplete, the bot adds `needs-template` and posts a reminder. Edit the original issue within 24 hours of the reminder. The hourly check closes outstanding reports after that deadline. Completing the form clears the label and reopens an issue closed by this check.
+
 ## Other ways to help
 
 - Cannot contribute code? Add a benchmark run from your hardware to the community table (details in [community runs](docs/community.md)):
