@@ -127,6 +127,10 @@ int main() {
         CHECK(tier.main_card_homes() == 8);
         CHECK(tier.spill().experts > 0);
         CHECK(tier.partial_lend());
+        // A mixed-size spill's refreshed plan must include the runway places (their post-open slot capacities and page
+        // slack), not just the ordinary tiered RAM places.
+        const uint64_t allocated_ram = tier.ram_bytes();
+        CHECK(plan.planned_ram_bytes == allocated_ram);
         auto check_bytes = [&] {
             std::vector<uint8_t> buf(l_xl.bytes);
             for (int l = 0; l < kLayers; ++l) {
@@ -539,6 +543,74 @@ int main() {
         std::printf("expert_tier_unique_test: %s ok (main=%d, spill=%lld, lent_card=%d/%d)\n",
                     spec.name.c_str(), tier.main_card_homes(), (long long) tier.spill().experts,
                     lent_card, before_card);
+    }
+
+    // Boundary: with zero to two RAM homes the swap count is zero, but unique mode may have promoted copy slots into
+    // permanent main homes. The prompt cannot borrow through lend_all (main homes present), so the promoted homes
+    // must not spend the prompt's reserve beside homes.
+    {
+        size_t fb = 0, tb = 0;
+        CHECK(cudaMemGetInfo(&fb, &tb) == cudaSuccess);
+        uint64_t one_each = 0;
+        for (const auto& ly : layers) one_each += (ly.blob_bytes + 255) / 256 * 256;
+        if (fb > 48 * one_each) {
+            for (int ram_homes : {0, 1, 2}) {
+                core::ExpertTierSpec s = spec;
+                s.name = "test-unique-small-ram-reserve";
+                s.diag_tier_vram = -1;
+                s.diag_tier_ram = ram_homes;
+                core::ExpertTier::Reserve r;
+                r.copies = fb - 30 * one_each;   // room for 30 baseline copy slots
+                r.homes = fb - 10 * one_each;    // room for 10 main homes with the prompt reserve held free
+                r.beside_homes = 10 * one_each;
+                core::LoadPlan pl;
+                std::string e;
+                auto t = std::make_unique<core::ExpertTier>(s);
+                bool ok2 = t->open(r, h_rows, pl, e);
+                if (ok2) {
+                    core::Loader loader;
+                    ok2 = loader.run(pl, e) && t->attach(e);
+                }
+                CHECK(ok2);
+                if (ok2) {
+                    CHECK(!t->partial_lend());
+                    CHECK(t->main_card_homes() < kExperts);
+                    CHECK(t->spill().experts > 0);
+                    size_t after = 0, total = 0;
+                    CHECK(cudaMemGetInfo(&after, &total) == cudaSuccess);
+                    CHECK(after + (1ull << 20) >= r.homes);
+                }
+            }
+        }
+    }
+
+    // Boundary: the initial plan fits every expert, then the unique runway moves RAM homes to the file. The file-read
+    // ring setup must still run after that move.
+    {
+        core::ExpertTierSpec s = spec;
+        s.name = "test-unique-runway-forces-file-ring";
+        s.diag_tier_ram = kExperts;   // every expert fits before the runway pushes 21 homes off-card
+        int ring_calls = 0;
+        s.host.set_ring = [&](int, std::string&) {
+            ++ring_calls;
+            return true;
+        };
+        s.ring_pieces = 1;
+        core::ExpertTier::Reserve r;
+        core::LoadPlan pl;
+        std::string e;
+        auto t = std::make_unique<core::ExpertTier>(s);
+        bool ok2 = t->open(r, h_rows, pl, e);
+        if (ok2) {
+            core::Loader loader;
+            ok2 = loader.run(pl, e) && t->attach(e);
+        }
+        CHECK(ok2);
+        if (ok2) {
+            CHECK(ring_calls > 0);
+            CHECK(t->spill().experts > 0);
+            CHECK(t->partial_lend());
+        }
     }
 
     cudaFreeHost(h_rows);

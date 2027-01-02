@@ -558,7 +558,19 @@ uint64_t ExpertTier::unique_swap_bytes(const core::policy::Homes& h) const {
             for (int32_t p : unique_swap_places_[(size_t) l]) sum += place_cap(l, p) + slack;
         return sum;
     }
-    // Before load_ram(): size the runway from the deepest ranks the base slots hold (set_base is uniform here).
+    if (base_lo_.size() == (size_t) n_layers_ + 1) {
+        // After open_base(), before load_ram(): the runway places take the capacities of the deepest base slots.
+        for (int l = 0; l < n_layers_; ++l) {
+            const int64_t bn = base_n(l);
+            const int64_t take = std::min<int64_t>(unique_swap_, bn);
+            for (int64_t i = 0; i < take; ++i) {
+                const int32_t slot = (int32_t) (base_lo_[(size_t) l] + (size_t) (bn - 1 - i));
+                sum += slot_cap(l, slot) + slack;
+            }
+        }
+        return sum;
+    }
+    // Before open_base(): size the runway from the deepest ranks the base slots hold (set_base is uniform here).
     const std::vector<int64_t> counts = base_counts_for(h.main, /*allow_weighted=*/false);
     for (int l = 0; l < n_layers_; ++l) {
         const int64_t bn = counts[(size_t) l];

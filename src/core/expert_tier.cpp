@@ -367,9 +367,42 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
                         : p.unified ? 0
                         : ram_given ? -1
                         : (int) std::min<uint64_t>(cap_places > 0 ? cap_places - 1 : 0, 1u << 20);
+    auto unique_runway = [&](core::policy::Homes& h) {
+        if (!uses_unique_homes()) return;
+        unique_swap_ = 0;
+        if (h.ram > 1) {
+            // Places per layer for the prompt's swap runway: enough to lend the deepest slots at the full context; each
+            // place is sized to the slot capacity in load_ram(). Keep a runway whenever RAM room allows: with every expert
+            // resident, a prompt that borrows would otherwise fall to the copies lend, which drops unique homes that have
+            // no RAM copy and leaves the tier inconsistent. Leave at least one RAM home so small RAM tiers still have a
+            // runway.
+            unique_swap_ = std::min(20, std::max(0, h.ram - 2));
+            if (unique_swap_ > 0) {
+                const int drop = std::min(h.ram, unique_swap_ + 1);
+                h.ram -= drop;
+                h.file += drop;
+            }
+        }
+        // With no runway the prompt cannot borrow the promoted copy slots; keep them from spending the prompt's reserve
+        // beside homes. Put the excess off the card into the file tier that will back them.
+        if (unique_swap_ == 0 && unique_main_extra_ > 0 && h.main > unique_main_base_) {
+            const int excess = std::min(h.main - unique_main_base_, unique_main_extra_);
+            h.main -= excess;
+            h.file += excess;
+            unique_main_extra_ -= excess;
+            p.main_homes = h.main;
+        }
+    };
     shared_probe(p.unified, p.main_homes, p.peer_slots, ram_cap, hm, usable, p.ram_reserve, plan_extra, ram_in);
     int ram_slots = shared_held_ ? n_expert_ : ram_in();
     core::policy::Homes homes = homes_;
+    unique_runway(homes);
+    if (homes.file > 0 && shared_held_) {
+        // The runway pushed a complete shared-RAM placement into the file; sharing needs every expert in RAM.
+        shared_ram_.close();
+        shared_held_ = false;
+        shared_owner_ = false;
+    }
     if (homes.file > 0) {   // experts stay in the file: the ring of its reads takes RAM before the tier is sized
         if (s_.host.set_ring && !s_.host.set_ring(s_.ring_pieces, err)) return false;
         usable = read_usable();
@@ -451,20 +484,6 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             homes = core::policy::plan_homes(n_expert_, p.main_homes, p.peer_slots, ram_slots, ram_cap);
         }
     }
-    auto unique_runway = [&](core::policy::Homes& h) {
-        if (!uses_unique_homes() || h.ram <= 1) {
-            unique_swap_ = 0;
-            return;
-        }
-        // Places per layer for the prompt's swap runway: enough to lend the deepest slots at the full context; each
-        // place is sized to the slot capacity in load_ram(). Keep a runway whenever RAM room allows: with every expert
-        // resident, a prompt that borrows would otherwise fall to the copies lend, which drops unique homes that have no
-        // RAM copy and leaves the tier inconsistent. Leave at least one RAM home so small RAM tiers still have a runway.
-        unique_swap_ = std::min(20, std::max(0, h.ram - 2));
-        const int drop = unique_swap_ > 0 ? std::min(h.ram, unique_swap_ + 1) : 0;
-        h.ram -= drop;
-        h.file += drop;
-    };
     unique_runway(homes);
     if (homes.file > 0 && p.any_per_expert && !peers_.empty() && p.peer_slots > p.uniform_peer_slots) {
         p.peer_slots = p.uniform_peer_slots;
@@ -585,7 +604,7 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
         }
     }
     if (!shared_held_ && homes_.ram > 0 && homes_.file > 0 && !ram_class_caps_.empty())
-        update_est_ram(tiered_ram_bytes_for(homes_, base_counts_for(per_layer_, homes_.main == 0)));
+        update_est_ram(tiered_ram_bytes_for(homes_, base_counts_for(per_layer_, homes_.main == 0)) + unique_swap_bytes(homes_));
     if (split_.on() && split_.total() != homes_.peer) split_ = core::policy::split_trim(split_, homes_.peer);
     if (!peers_.empty()) peer_set_homes(homes_.peer);
     ram_places_ = 0;
