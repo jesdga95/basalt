@@ -414,7 +414,9 @@ public:
         hook();
         // room for every draft the session makes (a block drafter may make more than asked, the policy picks); a draft
         // no window can hold need not be made, but a lookup proposal is matched against the first
-        const auto need = [this](const float* c, int j, int m) { return (j == 0 && rt_.sfx) || rt_.policy->may_verify(c, j, m); };
+        const auto need = [this](const float* c, int j, int m) {
+            return rt_.session().short_row_cost() > 0. || (j == 0 && rt_.sfx) || rt_.policy->may_verify(c, j, m);
+        };
         if (basalt::model::Result r = rt_.session().draft_end(drafts_.data(), conf_.data(), max_window() - 1, n_draft_, need); !r.ok()) {
             runtime_.err = r.message;
             return false;

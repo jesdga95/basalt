@@ -68,6 +68,10 @@ struct alignas(64) Plan {
     bool valid;
 };
 
+// A worker can quantize any whole range of Q8_0 blocks independently.
+inline constexpr int kQ8Block = 32, kQ8Bytes = 34;
+void quantize(const float* hidden, uint8_t* dst, int lo, int hi);
+
 // Only the AVX-512 translation unit contains the vector instructions.
 bool arrange(uint8_t* plane);
 void prepare(const uint8_t* input, Plan& plan);

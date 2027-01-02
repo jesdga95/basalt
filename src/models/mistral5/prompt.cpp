@@ -280,6 +280,7 @@ cudaError_t PromptPath::alloc_all() {
 }
 
 void PromptPath::free_all() {
+    read_.reset();
     // No transfer may outlive the scratch it uses, including the initial clear on an error path.
     if (copy_) cudaStreamSynchronize(copy_);
     if (kv_copy_) cudaStreamSynchronize(kv_copy_);
@@ -702,7 +703,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                 if (routed_ && off_host_[(size_t) l * NE + e]) dev = staging_;
             }
             if (!dev) {
-                Staged x{0, tier->host_blob(l, e), m_.pack().experts[(size_t) l].blob_bytes};
+                Staged x{0, e, tier->host_blob(l, e), m_.pack().experts[(size_t) l].blob_bytes};
                 x.batch = x.host && tier->pinned_blob(l, e) != nullptr;
                 if (x.host && !src.peer && !tier->ram_blob(l, e)) {
                     x.file = true, x.at = m_.pack().experts_range.offset + m_.pack().experts[(size_t) l].offset + (uint64_t) e * x.bytes;
@@ -771,6 +772,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
 }
 
 bool PromptPath::end(cudaStream_t st, std::string& err, bool defer_peer) {
+    read_.reset();
     if (!began_) {
         const bool has_def = m_.tier() && m_.tier()->has_deferred_restore();
         return core::drain_deferred_on_end(began_, defer_peer, has_def,

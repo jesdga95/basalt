@@ -106,8 +106,11 @@ class TpPromptPath;
 struct BatchScratch;
 class Session;
 
+namespace asym { class Stripe; }
+
 class Mistral5Model final : public model::LoadedModel {
 public:
+    std::shared_ptr<asym::Stripe> stripe;
     Mistral5Model();
     ~Mistral5Model() override;
     model::Result plan(const model::LoadRequest& req, core::LoadPlan& reads,
@@ -171,11 +174,11 @@ public:
     /// The slots a start runs (--max-running): each a session; with more than one, their windows batch.
     int slots() const { return slots_; }
     /// The rows of a batch window (every running slot's draft window side by side, at least a session window's kRows, at
-    /// most kBatchCap); 0 with one slot. The experts' hand-off (TierExperts) and the peer's take this many rows.
+    /// most kBatchCap); 0 with one slot. The standalone verifier can be wider than this batch.
     int batch_rows() const { return batch_rows_; }
     /// The rows a window of any kind holds at most: the hand-off's size.
-    int window_rows() const { return batch_rows_ ? batch_rows_ : verify_rows_; }
-    /// The rows of a session's verification window (kSoloRows for a single slot drafting kMaxDrafts, else kRows).
+    int window_rows() const { return std::max(batch_rows_, verify_rows_); }
+    /// The rows of a session's verification window (also used by a lone decoder on an eligible pair).
     int verify_rows() const { return verify_rows_; }
     /// What every session shares: one stream (so a slot's work never runs beside another's on the shared buffers), the
     /// prompt path, the batch window's scratch and graphs. Made with the first session.
@@ -247,7 +250,7 @@ private:
     bool moe(const std::string& b, int layer, core::LoadPlan& reads, int file, MoeWeights& w, std::string& err);
     void* device_buf(uint64_t bytes, int rank = 0);
     void* dense_buf(uint64_t bytes);
-    bool pack_paired_downs(int rank, std::string& err);
+    bool pack_paired_downs(int rank, std::string& err, bool peer_windows = false);
     bool draft_vocab(std::string& err);
     bool open_tier(const model::LoadRequest& req, const Sizing& sizing, core::LoadPlan& reads, std::string& err);
 

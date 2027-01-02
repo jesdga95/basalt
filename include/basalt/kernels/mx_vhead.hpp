@@ -7,6 +7,11 @@
 #include <cstdint>
 
 namespace basalt::kernels {
+// Peer decode, 3072-wide input, up to 4 columns. Keep one global histogram.
+void mx_vhead_slab(const void* proxy, int total, int start, const void* x, float* out, int rows, int pitch,
+                   int cols, void* scratch, void* stream);
+void mx_vhead_recut(const float* out, int rows, int cols, void* scratch, float depth, void* stream);
+
 
 /// Widest column count mx_vhead accepts in a single call.
 inline constexpr int kMxVheadMaxCols = 64;

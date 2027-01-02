@@ -128,30 +128,35 @@ router_early_3072_kernel(const float* __restrict__ x, const uint16_t* __restrict
         const uint2* p = weights + threadIdx.x + kLogitThreads * c;
         asm volatile("ld.global.v2.u32 {%0, %1}, [%2];" : "=r"(bits[c].x), "=r"(bits[c].y) : "l"(p) : "memory");
     }
-    pdl_wait();
+    // Let the latent blocks stage immutable weights while the gate waits for its input.
     pdl_launch_dependents();
-    float4 w[3];
+    pdl_wait();
+    float acc[NT] = {};
 #pragma unroll
     for (int c = 0; c < 3; ++c) {
+        float4 v[NT];
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const auto* p = reinterpret_cast<const float4*>(x + t * 3072) + threadIdx.x + c * kLogitThreads;
+            asm volatile("ld.global.v4.f32 {%0, %1, %2, %3}, [%4];"
+                         : "=f"(v[t].x), "=f"(v[t].y), "=f"(v[t].z), "=f"(v[t].w) : "l"(p) : "memory");
+        }
         const uint2 u = bits[c];
-        w[c] = make_float4(__uint_as_float(u.x << 16), __uint_as_float(u.x & 0xffff0000u),
-                           __uint_as_float(u.y << 16), __uint_as_float(u.y & 0xffff0000u));
+        const float a = __uint_as_float(u.x << 16), b = __uint_as_float(u.x & 0xffff0000u);
+        const float d = __uint_as_float(u.y << 16), e = __uint_as_float(u.y & 0xffff0000u);
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            float s = fmaf(a, v[t].x, acc[t]);
+            s = fmaf(b, v[t].y, s);
+            s = fmaf(d, v[t].z, s);
+            acc[t] = fmaf(e, v[t].w, s);
+        }
     }
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
 #pragma unroll
     for (int t = 0; t < NT; ++t) {
-        const float4* xv = reinterpret_cast<const float4*>(x + (size_t) t * 3072);
-        float acc = 0.f;
-#pragma unroll
-        for (int c = 0; c < 3; ++c) {
-            const float4 v = xv[threadIdx.x + c * kLogitThreads];
-            acc = fmaf(w[c].x, v.x, acc);
-            acc = fmaf(w[c].y, v.y, acc);
-            acc = fmaf(w[c].z, v.z, acc);
-            acc = fmaf(w[c].w, v.w, acc);
-        }
-        acc = warp_sum(acc);
-        if (lane == 0) red[t * (kLogitThreads / 32) + warp] = acc;
+        const float s = warp_sum(acc[t]);
+        if (lane == 0) red[t * (kLogitThreads / 32) + warp] = s;
     }
     __syncthreads();
     if (threadIdx.x < NT) {
@@ -677,7 +682,7 @@ void router_bf16(const float* x, const uint16_t* gate, const float* bias, int n_
 void router_select_latent(const float* logits, const float* bias, int nt, float scale, int32_t* ids, float* weights,
                           const float* x, const uint16_t* w, float* y, void* stream) {
     const auto dispatch = [&]<int N, int Tiles>() {
-        constexpr int R = 2;
+        constexpr int R = Tiles == 1 && N >= 2 ? 4 : 2;
         launch_pdl(router_latent_kernel<N, R, Tiles>, dim3(nt + Tiles * (768 / (2 * R))), dim3(512), 0,
                    (cudaStream_t) stream, logits, bias, nt, scale, ids, weights, x, w, y);
     };

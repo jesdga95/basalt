@@ -716,9 +716,33 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     fused_gu_gran_ = 1;
     fused_d_gran_ = 1;
     if (f.down_sectors) {
-        // Each dot product writes one 32-row tile. Share whole tiles between workers.
+        // Give each producer whole Q8_0 blocks. Grouped workers cut their own ranges.
+        if (n_groups_ == 0 && !any_exl3 && f.n_ff % sectors::kQ8Block == 0) {
+            fused_gu_gran_ = sectors::kQ8Block;
+            fused_gu_parts_ = (std::min)(fused_gu_parts_, (int) f.n_ff / fused_gu_gran_);
+            // Four or more full MXFP4 jobs are typically memory limited.
+            // Limit the size of one fetch stream to four blocks so the last
+            // job cannot leave a small subset of workers servicing a long run.
+            if (nb >= 4 && f.gu_type == 39 && f.d_type == 39 && f.n_ff == 4096 &&
+                f.n_embd == 768 && !topo_.is_hybrid && threads >= 8 && threads <= 20)
+                fused_gu_parts_ = (std::max)(fused_gu_parts_, (int) f.n_ff / (4 * fused_gu_gran_));
+        }
+        // A whole tile shares the weight loads across both 32-row halves.
         fused_d_gran_ = 32;
         fused_d_parts_ = (std::min)(fused_d_parts_, (int) f.n_embd / fused_d_gran_);
+        // A 64-output sector is shared by adjacent 32-output chunks.
+        // Leave the entire producer queue intact. Pair only when the down
+        // queue would split tiles and has at least three waves of work.
+        if (n_groups_ == 0 && f.n_embd == 768 && f.n_ff == 4096 && f.gu_type == 39 &&
+            f.d_type == 39 && !any_exl3 && !topo_.is_hybrid && nb * 12 >= 3 * threads &&
+            fused_d_parts_ > 12) {
+            fused_d_gran_ = 64;
+            fused_d_parts_ = 12;
+        }
+        if (n_groups_ == 0 && f.n_embd % 64 == 0 && f.n_embd / 64 == threads) {
+            fused_d_gran_ = 64;
+            fused_d_parts_ = threads;
+        }
     } else if (f.sparse_down) {   // column-major sparse down runs in 64- or 128-row blocks
         gu_share = 0.78;
         fused_gu_parts_ = (std::min)((int) f.n_ff, (std::max)(1, (int) std::lround(tpt * threads * gu_share / nb)));

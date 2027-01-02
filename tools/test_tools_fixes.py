@@ -349,6 +349,54 @@ class TestBatchIdentity(unittest.TestCase):
 
 
 class TestGreedyIdentity(unittest.TestCase):
+    def test_two_slots_cover_every_pair_in_both_orders(self):
+        for change in (False, True):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as td, mock.patch.object(gi, "Engine") as engine:
+                e = engine.return_value
+                e.gen.side_effect = lambda prompt, _: [int(prompt)]
+                orders = []
+
+                def batch(placement, tokens):
+                    got = {b: [int(p)] for b, p in placement.items()}
+                    if len(placement) > 1:
+                        orders.append(tuple(placement.items()))
+                        if change and placement == {1: "2", 0: "3"}:
+                            got[0] = [9]
+                    return got
+
+                e.batch.side_effect = batch
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    rc = gi.slots_check("engine", ["--max-running", "2"], gi.PROMPTS, ["1", "2", "3"], 1, Path(td))
+                self.assertEqual(rc, int(change))
+                self.assertEqual(e.batch.call_count, 12)
+                self.assertEqual(set(orders), {((b, p), (1 - b, q)) for b in (0, 1)
+                                               for p, q in (("1", "2"), ("1", "3"), ("2", "3"))})
+                self.assertIn("18 batch runs", out.getvalue())
+                if change:
+                    self.assertIn("prose together (struct@1 prose@0)", out.getvalue())
+
+    def test_one_slot_cannot_establish_batch_identity(self):
+        for args in ([], ["--max-running", "1"], ["--max-running"], ["--max-running", "bad"]):
+            with self.subTest(args=args), mock.patch.object(gi, "Engine") as engine, contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(gi.slots_check("engine", args, gi.PROMPTS, ["1", "2", "3"], 1, Path(".")), 2)
+                engine.assert_not_called()
+
+    def test_together_requires_overlapping_slot_output(self):
+        for serial in (True, False):
+            with self.subTest(serial=serial):
+                e = mock.Mock()
+                first = ["BADM 0 2", "BT 0 7", "BDONE 0 1 stop 1"]
+                second = ["BADM 1 2", "BT 1 8", "BDONE 1 1 stop 1"]
+                e.read.side_effect = first + second if serial else [v for pair in zip(first, second) for v in pair]
+                if serial:
+                    with self.assertRaisesRegex(RuntimeError, "overlap"):
+                        gi.Engine.batch(e, {0: "1", 1: "2"}, 2)
+                else:
+                    self.assertEqual(gi.Engine.batch(e, {0: "1", 1: "2"}, 2), {0: [7], 1: [8]})
+                self.assertIn(" more=1 ", e.send.call_args_list[0].args[0])
+                self.assertNotIn(" more=1 ", e.send.call_args_list[1].args[0])
+
+
     def test_solo_completion_requires_a_matching_count_and_a_real_finish(self):
         for records in (["DONE 0 2 0 0 error"], ["DONE 0 2 0 0 stop"], ["T 42", "DONE 1 2 0 0 cancel"],
                         ["T 42", "DONE 2 2 0 0 length"], ["T 42", "DONE 1 2 0 0 length"], ["T 42", "DONE"],

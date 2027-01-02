@@ -459,6 +459,19 @@ int main(int argc, char** argv) {
                                          static_cast<size_t>(rows) * 4) != 0;
 
             long missed = 0, off_cpu = 0, n_exact = 0, argmax_bad = 0;
+            // With a device start column of zero the same inputs take the general scan.
+            // Compare all logits, including unselected rows, against the short striped scan.
+            if (n_in == 3072 && nc >= 2 && nc <= 4) {
+                ck(cudaMemsetAsync(d_cf, 0, sizeof(int), s), "first column");
+                k::mx_vhead(proxy, w, xq, y1, n_in, rows, nc, scratch, s, d_cf);
+                ck(cudaStreamSynchronize(s), "general scan");
+                std::vector<float> control(b.size());
+                ck(cudaMemcpy(control.data(), y1, b.size() * sizeof(float), cudaMemcpyDeviceToHost), "control");
+                if (std::memcmp(b.data(), control.data(), b.size() * sizeof(float))) {
+                    std::fprintf(stderr, "striped rescore disagrees at width %d\n", nc);
+                    fail = 1;
+                }
+            }
             double max_dev = 0;
             for (int c = 0; c < nc; ++c) {
                 const float* ap = &approx[static_cast<size_t>(c) * static_cast<size_t>(rows)];

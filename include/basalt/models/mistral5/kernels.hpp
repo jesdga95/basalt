@@ -185,6 +185,11 @@ struct WarmRanges {
 void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* host_rows, float* out,
                int width, MoeBell* bell, const uint32_t* seq, void* stream, const void* warm = nullptr,
                size_t warm_bytes = 0, const PeerLink& link = PeerLink{});
+/// Ten 768-wide expert rows per token. Consume the mapped replies directly in the weighted sum and RMS norm.
+void latent_merge_mapped(const float* local, const float* mapped, const int32_t* ids, const unsigned long long* tab,
+                         MoeBell* bell, const uint32_t* seq, const float* weights, int rows, const float* norm,
+                         float eps, float* out, void* stream, const void* warm = nullptr, size_t bytes = 0);
+
 /// Single-card fused merge and latent_combine (k = 10, width = 768): waits on the bell only for rows with an off-card
 /// pick, reads off-card slots directly from mapped `host_rows`, writes the normed weighted sum into `out`, and pulls
 /// `warm` ranges into L2 while any row waits on the host.

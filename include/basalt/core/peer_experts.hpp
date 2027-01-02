@@ -102,6 +102,8 @@ public:
     bool arm(const kernels::NativeExpertLayout& L, const float* x, int64_t n_tok, int64_t k, int64_t grid_groups,
              std::string& err);
     bool preload_kernels(std::string& err);  // load launch() kernels on this device while no window runs
+    /// The same for one layout, which a model states to launch_layout.
+    bool preload_layout(const kernels::NativeExpertLayout& L, std::string& err);
     bool raise(int64_t layer, const int32_t* ids, const int32_t* kind, std::string& err, uint32_t signal_val = 0);
     /// open_plain: `n` scratch slots of `bytes` each, for experts the card computes for one share without holding them.
     bool open_scratch(int n, uint64_t bytes, std::string& err);
@@ -183,9 +185,11 @@ public:
                 std::string& err, float* out = nullptr);
     /// `launch` for a model that states its own layout: the entries i with kind[i] == 2 of `layer`, whose blobs the layout describes.
     /// For small windows with direct output, mapped_input lets the quantizer read x in place.
-    /// The caller holds the portable mapped input unchanged through finish.
+    /// The caller holds the portable mapped input unchanged through finish. For short decode
+    /// windows, mapped_reply lets a sector down product write final rows without a scatter.
     bool launch_layout(int64_t layer, const kernels::NativeExpertLayout& L, const float* x, const int32_t* ids, int64_t n_tok,
-                       int64_t k, const int32_t* kind, std::string& err, float* out, bool mapped_input = false);
+                       int64_t k, const int32_t* kind, std::string& err, float* out, bool mapped_input = false,
+                       bool mapped_reply = false);
     /// What `launch` adds to its rows after the down product: the layer's column of the table on this card, and each token's adapter
     /// (host; -1: none). Holds until the next call; needs open_adapters. For native formats with the plain SwiGLU.
     struct RowAdapters {
@@ -232,6 +236,8 @@ public:
     int64_t resident() const { return resident_; }
     /// the last launch writes its rows into the host rows itself (the caller must not touch them)
     bool launched_direct() const { return launched_direct_; }
+    /// True if the last launch_layout wrote mapped results in the DOWN product itself.
+    bool launched_mapped_down() const { return mapped_down_; }
     double gib() const { return cache_.gib(); }
     int64_t entries() const { return entries_; }      ///< routed entries the peer computed
     int64_t experts() const { return experts_; }      ///< distinct (layer, expert) the peer computed
@@ -293,7 +299,8 @@ private:
     int32_t *h_ad_ = nullptr, *m_ad_ = nullptr;       ///< [kMetaMax] each compact row's expert, then its adapter (mapped)
     bool add_adapters(const kernels::NativeExpertLayout& L, bool tile, void* plan, int64_t cap, const int32_t* ids, int64_t k, int rows,
                       std::string& err, bool stq_v8 = false);
-    bool launched_direct_ = false;
+    bool launched_direct_ = false, mapped_down_ = false;
+    float* rows_host_ = nullptr;                      ///< host address paired with rows_map_
     int64_t n_embd_ = 0;                              ///< activation width of the launched shares
     int64_t n_ff_ = 0;                                ///< expert intermediate width of the launched shares
     float* rows_map_ = nullptr;                       ///< open_plain's rows as this card addresses them

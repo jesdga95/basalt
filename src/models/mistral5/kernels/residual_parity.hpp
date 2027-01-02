@@ -8,6 +8,7 @@
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "kernel_test.hpp"
+#include "peer_tiles.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -66,6 +67,28 @@ inline void test_residual(void (*expect)(bool, const char*)) {
     cudaStreamSynchronize(qs);
     const auto codes = host(d_q, qb);
     expect(codes == host(d_qref, qb), "stream_step q8_1 codes are native_quantize_q8_1's bits");
+    // Compare the published mirror and both read layouts to the same FP64-checked residuals.
+    auto* mirror = zeros<uint8_t>(qb);
+    for (int nr : {1, 2}) {
+        for (int n = 1; n <= 4; ++n) {
+            cudaMemcpy(d_st, st.data(), st.size() * sizeof(float), cudaMemcpyHostToDevice);
+            cudaMemset(mirror, 0, qb);
+            cudaMemset(d_q, 0, qb);
+            cudaMemset(d_out2, 0, up.size() * sizeof(float));
+            asym::publish_step(d_st, d_up, d_up2, d_wl, d_rl, mf, rd + 2 - nr, nr, eps, n, mirror, nullptr);
+            const auto v = host(d_out2, (size_t) n * W);
+            const auto q = host(mirror, (size_t) n * W / 32 * 36);
+            expect(std::equal(v.begin(), v.end(), a1.begin()), "published read equals stream_step");
+            expect(q == host(d_q, q.size()) && std::equal(q.begin(), q.end(), codes.begin()), "published Q8 mirror");
+        }
+    }
+    const double pub_us = time_us([&] {
+        asym::publish_step(d_st, d_up, d_up2, d_wl, d_rl, mf, rd, 2, eps, 4, mirror, nullptr);
+    }, 200);
+    const size_t pub_bytes = (4 * W * (2 * kStreams + 4) + 2 * W + 4 * kStreams) * sizeof(float) + 2 * (4 * W / 32) * 36;
+    std::printf("bench published read T4 %.3f us %.1f effective GB/s\n", pub_us, pub_bytes / (pub_us * 1000.));
+    cudaFree(mirror);
+    cudaMemcpy(d_st, st_got.data(), st_got.size() * sizeof(float), cudaMemcpyHostToDevice);
     // Frozen on the general cluster kernel at 3072 columns.
     expect(fnv1a64(st_got.data(), st_got.size() * sizeof(float)) == 0x58ff585fd217c5fdull &&
                fnv1a64(a0.data(), a0.size() * sizeof(float)) == 0x12e4cf128c3f5b52ull &&

@@ -271,7 +271,7 @@ rate that falls with the length.
 
 ## Two cards
 
-`--gpu-mode peer` puts the experts on up to five peer cards beside the main one; the speed tables below use one peer. With
+`--gpu-mode peer` puts experts on up to five peers. One peer can also [share projections](../architecture/mistral5-peer-projections.md). With
 one peer it holds every layer's experts it has room for. With two or more, each peer holds a share of every layer's experts, the
 bytes it would hold in a block of layers, so a layer's work runs on all the peers at once. A layer split (`--gpu-mode split`) is not available, and a start that asks for it or for a seventh card is refused.
 A peer trades activations with the main card over PCIe on every token, so its link sets what it adds: the tables below have

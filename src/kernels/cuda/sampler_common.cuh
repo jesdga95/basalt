@@ -11,6 +11,20 @@
 namespace basalt::kernels {
 namespace {
 
+constexpr int kWideChunks = 1024;      // chunks of a list's sums, each summed in order by one thread
+__device__ __forceinline__ unsigned wide_key(float x) {
+    unsigned u = __float_as_uint(x);
+    if (!(x > __int_as_float(0xff800000))) u = 0xff800000u;   // NaN and -inf: the sentinel
+    else if (x == 0.0f) u = 0u;
+    const unsigned asc = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+    return ~asc;
+}
+
+__device__ __forceinline__ float wide_value(unsigned key) {
+    const unsigned asc = ~key;
+    return __uint_as_float((asc & 0x80000000u) ? (asc & 0x7fffffffu) : ~asc);
+}
+
 __device__ __forceinline__ uint64_t row_counter(const SamplerParams& p, int t) {
     if (p.row_counters) return p.row_counters[t];
     return p.counter + (uint64_t) (p.row_offsets ? p.row_offsets[t] : t);

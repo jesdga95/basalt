@@ -37,7 +37,6 @@ namespace {
 // per entry.  The same chain at every launch, so a seed replays its draws; sampler_parity's mirror runs the same order.
 constexpr int kWideBlockSpan = 4096;   // logits per block of the key pass (its penalty bitmap: 512 bytes)
 constexpr int kWideKeyThreads = 256;
-constexpr int kWideChunks = 1024;      // chunks of a list's sums, each summed in order by one thread
 constexpr int kWideTermChunks = 8;     // chunks one block of the terms pass takes: all its threads compute their terms
 constexpr int kWideTermThreads = 256;
 constexpr int kWideRows = 8;           // rows of one pass (their buffers); more rows take several passes
@@ -51,19 +50,6 @@ struct WideRow {
     int dpos;                // the drafted token's place in the kept prefix (INT_MAX: none)
     int qpos_arr[kWideMaxQ]; // each proposal token's place in the kept prefix (-1: absent)
 };
-
-__device__ __forceinline__ unsigned wide_key(float x) {
-    unsigned u = __float_as_uint(x);
-    if (!(x > __int_as_float(0xff800000))) u = 0xff800000u;   // NaN and -inf: the sentinel
-    else if (x == 0.0f) u = 0u;
-    const unsigned asc = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
-    return ~asc;
-}
-
-__device__ __forceinline__ float wide_value(unsigned key) {
-    const unsigned asc = ~key;
-    return __uint_as_float((asc & 0x80000000u) ? (asc & 0x7fffffffu) : ~asc);
-}
 
 /// Each row's penalised logits as sort keys, and their ids: grid (blocks of 4,096 logits, rows), the penalties and the
 /// bias as the split kernels apply them.  Block 0 of a row also clears its scan state.

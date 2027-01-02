@@ -41,7 +41,7 @@ inline bool test_moe_ring() {
     publish(1, 0, 1);
     ok &= cudaDeviceSynchronize() == cudaSuccess && !ring.load() && !ticket.load();
     for (int v = 0; v < 64; ++v) {
-        const int r = v < 32 ? 4 : R, off = (v % 2) * R;
+        const int r = v < 48 ? 2 + v % 3 : R, off = (v % 2) * R;
         std::fill_n(h->x, r * W, -2.f);
         std::fill_n(h->ids, r * K, -1);
         publish(r, v, off);

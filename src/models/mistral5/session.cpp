@@ -187,9 +187,9 @@ void lay_drafts(Drafts& d, const Geometry& g, int64_t context, A&& a, bool need_
 }
 // ... and each session's own: its chain's positions and tokens, its picks' log probabilities.
 template <class A>
-void lay_draft_own(Drafts& d, A&& a) {
-    d.lp = (float*) a((size_t) kMaxDrafts * bk::kLogprobStride * 4);
-    d.io = (int32_t*) a((2 * kMaxDrafts + 1) * 4);   // positions [kMaxDrafts], the anchor, the drafts [kMaxDrafts]
+void lay_draft_own(Drafts& d, int E, A&& a) {
+    d.io = (int32_t*) a(Drafts::kBytes);
+    d.second_row = (float*) a((size_t) E * sizeof(float));
 }
 // The bytes of a session's fixed region.
 uint64_t fixed_bytes(const Geometry& g, bool mtp, int rows) {
@@ -198,7 +198,7 @@ uint64_t fixed_bytes(const Geometry& g, bool mtp, int rows) {
     lay_own(o, g, rows, b);
     if (mtp) {
         Drafts d;
-        lay_draft_own(d, b);
+        lay_draft_own(d, g.n_embd, b);
     }
     return b.at;
 }
@@ -521,7 +521,8 @@ bool Session::init(std::string& err) {
     if (mtp) {
         const Drafts& d = m_.batch().draft;
         ds_.w = d.w, ds_.hin = d.hin, ds_.cat = d.cat, ds_.x = d.x, ds_.res = d.res, ds_.logits = d.logits, ds_.lp_scr = d.lp_scr, ds_.screen = d.screen;
-        lay_draft_own(ds_, b);
+        lay_draft_own(ds_, g_.n_embd, b);
+        ds_.lp = (float*) (ds_.io + Drafts::kScores);
     }
     gs_ = o.gs, gs_win_ = o.gs_win, gconv_ = o.gconv, rec_in_ = o.rec_in, rec_conv_ = o.rec_conv, rec_ab_ = o.rec_ab;
     gs_floats_ = (size_t) g_.gdp_layers() * g_.gdp.heads * kGdpV * kGdpK;
@@ -535,13 +536,13 @@ bool Session::init(std::string& err) {
     io_h_ = (int32_t*) h;
     pick_h_ = io_h_ + (size_t) kStage * 3 * w_.R;
     if (m_.mtp()) {
-        if (cudaHostAlloc(&h, 64 * 4 + (size_t) kMaxDrafts * bk::kLogprobStride * 4, cudaHostAllocDefault) != cudaSuccess) {
+        if (cudaHostAlloc(&h, Drafts::kBytes, cudaHostAllocDefault) != cudaSuccess) {
             err = "cannot pin the drafter's staging";
             return false;
         }
         pinned_.push_back(h);
         ds_.io_h = (int32_t*) h;
-        ds_.lp_h = (float*) h + 64;
+        ds_.lp_h = (float*) (ds_.io_h + Drafts::kScores);
     }
     draws_.init(g_.n_vocab, [this](size_t bytes) {
         bool k = true;
@@ -564,7 +565,7 @@ int64_t Session::keys_of(int64_t last) const {
 
 // The last window's first `kept` rows (its position says how many) into the kept DeltaProduct states, and the MTP
 // block's caches of the positions whose next token is now known.
-bool Session::settle(int64_t pos, std::string& err) {
+bool Session::settle(int64_t pos, std::string& err, int32_t anchor, bool* prepared) {
     if (m_.tp2()) return settle_tp2(pos, err);
     if (pos == 0) {   // a new conversation
         batch_logits_ = nullptr;
@@ -643,7 +644,7 @@ bool Session::settle(int64_t pos, std::string& err) {
                 const size_t first = (size_t) (from + 1 - win_pos_);
                 const float* h = h_last_ + first * g_.n_embd;
                 if (!history_queue(from, (int) (to - from), win_tok_.data() + first, h) &&
-                    !mtp_history(w_, from, (int) (to - from), win_tok_.data() + first, h, err)) {
+                    !mtp_history(w_, from, (int) (to - from), win_tok_.data() + first, h, err, anchor, prepared)) {
                     stale_ = true;
                     return false;
                 }

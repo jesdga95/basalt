@@ -266,8 +266,6 @@ bool PeerExperts::preload_kernels(std::string& err) {
         err = "peer experts: the expert layout has fewer layer formats than the peer was opened with";
         return false;
     }
-    On on(device_);
-    const cudaStream_t s = stream_;
     std::vector<kernels::NativeExpertLayout> preloaded;
     for (int64_t layer = 0; layer < n_layers_; ++layer) {
         const auto& f = lay.fmt[(size_t) layer];
@@ -280,29 +278,11 @@ bool PeerExperts::preload_kernels(std::string& err) {
         bool seen = false;
         for (const auto& o : preloaded) seen = seen || same_kernels(o, L);
         if (seen) continue;
-        // the empty plan the warmups run over: the count word is 0, so no entries run, but the first launch of
-        // these kernels on this device must not wait for a graph to be running beside it
-        int32_t* none = nullptr;
-        if (!ck(cudaMalloc(&none, 256), "preload plan", err)) return false;
-        if (!ck(cudaMemsetAsync(none, 0, 256, s), "preload plan", err)) { cudaFree(none); return false; }
-        const bool dep_prev = basalt::kernels::native_grouped_set_dependents(false);   // the plain images: the peer launches run plain
-        if (tile_layer(L)) {
-            basalt::kernels::PdlScope peer_plain(false);   // peer tile launches stay plain, whatever scope the caller runs in
-            basalt::kernels::moe::rows_xh(L, d_x_, 1, (uint16_t*) d_q8_, nullptr, nullptr, 0, s);
-            const basalt::kernels::moe::TilePlan w{(const unsigned long long*) none, none, none, none, none, 1};
-            basalt::kernels::moe::warm_layout(L, (int) n_expert_, w, (uint16_t*) d_q8_, (uint16_t*) d_scratch_, d_out_, s);
-        } else {
-            basalt::kernels::quantize_q8_1_rows_copy(d_x_, 1, n_embd_, d_q8_, nullptr, nullptr, 0, s, lead_fm_);
-            basalt::kernels::quantize_q8_1_rows(d_x_, 1, n_embd_, d_q8_, s, lead_fm_);
-            basalt::kernels::native_expert_grouped(L, (const unsigned long long*) none, none, none, none, none, 1, 1, d_q8_,
-                                                   d_scratch_, d_out_, s, 1);
-            basalt::kernels::native_expert_grouped(L, (const unsigned long long*) none, none, none, none, none, 1, 160, d_q8_,
-                                                   d_scratch_, d_out_, s, 1);   // and the stream-wide images (160 = kStreamWide in iq_kernels.cu)
-        }
-        basalt::kernels::native_grouped_set_dependents(dep_prev);
-        cudaFree(none);
+        if (!preload_layout(L, err)) return false;
         preloaded.push_back(L);
     }
+    On on(device_);
+    const cudaStream_t s = stream_;
     float* dst = rows_map_;
     if (!dst && h_out_ != nullptr) {
         float* dev_out = nullptr;
@@ -318,6 +298,35 @@ bool PeerExperts::preload_kernels(std::string& err) {
         cudaFree(idx);
     }
     return ck(cudaStreamSynchronize(s), "peer kernel preload", err);
+}
+
+bool PeerExperts::preload_layout(const kernels::NativeExpertLayout& L, std::string& err) {
+    On on(device_);
+    const cudaStream_t s = stream_;
+    // the empty plan the warmups run over: the count word is 0, so no entries run, but the first launch of
+    // these kernels on this device must not wait for a graph to be running beside it
+    int32_t* none = nullptr;
+    if (!ck(cudaMalloc(&none, 256), "preload plan", err)) return false;
+    if (!ck(cudaMemsetAsync(none, 0, 256, s), "preload plan", err)) { cudaFree(none); return false; }
+    const bool dep_prev = basalt::kernels::native_grouped_set_dependents(false);   // the plain images: the peer launches run plain
+    if (tile_layer(L)) {
+        basalt::kernels::PdlScope peer_plain(false);   // peer tile launches stay plain, whatever scope the caller runs in
+        basalt::kernels::moe::rows_xh(L, d_x_, 1, (uint16_t*) d_q8_, nullptr, nullptr, 0, s);
+        const basalt::kernels::moe::TilePlan w{(const unsigned long long*) none, none, none, none, none, 1};
+        basalt::kernels::moe::warm_layout(L, (int) n_expert_, w, (uint16_t*) d_q8_, (uint16_t*) d_scratch_, d_out_, s);
+    } else {
+        basalt::kernels::quantize_q8_1_rows_copy(d_x_, 1, n_embd_, d_q8_, nullptr, nullptr, 0, s, lead_fm_);
+        basalt::kernels::quantize_q8_1_rows(d_x_, 1, n_embd_, d_q8_, s, lead_fm_);
+        // Warm both the mapped reply and ordinary sector stores before the first window.
+        basalt::kernels::native_expert_grouped(L, (const unsigned long long*) none, none, none, none, none, 1, 1, d_q8_,
+                                               d_scratch_, d_out_, s, 1, L.down_sectors);
+        basalt::kernels::native_expert_grouped(L, (const unsigned long long*) none, none, none, none, none, 1, 160, d_q8_,
+                                               d_scratch_, d_out_, s, 1);   // and the stream-wide images (160 = kStreamWide in iq_kernels.cu)
+    }
+    basalt::kernels::native_grouped_set_dependents(dep_prev);
+    const bool ok = ck(cudaStreamSynchronize(s), "peer layout preload", err);
+    cudaFree(none);
+    return ok;
 }
 
 bool PeerExperts::map_activations(const float* x, std::string& err) {
@@ -659,9 +668,10 @@ bool PeerExperts::add_adapters(const kernels::NativeExpertLayout& L, bool tile, 
 }
 
 bool PeerExperts::launch_layout(int64_t layer, const kernels::NativeExpertLayout& L, const float* x, const int32_t* ids,
-                                int64_t n_tok, int64_t k, const int32_t* kind, std::string& err, float* out, bool mapped_input) {
+                                int64_t n_tok, int64_t k, const int32_t* kind, std::string& err, float* out,
+                                bool mapped_input, bool mapped_reply) {
     const bool direct = out != nullptr;
-    launched_direct_ = false;
+    launched_direct_ = mapped_down_ = false;
     launched_rows_ = 0;
     int groups = 0, rows = 0;
     if (!plan(layer, ids, n_tok, k, kind, groups, rows, err)) return false;
@@ -669,6 +679,8 @@ bool PeerExperts::launch_layout(int64_t layer, const kernels::NativeExpertLayout
     launched_rows_ = rows;
     On on(device_);
     const cudaStream_t s = stream_;
+    // Use this device's mapping for the reusable reply buffer, including the scatter fallback.
+    if (direct && out == rows_host_) out = rows_map_;
     // With direct output the caller also holds the pinned input until finish.
     if (!direct) std::memcpy(h_x_, x, (size_t) (n_tok * n_embd_) * sizeof(float));
     if (is_exl3_family(L.gu_type) || (L.gu_type <= 0 && is_stq_layer(layer))) {
@@ -716,10 +728,16 @@ bool PeerExperts::launch_layout(int64_t layer, const kernels::NativeExpertLayout
         tile_experts(L, (int) n_expert_, dm, rows, d_q8_, d_scratch_, d_out_, s);
         if (!add_adapters(L, true, d_meta_, n_tok * k, ids, k, rows, err)) return false;
     } else {
+        // Only the final store uses pair indices. Adapters need compact rows on the device.
+        const bool reply = mapped_reply && direct && L.down_sectors && !adapters_.tokens;
         const bool dep_prev = basalt::kernels::native_grouped_set_dependents(false);
-        basalt::kernels::native_expert_grouped(L, dm.ptr, dm.start, dm.count, dm.dst, dm.tok, groups, rows, d_q8_,
-                                               d_scratch_, d_out_, s);
+        basalt::kernels::native_expert_grouped(L, dm.ptr, dm.start, dm.count, reply ? dm.out_row : dm.dst, dm.tok,
+                                               groups, rows, d_q8_, d_scratch_, reply ? out : d_out_, s, 0, reply);
         basalt::kernels::native_grouped_set_dependents(dep_prev);
+        if (reply) {
+            launched_direct_ = mapped_down_ = true;
+            return true;
+        }
         if (!add_adapters(L, false, d_meta_, n_tok * k, ids, k, rows, err)) return false;
     }
     if (direct) {   // the rows straight into the host `out` (zero-copy, coalesced float4 writes)

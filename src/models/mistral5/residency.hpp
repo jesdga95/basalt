@@ -5,12 +5,35 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <initializer_list>
 #include <string>
 #include <vector>
 
 namespace basalt::models::mistral5 {
+
+// A settled host-routed pair has three independently movable slot maps. Compare blocks
+// within one layer, then resolve only changed entries in their original expert order.
+struct SlotChanges {
+    const std::vector<int32_t> &main, &old_main, &ram, &old_ram, &peer, &old_peer;
+
+    size_t next(size_t i, size_t end) const {
+        constexpr size_t block = 16, bytes = block * sizeof(int32_t);
+        while (i < end) {
+            if (end - i >= block &&
+                !std::memcmp(main.data() + i, old_main.data() + i, bytes) &&
+                !std::memcmp(ram.data() + i, old_ram.data() + i, bytes) &&
+                !std::memcmp(peer.data() + i, old_peer.data() + i, bytes)) {
+                i += block;
+                continue;
+            }
+            if (main[i] != old_main[i] || ram[i] != old_ram[i] || peer[i] != old_peer[i]) break;
+            ++i;
+        }
+        return i;
+    }
+};
 
 // A posted job owns the peer's single mailbox even when all experts are resident.
 // Settle it before deciding whether this window needs the off-card choice log.
@@ -147,11 +170,11 @@ struct ResidencyState {
 
 /// `vhead`: the head runs in its two stages (mx_vhead), 2 to the depth of a min_p list. `head` and `rows` are at most 64, so bits
 /// 15 and 7 are free for it.
-inline uint64_t single_window_graph_key(int64_t keys, bool all_on_card, int head, int rows, int vhead = 0, bool adapted = false) {
-    return ((uint64_t) keys << 18) | ((uint64_t) adapted << 17) | ((uint64_t) all_on_card << 16) | ((uint64_t) (vhead > 0) << 15) | ((uint64_t) (vhead > 1) << 7) | ((uint64_t) head << 8) | (uint64_t) rows;
+inline uint64_t single_window_graph_key(int64_t keys, bool all_on_card, int head, int rows, int vhead = 0, bool adapted = false, int profile = 0) {
+    return ((uint64_t) keys << 20) | ((uint64_t) profile << 18) | ((uint64_t) adapted << 17) | ((uint64_t) all_on_card << 16) | ((uint64_t) (vhead > 0) << 15) | ((uint64_t) (vhead > 1) << 7) | ((uint64_t) head << 8) | (uint64_t) rows;
 }
 
-inline int64_t single_window_graph_keys(uint64_t key) { return (int64_t) (key >> 18); }
+inline int64_t single_window_graph_keys(uint64_t key) { return (int64_t) (key >> 20); }
 
 constexpr int kDraftGraphSuffixBits = 10;   // eight bits for step count, RAM policy and doorbell use
 inline uint64_t draft_graph_key(int64_t keys, int steps, bool ram, bool off_card) {

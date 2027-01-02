@@ -108,6 +108,7 @@ if(BASALT_PEER_ARCH_FLAGS)
     src/kernels/cuda/iq_grouped_down.cu
     src/kernels/cuda/iq_mmvq.cu
     src/kernels/cuda/expert_plan.cu
+    src/models/mistral5/kernels/peer_projection.cu
     src/models/mistral5/kernels/peer.cu   # a decode window's exchange with a second card, whose chain runs these
     src/kernels/cuda/exl3_kernels.cu
     src/kernels/cuda/exl3_pair_rates.cu
@@ -118,6 +119,7 @@ if(BASALT_PEER_ARCH_FLAGS)
     src/kernels/cuda/quantize_act.cu
     src/kernels/cuda/wait_abort.cu
     src/kernels/cuda/sampler.cu
+    src/kernels/cuda/sampler_compact.cu
     src/kernels/cuda/elementwise.cu
     src/models/deepseek41/prefill_ffn.cu   # swiglu_split_clamped: the activation of DeepSeek's peer prompt share
     src/models/hy4flash/kernels/ops.cu     # swiglu_split_clamped: the activation of Hy4-flash's peer prompt share
@@ -131,6 +133,7 @@ endif()
 add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/expert_plan.cu
                         src/kernels/cuda/sampler.cu
+                        src/kernels/cuda/sampler_compact.cu
                         src/kernels/cuda/logprobs.cu
                         src/kernels/cuda/elementwise.cu
                         src/kernels/cuda/bf16_gemv.cu
@@ -312,7 +315,8 @@ if(BUILD_TESTING)
   target_link_libraries(peer_mapped_input_test PRIVATE tiers)
   basalt_embed_manifest(peer_mapped_input_test)
   basalt_gpu_test(NAME peer_mapped_input_test COMMAND peer_mapped_input_test)
-  set_tests_properties(peer_mapped_input_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+  basalt_gpu_test(NAME peer_mapped_reply_test COMMAND peer_mapped_input_test --sectors)
+  set_tests_properties(peer_mapped_input_test peer_mapped_reply_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 
   add_executable(peer_adapters_test tests/core/peer_adapters_test.cpp)
   target_link_libraries(peer_adapters_test PRIVATE tiers)

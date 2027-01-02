@@ -18,6 +18,7 @@
 #include "kernel_test.hpp"
 #include "latent_parity.hpp"
 #include "residual_parity.hpp"
+#include "peer_tiles_parity.hpp"
 #include "scan_parity.hpp"
 #include "moe_ring_parity.hpp"
 #include "prompt_prefill_bench.hpp"
@@ -170,6 +171,64 @@ void test_gdp() {
         expect(host(f_conv, (size_t) R * C) == host(p_conv, (size_t) R * C), "gdp_conv_prep: conv and norms are bitwise");
         expect(host(f_ab, ab.size()) == host(p_ab, ab.size()), "gdp_conv_prep: decays and betas are bitwise");
         for (void* p : {(void*) f_conv, (void*) f_ab, (void*) f_in, (void*) p_conv, (void*) p_ab}) cudaFree(p);
+    }
+    // Keep the entire reference on one device. The incoming peer suffix is tightly packed and its
+    // corresponding columns in the local copy are poisoned, so accidentally reading them cannot pass.
+    {
+        constexpr int width = 18432, gates = 1536, qb = gates / 32 * 36;
+        const auto all = rnd(4 * width, -1, 1, 122);
+        auto* full = dev(all);
+        auto* norm = dev(rnd(gates, 0.1, 1.5, 123));
+        auto *fc = zeros<float>(4 * C), *fi = zeros<float>(4 * C), *fa = dev(ab);
+        auto *tc = zeros<float>(4 * C), *ti = zeros<float>(4 * C), *ta = dev(ab);
+        auto *next = dev(S0), *want = dev(S0), *o = zeros<float>(4 * gates);
+        auto *q = zeros<uint8_t>(4 * qb), *ref = zeros<uint8_t>(4 * qb);
+        for (int rows = 1; rows <= 4; ++rows) {
+            cudaMemcpy(fa, d_ab, rows * ABW * sizeof(float), cudaMemcpyDeviceToDevice);
+            gdp_conv_prep(full, width, d_w, d_st0, rows, s, fc, fi, fa, ABW, d_al, d_dt, nullptr);
+            gdp_scan(fc, fa, ABW, d_S, want, rows, s, o, nullptr);
+            gdp_gate_norm(o, full + C, width, norm, 1e-5f, rows, s, nullptr, ref, GdpCodes::Q8_1, nullptr);
+            for (int n : {2048, 2560, 3072, 3584, 4096, 4608}) {
+                auto split = all;
+                std::vector<float> tail(rows * n);
+                for (int r = 0; r < rows; ++r) {
+                    const int end = (r + 1) * width;
+                    std::copy_n(all.data() + end - n, n, tail.data() + r * n);
+                    std::fill_n(split.data() + end - n, n, -321.f);
+                }
+                auto *local = dev(split), *remote = dev(tail);
+                auto run = [&] {
+                    if (rows == 1)
+                        asym::grid_run(local, remote, n, d_w, d_st0, rows, tc, ti, ta, d_al, d_dt, d_S, next, o, norm,
+                                       1e-5f, q, nullptr, nullptr, nullptr);
+                    else
+                        asym::fold_prep(local, remote, n, d_w, d_st0, rows, tc, ti, ta, d_al, d_dt, nullptr);
+                };
+                cudaMemcpy(ta, d_ab, rows * ABW * sizeof(float), cudaMemcpyDeviceToDevice);
+                run();
+                ck("peer suffix");
+                expect(host(tc, rows * C) == host(fc, rows * C), "peer: conv");
+                expect(host(ti, rows * C) == host(fi, rows * C), "peer: history");
+                expect(host(ta, rows * ABW) == host(fa, rows * ABW), "peer: coefficients");
+                if (rows == 1) {
+                    expect(host(next, S0.size()) == host(want, S0.size()), "peer: next state");
+                    expect(host(q, qb) == host(ref, qb), "peer: normalized Q8");
+                } else {
+                    for (int r = 0; r < rows; ++r)
+                        expect(host(local + r * width + C, gates) == host(full + r * width + C, gates), "peer: gates");
+                }
+                if (n == 3072) {
+                    const double us = time_us(run);
+                    const int bytes = (rows * (width + 2 * C) + 7 * C + (rows == 1 ? 2 * (int) S0.size() : 0)) * 4;
+                    std::printf("bench peer suffix T%d %.3f us, %.1f logical GB/s\n", rows, us, bytes / (us * 1000.));
+                }
+                cudaFree(local);
+                cudaFree(remote);
+            }
+        }
+        for (auto* p : {full, norm, fc, fi, fa, tc, ti, ta, next, want, o}) cudaFree(p);
+        cudaFree(q);
+        cudaFree(ref);
     }
     expect(test_conv_prompt(), "prompt convolution, gate, history and strided scan");
     {   // a batch window's segments in one launch each (gdp_conv_prep_segs, gdp_scan_segs): each segment the bits of its own
@@ -666,6 +725,8 @@ int main(int argc, char** argv) {
     }
     try {
         test_residual(expect);
+        test_peer_product(expect);
+        test_peer_tiles(expect);
         expect(test_latent_combine(), "latent_combine: weighted rows, normalization and offset");
         expect(test_moe_ring(), "moe_ring host visibility, masks and abort");
         test_gdp();

@@ -86,6 +86,11 @@ bool work_layout(Work& w, const Geometry& g, int R, int64_t context, PromptBuffe
 
 /// The MTP block's chain: its scratch (one row), its inputs and its graphs by draft count.
 struct Drafts {
+    // Solo and peer slots stage positions and the anchor, then read the picks and one score per pick together.
+    // Tensor sessions own a separate layout with full logprob rows.
+    static constexpr int kPicks = kMaxDrafts + 1;
+    static constexpr int kScores = kPicks + kMaxDrafts;
+    static constexpr size_t kBytes = kScores * sizeof(int32_t) + kMaxDrafts * sizeof(float);
     Work w;
     float* hin = nullptr;       // [E] the hidden state the first step reads
     float* cat = nullptr;       // [2E]
@@ -94,7 +99,7 @@ struct Drafts {
     float* logits = nullptr;    // [V]
     float *lp = nullptr, *lp_scr = nullptr;
     void* screen = nullptr;     // the head screen's scratch
-    int32_t* io = nullptr;      // [0] the first step's position, [1] its token, [2..] each draft
+    int32_t* io = nullptr;      // positions, anchor, draft IDs
     int32_t* io_h = nullptr;    // pinned
     float* lp_h = nullptr;      // pinned
     int32_t* q_ids = nullptr;   // drawn drafts (TP=2): [kMaxDrafts][4] proposal token ids per chain step
@@ -103,6 +108,9 @@ struct Drafts {
     std::map<uint64_t, core::CapturedGraph> graphs;
     std::set<uint64_t> direct;
     int pending = 0;
+    // A deferred last step may run after another slot has used the common MTP workspace.
+    float* second_row = nullptr;
+    int64_t resume_keys = 0;
 };
 
 /// What every session's work shares (they run on one stream, one call at a time): a session window's scratch,
@@ -199,6 +207,7 @@ private:
 };
 
 class Session final : public model::BatchSession {
+    bool layer_split_ = false;
 public:
     explicit Session(Mistral5Model& m) : m_(m), g_(m.local_geo()) {}
     ~Session() override;
@@ -219,15 +228,16 @@ public:
     std::vector<CardExperts> experts_by_card() const override;
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
     int max_window() const override { return m_.drafts() > 0 ? m_.drafts() + 1 : 1; }
-    int max_verify_window() const override { return w_.R; }
+    int max_verify_window() const override { return m_.slots() > 1 ? kRows : w_.R; }
     int max_lookup_window() const override {
-        return m_.drafts() == kMaxDrafts || (m_.drafts() > 0 && !m_.tp2()) ? w_.R : max_window();
+        return m_.drafts() == kMaxDrafts || (m_.drafts() > 0 && !m_.tp2()) ? max_verify_window() : max_window();
     }
     model::Result round_begin(int running) override {
         m_.batch().alone = running == 1 ? this : nullptr;
         return {};
     }
     int max_greedy_lookup_window() const override {
+        if (m_.slots() == 2 && w_.R == kSoloRows) return w_.R;
         // The verification work buffer already holds the wider window; only a greedy, unconstrained
         // lookup may use it in tensor mode below three drafts.
         return m_.tp2() && m_.slots() == 1 && m_.drafts() > 0 ? w_.R : max_lookup_window();
@@ -239,11 +249,14 @@ public:
         // belongs to the normal reservation.
         const int ceiling = std::max(max_lookup_window(), max_greedy_lookup_window());
         if (ceiling <= max_window()) return 0;
+        if (pos < 0 || pos > m_.context() - w_.R) return max_window();
         return pk_.growth(pos + w_.R) != 0 || (m_.tp2() && r1_.pk.growth(pos + w_.R) != 0) ? max_window() : 0;
     }
     bool window_cold() const override { return window_cold_; }
     double window_capture_ms() const override { return capture_ms_; }
     double off_card_expert_share() const override;
+    double short_row_cost() const override { return m_.stripe ? 0.10 : 0.; }
+    double long_row_cost() const override { return m_.stripe ? 0.225 : 0.; }
     // a short prompt reads as windows of kRows rows beside other requests (the rows of a session window)
     int prompt_fold_window() const override { return kRows; }
     int prompt_fold_rows() const override { return kRows; }
@@ -381,7 +394,7 @@ private:
     bool clear_tail_tags();
     // session.cpp
     void* alloc(size_t bytes, bool& ok);
-    bool settle(int64_t pos, std::string& err);
+    bool settle(int64_t pos, std::string& err, int32_t anchor = -1, bool* prepared = nullptr);
     void running_view(core::RunningState& st) const;
     /// The cells of `positions` positions backed (and the state with the first): false with `err`, `refused` when the
     /// pool or the card is short (nothing changed).
@@ -424,12 +437,12 @@ private:
     void sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,
               float* out, bool xq = false, int state = -1, int64_t prompt_end = 0);
     void sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
-                   bool keys_only, bool xq = false, int state = -1);
+                   bool history_only, bool xq = false, int state = -1, int64_t keys = 0);
     void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out);
     void experts_beside(Work& w, int rows);
     void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool beside = false, bool behind = false);
     void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const BlockWeights* next = nullptr,
-                    bool overlap = false);
+                    bool overlap = false, const Mx8& gdp_prefix = {});
     const int32_t* moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
     void decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids);
     int chunk_from() const;
@@ -439,7 +452,7 @@ private:
     bool prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err,
                       const model::PrefillCallbacks& callbacks, int base,
                       const model::PrefillImageSpan* images = nullptr, int n_images = 0,
-                      const model::PrefillTextSpan* text = nullptr, int64_t kv_end = 0);
+                      const model::PrefillTextSpan* text = nullptr, int64_t kv_end = 0, int read_tokens = 0);
     bool prompt_end(std::string& err, bool defer_peer = false);
     bool can_resize() const;
     bool sync_experts(std::string& err);
@@ -448,13 +461,14 @@ private:
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, cudaStream_t st, std::string& err,
                         bool* compact = nullptr);
     // session_mtp.cpp
-    bool mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err);
+    bool mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err, int32_t anchor = -1, bool* prepared = nullptr);
     /// While a draft_batch settles its slots, a slot's history rows join the batch's one call (false: no room, run them now).
     bool history_queue(int64_t pos0, int rows, const int32_t* next, const float* h);
     bool history_flush(std::string& err);
-    void draft_chain(int n, int64_t keys);
+    void draft_chain(int n, int64_t keys, int start, bool pause, bool prepared = false);
+    model::Result draft_segment(int n, int64_t keys, int start, bool pause, bool prepared = false);
     /// The checks before a chain of `n` drafts at `pos` (its state settled to pos): the drafts it can make (0: none).
-    model::Result draft_ready(int64_t pos, int& n);
+    model::Result draft_ready(int64_t pos, int& n, int32_t anchor = -1, bool* prepared = nullptr);
     void draft_rows(int rows, int n, int64_t keys);
 
     // session_tp2.cpp: --gpu-mode tensor; the second card's own buffers, streams and state (the first card's are the

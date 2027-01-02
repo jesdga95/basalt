@@ -1,5 +1,17 @@
 // tests/program/batch_plan_test_windows.inc - prompt_windows() and tail_window() extracted from batch_plan_test.cpp.
 
+void independent_lookup() {
+    using basalt::program::serve::only_decoder;
+    struct Slot { bool active, partial; };
+    bool ok = true;
+    for (int mask = 0; mask < 32; ++mask) {
+        const std::vector<Slot> slots{{bool(mask & 1), bool(mask & 2)}, {bool(mask & 4), bool(mask & 8)}};
+        for (int b = 0; b < 2; ++b)
+            ok &= only_decoder(slots, b, mask & 16) == (mask == (b == 0 ? 1 : 4));
+    }
+    check(ok, "both decoder positions exclude a partial, live or admitting companion");
+}
+
 void prompt_windows() {
     using basalt::program::serve::prompt_window_queue;
     struct Slot { bool active, stop; bool swapped = false; };

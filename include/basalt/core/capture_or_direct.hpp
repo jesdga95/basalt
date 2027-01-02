@@ -17,11 +17,18 @@ enum class CaptureRun { Captured, Direct, Failed };
 /// When requested, record the end of capture and instantiation before submitting the first replay.
 template <class Graph, class Stream, class Body, class Recover>
 CaptureRun capture_or_direct(Graph& graph, Stream stream, Body&& body, Recover&& recover, std::string& err,
-                             std::chrono::steady_clock::time_point* capture_end = nullptr) {
+                             std::chrono::steady_clock::time_point* capture_end = nullptr,
+                             typename Graph::Priority priority = Graph::Priority::Launch) {
     bool captured = graph.begin(stream, err);
     if (captured) {
-        body();
-        captured = graph.end(stream, err);
+        try {
+            body();
+        } catch (...) {
+            // A failed copy can throw while the shared stream is still recording.
+            graph.discard();
+            throw;
+        }
+        captured = graph.end(stream, err, priority);
     }
     if (captured) {
         if (capture_end) *capture_end = std::chrono::steady_clock::now();

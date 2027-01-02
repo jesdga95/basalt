@@ -177,7 +177,8 @@ bool PromptPath::issue(int l, int rows, cudaStream_t st, std::string& err) {
     return true;
 }
 
-void PromptPath::start(cudaStream_t st) {
+void PromptPath::start(cudaStream_t st, int first_rows, int total) {
+    read_.reset();
     first_pending_ = staging_ && m_.geo().n_moe > 0 && !routed_;
     pass_rows_ = 0;
     if (staging_ && routed_) {   // the first layer's experts have the blocks before its choices to arrive
@@ -188,6 +189,10 @@ void PromptPath::start(cudaStream_t st) {
     cudaEventRecord(done_[0], st);   // the previous pass has finished reading both buffers
     cudaEventRecord(done_[1], st);
     timed_rows_ = 0;
+    if (first_rows && total >= 300 && total <= 14000 && m_.stripe && begin_peer_read(first_rows, total > 2500)) {
+        pass_timed_ = first_pending_ = false;
+        return;
+    }
     pass_timed_ = pass_ev_[1] && cudaEventRecord(pass_ev_[0], st) == cudaSuccess;
 }
 

@@ -152,6 +152,27 @@ __device__ __forceinline__ float route_mac(float a, float b, float c) {
     return v;
 }
 
+// Split the sums among lanes while keeping each item's 16, 8, 4, 2, 1 FTZ butterfly.
+// Each group of 32 / P lanes finishes one item.
+template <int P>
+__device__ __forceinline__ float route_scatter(float (&v)[P], int lane) {
+    static_assert(P == 8 || P == 16);
+    int d = 16;
+#pragma unroll
+    for (int n = P; n > 1; n /= 2, d /= 2) {
+        const bool upper = (lane & d) != 0;
+#pragma unroll
+        for (int i = 0; i < n / 2; i++) {
+            const float send = upper ? v[i] : v[i + n / 2];
+            const float keep = upper ? v[i + n / 2] : v[i];
+            v[i] = route_sum(keep, __shfl_xor_sync(~0u, send, d));
+        }
+    }
+#pragma unroll
+    for (int tail = 16 / P; tail; tail >>= 1) v[0] = route_sum(v[0], __shfl_xor_sync(~0u, v[0], tail));
+    return v[0];
+}
+
 template <int NT, int R, int Tiles>
 __global__ void __launch_bounds__(512, 2)
 router_latent_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int nt, float scale,
@@ -172,18 +193,34 @@ router_latent_kernel(const float* __restrict__ logits, const float* __restrict__
     const int r0 = ((b - nt - tile * blocks) * 2 + half) * R;
     x += tile * NT * 3072;
     y += tile * NT * 768;
+    // Pin immutable weight loads before the wait and activation loads after it.
     uint32_t wd[R][6];
 #pragma unroll
     for (int r = 0; r < R; ++r)
 #pragma unroll
-        for (int i = 0; i < 6; ++i) wd[r][i] = reinterpret_cast<const uint32_t*>(w + (r0 + r) * 3072)[t + i * 256];
+        for (int i = 0; i < 6; ++i) {
+            const auto* p = reinterpret_cast<const uint32_t*>(w + (r0 + r) * 3072) + t + i * 256;
+            if constexpr (Tiles == 1)
+                asm volatile("ld.global.u32 %0, [%1];" : "=r"(wd[r][i]) : "l"(p) : "memory");
+            else
+                wd[r][i] = *p;
+        }
     pdl_wait();
-    float acc[items] = {};
+    // Pad the three-token butterfly in registers only.
+    constexpr bool scatter = R == 4 && Tiles == 1;
+    constexpr int slots = scatter && items == 12 ? 16 : items;
+    float acc[slots] = {};
 #pragma unroll
     for (int i = 0; i < 6; ++i) {
         float2 v[NT];
 #pragma unroll
-        for (int k = 0; k < NT; ++k) v[k] = reinterpret_cast<const float2*>(x + k * 3072)[t + i * 256];
+        for (int k = 0; k < NT; ++k) {
+            const auto* p = reinterpret_cast<const float2*>(x + k * 3072) + t + i * 256;
+            if constexpr (Tiles == 1)
+                asm volatile("ld.global.v2.f32 {%0, %1}, [%2];" : "=f"(v[k].x), "=f"(v[k].y) : "l"(p) : "memory");
+            else
+                v[k] = *p;
+        }
 #pragma unroll
         for (int r = 0; r < R; ++r) {
             const float a = __uint_as_float(wd[r][i] << 16), d = __uint_as_float(wd[r][i] & 0xffff0000u);
@@ -197,12 +234,18 @@ router_latent_kernel(const float* __restrict__ logits, const float* __restrict__
     // mmvf_warp_sum's xor butterfly, then the eight warp results in the original's second tree (its two zero-lane steps
     // included).
     __shared__ float part[2][items][9];
+    if constexpr (scatter) {
+        constexpr int lanes = 32 / slots;
+        const float s = route_scatter(acc, lane);
+        if (lane % lanes == 0 && lane / lanes < items) part[half][lane / lanes][t >> 5] = s;
+    } else {
 #pragma unroll
-    for (int j = 0; j < items; ++j) {
-        float s = acc[j];
+        for (int j = 0; j < items; ++j) {
+            float s = acc[j];
 #pragma unroll
-        for (int d = 16; d; d >>= 1) s = route_sum(s, __shfl_xor_sync(~0u, s, d));
-        if (lane == 0) part[half][j][t >> 5] = s;
+            for (int d = 16; d; d >>= 1) s = route_sum(s, __shfl_xor_sync(~0u, s, d));
+            if (lane == 0) part[half][j][t >> 5] = s;
+        }
     }
     __syncthreads();
     if (t < items) {

@@ -1,4 +1,4 @@
-// tests/model/batch_check_test.cpp - the batch check (model/batch_check.hpp) on a fake session, three modes, CPU only.
+// tests/model/batch_check_test.cpp - the batch check (model/batch_check.hpp) on a fake session, CPU only.
 // sound: a window's state moves at once. late commit: a window's commit is applied only by the next window or batch, and a
 // prompt read from position 0 does not apply it, so a commit left open lands in the next prompt's state (the fault of the
 // settle fix). late commit after batch calls only: alone windows are sound, so the alone passes repeat; the commit of a batch
@@ -24,7 +24,7 @@ void check(bool ok, const char* what) {
 // overwrite: a split pipeline's stage 1 reads the card-1 hand-off buffer when its rows are kept, so a stage 0 that runs
 // beside it (the overlapped pass) has already overwritten the buffer, and the stage 1 rows differ. The staged pass, with
 // no stage 0 in between, reads its own values and stays bitwise the company pass.
-enum class Mode { Sound, Narrow, LateCommit, LateAfterBatch, Overwrite };
+enum class Mode { Sound, Narrow, LateCommit, LateAfterBatch, Overwrite, FourthRow };
 
 constexpr int kVocab = 32;
 constexpr int kCap = 4;
@@ -39,6 +39,7 @@ class Fake;
 
 struct Engine {
     Mode mode = Mode::Sound;
+    int cap = kCap;
     bool last_batch = false;                 // the last window call was decode_batch (not decode_window)
     std::vector<std::pair<Fake*, uint64_t>> pending;   // commits not yet applied: session and its window's digest
     uint64_t card1[kCap] = {};               // the card-1 hand-off buffer of a split pipeline, shared by the calls
@@ -48,8 +49,11 @@ class Fake : public ModelSession {
 public:
     Fake(Engine& e, int id) : e_(e), id_(id) {}
 
-    int batch_rows() const override { return kCap; }
-    int max_window() const override { return e_.mode == Mode::Narrow && id_ < 2 ? id_ + 1 : 3; }
+    int batch_rows() const override { return e_.cap; }
+    int max_window() const override {
+        if (e_.mode == Mode::FourthRow) return 4;
+        return e_.mode == Mode::Narrow && id_ < 2 ? id_ + 1 : 3;
+    }
     bool split_pipeline_capable() const override { return true; }
     bool split_pipeline_overlap_check() const override { return true; }
 
@@ -97,6 +101,9 @@ public:
         apply_pending();
         e_.last_batch = true;
         for (int i = 0; i < n; ++i) static_cast<Fake*>(sessions[i])->compute(reqs[i]);
+        // A bad fourth pick in the trailing segment only when the second session leads.
+        if (e_.mode == Mode::FourthRow && id_ == 1 && n == 2 && reqs[0].n_tokens == 4 && reqs[1].n_tokens == 4)
+            reqs[1].row_tokens[3] ^= 1;
         return {};
     }
 
@@ -177,6 +184,22 @@ bool contains(const std::string& s, const char* what) { return s.find(what) != s
 }  // namespace
 
 int main() {
+    for (int cap : {1, 7, 8}) {
+        Engine e;
+        e.cap = cap;
+        e.mode = Mode::FourthRow;
+        Fake a(e, 0), b(e, 1);
+        ModelSession* ss[] = {&a, &b};
+        BatchCheck out;
+        const Result r = check_batch(ss, 2, make_prompt(), 3, kVocab, out);
+        if (cap == 1)
+            check(!r.ok(), "no shared windows cannot establish parity");
+        else if (cap == 7)
+            check(r.ok() && out.compared > 0 && !out.failed(), "a pair respects its shared row limit");
+        else
+            check(r.ok() && out.differ == 1 && out.unstable == 0 && out.control_differ == 0 && out.failed(),
+                  "a fourth-row mismatch with the leader reversed fails the batch check");
+    }
     {
         BatchCheck out;
         const Result r = run(Mode::Sound, out);

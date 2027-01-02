@@ -1,6 +1,7 @@
 // tests/program/batch_plan_test.cpp - a round's windows over a batch's rows: each slot's rows of the cap by its drafts'
 // chances or max-min fair over its own window, and the first-fit groups that run as one batch (CPU).
 #include "program/serve/batch_plan.hpp"
+#include "program/serve/lone_lookup.hpp"
 #include "program/serve/prompt_window.hpp"
 #include "basalt/model/prefill_yield.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -207,6 +208,7 @@ bool sound(const std::vector<int>& rows, const Groups& g, int cap) {
 }  // namespace
 
 int run_batch_plan_test() {
+    independent_lookup();
     prompt_windows();
     prompt_yield();
     tail_window();

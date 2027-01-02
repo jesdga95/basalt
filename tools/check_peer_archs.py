@@ -19,10 +19,17 @@ REFUSE = ("ernie55", "inkling2", "qwen35")
 NOT_THERE = {
     "src/kernels/cuda/adapter_experts.cu": "the start refuses factors for routed experts beside an older peer",
     "src/kernels/cuda/moe_tile.cu": "PeerExperts takes the tiles on Blackwell only (tile_layer)",
+    "src/models/mistral5/kernels/peer_read.cu": "PromptPath::begin_peer_read checks sm_120 on both devices",
     "src/models/qwen4exp/kernels/dec_moe_peer_tile.cu": "dec_moe_peer_tile_ok asks the card",
     "src/prefill/moe_mxfp8.cu": "Prefill::set_peer keeps MXFP8 prompts on the main card",
     "src/prefill/moe_stq.cu": "StqPeerPrefill enables PAIR1 block-MMA on sm_120+ peers only",
     "src/prefill/q8_gemm.cu": "the main card's prompt products",
+}
+
+# Only this caller guards the vocabulary mirror. Keep checking other users of the same kernels.
+GUARDED = {
+    ("src/kernels/cuda/mx_vhead.cu", "src/models/mistral5/peer_calibrate.cpp"):
+        "Stripe::prepare_vocab checks cuda_cc_is_ours before allocating or probing the helper suffix",
 }
 
 
@@ -44,7 +51,8 @@ def main():
     if not listed or not hosts:
         sys.exit("peer archs: no peer list in cmake/core_libs.cmake, or no object of the peer's code in the build")
     bad = {(owner[s], f) for f in hosts for s in nm(objs[f], "-u") if s in owner}
-    bad = sorted((cu, f) for cu, f in bad if cu not in listed and cu not in NOT_THERE)
+    bad = sorted((cu, f) for cu, f in bad
+                 if cu not in listed and cu not in NOT_THERE and (cu, f) not in GUARDED)
     for cu, f in bad:
         print(f"peer archs: {f} uses {cu}, which is not in the peer list of cmake/core_libs.cmake.", file=sys.stderr)
     if bad:

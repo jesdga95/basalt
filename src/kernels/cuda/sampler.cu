@@ -46,18 +46,15 @@
 #include <vector>
 #include "basalt/log.hpp"
 
-// One translation unit on purpose.  A .cu file is one CUDA module, and a module loads as a whole at the first use of
-// any of its kernels (the engine loads kernels lazily).  The .cuh parts are this file's sections by role, included
-// where the section stands; a part built as a .cu of its own would load at its own first use, which can fall inside
-// a decode window.
-
+// Keep the full sort, wide fallback and penalties together. The independent
+// compact path needs only shared bit ordering, masking and row counters.
+// Use a separate small module to avoid resolving unrelated radix kernels.
 #include "sampler_common.cuh"
 #include "sampler_greedy.cuh"
 #include "sampler_tail.cuh"
 #include "sampler_split.cuh"
 #include "sampler_sort.cuh"
 #include "sampler_wide.cuh"
-#include "sampler_compact.cuh"
 
 namespace basalt::kernels {
 

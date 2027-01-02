@@ -361,7 +361,8 @@ rows.
   session runs windows of one to three rows up to its own draft limit. With drafting off it runs one row per window.
   Each session runs alone twice, reading the prompt from position 0 each time. The check reports any session whose
   results differ between these two runs. It then repeats the same windows with all sessions starting fresh and batched
-  in order, in reverse order and in pairs. Every pick and each window's logits must match the solo run bit for bit. A
+  in order, in reverse order and in pairs. When both sessions support four rows and the batch fits eight,
+  the check also runs two four-row windows together in both orders. Every pick and each window's logits must match the solo run bit for bit. A
   window is compared only with one that followed the same windows: a session's state moves with each window it runs, so a
   solo window and a batch window run one after the other on the same state are not comparable.
   The control pass reruns the company pass from a fresh start and must match it bitwise: it shows a late commit.

@@ -5,6 +5,7 @@
 #include "batch_plan.hpp"
 #include "err_line.hpp"
 #include "logprobs.hpp"
+#include "lone_lookup.hpp"
 #include "prompt_parts.hpp"
 #include "state.hpp"
 
@@ -515,7 +516,18 @@ bool Runtime::batch_round() {
         return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
     };
     const int batch_cap = slot_session(act[0]).batch_rows();
-    if (batch_cap <= 0) {
+    // The wider work belongs to decode_window, never to decode_batch. Recheck ownership after every round.
+    const auto independent_lookup = [&] {
+        if (!lone_round || bs.size() != 2 || !lookup_prompt_rows || any_reading ||
+            !only_decoder(bs, act[0], request_active || admit_hold)) return false;
+        const int b = act[0];
+        const auto& sl = bs[(size_t) b];
+        const auto& sp = slot_sampling[(size_t) b];
+        return sp.greedy && sp.think_temperature <= 0.f && sl.sfx && !sl.gate && !sl.script_guard.on &&
+               !sl.active_adapter() && (!sl.guard || !sl.guard->on()) && sl.lp_top < 0 && sl.imgs.empty() &&
+               sl.bias.empty() && slot_session(b).max_greedy_lookup_window() > batch_cap;
+    };
+    if (batch_cap <= 0 || independent_lookup()) {
         if (act.size() >= 2 && !any_reading && all_act_pipe_ok()) {
             if (!split_pipe_) split_pipe_.reset(new SplitPipe());
             std::vector<int> sa{act[0]}, sb{act[1]};
