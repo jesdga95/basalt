@@ -38,6 +38,7 @@ struct ToolForm {
     /// Optional, with call_start: the thinking's recipient. After a call drafted there another tag can repeat indefinitely. A
     /// reply does not end before it has begun a message to somebody else, nor in an open header.
     std::string think_to;
+    std::vector<std::string> text_recipients;   ///< non-tool channels of a message reply
     bool calls_share_block = false;                   ///< several calls in one call_open .. call_close, joined by a newline
     std::string trigger;                              ///< the text that starts a call: the lazy trigger
     /// A regex in place of `trigger`, for a call whose start is told apart only by what follows a shared opening; the

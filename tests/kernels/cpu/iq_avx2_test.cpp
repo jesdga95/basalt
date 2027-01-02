@@ -148,10 +148,11 @@ int main(int argc, char** argv) {
         return 0;
     }
     const bool vnni = cpu::cpu_avxvnni_ok();
+    const bool vnni_i8 = vnni && cpu::cpu_avxvnni_int8_ok();
     const bool bmi2 = cpu::cpu_bmi2_fast_ok();
     const bool avx512 = cpu::cpu_avx512_ok();
-    std::printf("iq_avx2_test: %s, AVX-VNNI %s, fast BMI2 %s\n", cpu::cpu_name().c_str(), vnni ? "yes" : "no",
-                bmi2 ? "yes" : "no");
+    std::printf("iq_avx2_test: %s, AVX-VNNI %s, AVX-VNNI-INT8 %s, fast BMI2 %s\n", cpu::cpu_name().c_str(),
+                vnni ? "yes" : "no", vnni_i8 ? "yes" : "no", bmi2 ? "yes" : "no");
     int bad = 0, compared = 0;
     std::mt19937 rng(11);
     std::normal_distribution<float> nd(0.f, 1.f);
@@ -162,6 +163,9 @@ int main(int argc, char** argv) {
         bad += frozen_rows("bmi2", cpu::iq256_gu_rows_bmi2, cpu::iq256_rows_bmi2, false, cpu::iq256_gu_rows_base,
                            cpu::iq256_rows_base);
     if (vnni) bad += frozen_rows("vnni", cpu::iq256_gu_rows_vnni, cpu::iq256_rows_vnni, false);
+    if (vnni_i8)
+        bad += frozen_rows("vnni_i8", cpu::iq256_gu_rows_vnni_int8, cpu::iq256_rows_vnni_int8, false,
+                           cpu::iq256_gu_rows_base, cpu::iq256_rows_base);
 
     // ---- gate/up and plain dot rows (Q8_K activations)
     for (int type : {16, 17, 18, 21, 22, 23}) {
@@ -201,6 +205,17 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
+                if (vnni_i8) {
+                    cpu::iq256_gu_rows_vnni_int8(type, blob.data(), f.gu_row, f.up_off, H, ap, nt, fv, 0, FF);
+                    cpu::iq256_rows_vnni_int8(type, blob.data(), f.gu_row, H, ap, nt, dv, 0, FF);
+                    for (int t = 0; t < nt; ++t) {
+                        ++compared;
+                        if (std::memcmp(fb[t], fv[t], FF * 4) || std::memcmp(db[t], dv[t], FF * 4)) {
+                            std::printf("MISMATCH (vnni_i8) type %d nt %d mode %d token %d\n", type, nt, mode, t);
+                            ++bad;
+                        }
+                    }
+                }
                 if (type == 18 || type == 21 || type == 22) {   // the gathering kernels against the half-at-a-time decode
                     std::vector<std::vector<float>> g0(nt, std::vector<float>(FF)), gm(nt, std::vector<float>(FF)),
                         o0(nt, std::vector<float>(FF)), om(nt, std::vector<float>(FF));
@@ -211,22 +226,27 @@ int main(int argc, char** argv) {
                     }
                     cpu::iq256_gu_rows_mode_base(0, type, blob.data(), f.gu_row, f.up_off, H, ap, nt, g0p, 0, FF);
                     cpu::iq256_rows_mode_base(0, type, blob.data(), f.gu_row, H, ap, nt, o0p, 0, FF);
-                    const int rungs = (vnni ? 2 : 1) + (bmi2 ? 1 : 0);
+                    const int rungs = (vnni ? 2 : 1) + (bmi2 ? 1 : 0) + (vnni_i8 ? 1 : 0);
                     for (int v = 0; v < rungs; ++v) {
                         const bool use_vnni = vnni && v == 1;
+                        const bool use_i8 = vnni_i8 && v == rungs - 1;
                         auto gu_fn = v == 0 ? cpu::iq256_gu_rows_mode_base
+                                            : use_i8 ? cpu::iq256_gu_rows_mode_vnni_int8
                                             : use_vnni ? cpu::iq256_gu_rows_mode_vnni : cpu::iq256_gu_rows_mode_bmi2;
                         auto dot_fn = v == 0 ? cpu::iq256_rows_mode_base
+                                             : use_i8 ? cpu::iq256_rows_mode_vnni_int8
                                              : use_vnni ? cpu::iq256_rows_mode_vnni : cpu::iq256_rows_mode_bmi2;
-                        const char* tag = v == 0 ? "base" : use_vnni ? "vnni" : "bmi2";
-                        gu_fn(1, type, blob.data(), f.gu_row, f.up_off, H, ap, nt, gmp, 0, FF);
-                        dot_fn(1, type, blob.data(), f.gu_row, H, ap, nt, omp, 0, FF);
-                        for (int t = 0; t < nt; ++t) {
-                            ++compared;
-                            if (std::memcmp(g0p[t], gmp[t], FF * 4) || std::memcmp(o0p[t], omp[t], FF * 4)) {
-                                std::printf("MISMATCH type %d nt %d mode %d token %d: gathered rows (%s) against mode 0\n",
-                                            type, nt, mode, t, tag);
-                                ++bad;
+                        const char* tag = v == 0 ? "base" : use_i8 ? "vnni_i8" : use_vnni ? "vnni" : "bmi2";
+                        for (int m = (v == 0 ? 1 : 0); m <= 1; ++m) {
+                            gu_fn(m, type, blob.data(), f.gu_row, f.up_off, H, ap, nt, gmp, 0, FF);
+                            dot_fn(m, type, blob.data(), f.gu_row, H, ap, nt, omp, 0, FF);
+                            for (int t = 0; t < nt; ++t) {
+                                ++compared;
+                                if (std::memcmp(g0p[t], gmp[t], FF * 4) || std::memcmp(o0p[t], omp[t], FF * 4)) {
+                                    std::printf("MISMATCH type %d nt %d mode %d token %d: mode %d rows (%s) against base mode 0\n",
+                                                type, nt, mode, t, m, tag);
+                                    ++bad;
+                                }
                             }
                         }
                     }
@@ -567,14 +587,17 @@ int main(int argc, char** argv) {
                         for (int t = 0; t < nt; ++t) tr->vec_dot(kBenchCols, &op2[t][row], 0, dr, 0, hp2[t], 0, 1);
                     }
                 const double ggml_us = (now_ms() - t0) * 1e3 / reps;
-                for (int v = 0; v < (vnni ? 2 : 1); ++v) {
-                    auto fn = v ? cpu::iq_exact_256_rows_vnni : cpu::iq_exact_256_rows_base;
+                const int n_var = 1 + (vnni ? 1 : 0) + (vnni_i8 ? 1 : 0);
+                for (int v = 0; v < n_var; ++v) {
+                    auto fn = v == 0 ? cpu::iq_exact_256_rows_base
+                                     : v == 1 ? cpu::iq_exact_256_rows_vnni : cpu::iq_exact_256_rows_vnni_int8;
+                    const char* lbl = v == 0 ? "base" : v == 1 ? "vnni" : "vnni_i8";
                     fn(type, dblob.data(), df.d_row, kBenchCols, hp2, nt, op2, 0, kBenchRows);
                     t0 = now_ms();
                     for (int r = 0; r < reps; ++r) fn(type, dblob.data(), df.d_row, kBenchCols, hp2, nt, op2, 0, kBenchRows);
                     const double us = (now_ms() - t0) * 1e3 / reps;
                     std::printf("  bench down type %2d (%dx%d) nt=%d %s: ggml %7.1f us, exact %7.1f us (%.2fx, %.2f GB/s)\n",
-                                type, kBenchRows, kBenchCols, nt, v ? "vnni" : "base", ggml_us, us, ggml_us / us,
+                                type, kBenchRows, kBenchCols, nt, lbl, ggml_us, us, ggml_us / us,
                                 (double) dblob.size() / us / 1e3);
                 }
             }

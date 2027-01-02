@@ -1,0 +1,48 @@
+{
+  "submitter": "Constantin",
+  "date": "2026-12-30",
+  "commit": "9aa42c6093",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 575,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 28.9,
+      "sm_mhz": 2880,
+      "mem_mhz": 13801
+    },
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 575,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 28.9,
+      "sm_mhz": 2917,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 92,
+  "cpu": "AMD Ryzen 9 9950X, 16 cores",
+  "ram_gbps": 73.5,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "ple_io": "direct",
+  "prefill_16k_tps": 33219.1,
+  "prefill_64k_tps": 37526.5,
+  "decode_tps": 1450.2,
+  "decode_conv_tps": 900.3,
+  "decode_struct_tps": 1968.7,
+  "decode_prose_tps": 721.5,
+  "accept_conv_pct": 61.0,
+  "accept_struct_pct": 93.6,
+  "accept_prose_pct": 52.6,
+  "draft_len_conv": 3.1,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.2,
+  "engine_args": "--gpu 0,1 --gpu-mode tensor --max-context 66661 --kv int8"
+}

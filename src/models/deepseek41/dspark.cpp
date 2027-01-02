@@ -33,8 +33,7 @@ std::vector<std::vector<int>> dspark_kept_experts(const std::vector<std::pair<in
     return out;
 }
 
-std::unique_ptr<DsparkDrafter> DsparkDrafter::create(const DsModel& main, int device, const std::string& ranking, int keep,
-                                                     int windows, std::string& err) {
+std::unique_ptr<DsparkDrafter> DsparkDrafter::create(const DsModel& main, int device, int windows, std::string& err) {
     core::OnDevice g(device);
     auto i = std::make_unique<Impl>(main);
     i->device = device;
@@ -43,7 +42,7 @@ std::unique_ptr<DsparkDrafter> DsparkDrafter::create(const DsModel& main, int de
     i->batch_cap = std::clamp(n_win, 1, kDsparkMaxBatchSlots);
     i->mws_rows = std::min(i->batch_cap * kT, 20);
     try {
-        if (!i->load(main.pack().dspark, ranking, keep, err)) return nullptr;
+        if (!i->load(main.pack().dspark, err)) return nullptr;
     } catch (const std::exception& e) {
         err = std::string("dspark: ") + e.what();
         return nullptr;

@@ -87,7 +87,7 @@ model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
     if (req_ && req_->draft && !pack_.dspark.empty()) {
         uint64_t dsp = 0;
         std::string derr;
-        if (dspark_weight_bytes(pack_, req_->draft_experts, req_->profile_dir, dsp, derr)) {
+        if (dspark_weight_bytes(pack_, draft_expert_selection_, dsp, derr)) {
             // on the head card the drafter reads its output matrix in place, on card 0 it carries a copy (dspark_load.cpp)
             split_dsp_head_ = dsp + kDrafterScratch;
             const TensorRef* ow = pack_.find("output.weight");
