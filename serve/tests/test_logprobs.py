@@ -73,6 +73,23 @@ class FakeService:
 
 
 class Channels(unittest.TestCase):
+    def test_allowed_tools_remap_stream_and_logprobs(self):
+        from serve.api.openai import chat_tool_choice
+
+        choice = {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": "bash"}]}
+        req = {"tool_choice": choice, logprobs.REQUEST_KEY: 0}
+        declared = [{"name": "read"}, {"name": "bash"}]
+        offered, mode, _ = chat_tool_choice(req, declared)
+        self.assertEqual((offered, mode), ([{"name": "bash"}], "auto"))
+        chunks = list(openai_chunks(FakeService(), req, [1, 2], True, offered, 64, None))
+        calls = [call for c in chunks for ch in c["choices"] for call in ch["delta"].get("tool_calls", [])]
+        self.assertEqual([(c["index"], c["function"]["name"]) for c in calls], [(0, "bash")])
+        result = openai_collect(iter(chunks))["choices"][0]
+        self.assertEqual(result["finish_reason"], "tool_calls")
+        self.assertEqual(result["logprobs"]["tool_calls"], [{"index": 0, "content": [lp("<call")]}])
+        with self.assertRaises(ValueError):
+            chat_tool_choice(req, [{"name": "read"}])
+
     def test_reasoning_and_tool_calls(self):
         r = openai_collect(openai_chunks(FakeService(), {logprobs.REQUEST_KEY: 0}, [1, 2], True, [], 64, None))
         part = r["choices"][0]["logprobs"]
