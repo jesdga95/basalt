@@ -24,6 +24,7 @@ from xml.etree import ElementTree
 from serve.api._office_sheets import _numbers, _sheet
 from serve.api.pdf_fonts import add_character_maps
 from serve.api.pdf_png import stored_png
+from serve.api.symbol_fonts import named, signs, used, word_fonts
 from serve.api.word_math import M as _M, written as equation
 from serve.api.word_numbers import write_numbers
 from serve.engine.image_source import _WS, IMAGE_MAX_BYTES, ImageRefused, ImageSources, load_image
@@ -611,8 +612,11 @@ def _xlsx_text(text: str) -> str:
 
 def _text_of_node(node, tag: str) -> str:
     """The text below `node`, without the phonetic readings Excel keeps beside words, such as the kana of a Japanese name."""
+    if len(node) == 1 and node[0].tag == tag:                          # most strings
+        return _xlsx_text(node[0].text or "")
     readings = {t for reading in node.iter(f"{_S}rPh") for t in reading.iter(tag)}
-    return "".join([_xlsx_text(t.text or "") for t in node.iter(tag) if t not in readings])
+    fonts = {t: font.get("val") for run in node.iter(f"{_S}r") if (font := run.find(f"{_S}rPr/{_S}rFont")) is not None for t in run.findall(tag)}
+    return "".join([signs(_xlsx_text(t.text or ""), *[fonts.get(t)] * 3) for t in node.iter(tag) if t not in readings])
 
 
 def _pptx(root) -> str:
@@ -637,8 +641,21 @@ def _pptx(root) -> str:
             if not within(copy, first):
                 forms[:] = [copy] if within(first, copy) else [first, copy]
 
+    symbols = used(font.get("typeface") for kind in ("latin", "sym") for font in root.iter(f"{_A}{kind}"))
+
     def words(p) -> str:
-        return "".join("\n" if n.tag == f"{_A}br" else n.text or "" for n in p.iter() if n.tag in (f"{_A}t", f"{_A}br"))
+        if not symbols:
+            return "".join("\n" if n.tag == f"{_A}br" else n.text or "" for n in p.iter() if n.tag in (f"{_A}t", f"{_A}br"))
+        out, fonts = [], (None, None, None)
+        for n in p.iter():
+            if n.tag in (f"{_A}r", f"{_A}fld"):
+                latin, sym = (font.get("typeface") if (font := n.find(f"{_A}rPr/{_A}{kind}")) is not None else None for kind in ("latin", "sym"))
+                fonts = latin, latin, sym or latin              # PowerPoint takes only the private characters from `sym`
+            elif n.tag == f"{_A}t":
+                out.append(signs(n.text or "", *fonts))
+            elif n.tag == f"{_A}br":
+                out.append("\n")
+        return "".join(out)
 
     def cell(tc) -> str:
         return " ".join(" ".join(map(words, tc.iter(f"{_A}p"))).split())
@@ -729,15 +746,17 @@ def _docx(root, notes: dict, counted: bool = True) -> str:
         return f" [{kind}{f' by {author}' if author else number}: {text}]" if text else ""
 
     texts = (f"{_W}t", f"{_M}t")                                            # built once: words() runs for every element
+    symbols = root is not None and used(name for font in root.iter(f"{_W}rFonts") for name in font.attrib.values())
 
     def read(node) -> str:
         words(node, out := [])
         return "".join(out)
 
     def words(node, out: list[str]) -> None:
+        low, high = word_fonts(node) if symbols and node.tag == f"{_W}r" else (None, None)
         for child in node:
             if child.tag in texts:
-                out.append(child.text or "")
+                out.append(signs(child.text or "", low, high, high) if low or high else child.text or "")
             elif child.tag in (f"{_W}tab", f"{_W}ptab"):
                 out.append("\t")
             elif child.tag == f"{_W}noBreakHyphen":
@@ -746,6 +765,8 @@ def _docx(root, notes: dict, counted: bool = True) -> str:
                 out.append("\n")
             elif child.tag in marks:
                 out.append(note(child))
+            elif child.tag == f"{_W}sym":
+                out.append(named(child.get(f"{_W}char"), child.get(f"{_W}font")))
             elif child.tag == f"{_W}p":              # a text box's, anchored in the paragraph: lines of their own
                 if out and not out[-1].endswith("\n"):
                     out.append("\n")

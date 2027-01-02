@@ -5,6 +5,7 @@
 #include "basalt/program/script_guard.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -15,7 +16,23 @@ enum class WindowGuardStatus : uint8_t {
     ok = 0,
     script_failed,
     grammar_failed,
+    no_scores,
 };
+
+/// Whether a row of logits is no answer: it holds a NaN, or its finite scores are all equal or none.  A NaN ahead of the
+/// head gives either (a head that reads a quantized input can answer all zeros); -inf is an unused or banned row's.
+inline bool row_without_scores(const std::vector<float>& lg) {
+    float lo = INFINITY, hi = -INFINITY;
+    for (const float v : lg) {
+        if (std::isnan(v)) return true;
+        if (std::isfinite(v)) { lo = std::min(lo, v); hi = std::max(hi, v); }
+    }
+    return lo >= hi;
+}
+
+/// The error of a request with such a row.
+inline constexpr const char* kNoScores =
+    "the model gave no usable scores for the next token (a computation on the GPU went wrong)";
 
 /// Verifies `out[e0 .. a]` against `script_guard` and `gguard` (either or both may be inactive), updating `out`,
 /// `emit_a`, `a`, `grammar_dead`, `grammar_resamples`, and both guards' states strictly along the accepted prefix.
@@ -27,6 +44,10 @@ enum class WindowGuardStatus : uint8_t {
 ///   `pending_utf8_bias` when `utf8_len > 0`) and advances `script_guard` across the committed redraw token.
 /// - If grammar redraw resumes a speculative suffix (`window[miss + 1] == gtok`), subsequent iterations verify the
 ///   resumed rows with both `script_guard` and `gguard`.
+///
+/// Before either: a greedy pick is token 0 for a row without scores (row_without_scores), so a pick of 0 has its row
+/// read.  Among equal scores a sampled pick, or one with a logit bias or a penalty, can be any token, which goes unseen.
+/// The accepted rows are looked at again after the guards, which can redraw a pick as 0 or accept more rows.
 template <typename ScanEndFn, typename CanContinueFn, typename ResampleFn, typename CopyLogitsFn>
 WindowGuardStatus check_window_guards(
     ScriptGuard& script_guard,
@@ -48,6 +69,16 @@ WindowGuardStatus check_window_guards(
     CanContinueFn&& can_continue,
     ResampleFn&& resample_row,
     CopyLogitsFn&& copy_logits) {
+    std::vector<float> lg;
+    const auto lacks_scores = [&] {   // rows [e0, emit_a]
+        for (int i = e0; i <= emit_a; ++i) {
+            if (out[i] != 0) continue;
+            lg.resize((size_t) n_vocab);
+            if (copy_logits(i, lg) && row_without_scores(lg)) return true;
+        }
+        return false;
+    };
+    if (lacks_scores()) return WindowGuardStatus::no_scores;
     const bool has_grammar = gguard != nullptr && gguard->on();
     if (!has_grammar) {
         if (script_guard.on && script_vocab != nullptr) {
@@ -58,6 +89,7 @@ WindowGuardStatus check_window_guards(
                     })) {
                 return WindowGuardStatus::script_failed;
             }
+            if (lacks_scores()) return WindowGuardStatus::no_scores;
         }
         return WindowGuardStatus::ok;
     }
@@ -163,8 +195,9 @@ WindowGuardStatus check_window_guards(
         while (a < T - 1 && window[a + 1] == out[a]) ++a;
         emit_a = a;
         scan_from = miss + 1;
+        if (lacks_scores()) return WindowGuardStatus::no_scores;   // before a redraw hides a resumed row's 0
     }
-    return WindowGuardStatus::ok;
+    return lacks_scores() ? WindowGuardStatus::no_scores : WindowGuardStatus::ok;
 }
 
 }  // namespace basalt::program::serve

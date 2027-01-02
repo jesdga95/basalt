@@ -1,0 +1,39 @@
+{
+  "submitter": "VershinaStudio",
+  "date": "2027-01-01",
+  "commit": "a0d455ba9c",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Muse-Glimmer-1.5-30B",
+  "gpus": [
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 200,
+      "pcie": "3.0 x8",
+      "h2d_gbps": 7.1,
+      "sm_mhz": 2992,
+      "mem_mhz": 16801
+    }
+  ],
+  "ram_gib": 32,
+  "cpu": "AMD Ryzen 7 5700X, 8 cores",
+  "ram_gbps": 50.8,
+  "os": "Windows",
+  "quant": "STQ_PAIR1",
+  "kv": "int8",
+  "prefill_16k_tps": 2312.8,
+  "prefill_64k_tps": 2087.4,
+  "decode_tps": 247.3,
+  "decode_conv_tps": 110.3,
+  "decode_struct_tps": 595.7,
+  "decode_prose_tps": 81.9,
+  "accept_conv_pct": 19.6,
+  "accept_struct_pct": 96.1,
+  "accept_prose_pct": 12.6,
+  "draft_len_conv": 15.0,
+  "draft_len_struct": 24.9,
+  "draft_len_prose": 15.0,
+  "engine_args": "--gpu 0 --max-context 65742 --kv int8",
+  "notes": "STQ 3.50 bpw, attention 4.00 bpw, STQ PAIR1 DFlash 2 drafter"
+}
