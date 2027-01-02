@@ -127,22 +127,24 @@ if(BUILD_TESTING)
     set_property(TEST model_layering APPEND PROPERTY LABELS cpu)
     if(BASALT_MODEL_QWEN4EXP OR BASALT_MODEL_MUSEGLIMMER)
       find_program(_pdl_cuobjdump NAMES cuobjdump HINTS "${CUDAToolkit_BIN_DIR}" NO_CACHE)
+      function(basalt_pdl_test name)
+        # Mixed targets also contain host objects that cuobjdump cannot disassemble.
+        set(objects)
+        foreach(target IN LISTS ARGN)
+          list(APPEND objects "$<FILTER:$<TARGET_OBJECTS:${target}>,INCLUDE,[.]cu[.]o$>")
+        endforeach()
+        add_test(NAME ${name} COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_pdl_order.py
+                 --cuobjdump ${_pdl_cuobjdump} ${objects} COMMAND_EXPAND_LISTS)
+        set_property(TEST ${name} APPEND PROPERTY LABELS cpu)
+      endfunction()
     endif()
-    # no load before a programmatic dependent's grid dependency wait reads more than the audited data: the shared
-    # and Qwen4 kernels' SASS against tools/pdl_order.allow (no GPU)
+    # Check pre-wait loads against the audited data in tools/pdl_order.allow (no GPU).
     if(BASALT_MODEL_QWEN4EXP)
-      add_test(NAME pdl_order COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_pdl_order.py
-               --cuobjdump ${_pdl_cuobjdump}
-               $<TARGET_OBJECTS:kernels> $<TARGET_OBJECTS:kernels_tile> $<TARGET_OBJECTS:model_qwen4exp_kernels>
-               $<TARGET_OBJECTS:model_qwen4exp_peer> $<TARGET_OBJECTS:model_qwen4exp_peer_tiles>
-               COMMAND_EXPAND_LISTS)
-      set_property(TEST pdl_order APPEND PROPERTY LABELS cpu)
+      basalt_pdl_test(pdl_order kernels kernels_tile model_qwen4exp_kernels
+                      model_qwen4exp_peer model_qwen4exp_peer_tiles)
     endif()
-    if(BASALT_MODEL_MUSEGLIMMER)   # Muse Glimmer's own kernels and the shared dense STQ kernels, against the same list
-      add_test(NAME pdl_order_museglimmer COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_pdl_order.py
-               --cuobjdump ${_pdl_cuobjdump} $<TARGET_OBJECTS:museglimmer_kernels>
-               $<TARGET_OBJECTS:stq_dense_kernels> COMMAND_EXPAND_LISTS)
-      set_property(TEST pdl_order_museglimmer APPEND PROPERTY LABELS cpu)
+    if(BASALT_MODEL_MUSEGLIMMER)
+      basalt_pdl_test(pdl_order_museglimmer museglimmer_kernels stq_dense_kernels)
     endif()
   endif()
   # the logit_bias protocol key: what parses and what is refused (host only)
