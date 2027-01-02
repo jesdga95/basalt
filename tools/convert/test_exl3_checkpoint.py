@@ -3,7 +3,6 @@
     python3 -m unittest discover -s tools/convert -p 'test_exl3_checkpoint.py'"""
 import base64
 import json
-import multiprocessing
 import os
 import subprocess
 import sys
@@ -324,8 +323,19 @@ class NgramSourceTest(unittest.TestCase):
 
 
 class Exl3CheckpointTest(unittest.TestCase):
+    def test_model_q_model_shards_are_refused(self):
+        for renamed in ((1, 2), (2,)):
+            with self.subTest(renamed=renamed), tempfile.TemporaryDirectory() as tmp:
+                d = Path(tmp)
+                make(d)
+                for i in renamed:
+                    shard = d / f"model-{i:05d}-of-00002.safetensors"
+                    shard.rename(d / shard.name.replace("model-", "model-q-model-"))
+                with self.assertRaises(S.ConvertError):
+                    E.Exl3Checkpoint(d)
+
     def test_blobs_hold_the_checkpoint_weights(self):
-        with tempfile.TemporaryDirectory() as tmp, multiprocessing.Pool(2) as pool:
+        with tempfile.TemporaryDirectory() as tmp, S.worker_pool(2) as pool:
             d = Path(tmp)
             arrays = make(d)
             ex = E.Exl3Experts(E.Exl3Checkpoint(d))
@@ -522,7 +532,7 @@ class PlainTensorTest(unittest.TestCase):
         return d, x.astype(np.float32)
 
     def test_rows_are_quantized_like_bf16_ones(self):
-        with tempfile.TemporaryDirectory() as tmp, multiprocessing.Pool(2) as pool:
+        with tempfile.TemporaryDirectory() as tmp, S.worker_pool(2) as pool:
             for dt in ("F16", "F32"):
                 d, x = self.dense(tmp, dt)
                 d._check_sources()

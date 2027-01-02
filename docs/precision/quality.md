@@ -20,7 +20,11 @@ refuses it.
 
 - `--route-tail-skip [R]`: in a decode window, an expert no GPU holds is neither copied nor computed when every entry of the window
   that names it ranks R or lower by router weight (0-based of the model's k routed experts). Its entries get weight 0; the other
-  weights stay as the router gave them (no renormalisation). R is 1 to k-1, lower drops more; the flag alone is k-1.
+  weights stay as the router gave them (no renormalisation). R is 1 to k-1, lower drops more; the flag alone is k-1. When all
+  off-GPU experts fit in RAM (`file_frac == 0`), this rule is exact. When off-GPU experts spill to disk (`file_frac > 0`), it
+  progressively shifts a per-token linear and L2 energy budget (single constant `0.5`, bounded against `w_R` and `sum_{r>=R} w_r^2`)
+  from RAM misses (`rank >= R`) to weaker disk misses (`rank > 0`, lightest first), always keeping rank 0 and backing off RAM drops
+  in tokens that already dropped disk misses.
 - `--route-prior [LAMBDA]`: a decode window picks its top k as if every expert a GPU holds had LAMBDA added to the score the
   router ranks by: the log probability for a softmax router (Flash-Next), the biased score `s + bias` for a sqrt-softplus or
   sigmoid one (DeepSeek, Hy4, ERNIE-5.5). The weights stay the router's own scores of the picked experts, normalised over the picks as the

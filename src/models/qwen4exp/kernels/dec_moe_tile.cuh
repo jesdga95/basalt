@@ -38,6 +38,7 @@ __device__ void dm_tile_experts(std::true_type, DmShared& sm, const uint16_t* xh
     P.n_groups = &sm.ng;
     P.dst = sm.dst;
     P.tok = sm.tok;
+    P.one_tile = sm.ntile == sm.ng;
     if (tid == 0) sm.stop = 0;
     __syncthreads();
     const int nt = sm.ntile;   // the caller counted the tiles

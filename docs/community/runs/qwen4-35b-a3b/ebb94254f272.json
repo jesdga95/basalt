@@ -1,0 +1,40 @@
+{
+  "submitter": "niniblade",
+  "date": "2027-01-01",
+  "commit": "4eeb6c4e2c",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5060 Laptop GPU",
+      "vram_gib": 8,
+      "power_w": 107,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 28.7,
+      "sm_mhz": 3067,
+      "mem_mhz": 12001
+    }
+  ],
+  "ram_gib": 31,
+  "cpu": "Intel Core Ultra 7 255HX, 20 cores",
+  "ram_gbps": 78.3,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "ple_io": "direct",
+  "prefill_16k_tps": 6389.5,
+  "prefill_64k_tps": 6981.7,
+  "decode_tps": 204.8,
+  "decode_conv_tps": 168.5,
+  "decode_struct_tps": 225.4,
+  "decode_prose_tps": 151.7,
+  "accept_conv_pct": 61.6,
+  "accept_struct_pct": 93.2,
+  "accept_prose_pct": 48.7,
+  "draft_len_conv": 2.8,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.4,
+  "ssd_experts": 0,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

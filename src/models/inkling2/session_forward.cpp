@@ -1,5 +1,6 @@
 // src/models/inkling2/session_forward.cpp - a session's forward: scratch allocation, layer visits, the side lanes, the head and the batch's admit and complete.
 #include "models/inkling2/session_internal.hpp"
+#include "basalt/core/cuda_error.hpp"
 
 namespace basalt::models::inkling2 {
 
@@ -161,6 +162,15 @@ void Session::run_layer(const Visit& v, const float* hid, const float* const* bl
                         (uint64_t) Lx.down_off & ~(uint64_t) 15, x.pf_sink_, k.pf_st);
         k.pf_on = true;
     };
+    // the output projection into L2 while the attention runs, on the fill side stream; a deep full-attention visit's
+    // keys and values would push it out before it is read, and a wide window's attention loses more to the fill's reads
+    // than the projection gains
+    if (k.out_blocks > 0 && rows <= Scratch::kOutFillRows && !defer_guess) {
+        k.fl_on = k.fl_pending = true;   // before anything that can fail, so the join and the drain cover it
+        if (cudaEventRecord(k.fl_ev, k.stream) != cudaSuccess || cudaStreamWaitEvent(k.fl_st, k.fl_ev, 0) != cudaSuccess)
+            throw std::runtime_error("inkling2: the output projection fill's fork failed");
+        l2_fill(w.out, out_bytes(), k.out_blocks, x.fl_sink_, k.fl_st);
+    }
     if (has_prev_guess && !defer_guess) launch_guess_prefetch();
     // convolutions, clips, caches (the attention prepares them)
     ap.pos = x.pos_d_;
@@ -325,11 +335,15 @@ void Session::run_layer(const Visit& v, const float* hid, const float* const* bl
     mf.resid = x.resid_;
     mf.out = out;
     mf.tap = tap;
-    // the next visit's input projection into L2 on its own side stream, from when the card's experts are done
-    // through the merge's wait on the CPU pool; it only reads, and joins with the other side streams
+    // the next visit's input projection into L2 on its own side stream: through the merge's wait on the CPU pool, or
+    // beside the down half when the card holds every expert; it only reads, and joins with the other side streams
     const auto fill_next = [&] {
+        // a card without the guesses: a wide window's read-ahead of its experts would push the projection out
+        if (!k.guess_pf && !guess) return;
         if (k.fl_blocks <= 0 || vi + 1 >= (int) g_.visits.size() || m_.card_of(g_.visits[(size_t) vi + 1].layer) != card)
             return;
+        // a bf16 trunk's planes are not what decode reads, so there is nothing to fill for it
+        if (m_.layer(g_.visits[(size_t) vi + 1].layer).proj_bf16 != nullptr) return;
         k.fl_on = k.fl_pending = true;   // before anything that can fail, so the join and the drain cover it
         if (cudaEventRecord(k.fl_ev, k.stream) != cudaSuccess || cudaStreamWaitEvent(k.fl_st, k.fl_ev, 0) != cudaSuccess)
             throw std::runtime_error("inkling2: the projection fill's fork failed");
@@ -345,6 +359,8 @@ void Session::run_layer(const Visit& v, const float* hid, const float* const* bl
             fork_open_ = false;
             experts_finish(ec, mf, rows, k.stream);
         } else {
+            // On cards that already prefetch guessed experts, leave the down pass the full read bandwidth.
+            if (!k.guess_pf) fill_next();
             experts_down(ec, mf, rows, k.stream);
         }
     } else {   // Q8_0 / other native expert formats (e.g. DQ8 packs' layers 20-23)
@@ -529,21 +545,23 @@ bool Session::drain_fills() noexcept {
     return out;
 }
 
-// The projection fill's grid on `device`: two blocks a multiprocessor, or 0 when its L2 is smaller than a projection and
-// the most a visit's guess or read-ahead requests together (that many experts' gate and up parts, any layer). A size
-// screen only: nothing keeps the filled lines in L2.
-int Session::fill_blocks(int device) const {
+// The multiprocessors of `device` when its L2 holds `bytes` of a projection beside the most a visit's guess requests (that
+// many experts' gate and up parts, any layer; a card that leaves the guess out needs no room for it), else 0. A card
+// without the guess still reads experts ahead for wide windows, and fill_next leaves those windows out. A size screen
+// only: nothing keeps the filled lines in L2.
+int Session::fill_sms(int device, size_t bytes) const {
     int sms = 0, l2 = 0;
     if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
         cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, device) != cudaSuccess)
         return 0;
     size_t guess = 0;
-    for (int l = 0; l < g_.n_layers; ++l) {
-        const LayerWeights& w = m_.layer(l);
-        const bk::NativeExpertLayout Lx = bk::native_expert_layout(w.gu_type, w.d_type, g_.n_embd, g_.n_ff_exp);
-        guess = std::max(guess, (size_t) std::max(Scratch::kGuessExperts, kAheadExperts) * (size_t) Lx.down_off);
-    }
-    return proj_bytes() + guess <= (size_t) l2 ? 2 * sms : 0;
+    if (guess_prefetch_fits(device))
+        for (int l = 0; l < g_.n_layers; ++l) {
+            const LayerWeights& w = m_.layer(l);
+            const bk::NativeExpertLayout Lx = bk::native_expert_layout(w.gu_type, w.d_type, g_.n_embd, g_.n_ff_exp);
+            guess = std::max(guess, (size_t) std::max(Scratch::kGuessExperts, kAheadExperts) * (size_t) Lx.down_off);
+        }
+    return bytes + guess <= (size_t) l2 ? sms : 0;
 }
 
 // A card's side streams join its window stream.
@@ -570,9 +588,19 @@ void Session::join_sides(Lane& k) {
 void Session::cross(int from, const Segment& sg, int rows) {
     Lane& a = lane_[from];
     Lane& b = lane_[sg.card];
-    const size_t n = (size_t) rows * g_.n_embd, slot = (size_t) sh_->max_rows * g_.n_embd;
+    const size_t n = (size_t) rows * g_.n_embd;
     join_sides(a);
     cudaSetDevice(a.device);
+    if (sh_->peer || sh_->same_dev) {
+        // UVA device-to-device copy uses direct peer DMA when peer access is enabled and stays capture-safe in graphs.
+        for (Buf buf : sg.pull)
+            cudaMemcpyAsync(b.x->role_[(int) buf], a.x->role_[(int) buf], n * 4, cudaMemcpyDeviceToDevice, a.stream);
+        cudaEventRecord(a.hand, a.stream);
+        cudaSetDevice(b.device);
+        cudaStreamWaitEvent(b.stream, a.hand, 0);
+        return;
+    }
+    const size_t slot = (size_t) sh_->max_rows * g_.n_embd;
     for (size_t i = 0; i < sg.pull.size(); ++i)
         cudaMemcpyAsync(sh_->hand + i * slot, a.x->role_[(int) sg.pull[i]], n * 4, cudaMemcpyDeviceToHost, a.stream);
     cudaEventRecord(a.hand, a.stream);
@@ -582,11 +610,19 @@ void Session::cross(int from, const Segment& sg, int rows) {
         cudaMemcpyAsync(b.x->role_[(int) sg.pull[i]], sh_->hand + i * slot, n * 4, cudaMemcpyHostToDevice, b.stream);
 }
 
-// DSPARK HOOK: a second-card visit's input rows to the drafter's tap on the first card (through a page-locked slot of
-// its own beyond the crossings').
+// DSPARK HOOK: a second-card visit's input rows to the drafter's tap on the first card (direct peer copy when
+// available, or through a page-locked slot beyond the crossings').
 void Session::tap_across(int t, const float* rows_dev, int rows) {
     Lane& a = lane_[1];
     const size_t n = (size_t) rows * g_.n_embd;
+    if (sh_->peer || sh_->same_dev) {
+        cudaMemcpyAsync(dspark_.tap(t), rows_dev, n * 4, cudaMemcpyDeviceToDevice, a.stream);
+        cudaEventRecord(a.hand, a.stream);
+        cudaSetDevice(m_.device());
+        cudaStreamWaitEvent(stream_, a.hand, 0);
+        cudaSetDevice(a.device);
+        return;
+    }
     float* slot = sh_->hand + (size_t) (sh_->tap_slot0 + t) * sh_->max_rows * g_.n_embd;
     cudaMemcpyAsync(slot, rows_dev, n * 4, cudaMemcpyDeviceToHost, a.stream);
     cudaEventRecord(a.hand, a.stream);
@@ -719,7 +755,7 @@ bool Session::complete(cudaError_t synced) {
 model::Result Session::end_call(const char* failed) {
     const cudaError_t synced = core::window_sync::host_sync(stream_);
     const bool kept = complete(synced);
-    if (synced != cudaSuccess) return {model::Status::Error, std::string("inkling2: ") + failed};
+    if (synced != cudaSuccess) return {model::Status::Error, core::cuda_error_message("inkling2", failed, synced)};
     if (!kept) return {model::Status::Error, "inkling2: the CPU experts were stopped"};
     return {};
 }
@@ -727,7 +763,7 @@ model::Result Session::end_call(const char* failed) {
 bool Session::check(std::string& err) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        err = std::string("CUDA: ") + cudaGetErrorString(e);
+        err = "CUDA: " + core::cuda_error_text(e);
         return false;
     }
     return true;
