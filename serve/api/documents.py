@@ -462,19 +462,18 @@ def _scan_of(page, min_pixels: int) -> str | None:
         return None
     best, size, over = _largest(page, images)
     if over and size < MIN_PICTURE_PIXELS:
-        pngs = {k: v for k, v in over.items() if isinstance(v, bytes)}
-        jpegs = {k: v for k, v in over.items() if not isinstance(v, bytes)}
-        if pngs:
-            large, pixels, _ = _largest(page, pngs, IMAGE_MAX_PIXELS)
-            if pixels > size:
-                best, size = large, pixels
-        if jpegs:
+        apply_configuration = None
+        if any(not isinstance(v, bytes) for v in over.values()):
             with contextlib.suppress(ImportError):     # the pypdf of an externally managed Python may lack the setting
                 from pypdf import apply_configuration
-                with apply_configuration(image_maximum_buffer_size=4 * IMAGE_MAX_PIXELS):    # 4 bytes for a colour pixel
-                    large, pixels, _ = _largest(page, jpegs, IMAGE_MAX_PIXELS)
-                if pixels > size:
-                    best, size = large, pixels
+        if apply_configuration is not None:
+            with apply_configuration(image_maximum_buffer_size=4 * IMAGE_MAX_PIXELS):    # 4 bytes for a colour pixel
+                large, pixels, _ = _largest(page, over, IMAGE_MAX_PIXELS)
+        else:
+            pngs = {k: v for k, v in over.items() if isinstance(v, bytes)}
+            large, pixels, _ = _largest(page, pngs, IMAGE_MAX_PIXELS) if pngs else (None, 0, {})
+        if pixels > size:
+            best, size = large, pixels
     if best is None or size < min_pixels:
         return None
     data, pil = best
