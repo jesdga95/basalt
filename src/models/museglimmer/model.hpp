@@ -201,6 +201,12 @@ struct SingleCardPlacement {
     void try_map_draft_selectors(const Pack& pack, std::optional<uint64_t> host_pinnable);
 };
 
+// Only fixed device KV lacks a later fallback. Auto can shrink the chunk and host KV can
+// reduce staging, so their initial estimate cannot justify slower mapped selector reads.
+inline bool allow_selector_offload(const model::LoadRequest& req) {
+    return req.draft && !req.kv_host_vmm && !req.kv_host_vmm_auto;
+}
+
 /// Pure single-card embedding placement decision from precomputed byte budgets (no CUDA calls; CPU-testable).
 /// `host_pinnable`: known page-locked host RAM budget in bytes, or nullopt when unknown.
 SingleCardPlacement decide_single_card_placement(const Pack& pack, uint64_t packed_weights, uint64_t workspace,

@@ -303,9 +303,7 @@ SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::Lo
         free_vram,
         vram_known,
         embd_pinnable,
-        // Only fixed device KV lacks a later fallback. Auto can shrink the chunk and host KV can
-        // reduce staging, so their initial estimate cannot justify slower mapped selector reads.
-        drafter && !req.kv_host_vmm && !req.kv_host_vmm_auto);
+        allow_selector_offload(req));
 }
 
 static uint64_t auto_attach_margin(int slots) { return slots > 1 ? kAutoUncounted : 0; }
