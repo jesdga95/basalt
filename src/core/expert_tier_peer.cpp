@@ -218,6 +218,7 @@ int32_t ExpertTier::oldest_peer_slot(int layer, uint64_t& best_stamp, uint16_t& 
 }
 
 bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
+    if (unique_leased(layer, e)) return false;
     const bool exact_peer = exact_places(layer) || (peer_compact_ && has_per_expert(layer));
     if (homes_.peer == 0 || lead_on_ || (exact_peer && !home_swaps_) || ram_in_flight(layer, e))
         return false;
@@ -348,7 +349,8 @@ void ExpertTier::upgrade_peer_to_main(int layer, const int32_t*, int) {
     int best_gain = 0;
     for (int64_t s = lo; s < lo + homes_.peer; ++s) {
         const int e = peer_owner_[(size_t) s];
-        if (e < 0 || e >= n_expert_ || stamp_[base + e] == tick_ || res_[base + e] >= 0 || ram_in_flight(layer, e))
+        if (e < 0 || e >= n_expert_ || stamp_[base + e] == tick_ || res_[base + e] >= 0 || ram_in_flight(layer, e) ||
+            unique_leased(layer, e))
             continue;
         const int lv_e = (int) looks_[base + e];
         if (lv_e < min_margin) continue;
@@ -379,7 +381,9 @@ void ExpertTier::upgrade_peer_to_main(int layer, const int32_t*, int) {
     uint16_t rep_looks = 0;
     uint64_t rep_stamp = 0;
     for (int r = 0; r < n_expert_; ++r) {
-        if (!pinned(layer, r) || res_[base + r] >= 0 || stamp_[base + r] == tick_ || ram_in_flight(layer, r)) continue;
+        if (!pinned(layer, r) || res_[base + r] >= 0 || stamp_[base + r] == tick_ || ram_in_flight(layer, r) ||
+            unique_leased(layer, r))
+            continue;
         const uint64_t r_bytes = blob_bytes_at(layer, r);
         if (exact_peer && r_bytes != out_bytes) continue;
         const uint16_t rl = looks_[base + r];

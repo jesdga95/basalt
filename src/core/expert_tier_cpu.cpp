@@ -185,6 +185,13 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
     const std::vector<uint64_t>& used = visit_reads_ ? visited_ : stamp_;
     const uint16_t* looks = ram_looks(base);
     const uint64_t recent_span = core::policy::recent_look_span(n_layers_);
+    const auto evictable = [&](int e) {
+        const size_t idx = base + (size_t) e;
+        if (!unique_leased_.empty() && unique_leased_[idx] != 0) return false;
+        for (int i = 0; i < k; ++i)
+            if (ids[i] == e) return false;
+        return true;
+    };
     // With size classes: a place that holds the blob, from a failed read, from the free ones past the spare the homes
     // leave to, from a fitting victim, or the spare itself. -1: the CPU reads the blob from the mapped file.
     const auto class_place = [&](int e) -> int32_t {
@@ -201,10 +208,8 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
         int32_t s = (size_t) layer < vacant_ram_.size() ? take(vacant_ram_[(size_t) layer]) : -1;
         if (s < 0 && free.size() > 1) s = take(free);
         if (s >= 0) return s;
-        const int v = looks
-            ? core::policy::pick_fitting_victim_by_use(&ram_idx_[base], &used[base], looks, n_expert_, ids, k,
-                                                       tick_, recent_span, need, cap_of)
-            : core::policy::pick_fitting_victim(&ram_idx_[base], &used[base], n_expert_, ids, k, need, cap_of);
+        const int v = core::policy::pick_fitting_victim_by_use(&ram_idx_[base], &used[base], looks, n_expert_, tick_,
+                                                               recent_span, need, cap_of, evictable);
         return v >= 0 ? std::exchange(ram_idx_[base + v], -1) : take(free);
     };
     read_layer_ = layer;
@@ -234,9 +239,9 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
             slot = vacant_ram_[(size_t) layer].back();
             vacant_ram_[(size_t) layer].pop_back();
         } else {
-            const int v = looks
-                ? core::policy::pick_victim_by_use(&ram_idx_[base], &used[base], looks, n_expert_, ids, k, tick_, recent_span)
-                : core::policy::pick_victim(&ram_idx_[base], &used[base], n_expert_, ids, k);
+            const int v = core::policy::pick_fitting_victim_by_use(
+                &ram_idx_[base], &used[base], looks, n_expert_, tick_, recent_span, 0,
+                [](int32_t) { return uint64_t{0}; }, evictable);
             if (v < 0) continue;   // every place holds one of `ids`: the CPU reads this one from the mapped file
             slot = ram_idx_[base + v];
             ram_idx_[base + v] = -1;

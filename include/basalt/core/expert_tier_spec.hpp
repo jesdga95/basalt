@@ -70,6 +70,9 @@ struct ExpertTierSpec {
         return peer < peer_reserves_mib.size() ? peer_reserves_mib[peer] : peer_reserve_mib;
     }
     int expert_cache = 0;
+    /// Opt-in exclusive tier: every main-card slot is a unique expert home, with no copies of RAM experts. The main
+    /// card takes all slots a copies-only tier would hold; RAM expert homes and the file tier are planned from that.
+    bool unique_homes = false;
     uint64_t resident_budget = 0;
     int pool_workers = 0;
     kernels::cpu::PoolAffinity pool_affinity = kernels::cpu::PoolAffinity::All;

@@ -55,7 +55,7 @@ uint64_t ExpertTier::held_bytes(int layer) const {
 uint64_t ExpertTier::ram_span(int layer) const {
     if (has_place_off(layer)) return place_off_[(size_t) layer].back();
     return (s_.layers[(size_t) layer].blob_bytes + core::policy::place_slack(homes_)) *
-           (uint64_t) (cover_ + (ram_moves() ? 1 : 0));
+           (uint64_t) (cover_ + (ram_moves() ? 1 + unique_swap_ : 0));
 }
 
 int32_t ExpertTier::free_place(int layer, uint64_t bytes) const {
@@ -145,7 +145,9 @@ bool ExpertTier::ram_in_flight(int layer, int e) const {
 
 bool ExpertTier::ram_evictable(int layer, int v) const {
     const size_t idx = (size_t) layer * n_expert_ + (size_t) v;
-    return ram_idx_[idx] >= 0 && stamp_[idx] != tick_ && !(visit_reads_ && visited_[idx] == visits_) && !ram_in_flight(layer, v);
+    return ram_idx_[idx] >= 0 && stamp_[idx] != tick_ && !(visit_reads_ && visited_[idx] == visits_) &&
+           !ram_in_flight(layer, v) &&
+           (unique_leased_.empty() || !unique_leased_[idx]);
 }
 
 uint64_t ExpertTier::max_home_place_cap(int layer) const {
@@ -163,6 +165,7 @@ uint64_t ExpertTier::max_home_place_cap(int layer) const {
 }
 
 int32_t ExpertTier::take_home_place(int layer, int incoming_e, uint64_t need_bytes) {
+    if (unique_leased(layer, incoming_e)) return -1;
     if (!tiered_ram(layer)) return take_place(layer, need_bytes);
     const auto cap_of = [&](int32_t p) { return place_cap(layer, p); };
     const auto take = [&](std::vector<int32_t>& places) -> int32_t {

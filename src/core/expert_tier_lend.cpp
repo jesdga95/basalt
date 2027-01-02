@@ -3,6 +3,7 @@
 #include "basalt/core/expert_tier.hpp"
 
 #include "basalt/core/deferred_restore.hpp"
+#include "basalt/core/ram_classes.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/direct_file.hpp"
@@ -377,6 +378,13 @@ bool ExpertTier::lend(uint64_t bytes, bool scratch, uint64_t preserve, int stage
     std::string why;
     if (!core::device_memory(-1, free_b, total_b, why)) return false;
     free_b += lent_bytes_;
+    if (uses_unique_homes()) {
+        // Unique homes have no RAM copy: the generic copies lend would drop them off the card with nowhere to go.
+        // Only the RAM runway lends them, and without one the prompt keeps its chunk beside the homes instead.
+        if (unique_swap_ <= 0 || homes_.file <= 0) return false;
+        const uint64_t need = bytes + free_floor_ > free_b ? bytes + free_floor_ - free_b : 0;
+        return lend_unique(need);
+    }
     return core::lend_with_deferred_cancel(
         has_deferred_restore(), [&] { return finish_deferred_restore(/*cancel_queued=*/true); },
         [&] { return free_b >= bytes + free_floor_; },
@@ -567,6 +575,10 @@ bool ExpertTier::reclaim_slots(std::string& err, bool restore_lent, bool* no_roo
         err = s_.name + ": failed to finish restoring the VRAM expert tier";
         return false;
     }
+    if (!unique_lent_.empty()) {
+        if (!restore_unique_lent(err)) return false;
+        return true;
+    }
     if (lent_bytes_) {
         ++backing_epoch_;
         lent_bytes_ = 0;
@@ -667,8 +679,13 @@ bool ExpertTier::reclaim_slots(std::string& err, bool restore_lent, bool* no_roo
             }
             log_take_back(s_.area.c_str(), "ext lent", now_mapped - mapped, lent, free_b, ok, e);
         }
-        if (restore_lent && fill_reads_.is_open()) seed_direct_ext();   // from recall_, then the profile: no RAM to restore from
-        else if (restore_lent && !restore(true)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
+        if (restore_lent && fill_reads_.is_open()) {
+            seed_direct_ext();   // from recall_, then the profile: no RAM to restore from
+        } else if (restore_lent) {
+            if (!restore(true)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
+        } else if (uses_unique_homes() && homes_.file > 0) {
+            if (!restore(false)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
+        }
         if (ext_tail_zeroed && cudaStreamSynchronize(copy_stream_) != cudaSuccess) {
             err = s_.name + ": cannot sync reclaimed ext tail zeroing";
             return false;

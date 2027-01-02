@@ -37,6 +37,12 @@ const uint8_t* ExpertTier::slot_ptr(int32_t slot) const {
 }
 
 void ExpertTier::apply(const Pending& p) {
+    if (unique_leased(p.layer, p.expert) || (p.out >= 0 && unique_leased(p.layer, p.out))) {
+        basalt::log::error(s_.area.c_str(), "tier claim landed on a lent unique home (layer %d expert %d out %d)", p.layer,
+                          p.expert, p.out);
+        tier_failed_ = true;
+        return;
+    }
     const size_t in = (size_t) p.layer * n_expert_ + p.expert;
     res_[in] = p.slot;
     busy_[(size_t) p.slot] = 0;
@@ -50,6 +56,12 @@ void ExpertTier::apply(const Pending& p) {
 }
 
 void ExpertTier::apply(const PeerMove& m) {
+    if (unique_leased(m.layer, m.in) || (m.out >= 0 && unique_leased(m.layer, m.out))) {
+        basalt::log::error(s_.area.c_str(), "peer move touched a lent unique home (layer %d in %d out %d)", m.layer, m.in,
+                          m.out);
+        tier_failed_ = true;
+        return;
+    }
     const size_t base = (size_t) m.layer * n_expert_;
     core::PeerExperts* p = peers_[(size_t) m.card].get();   // m.slot is that card's local slot
     p->admit(m.layer, m.out, -1);
@@ -314,7 +326,7 @@ ExpertTier::Source ExpertTier::locate(int layer, int e) const {
 
 bool ExpertTier::retain_staged(int layer, int e, const uint8_t* staged, const std::vector<int32_t>& offsets, cudaStream_t stream) {
     const size_t base = (size_t) layer * n_expert_;
-    if (frozen() || homes_.main || tier_failed_ || !pinned(layer, e) || res_[base + e] >= 0) return true;
+    if (frozen() || homes_.main || tier_failed_ || unique_leased(layer, e) || !pinned(layer, e) || res_[base + e] >= 0) return true;
     const uint64_t bytes = blob_bytes_at(layer, e);
     const int64_t lo = base_lo_[(size_t) layer];
     for (int64_t s = lo + live_n(layer); s-- > lo;) {

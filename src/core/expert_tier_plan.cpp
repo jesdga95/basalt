@@ -36,11 +36,12 @@ bool ExpertTier::recalled() const {
 }
 
 bool ExpertTier::bulk_place(int layer, int e, uint64_t stamp) {
-    if (bulk_submit_failed_ || !pinned(layer, e)) return false;
+    if (bulk_submit_failed_) return false;
+    if (!pinned(layer, e) && !(uses_unique_homes() && homes_.file > 0)) return false;
     const uint64_t bytes = blob_bytes_at(layer, e);
     const uint64_t at = stamp ? stamp : ++tick_;
     uint64_t best = ~0ull;
-    const int32_t slot = oldest_slot(layer, /*homes_too=*/false, best, bytes);
+    const int32_t slot = oldest_slot(layer, uses_unique_homes(), best, bytes);
     if (slot < 0 || owner_[(size_t) slot] >= 0) return false;
     bulk_pending_.push_back({layer, e, slot});
     owner_[(size_t) slot] = e;
@@ -370,7 +371,7 @@ bool ExpertTier::open_base(int64_t per_layer, std::string& err) {
     }
     const bool segment_homes = s_.segment_homes && peers_.empty() && !s_.diag_tier_frozen &&
                                (!s_.path.empty() || s_.fd >= 0);
-    const bool seg = s_.lend_segment > 0 && (homes_.main == 0 || segment_homes) && nb > 0 && core::vmm::supported();
+    const bool seg = s_.lend_segment > 0 && (homes_.main == 0 || segment_homes || uses_unique_homes()) && nb > 0 && core::vmm::supported();
     if (seg) {
         // The arena's tail goes first, so a lend takes the deepest slot of every layer in turn: the layers with the most
         // copies give up the most, down to a common level. The experts off the card then stay as even across the layers
@@ -474,7 +475,7 @@ bool ExpertTier::plan_ext(std::string& err) {
     // a lead-copies tier holds every expert its copy slots can take in the base slots (its RAM holds no more), so extra slots
     // beside the prompt workspaces could not be filled; an exact --expert-cache still opens them to honour the count
     const bool no_ext_filler = lead_on_ && exact_per_layer_ <= 0;
-    if (per_layer_ >= n_expert_ || !cache_.valid() || no_ext_source || no_ext_filler) {
+    if (uses_unique_homes() || per_layer_ >= n_expert_ || !cache_.valid() || no_ext_source || no_ext_filler) {
         ext_n_ = 0;
     } else {
         const int64_t uniform_ext = core::policy::grow_slots(free_b, reserve_ + modules_, free_floor_, one_each_, per_layer_, n_expert_, cap_per_layer_);
@@ -504,6 +505,7 @@ bool ExpertTier::plan_ext(std::string& err) {
 bool ExpertTier::replan(int64_t mib, std::string& err) {
     if (tier_failed_) { err = s_.name + ": the VRAM expert tier could not be restored safely"; return false; }
     if (ext_lent_bytes_ > 0) { err = s_.name + ": cannot replan while an ext_ scratch loan is active"; return false; }
+    if (!unique_lent_.empty()) { err = s_.name + ": cannot replan while unique homes are lent"; return false; }
     set_free_floor(mib);
     lend_all();
     uint64_t free_b = 0, total_b = 0;
@@ -526,7 +528,7 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
     }
     const bool no_ext_source = homes_.main > 0 && cover_ == 0 && !copies_from_file() && exact_per_layer_ <= 0;
     const bool no_ext_filler = lead_on_ && exact_per_layer_ <= 0;   // as in plan_ext
-    if (per_layer_ >= n_expert_ || !cache_.valid() || no_ext_source || no_ext_filler) {
+    if (uses_unique_homes() || per_layer_ >= n_expert_ || !cache_.valid() || no_ext_source || no_ext_filler) {
         ext_n_ = 0;
     } else {
         const uint64_t room = reserve_ + (token_ > 0 ? 0 : modules_);
@@ -599,7 +601,7 @@ int64_t ExpertTier::fit_ext_slots(int64_t cap, bool live_fit) const {
 }
 
 void ExpertTier::grow_start(bool live_fit) {
-    if (tier_failed_ || ext_lent_bytes_ || cache_.mapped_bytes() < cache_.full_mapped_bytes()) return;
+    if (uses_unique_homes() || tier_failed_ || ext_lent_bytes_ || cache_.mapped_bytes() < cache_.full_mapped_bytes()) return;
     if (ext_partial_lend()) {
         const bool can_widen = ext_per_layer_ < ext_n_ && fit_ext_slots(ext_n_, live_fit) > ext_per_layer_;
         if (!can_widen) {

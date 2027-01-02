@@ -148,8 +148,8 @@ public:
     /// a lend that can safely stay out from a query, allocation or restore error.
     bool reclaim(std::string& err, bool restore = false, bool* no_room = nullptr, bool defer_peer = false);
     bool has_deferred_restore() const { return !deferred_queue_.empty(); }
-    /// Whether lend() can give up part of the base or extension arena.
-    bool partial_lend() const { return !live_.empty() || ext_partial_lend(); }
+    /// Unique homes need reserved RAM slots before a prompt may borrow part of the arena.
+    bool partial_lend() const { return uses_unique_homes() ? unique_swap_ > 0 : (!live_.empty() || ext_partial_lend()); }
     bool homes_whole() const { return homes_out_.empty() && cache_.mapped_bytes() >= cache_.full_mapped_bytes(); }
     /// Leaves `bytes` device bytes free above the floor by giving up the fewest slots: the ones beside the base arena,
     /// then each layer's last base slots in proportion to its share (the arena's tail holds every layer's last ones).
@@ -323,6 +323,8 @@ public:
     bool tier_failed() const { return tier_failed_; }
     bool reads_open() const { return reads_.is_open(); }
     bool peer_compact() const { return peer_compact_; }
+    /// Copies, queued claims and peer moves waiting to land; settle() drains them.
+    int pending_moves() const { return (int) (pending_.size() + peer_moves_.size() + queue_.size()); }
     /// The first second card's share of a prompt chunk's experts; null without a second card.
     prefill::PeerShare* peer_share() const { return shares_.empty() ? nullptr : shares_[0].get(); }
     /// The share of `layer`'s prompt experts, opened on peer_for(layer)'s card; null without a second card.

@@ -91,7 +91,25 @@ private:
     std::string peer_main() const override;
     float* peer_rows_ = nullptr;            ///< the mapped rows the second cards share with the CPU pool, while open() runs
     int main_homes_ = 0;                    ///< the homes the main card can hold, while open() runs
+    int unique_main_base_ = 0;              ///< unique mode: homes the main card holds before copies become homes
+    int unique_main_extra_ = 0;             ///< unique mode: RAM-head experts that take the old copy slots
+    int unique_swap_ = 0;                   ///< unique mode: RAM places per layer reserved to lend main homes
+    bool unique_active_ = false;            ///< unique homes are active for this tier; an all-resident tier keeps its own off
+    bool uses_unique_homes() const { return s_.unique_homes && unique_active_; }
+    bool unique_leased(int layer, int e) const {
+        return layer >= 0 && layer < n_layers_ && e >= 0 && e < n_expert_ && !unique_leased_.empty() &&
+               unique_leased_[(size_t) layer * n_expert_ + (size_t) e] != 0;
+    }
+    struct UniqueLent {
+        int layer = 0, expert = 0, slot = 0, place = 0;
+    };
+    std::vector<UniqueLent> unique_lent_;
+    std::vector<uint8_t> unique_leased_;    ///< [layer * n_expert + expert] lent to a runway place and still there
     bool load_rank(std::string& err);
+    void reorder_unique_ranks(const core::policy::Homes& homes);
+    bool lend_unique(uint64_t miss);
+    bool restore_unique_lent(std::string& err);
+    uint64_t unique_swap_bytes(const core::policy::Homes& h) const;
     /// `n` copies in each layer, or with `base_shares` each layer's base arena share (base_n).
     bool seed_copies(int64_t n, bool base_shares = false);
     void seed_copies_enqueue(int64_t n, bool base_shares);
@@ -393,6 +411,7 @@ private:
     std::vector<uint8_t> ram_home_;         ///< [layer * n_expert + e] 1 for an expert only RAM homes, in a lead tier; else empty
     std::vector<int32_t> ram_idx_;          ///< [layer * n_expert + e] pinned slot or -1
     std::vector<std::vector<int32_t>> free_places_;   ///< [layer] RAM places free for a home leaving a card
+    std::vector<std::vector<int32_t>> unique_swap_places_; ///< [layer] RAM places reserved for unique prompt lending
     std::vector<uint64_t> last_miss_;       ///< [layer * n_expert + e] token + 1 of the last miss
     uint64_t token_ = 0;
     platform::MappedFile file_;             ///< the experts section

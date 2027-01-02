@@ -270,6 +270,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.peer_reserve_mib = tiers_.peer_reserve_mib;
     s.peer_reserves_mib = tiers_.peer_reserves_mib;
     s.expert_cache = tiers_.expert_cache;
+    s.unique_homes = true;
     s.resident_budget = tiers_.resident_budget;
     if (cards() == 1) {
         s.pool_workers = tiers_.pool_workers;

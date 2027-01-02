@@ -159,6 +159,7 @@ void ExpertTier::promote(int layer, const Lookup& lk) {
 }
 
 void ExpertTier::promote_pinned(int layer, const Lookup& lk, int i) {
+    if (unique_leased(layer, lk.experts[i])) return;   // a loaned home stays in its RAM place until restore
     const bool pin_ok = cuda_pinned(layer);
     const bool use_gate = core::policy::spill_uses_promote_gate(
         reads_.is_open(), s_.admit_uses, s_.victim_half_life, s_.admit_margin, split_stage());
