@@ -630,14 +630,16 @@ void release_free_heap();
 /// reads again; see reclaim_due for when it gives back again.
 /// Windows keeps a view's pages in the process once read and does not count them as available, where native Linux counts
 /// them in MemAvailable; without this the guard would stop a request over pages the OS can reclaim.
-/// `path` and `file_off` identify the same file range for WSL2's page-cache release; they can be omitted elsewhere.
+/// `fd` is borrowed and duplicated for WSL2's page-cache release of [file_off, file_off + bytes); omit it elsewhere.
 /// A null `base` withdraws the view; once that returns, the guard no longer touches it, so it can be unmapped.
-void ram_guard_reclaim_view(const void* base, uint64_t bytes, const std::string& path = "", uint64_t file_off = 0);
+void ram_guard_reclaim_view(const void* base, uint64_t bytes, int fd = -1, uint64_t file_off = 0);
 
 /// Gives that view back now, whatever the reading: for an admission that needs more free RAM than the guard's lead
 /// covers (a long conversation's image), so that it is not refused over pages the OS can reclaim.
 void ram_guard_reclaim_now();
 
+/// Whether idle reclamation applies on this host with a view registered; false on native Linux and Windows.
+bool ram_guard_idle_reclaim_enabled();
 /// Gives the view back after an idle interval on WSL2, whose host does not receive the guest's reclaimable view pages.
 void ram_guard_reclaim_idle();
 

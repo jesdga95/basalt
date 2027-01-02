@@ -14,6 +14,7 @@ int guard_reclaim_cases() {
         if (!f) return 1;
     }
     const uint8_t* base = nullptr;
+    int view_fd = -1;
 #if defined(_WIN32)
     const std::wstring wpath = basalt::platform::to_wide(path);
     HANDLE h = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -25,15 +26,17 @@ int guard_reclaim_cases() {
         CloseHandle(h);
     }
 #else
-    const int fd = ::open(path.c_str(), O_RDWR);
-    if (fd >= 0) {
-        const bool clean = fsync(fd) == 0;   // dirty pages cannot be discarded by the cache hint
-        void* view = clean ? mmap(nullptr, (size_t) bytes, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
-        ::close(fd);
+    view_fd = ::open(path.c_str(), O_RDWR);
+    if (view_fd >= 0) {
+        const bool clean = fsync(view_fd) == 0;   // dirty pages cannot be discarded by the cache hint
+        void* view = clean ? mmap(nullptr, (size_t) bytes, PROT_READ, MAP_PRIVATE, view_fd, 0) : MAP_FAILED;
         if (view != MAP_FAILED) base = (const uint8_t*) view;
     }
 #endif
     if (base == nullptr) {
+#if !defined(_WIN32)
+        if (view_fd >= 0) ::close(view_fd);
+#endif
         std::printf("guard view %-57s   <-- cannot map\n", "read-only view");
         std::filesystem::remove(path);
         return 1;
@@ -113,7 +116,13 @@ int guard_reclaim_cases() {
     const double cache_before = cached();
     report("read, the file cache before reclaim", cache_before, !wsl || cache_before > 0.9);
 
-    ram_guard_reclaim_view(base, bytes, path);
+    ram_guard_reclaim_view(base, bytes, view_fd);
+#if !defined(_WIN32)
+    if (view_fd >= 0) {
+        ::close(view_fd);
+        view_fd = -1;
+    }
+#endif
     ram_guard_reclaim_idle();
     double given = before;
     for (int i = 0; i < 60; ++i) {

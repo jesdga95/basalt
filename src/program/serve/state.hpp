@@ -196,7 +196,7 @@ public:
     bool shed_park_pool();
     void report_park_pool();
     size_t park_prefault_inflight_bytes() const;
-    int next_idle_line(int ms);
+    virtual int next_idle_line(int ms);
     /// The refusal of a capture of `tokens` tokens (a snapshot of `snapshot_bytes`): counted, and said in the log once
     /// per episode, at warn level, while admission stays closed. `what` names the step ("parking", "disk write").
     void refuse_parking(const basalt::core::Admission& why, const char* what, size_t tokens, uint64_t snapshot_bytes);

@@ -744,12 +744,13 @@ void reclaim_view_now(bool file_cache = false) {
 }
 }  // namespace
 
-void ram_guard_reclaim_view(const void* base, uint64_t bytes, const std::string& path, uint64_t file_off) {
+void ram_guard_reclaim_view(const void* base, uint64_t bytes, int fd, uint64_t file_off) {
     const bool valid = base != nullptr && bytes > 0;
 #if !defined(_WIN32)
-    const int fd = valid && !path.empty() && host_os_name() == "WSL2" ? open_fd_utf8(path) : -1;
+    static const bool wsl = host_os_name() == "WSL2";
+    const int dup_fd = valid && fd >= 0 && wsl ? duplicate_fd(fd) : -1;
 #else
-    (void) path, (void) file_off;
+    (void) fd, (void) file_off;
 #endif
     RamGuardState& g = ram_guard();
     std::lock_guard<std::mutex> lock(g.reclaim_mu);
@@ -757,7 +758,7 @@ void ram_guard_reclaim_view(const void* base, uint64_t bytes, const std::string&
     g.reclaim_bytes = valid ? bytes : 0;
 #if !defined(_WIN32)
     if (g.reclaim_fd >= 0) close_fd(g.reclaim_fd);
-    g.reclaim_fd = valid ? fd : -1;
+    g.reclaim_fd = valid ? dup_fd : -1;
     g.reclaim_file_off = valid ? file_off : 0;
 #endif
 }
@@ -768,11 +769,20 @@ void ram_guard_reclaim_now() {
 #endif
 }
 
-void ram_guard_reclaim_idle() {
-#if !defined(_WIN32)
+bool ram_guard_idle_reclaim_enabled() {
+#if defined(_WIN32)
+    return false;
+#else
     static const bool wsl = host_os_name() == "WSL2";
-    if (wsl) reclaim_view_now(true);
+    if (!wsl) return false;
+    RamGuardState& g = ram_guard();
+    std::lock_guard<std::mutex> lock(g.reclaim_mu);
+    return g.reclaim_base != nullptr;
 #endif
+}
+
+void ram_guard_reclaim_idle() {
+    if (ram_guard_idle_reclaim_enabled()) reclaim_view_now(true);
 }
 
 void start_ram_guard(uint64_t floor_bytes) {

@@ -198,7 +198,7 @@ Flow Runtime::dispatch() {
             if (!batch_on()) {
                 stats_peer_slots();
                 slot_session(0).between_requests();
-                idle_reclaim_pending = true;
+                idle_reclaim_pending = basalt::platform::ram_guard_idle_reclaim_enabled();
             }
             return Flow::next;
         }
@@ -218,15 +218,6 @@ Flow Runtime::dispatch() {
         // lose goes to disk, then the idle conversations whose time is up leave VRAM, one at a time while no line
         // waits
         bool got = try_next_line(line), parking = true;
-        if (!got && idle_reclaim_pending && !asleep) {
-            const int r = next_idle_line(1000);
-            if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
-            got = r == 1;
-            if (!got) {
-                idle_reclaim_pending = false;
-                basalt::platform::ram_guard_reclaim_idle();
-            }
-        }
         int park_wait_ms = 0;   // >0: the wait is open only until a conversation ripens for parking, and for that long
         if (!got && !asleep && expire_idle_conversations()) stats_tick(true);   // after the read: a turn already waiting keeps its KV
         if (!got && !asleep) prefault_during_idle();
@@ -248,6 +239,14 @@ Flow Runtime::dispatch() {
             }
             if (!pe.empty()) { emit_err("%s", pe.c_str()); return Flow::error; }
             prefault_during_idle();
+            if (r == 0 && idle_reclaim_pending && !got) {
+                if (try_next_line(line)) {
+                    got = true;
+                } else {
+                    idle_reclaim_pending = false;
+                    basalt::platform::ram_guard_reclaim_idle();
+                }
+            }
             // Nothing parked, but a conversation idle for less than the park's grace becomes parkable on its own:
             // the wait stays open until it ripens, sized to exactly that, instead of the engine blocking on the pipe
             // here - where a conversation that went quiet at the end of a turn, with no further command to wake the
@@ -408,7 +407,7 @@ Flow Runtime::dispatch() {
     const Flow flow = run_request();
     if (flow == Flow::next && !batch_on()) {
         slot_session(0).between_requests();
-        idle_reclaim_pending = true;
+        idle_reclaim_pending = basalt::platform::ram_guard_idle_reclaim_enabled();
     }
     return flow;
 }

@@ -2,6 +2,8 @@
 // fires once no batch slot is active after a solo request or final batch window, skips while decoding and on QUIT.
 #include "state.hpp"
 
+#include "basalt/platform/memory.hpp"
+
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -29,6 +31,9 @@ struct TestRuntime final : Runtime {
     bool stop_during_request = false;
     bool activate_on_request = false;
     bool finish_on_window = false;
+    std::vector<int> idle_results{};
+    std::vector<std::string> events{};
+    bool queue_line_on_park = false;
 
     TestRuntime(basalt::program::CommonOptions& opts, basalt::core::ModelFile& mf,
                 std::string& err_s, const int64_t& nv,
@@ -56,7 +61,29 @@ struct TestRuntime final : Runtime {
     bool slot0_solo() const override { return false; }
     bool enc_command(const std::string&) override { return true; }
     size_t spill_to_disk(bool, size_t) override { return 0; }
-    bool park_idle_engine(std::string&) override { return false; }
+    bool park_idle_engine(std::string&) override {
+        events.push_back(std::string("park:") + (idle_reclaim_pending ? "1" : "0"));
+        if (queue_line_on_park) {
+            queue_line_on_park = false;
+            in_lines.push_back("QUIT");
+        }
+        return false;
+    }
+    bool expire_idle_conversations() override {
+        events.push_back("expire");
+        return false;
+    }
+    void kv_ceiling_note() override { events.push_back("idle_entry"); }
+    int next_idle_line(int ms) override {
+        events.push_back("wait:" + std::to_string(ms));
+        int r = -1;
+        if (!idle_results.empty()) {
+            r = idle_results.front();
+            idle_results.erase(idle_results.begin());
+        }
+        if (r == 1) line = "QUIT";
+        return r;
+    }
     int64_t disk_min_tokens() const override { return 0; }
     basalt::model::ModelSession& slot_session(int) override { return sess; }
 };
@@ -103,6 +130,53 @@ void test_between_requests_dispatch() {
     rt.in_lines.push_back("QUIT");
     CHECK(rt.dispatch() == Flow::quit);
     CHECK(rt.sess.between_calls == 2);
+}
+
+void test_idle_reclaim_schedule() {
+    basalt::program::CommonOptions opts{};
+    basalt::core::ModelFile model_file{};
+    std::string err_s{};
+    int64_t nv = 0;
+    std::optional<basalt::program::grammar::PackVocab> pv{};
+    TestRuntime rt(opts, model_file, err_s, nv, pv);
+    rt.bs.resize(1);
+
+    rt.in_lines.push_back("GEN 1 1,2");
+    CHECK(rt.dispatch() == Flow::next);
+    CHECK(!rt.idle_reclaim_pending);
+
+    auto run_idle = [&]() {
+        rt.line.clear();
+        rt.events.clear();
+        rt.idle_results = {0, 1};
+        return rt.dispatch();
+    };
+    const std::vector<std::string> expect_no_reclaim = {
+        "idle_entry", "expire", "wait:1000", "park:0", "wait:-1"};
+    CHECK(run_idle() == Flow::quit);
+    CHECK(rt.events == expect_no_reclaim);
+    CHECK(!rt.idle_reclaim_pending);
+
+    // Simulate a host with a pending idle reclaim: it uses the existing wait and runs after parking, with no extra wait.
+    rt.idle_reclaim_pending = true;
+    const std::vector<std::string> expect_reclaim = {
+        "idle_entry", "expire", "wait:1000", "park:1", "wait:-1"};
+    CHECK(run_idle() == Flow::quit);
+    CHECK(rt.events == expect_reclaim);
+    CHECK(!rt.idle_reclaim_pending);
+
+    // Input arriving after the timeout is consumed before reclaim; pending stays for a later idle interval.
+    rt.in_lines.clear();
+    rt.idle_reclaim_pending = true;
+    rt.queue_line_on_park = true;
+    rt.line.clear();
+    rt.events.clear();
+    rt.idle_results = {0};
+    CHECK(rt.dispatch() == Flow::quit);
+    const std::vector<std::string> expect_late_input = {
+        "idle_entry", "expire", "wait:1000", "park:1"};
+    CHECK(rt.events == expect_late_input);
+    CHECK(rt.idle_reclaim_pending);
 }
 
 void test_stop_dispatch() {
@@ -156,6 +230,7 @@ void test_stop_dispatch() {
 
 int main() {
     test_between_requests_dispatch();
+    test_idle_reclaim_schedule();
     test_stop_dispatch();
     if (g_fail) return 1;
     std::printf("between_requests_test: ok\n");
