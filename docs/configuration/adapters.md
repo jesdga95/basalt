@@ -132,8 +132,8 @@ doesn't tell you how well the LoRA transfers. Compare answers on held-out prompt
 
 A control vector changes the residual stream, on every one of them. On DeepSeek 4.1, a `direction.<layer>` tensor may be either
 one hidden width (`5120`, applied to each Hyper-Connection stream independently) or four concatenated streams (`20480`, projected or
-added across all four streams jointly). One with several directions a layer takes `mode` `project`,
-and they must stand at right angles to each other. The start checks this within one file. Two files in one `adapter` list are not
+added across all four streams jointly). Use `mode` `project` for multiple directions. Each residual projection takes
+up to 256 directions across stacked files. The directions must be orthogonal. Startup checks this within each file. Two files in one `adapter` list are not
 checked against each other. Their projections are added up, so directions that overlap are subtracted too much; the same direction
 twice at scale 1 is reversed, not removed.
 
@@ -142,7 +142,7 @@ its weights. For Mistral 5 Nano, DeepSeek 4.1 and Hy4-flash / Hy4.1-flash, `pyth
 
 A file that changes anything else stops the start with a line that names it: the router, the routed experts' gate and up
 projections, the hyper-connection matrices, normalization layers, the vision encoder. So do DoRA, a trained bias, whole modules
-saved beside the factors, a rank above 256, pickled files (`.bin`, `.pt`) and an adapter made for another model. A control vector
+saved beside the factors, a rank above 512, pickled files (`.bin`, `.pt`) and an adapter made for another model. A control vector
 says which model it is for in `controlvector.model_hint`; without that key only its width is checked. Nothing is skipped silently.
 
 `basalt config check FILE` finds a wrong entry without starting anything: an unknown `base`, a `base` that is an adapter entry, an

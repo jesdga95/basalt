@@ -126,8 +126,8 @@ std::vector<Step> vector_steps(const Header& h, const File& file, const Places& 
         }
         const int width = places.list[(size_t) at->second].out;
         const uint64_t several = dims.size() == 2 ? dims[1] : 1;
-        require(several == 1 || (mode == "project" && several <= (uint64_t) kMaxRank),
-                shown(t.name) + ": " + std::to_string(several) + " directions, which take mode=project and are at most " + std::to_string(kMaxRank));
+        require(several == 1 || (mode == "project" && several <= (uint64_t) kMaxProjectDirections),
+                shown(t.name) + ": " + std::to_string(several) + " directions, which take mode=project and are at most " + std::to_string(kMaxProjectDirections));
         Step s;
         s.place = at->second;
         s.kind = mode == "add" ? Step::Kind::Add : Step::Kind::Project;

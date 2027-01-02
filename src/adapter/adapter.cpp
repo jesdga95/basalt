@@ -124,7 +124,8 @@ std::map<int, Sum> sums(const std::vector<Open>& files, const Places& places) {
         }
     for (auto& [at, m] : out) {
         const Place& p = places.list[(size_t) at];
-        require(m.rank <= kMaxRank, "the files together have rank " + std::to_string(m.rank) + " at one place, at most " + std::to_string(kMaxRank));
+        const int limit = p.kind == Place::Kind::Residual ? kMaxProjectDirections : kMaxRank;
+        require(m.rank <= limit, "the files together have rank " + std::to_string(m.rank) + " at one place, at most " + std::to_string(limit));
         // keep the file's 16-bit factors when one LoRA step supplies both sides in the same type (FP32 and Q8_0 stay FP32;
         // a sum of steps folds each step's scale into B, so it widens to FP32)
         const Step& s = *m.steps[0].second;

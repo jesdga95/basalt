@@ -18,7 +18,7 @@ struct PairPos {   // the tiles' activation rows (full 16-element groups)
     __device__ static int at(int i) { return xt::xh_pos(i); }
 };
 
-template <class Pos, class H>
+template <class Pos, class H, int Capacity>
 __device__ __forceinline__ void window_expert_stage(int i, int tid, const Factors* slots, const RowMap& map,
                                                     const WindowExperts& p, const H* h, int in, float* down, int out) {
     const int groups = *p.groups;
@@ -29,7 +29,7 @@ __device__ __forceinline__ void window_expert_stage(int i, int tid, const Factor
     if (e < 0 || e >= p.experts || ad < 0) return;
     const Factors f = slots[(int64_t) ad * map.stride];
     if (f.rank == 0) return;
-    __shared__ float z[kMaxRank];
+    __shared__ float z[Capacity];
     __shared__ float part[4][2 * 4];
     Factors fe = f;
     const size_t esz = f.type == Num::F32 ? 4u : 2u;
@@ -40,7 +40,7 @@ __device__ __forceinline__ void window_expert_stage(int i, int tid, const Factor
     expand_vec4_direct<1, true, kThreads>(tid, fe, out, 0, out, down + (int64_t) pair * out, 0, 1u, z, 0);
 }
 
-template <class H, class Y>
+template <class H, class Y, int Stride>
 __device__ __forceinline__ void chunk_expert_stage(int bx, int gdx, int q, int tid, const Factors& f, const ChunkExperts& p,
                                                    const H* h, int in, Y* down, int out) {
     constexpr int R = kSegmentRows;
@@ -49,7 +49,7 @@ __device__ __forceinline__ void chunk_expert_stage(int bx, int gdx, int q, int t
     // a scale of 0 leaves no h to take it out of: the base's rows are the same
     const float folded = p.down_scale[q] ? *p.down_scale[q] : 1.0f;
     if (folded == 0.0f) return;
-    __shared__ float z[R * kMaxRank];
+    __shared__ float z[R * Stride];
     __shared__ float part[4][2 * kChunkPairRanks * 4];
     Factors fe = f;
     const size_t esz = f.type == Num::F32 ? 4u : 2u;
@@ -76,7 +76,7 @@ __device__ __forceinline__ void chunk_expert_stage(int bx, int gdx, int q, int t
             __syncthreads();
             shrink_pair_finish<2, 2>(active_pair, 0, fe.rank, kw, lane, part[pair_id], wval,
                                      [&](int t, int rr, float v) {
-                                         if (pair_mask >> t & 1) z[(row_base + t) * kMaxRank + rr] = v;
+                                         if (pair_mask >> t & 1) z[(row_base + t) * Stride + rr] = v;
                                      });
             __syncthreads();
         } else {
@@ -87,38 +87,42 @@ __device__ __forceinline__ void chunk_expert_stage(int bx, int gdx, int q, int t
                 __syncthreads();
                 shrink_pair_finish<2, kChunkPairRanks>(active_pair, r0, fe.rank, kw, lane, part[pair_id], wval,
                                                        [&](int t, int rr, float v) {
-                                                           if (pair_mask >> t & 1) z[(row_base + t) * kMaxRank + rr] = v;
+                                                           if (pair_mask >> t & 1) z[(row_base + t) * Stride + rr] = v;
                                                        });
                 __syncthreads();
             }
         }
-        if (n == R) expand_vec4_direct<R, true, kThreads>(tid, fe, out, 0, out, down + row * out, out, mask, z, kMaxRank);
-        else expand_vec4_direct<R, false, kThreads>(tid, fe, out, 0, out, down + row * out, out, mask, z, kMaxRank);
+        if (n == R) expand_vec4_direct<R, true, kThreads>(tid, fe, out, 0, out, down + row * out, out, mask, z, Stride);
+        else expand_vec4_direct<R, false, kThreads>(tid, fe, out, 0, out, down + row * out, out, mask, z, Stride);
         __syncthreads();
     }
 }
 
-template <class Pos, class H>
+template <class Pos, class H, int Capacity>
 __global__ void window_kernel(const Factors* slots, const RowMap map, const WindowExperts p, const H* h, int in, float* down, int out) {
     pdl_wait();
-    window_expert_stage<Pos, H>((int) blockIdx.x, (int) threadIdx.x, slots, map, p, h, in, down, out);
+    window_expert_stage<Pos, H, Capacity>((int) blockIdx.x, (int) threadIdx.x, slots, map, p, h, in, down, out);
 }
 
-template <class H, class Y>
+template <class H, class Y, int Stride>
 __global__ void chunk_kernel(const Factors f, const __grid_constant__ ChunkExperts p, const H* h, int in, Y* down, int out) {
     pdl_wait();
-    chunk_expert_stage<H, Y>((int) blockIdx.x, (int) gridDim.x, (int) blockIdx.y, (int) threadIdx.x, f, p, h, in, down, out);
+    chunk_expert_stage<H, Y, Stride>((int) blockIdx.x, (int) gridDim.x, (int) blockIdx.y, (int) threadIdx.x, f, p, h, in, down, out);
 }
 
 }  // namespace
 
 void window_experts(const Factors* slots, const RowMap& map, const WindowExperts& plan, const void* h, Num h_num, bool paired,
-                    int in, float* down, int out, void* stream) {
+                    int in, float* down, int out, void* stream, int max_rank) {
     if (plan.pairs < 1) return;
     const auto cs = (cudaStream_t) stream;
     const auto go = [&](auto tag, auto pos) {
         using H = decltype(tag);
-        launch_pdl(window_kernel<decltype(pos), H>, dim3((unsigned) plan.pairs), kThreads, 0, cs, slots, map, plan, (const H*) h, in, down, out);
+        const dim3 grid((unsigned) plan.pairs);
+        if (max_rank <= 256)
+            launch_pdl(window_kernel<decltype(pos), H, 256>, grid, kThreads, 0, cs, slots, map, plan, (const H*) h, in, down, out);
+        else
+            launch_pdl(window_kernel<decltype(pos), H, kMaxRank>, grid, kThreads, 0, cs, slots, map, plan, (const H*) h, in, down, out);
     };
     if (h_num == Num::F32 && !paired) go(float{}, SamePos{});
     else if (h_num == Num::F16 && paired) go(__half{}, PairPos{});
@@ -137,7 +141,12 @@ void chunk_experts(const Factors& f, const ChunkExperts& plan, const void* h, Nu
     const auto go = [&](auto h_tag, auto y_tag) {
         using H = decltype(h_tag);
         using Y = decltype(y_tag);
-        launch_pdl(chunk_kernel<H, Y>, grid, kThreads, 0, cs, f, plan, (const H*) h, in, (Y*) down, out);
+        // Only larger factors need the extra shared storage for eight rows.
+        constexpr int compact = 256;
+        if (f.rank <= compact)
+            launch_pdl(chunk_kernel<H, Y, compact>, grid, kThreads, 0, cs, f, plan, (const H*) h, in, (Y*) down, out);
+        else
+            launch_pdl(chunk_kernel<H, Y, kMaxRank>, grid, kThreads, 0, cs, f, plan, (const H*) h, in, (Y*) down, out);
     };
     if (down_num == Num::BF16 && h_num == Num::BF16) go(__nv_bfloat16{}, __nv_bfloat16{});
     else if (down_num != Num::F32) basalt::throw_invalid("adapter: unsupported expert rows");
