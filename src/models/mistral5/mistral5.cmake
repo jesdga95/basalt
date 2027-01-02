@@ -18,6 +18,7 @@ add_library(model_mistral5 STATIC src/models/mistral5/adapter.cpp src/models/mis
   src/models/mistral5/session_tp2.cpp
   src/models/mistral5/session_tp2_settle.cpp src/models/mistral5/session_tp2_draft.cpp
   src/models/mistral5/session_forward.cpp src/models/mistral5/session_mtp.cpp src/models/mistral5/session_batch.cpp src/models/mistral5/session_state.cpp
+  src/models/mistral5/session_cells.cpp
   src/models/mistral5/session_prompt.cpp src/models/mistral5/session_image_group.cpp src/models/mistral5/memory_plan.cpp
   src/models/mistral5/vision.cpp)
 target_include_directories(model_mistral5 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
