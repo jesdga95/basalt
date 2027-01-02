@@ -1,0 +1,39 @@
+{
+  "submitter": "puiul",
+  "date": "2026-12-26",
+  "commit": "14a54d7236",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "DeepSeek-V4.1-Flash",
+  "gpus": [
+    {
+      "name": "RTX 5080",
+      "vram_gib": 16,
+      "power_w": 360,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 28.3,
+      "sm_mhz": 2880,
+      "mem_mhz": 14801
+    }
+  ],
+  "ram_gib": 504,
+  "cpu": "AMD EPYC 7663, 48 cores",
+  "ram_gbps": 154.7,
+  "os": "Linux",
+  "quant": "IQ1_M",
+  "kv": "fp8+fp4",
+  "prefill_16k_tps": 2455.8,
+  "prefill_64k_tps": 3406.7,
+  "decode_tps": 77.9,
+  "decode_conv_tps": 60.0,
+  "decode_struct_tps": 88.9,
+  "decode_prose_tps": 53.3,
+  "accept_conv_pct": 74.9,
+  "accept_struct_pct": 97.4,
+  "accept_prose_pct": 64.6,
+  "draft_len_conv": 1.7,
+  "draft_len_struct": 5.0,
+  "draft_len_prose": 1.0,
+  "engine_args": "--gpu 0 --max-context 61709 --kv fp8",
+  "notes": "Pack on ZFS with 16K records."
+}

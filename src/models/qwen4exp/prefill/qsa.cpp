@@ -331,6 +331,11 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v, bool kv_only) {
                         src.v_q += row_off * s.head_dim;
                         src.k_scale += row_off * (s.head_dim / basalt::kernels::KV_Q8_GROUP);
                         src.v_scale += row_off * (s.head_dim / basalt::kernels::KV_Q8_GROUP);
+                    } else if (st.kv_q4) {
+                        // NVFP4 (packed groups with inline scales)
+                        const uint64_t q4_row = basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim);
+                        src.k_q4 += row_off * q4_row;
+                        src.v_q4 += row_off * q4_row;
                     } else {
                         src.k_pool += row_off * s.head_dim;
                         src.v_pool += row_off * s.head_dim;
@@ -358,6 +363,11 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v, bool kv_only) {
                     src.v_q += row_off * s.head_dim;
                     src.k_scale += row_off * (s.head_dim / basalt::kernels::KV_Q8_GROUP);
                     src.v_scale += row_off * (s.head_dim / basalt::kernels::KV_Q8_GROUP);
+                } else if (st.kv_q4) {
+                    // NVFP4 (packed groups with inline scales)
+                    const uint64_t q4_row = basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim);
+                    src.k_q4 += row_off * q4_row;
+                    src.v_q4 += row_off * q4_row;
                 } else {
                     // unquantized FP16 KV: the staging pools are raw fp16, no scales
                     src.k_pool += row_off * s.head_dim;

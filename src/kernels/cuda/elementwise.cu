@@ -207,12 +207,12 @@ void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, const uint32_t
     check_launch("doorbell_wait");
 }
 
-__global__ void wait_word_kernel(const uint32_t* word, uint32_t value) {
-    doorbell_spin(word, value, nullptr, 1);
+__global__ void wait_word_kernel(const uint32_t* word, uint32_t value, const uint32_t* abort) {
+    doorbell_spin(word, value, abort, 256);
 }
 
-void wait_word(const uint32_t* word, uint32_t value, void* stream) {
-    wait_word_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(word, value);
+void wait_word(const uint32_t* word, uint32_t value, void* stream, const uint32_t* abort) {
+    wait_word_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(word, value, abort);
     check_launch("wait_word");
 }
 

@@ -1,0 +1,47 @@
+{
+  "submitter": "puiul",
+  "date": "2026-12-26",
+  "commit": "14a54d7236",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Muse-Glimmer-1.5-30B",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 575,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 28.2,
+      "sm_mhz": 2887,
+      "mem_mhz": 13801
+    },
+    {
+      "name": "RTX 5080",
+      "vram_gib": 16,
+      "power_w": 360,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 28.3,
+      "sm_mhz": 2760,
+      "mem_mhz": 14801
+    }
+  ],
+  "ram_gib": 504,
+  "cpu": "AMD EPYC 7663, 48 cores",
+  "ram_gbps": 154.9,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 11271.1,
+  "prefill_64k_tps": 9276.8,
+  "decode_tps": 621.0,
+  "decode_conv_tps": 258.2,
+  "decode_struct_tps": 1148.4,
+  "decode_prose_tps": 187.1,
+  "accept_conv_pct": 29.7,
+  "accept_struct_pct": 98.0,
+  "accept_prose_pct": 26.4,
+  "draft_len_conv": 7.7,
+  "draft_len_struct": 14.7,
+  "draft_len_prose": 4.7,
+  "engine_args": "--gpu 0,1 --gpu-mode split --max-context 65742 --kv int8"
+}

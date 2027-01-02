@@ -90,7 +90,8 @@ void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, void* stream);
 void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, const uint32_t* d_abort, void* stream);
 /// Holds the stream until *word (mapped host memory or peer-signaled device memory) equals `value`, with
 /// system-scope acquire ordering so writes issued before the word are visible to work queued after it.
-void wait_word(const uint32_t* word, uint32_t value, void* stream);
+/// On peer failure a nonzero mapped abort word also releases the wait so the caller can drain and discard the window.
+void wait_word(const uint32_t* word, uint32_t value, void* stream, const uint32_t* abort = nullptr);
 /// Spin until *flag >= value (a mapped host flag).  The value is fixed at capture, so several rings can be
 /// outstanding at once (the split verify window keeps two).
 /// `abort` (wait_abort_device_word()): the wait gives up through that word (host_wait.cuh), for a caller that reads

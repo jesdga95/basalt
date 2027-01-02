@@ -134,7 +134,7 @@ public:
     virtual void commit_window(int64_t next_pos, void* stream) { (void) next_pos; (void) stream; }
     /// What waits for an idle bus goes now, once a token's or window's last launches went out: its copies yield to the
     /// output's and the next window's, and land while the drafter runs.
-    virtual void end_window() {}
+    virtual bool end_window(std::string&, bool = true) { return true; }
     /// A verify window: attention of the `n_tokens` staged rows; `x`, `out`: [n_tokens][n_embd].
     virtual bool attention_window(int layer, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;
     /// A batch window's attention on this card's shared scratch: the projections over all `rows` rows of `x` (`out`:

@@ -104,8 +104,6 @@ public:
     bool p2p_output() const { return p2p_rows_ != nullptr; }
     bool p2p_signal() const { return p2p_rows_ != nullptr && p2p_join_ != nullptr; }
     bool direct_signal() const { return p2p_join_ != nullptr; }
-    void mark_finish_deferred() { finish_deferred_ = true; }
-    bool finish_deferred() const { return finish_deferred_; }
     bool arm(const kernels::NativeExpertLayout& L, const float* x, int64_t n_tok, int64_t k, int64_t grid_groups,
              std::string& err);
     bool preload_kernels(std::string& err);  // load launch() kernels on this device while no window runs
@@ -318,7 +316,6 @@ private:
     bool armed_stq_ = false;                          ///< the armed share runs the STQ/EXL3 v8 float-activation path
     int64_t armed_layer_ = 0;                         ///< the layer passed to the last raise (for run_fetched)
     bool queued_ = false;                             ///< a share was armed since the stream was last seen idle
-    bool finish_deferred_ = false;                    ///< caller deferred finish() on a direct-signaled share
     int64_t armed_tok_ = 0, armed_k_ = 0;
     kernels::NativeExpertLayout armed_L_{};           ///< the armed share's kernels, which its fetched entries run too
     std::vector<int32_t> plan_experts_;               ///< [group] expert id for h_meta_

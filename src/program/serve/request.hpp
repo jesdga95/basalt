@@ -117,10 +117,13 @@ protected:
     void put_incoming_back();
     /// The incoming image's K/V while a disk read has left it in its files (see disk_kv_in_files).
     std::unique_ptr<basalt::core::ConversationKvRead> incoming_kv{};
+    /// Verified block keys returned by disk.load() for `incoming`.
+    basalt::core::ConversationStore::DiskBlocks incoming_disk_blocks{};
     /// The incoming image goes, with what holds its K/V.
     void drop_incoming() {
         incoming.reset();
         incoming_kv.reset();
+        incoming_disk_blocks = {};
     }
     int64_t in_tokens{};
     bool in_live{};
@@ -174,6 +177,7 @@ protected:
     int64_t document_at{-1};
     int64_t media_at{};
     int64_t media_prefix_at{};
+    int64_t picture_gone{-1};   ///< find_picture_gone(), before the restore
     std::vector<int64_t> shared_at;
     /// Whether the read stops at `to` to save a conversation checkpoint.
     bool part_checkpoint(int64_t to) const {
@@ -203,6 +207,8 @@ protected:
     HeldMeet meets(std::span<const int32_t> held, const std::vector<ImgKey>& held_imgs, int64_t& shared) const;
     /// The prompt, with the ids a held conversation wrote standing for the tokens that spell the same bytes.
     void respell_prompt();
+    /// Where this prompt parts from a conversation held here at a picture its client took out (picture_left_out), -1: none.
+    int64_t find_picture_gone() const;
     /// respell_prompt() has moved the pictures (`req_imgs`): a request's own list of them follows.
     virtual void place_media() {}
     Flow restore();
@@ -258,7 +264,6 @@ protected:
     void restore_decode_only_neutral();
     virtual void select_view() {}
     virtual bool slot_draft_in(int) { return true; }
-    virtual void drop_stale_reuse() {}
     virtual bool release_room() = 0;
     virtual bool checkpoint_mount(const ConvCheckpoint& c) = 0;
     virtual bool restore_begin() { return true; }

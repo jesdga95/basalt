@@ -161,18 +161,11 @@ void ExpertTier::land_all() {
 }
 
 void ExpertTier::settle(bool drain_restore) {
-    // Only drain shares whose finish was explicitly deferred by the caller; host workers own other shares.
-    for (const auto& p : peers_) {
-        if (p && p->finish_deferred()) {
-            std::string pe;
-            if (!p->finish(nullptr, pe)) {
-                basalt::log::error(s_.area.c_str(), "tier settle peer finish: %s", pe.c_str());
-                tier_failed_ = true;
-            }
-        }
-    }
-    drain_direct_pending();
     std::string err;
+    if (!peer_join_.settle(tier_failed_, err))
+        basalt::log::error(s_.area.c_str(), "tier settle peer finish: %s", err.c_str());
+    drain_direct_pending();
+    err.clear();
     if (!await_reads(err)) basalt::log::error(s_.area.c_str(), "%s", err.c_str());
     wait_stage_all();
     land_all();

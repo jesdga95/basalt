@@ -224,22 +224,21 @@ public:
     void begin_token(int64_t, int n_tokens) override {
         if (tier_) tier_->begin_token(n_tokens);
     }
-    void release_peer_join() {
-        if (sc_ && sc_->h_peer_join && sc_->peer_join_seq != 0u) {
-            std::atomic_thread_fence(std::memory_order_release);
-            *(volatile uint32_t*) sc_->h_peer_join = sc_->peer_join_seq;
+    void wait_peer_join(core::PeerExperts& peer, uint32_t seq, void* stream) {
+        if (peer.p2p_output()) {
+            // The host cannot release a wait in VRAM. Only a failed tier sets this mapped abort word.
+            tier_->arm_peer_join(peer, sc_->h_peer_join + 1, 1);
+            kernels::wait_word(d_peer_join_, seq, stream, d_peer_join_mapped_ + 1);
+        } else {
+            tier_->arm_peer_join(peer, sc_->h_peer_join, seq);
+            kernels::wait_word(d_peer_join_mapped_, seq, stream);
         }
     }
-    void end_window() override {
-        if (tier_) {
-            for (const auto& p : tier_->peers()) {
-                if (p) {
-                    std::string e;
-                    if (!p->finish(nullptr, e)) release_peer_join();
-                }
-            }
-            tier_->pump(-1, core::ExpertTier::kAllPieces);
-        }
+    bool end_window(std::string& err, bool pump = true) override {
+        if (!tier_) return true;
+        if (!tier_->finish_peer_window(err)) return false;
+        if (pump) tier_->pump(-1, core::ExpertTier::kAllPieces);
+        return true;
     }
     bool attention_batch(int il, int64_t pos0, int n_tokens, const int32_t*, const float* x, float* out, int,
                          void* stream, std::string& err) override;

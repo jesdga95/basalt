@@ -243,24 +243,39 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed, int requester, b
     if (stream_first && !stored) stream();
     const bool try_ram = keep && !skip_ram && !stored && (!stream_first ||
         basalt::program::serve::idle_slot_asks_ram_after_stream(stream_first, written, refused_before));
-    const size_t warm_credit = park_warm_credit(tokens, active_slot());
+    size_t warm_credit = park_warm_credit(tokens, active_slot());
+    size_t ram_est = est;
+    const size_t overhead = session().running_bytes() + ids.size() * sizeof(int32_t) + imgs.size() * sizeof(ImgKey);
+    if (try_ram && conversations && conversations->peek_reuse(&session())) {
+        // Restored buffers save D2H copies. Do not credit warm segments they will not consume.
+        shed_park_pool();
+        warm_credit = 0;
+        const size_t cell_peak = session().cells_capture_bytes(tokens, conversations->peek_reuse(&session()));
+        if (cell_peak == SIZE_MAX || cell_peak > SIZE_MAX - overhead) conversations->limit_reuse(0, &session());
+        else ram_est = overhead + cell_peak;
+    }
     const bool merge_solo = b == 0 && slot0_solo() && solo_adapter() == adapter;
     // Only the final attempt explains a refusal. A tier miss short-circuits host admission.
     std::optional<size_t> tier_charge;
     basalt::core::Admission ram_why;
-    bool to_ram = try_ram && slot_park_fits(est, cks, merge_solo, warm_credit) &&
-        capture_admit(est - std::min(est, warm_credit) + park_prefault_inflight_bytes(), floor);
+    bool to_ram = try_ram && slot_park_fits(ram_est, cks, merge_solo, warm_credit) &&
+        capture_admit(park_capture_need(ram_est, warm_credit), floor);
     if (try_ram && !to_ram) {
         shed_park_pool();
+        if (conversations->retained_bytes() > 0) {
+            conversations->drop_retained();
+            release_park_heap();
+        }
         to_ram = slot_park_fits(est, cks, merge_solo, 0, &tier_charge) &&
-                 capture_admit_shedding(est + park_prefault_inflight_bytes(), floor, &ram_why);
+                 capture_admit_shedding(park_capture_need(est), floor, &ram_why);
     }
     bool capture_failed = false;
     size_t bytes = 0;
     if (to_ram) {
         basalt::core::SavedConversation image;
         std::string e;
-        capture_failed = !capture(image, ids, imgs, {}, adapter, e);
+        const bool use_retained = conversations && conversations->peek_reuse(&session()) != nullptr;
+        capture_failed = !capture(image, ids, imgs, {}, adapter, e, nullptr, use_retained);
         if (!capture_failed && slot_park_fits(image.bytes(), cks, merge_solo, 0, &tier_charge)) {
             image.checkpoints = std::move(cks);
             if (merge_solo) {
@@ -336,6 +351,8 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed, int requester, b
         }
         return false;
     }
+    if (conversations) conversations->limit_reuse(0, &session());
+    limit_disk_prefix(active_slot(), 0);
     session().kv_trim(0);
     set_active(active);
     clear_park_refusal(b);
@@ -378,6 +395,8 @@ bool SessionRuntime::pool_trim_partials(int b) {
         if (i == b || !sl.partial || sl.active) continue;
         basalt::model::ModelSession& s = *sessions_[(size_t) i];
         const std::string held = s.kv_pool_line();
+        if (conversations) conversations->limit_reuse((int64_t) sl.ids.size(), &s);
+        limit_disk_prefix(i, (int64_t) sl.ids.size());
         s.kv_trim((int64_t) sl.ids.size());
         const std::string now = s.kv_pool_line();
         if (now == held) continue;
@@ -438,6 +457,17 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
             if (parked > 0)
                 basalt::log::info("basalt serve", "KV pool: %d idle conversation%s left VRAM for a resume (%s)", parked,
                                   parked == 1 ? "" : "s", s.kv_pool_line().c_str());
+            if (parked > 0 && r.host_pressure && conversations &&
+                (conversations->retained_bytes() > 0 || conversations->prefault_bytes() > 0)) {
+                conversations->drop_retained();
+                shed_park_pool();
+                release_park_heap();
+                r = s.kv_back(positions);
+                if (r.status != basalt::model::Status::Refused) {
+                    if (r.ok()) s.kv_room_take();
+                    return r;
+                }
+            }
         }
     } else {
         const bool yielded = pool_yield(b, positions, solo, failed, prompt_tokens, decode_window);
@@ -445,10 +475,36 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
         r = s.kv_back(positions);
         if (r.ok() && yielded) s.kv_room_take();
         if (r.status != basalt::model::Status::Refused) return r;
+        if (r.host_pressure && conversations &&
+            (conversations->retained_bytes() > 0 || conversations->prefault_bytes() > 0)) {
+            conversations->drop_retained();
+            shed_park_pool();
+            release_park_heap();
+            r = s.kv_back(positions);
+            if (r.status != basalt::model::Status::Refused) {
+                if (r.ok() && yielded) s.kv_room_take();
+                return r;
+            }
+        }
     }
+    auto retry_host_pressure = [&] {
+        if (!r.host_pressure || !conversations ||
+            (conversations->retained_bytes() == 0 && conversations->prefault_bytes() == 0))
+            return false;
+        conversations->drop_retained();
+        shed_park_pool();
+        release_park_heap();
+        r = s.kv_back(positions);
+        return true;
+    };
+    if (retry_host_pressure() && r.status != basalt::model::Status::Refused) return r;
     if (pool_trim_partials(b)) {
         r = s.kv_back(positions);
-        if (r.status != basalt::model::Status::Refused) return r;
+        if (r.status == basalt::model::Status::Refused) retry_host_pressure();
+        if (r.status != basalt::model::Status::Refused) {
+            if (r.ok()) s.kv_room_take();
+            return r;
+        }
     }
     bool noted = false;
     for (const auto& idle : pool_idle(b, solo)) {
@@ -462,6 +518,7 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
         pool_park(idle.second, false, &beside_failed, b, r.host_pressure);
         if (beside_failed) return {basalt::model::Status::Error, kBesideFailed};
         r = s.kv_back(positions);
+        if (r.status == basalt::model::Status::Refused) retry_host_pressure();
         if (r.status != basalt::model::Status::Refused) {
             if (r.ok()) s.kv_room_take();
             return r;

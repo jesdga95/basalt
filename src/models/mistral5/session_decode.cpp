@@ -31,6 +31,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (r.n_tokens < 1) return {model::Status::Error, "mistral5: an empty window"};
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "mistral5: the window runs past the context"};
+    if (model::Result p = privatized(r.pos, r.pos + r.n_tokens); !p.ok()) return p;
     if (model::Result b = ensured(r.pos + r.n_tokens); !b.ok()) return b;   // a refusal leaves the state as it was
     std::string err;
     if (!prompt_end(err, /*defer_peer=*/true)) return {model::Status::Error, "mistral5: " + err};
@@ -45,6 +46,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     capture_ms_ = 0.0;
     stale_ = true;   // until the window is in
     cells_valid_ = std::min(cells_valid_, r.pos);
+    keep_restored(r.pos);
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     bool tp2_synced = false;

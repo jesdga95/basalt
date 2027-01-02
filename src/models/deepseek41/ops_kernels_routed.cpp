@@ -35,10 +35,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     PeerArm armed;
     if (peer) {
         (void) cudaStreamQuery(st);
-        if (!peer->prepare_for_copy_pump(err)) {
-            release_peer_join();
-            return false;
-        }
+        if (!tier_->finish_peer(*peer, err, /*before_pump=*/true)) return false;
     }
     tier_->pump(tl, 0);   // retire finished promotions before lookup; new copies start behind the layer's sum
     if (peer && !ed_active) {
@@ -341,7 +338,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         (void) cudaStreamQuery(st);   // the hits and the shared expert run while the reads land
     } else {
         if (peer_signal) {
-            kernels::wait_word(p2p_direct ? d_peer_join_ : d_peer_join_mapped_, peer_seq, stream);
+            wait_peer_join(*peer, peer_seq, stream);
         } else if (cpu || reading || on_peer) {
             jw.word = h_join_;
             jw.value = ++sc_->join_seq;
@@ -407,12 +404,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     // the next layer's prepare_for_copy_pump (or end_window) drains the peer stream before reusing staging or slots.
     const bool defer_peer_finish =
         peer_signal && shared_out != nullptr && il + 1 < g_.n_layers && tier_->peer_for(tl + 1) == peer;
-    if (defer_peer_finish) {
-        peer->mark_finish_deferred();
-    } else if (peer && (!ed_active || on_peer) && !peer->finish(nullptr, err)) {
-        if (peer_signal && !p2p_direct) release_peer_join();
-        return false;
-    }
+    if (!defer_peer_finish && peer && (!ed_active || on_peer) && !tier_->finish_peer(*peer, err)) return false;
     jw.raise();
     tier_->mark_gap(st);   // the promotions' copies start behind the sum, overlapping the next layer's attention/head
     tier_->pump(-1, 2 + T);
@@ -478,10 +470,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     PeerArm armed;
     if (peer) {
         (void) cudaStreamQuery(st);
-        if (!peer->prepare_for_copy_pump(err)) {
-            release_peer_join();
-            return false;
-        }
+        if (!tier_->finish_peer(*peer, err, /*before_pump=*/true)) return false;
     }
     tier_->pump(tl, 0);
     if (peer && !ed_active) {
@@ -743,7 +732,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         (void) cudaStreamQuery(st);   // the hits and the shared expert run while the reads land
     } else {
         if (peer_signal) {
-            kernels::wait_word(p2p_direct ? d_peer_join_ : d_peer_join_mapped_, peer_seq, stream);
+            wait_peer_join(*peer, peer_seq, stream);
         } else if (cpu || reading || on_peer) {
             jw.word = h_join_;
             jw.value = ++sc_->join_seq;
@@ -809,12 +798,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     // the next layer's prepare_for_copy_pump (or end_window) drains the peer stream before reusing staging or slots.
     const bool defer_peer_finish =
         peer_signal && shared_out != nullptr && il + 1 < g_.n_layers && tier_->peer_for(tl + 1) == peer;
-    if (defer_peer_finish) {
-        peer->mark_finish_deferred();
-    } else if (peer && (!ed_active || on_peer) && !peer->finish(nullptr, err)) {
-        if (peer_signal && !p2p_direct) release_peer_join();
-        return false;
-    }
+    if (!defer_peer_finish && peer && (!ed_active || on_peer) && !tier_->finish_peer(*peer, err)) return false;
     jw.raise();
     tier_->mark_gap(st);
     tier_->pump(-1, 3);

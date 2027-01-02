@@ -341,6 +341,71 @@ void test_role_filters() {
     CHECK_NEAR(s.top1, 0.5, 1e-9);
 }
 
+void test_rejects_tensor_shape_and_offset_errors(const std::string& tmpdir) {
+    auto write_raw_header = [&](const std::string& fname, const std::string& hdr, size_t pad_bytes = 0) {
+        const std::string path = (fs::path(tmpdir) / fname).string();
+        const uint64_t hlen = hdr.size();
+        std::ofstream f(path, std::ios::binary);
+        CHECK(static_cast<bool>(f));
+        f.write(reinterpret_cast<const char*>(&hlen), 8);
+        f.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+        if (pad_bytes > 0) {
+            const std::vector<char> zeros(pad_bytes, 0);
+            f.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+        }
+        CHECK(f.good());
+        return path;
+    };
+
+    const struct {
+        const char* file;
+        const char* header;
+        size_t pad_bytes;
+        const char* want_err;
+    } cases[] = {
+        {"ovf_shape.safetensors",
+         R"({"conv_off":{"dtype":"I64","shape":[4294967296,4294967296],"data_offsets":[0,0]}})",
+         0,
+         "shape overflows element count"},
+        {"ovf_shape_zero.safetensors",
+         R"({"conv_off":{"dtype":"I64","shape":[4294967296,4294967296,0],"data_offsets":[0,0]}})",
+         0,
+         "shape overflows element count"},
+        {"ovf_bytes.safetensors",
+         R"({"conv_off":{"dtype":"I64","shape":[2305843009213693952],"data_offsets":[0,0]}})",
+         0,
+         "byte length overflows"},
+        {"neg_shape_wrap.safetensors",
+         R"({"conv_off":{"dtype":"I64","shape":[9223372036854775808],"data_offsets":[0,0]}})",
+         0,
+         "malformed tensor entry"},  // The scanner rejects values above INT64_MAX before shape validation.
+        {"neg_shape.safetensors",
+         R"({"conv_off":{"dtype":"I64","shape":[-1],"data_offsets":[0,0]}})",
+         0,
+         "malformed tensor entry"},
+        {"rev_offsets.safetensors",
+         R"({"conv_off":{"dtype":"I64","shape":[0],"data_offsets":[8,0]}})",
+         0,
+         "malformed tensor entry"},
+        {"oob_offsets.safetensors",
+         R"({"conv_off":{"dtype":"I64","shape":[1],"data_offsets":[0,8]}})",
+         0,
+         "data offsets exceed file size"},
+        {"rank_2d.safetensors",
+         R"({"conv_off":{"dtype":"I64","shape":[2,2],"data_offsets":[0,32]}})",
+         32,
+         "expected 1D"},
+    };
+
+    for (const auto& tc : cases) {
+        const std::string path = write_raw_header(tc.file, tc.header, tc.pad_bytes);
+        Reference ref;
+        std::string err;
+        CHECK(!load_reference(path, ref, err));
+        CHECK(err.find(tc.want_err) != std::string::npos);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -353,6 +418,7 @@ int main() {
     test_role_filters();
     test_rejects_nonfinite_rows();
     test_score_nonzero_offset(tmpdir);
+    test_rejects_tensor_shape_and_offset_errors(tmpdir);
     fs::remove_all(tmpdir, ec);
     if (g_fail != 0) {
         std::fprintf(stderr, "quality_suite_test: %d failures\n", g_fail);

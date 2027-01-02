@@ -247,6 +247,8 @@ public:
     /// a tie leaves the cores to the rest of the process.
     static constexpr double kTuneMargin = 0.02;
     static int tune_pick(int low, int high, double low_time, double high_time);
+    /// First row of each task. Shorten the tail without leaving empty tasks when there is room for all of them.
+    static int part_row_tail(int part, int parts, int rows, int tail);
 
 private:
     ExpertPool(int n_workers, int low_workers, PoolAffinity affinity);
@@ -320,12 +322,15 @@ private:
     // kWaitParked, kWaitDone, or its job), printed by the serve watchdog through `diag`
     static constexpr int32_t kParked = -1, kSleeping = -2, kBetween = -3, kIdle = -10, kWaitParked = -11,
                              kWaitDone = -12;
-    std::unique_ptr<std::atomic<int32_t>[]> wstate_;
+    struct alignas(64) WorkerState {
+        std::atomic<int32_t> s{kBetween};
+    };
+    std::unique_ptr<WorkerState[]> wstate_;
+    uint32_t parked_count() const;
     std::atomic<int32_t> hstate_{kIdle};
     std::atomic<int64_t> hstate_ms_{0};
     alignas(64) std::atomic<uint64_t> head_{0};   // epoch << 32 | njobs << 16 | next index
     alignas(64) std::atomic<uint32_t> done_{0};
-    alignas(64) std::atomic<uint32_t> parked_{0};
     alignas(64) std::atomic<uint32_t> epoch_{0};
     alignas(64) std::atomic<bool> stop_{false};
     // The sleep after `kSpinBeforeSleep`.  `sleepers_` is how `publish` knows whether anyone needs waking, so the
@@ -378,8 +383,6 @@ private:
     };
     GroupHead ghead_[kMaxGroups];
     int group_gu_parts_ = 1, group_d_parts_ = 1, group_tail_ = 1;
-    /// part_row over `rows` rows with `tail` quarter-size parts at the end.
-    static int part_row_tail(int part, int parts, int rows, int tail);
     // warming: per group its byte spans in the order they are read and the next one to claim
     struct WarmSpan {
         const uint8_t* p;
@@ -389,13 +392,14 @@ private:
     std::atomic<int> warm_next_[kMaxGroups] = {};
     mutable std::atomic<uint64_t> warm_sink_{0};
     static void warm_work(void* ctx, int worker, int workers, const std::atomic<bool>& stop);
-    int fused_n_ = 0, fused_gu_parts_ = 1, fused_d_parts_ = 1, fused_tail_ = 1;
+    int fused_n_ = 0, fused_gu_parts_ = 1, fused_d_parts_ = 1, fused_tail_ = 1, fused_d_tail_ = 1;
     int fused_gu_gran_ = 1, fused_d_gran_ = 1;
     /// The first row of `part` of `parts` over `rows` rows (`part == parts` gives `rows`): equal parts, then
     /// `fused_tail_` quarter-size ones.
     int part_row(int part, int parts, int rows) const;
     /// Granularity-aligned variant for STQ/EXL3 (exact multiples of `gran`, single-block tail, zero empty tasks).
     int part_row_gran(int part, int parts, int rows, int gran) const;
+    static int part_row_gran_tail(int part, int parts, int rows, int gran, int tail);
     /// Sets up one batch of at most kMaxSplitMulti experts: its parts per expert; the tasks it makes and the gate/up
     /// share of its bytes.
     int split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int n, double& gu_share);

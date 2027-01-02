@@ -271,7 +271,7 @@ bool KernelOps::ensure_staging(std::string& err) {
         }
         for (int k = 0; k < kLookupK; ++k) c.h_ids[k] = kIdPending;
         *c.h_join = 0;
-        *c.h_peer_join = 0;
+        c.h_peer_join[0] = c.h_peer_join[1] = 0;   // mapped completion and P2P abort
         const size_t join_off = ((size_t) routed * g_.n_embd * 4 + 255) & ~(size_t) 255;
         c.d_peer_join = (uint32_t*) ((uint8_t*) c.ex_rows + join_off);
         if (cudaMemset(c.d_peer_join, 0, 64) != cudaSuccess) {

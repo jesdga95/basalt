@@ -113,7 +113,6 @@ void PeerExperts::close() {
     armed_stq_ = false;
     armed_layer_ = 0;
     queued_ = false;
-    finish_deferred_ = false;
     plan_experts_.clear();
     fplan_experts_.clear();
     stq_gu_types_.clear();
@@ -496,7 +495,6 @@ bool PeerExperts::idle(std::string& err) {
     }
     ms_wait += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     queued_ = false;
-    finish_deferred_ = false;
     return true;
 }
 

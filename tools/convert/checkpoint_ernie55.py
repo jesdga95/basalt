@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import multiprocessing
 import os
 import pathlib
 import re
@@ -163,9 +162,12 @@ def scale_name_for(weight_name: str) -> str:
 
 
 def mxfp4_dequant(raw: np.ndarray, cols: int) -> np.ndarray:
-    """Dequantize ggml MXFP4 rows (17 bytes / 32 values) to float32 [rows, cols]."""
+    """Dequantize ggml MXFP4 rows (17 bytes / 32 values) to float32 [rows, cols]; reject E8M0 0xFF (NaN)."""
     b = raw.reshape(-1, cols // 32, 17)
-    d = np.ldexp(np.float32(1.0), b[..., 0].astype(np.int32) - 127).astype(np.float32)[..., None]
+    s = b[..., 0].astype(np.int32)
+    if (s == 0xFF).any():
+        raise S.ConvertError("MXFP4 dequant: an E8M0 scale is NaN (0xFF)")
+    d = np.ldexp(np.float32(1.0), s - 127).astype(np.float32)[..., None]
     q = b[..., 1:]
     v = np.concatenate([MXFP4_VALUES[q & 0x0F], MXFP4_VALUES[q >> 4]], axis=-1) * d
     return v.reshape(-1, cols)
@@ -733,7 +735,7 @@ def build(a, Job, fingerprint, die) -> None:
     job = Job(w)
     ok = False
     try:
-        with tempfile.TemporaryDirectory() as tmp, multiprocessing.Pool(a.workers) as pool:
+        with tempfile.TemporaryDirectory() as tmp, S.worker_pool(a.workers) as pool:
             tokenizer.extract_metadata(kv, pathlib.Path(tmp))
             print("writing sections:", flush=True)
             for p in sorted(q for q in (pathlib.Path(tmp) / "tokenizer").iterdir() if q.is_file()):
