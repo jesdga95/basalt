@@ -806,6 +806,7 @@ bool Runtime::batch_round() {
                         wins[i].sfx_skip_k = k;
                     }
                 }
+                slot_session(act[i]).set_draft_tree((!sl.guard || !sl.guard->on()) && sl.pen_n == 0);
                 ds.push_back(&slot_session(act[i]));
                 anchors.push_back(sl.x);
                 dpos.push_back(sl.p);

@@ -5,6 +5,7 @@
 namespace basalt::models::museglimmer {
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
+    if (auto result = acquire_scratch(); !result.ok()) return result;
     if (r.n_tokens < 1) return {model::Status::Error, "museglimmer: an empty window"};
     keep_before(r.pos);
     if (stale_ && r.pos > 0) return stale();
@@ -58,7 +59,7 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     if (!ds_ || !ds_->tree_ready) return false;
     ds_->tree_ready = false;
     const bk::DraftTree& tr = *ds_->tree_h;
-    if (view_ || !r.tree_accepted || !r.row_tokens || r.history_len > 0 || r.n_tokens < 2 || tr.n_nodes > kTreeNodes ||
+    if (g_.n_layers > kTreeLayers || view_ || !r.tree_accepted || !r.row_tokens || r.history_len > 0 || r.n_tokens < 2 || tr.n_nodes > kTreeNodes ||
         r.tokens[0] != tr.tokens[0])
         return false;
     const int most = std::min({r.n_tokens, tr.n_nodes, ds_->tree_offered + 1});
@@ -74,7 +75,7 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     const int64_t V = g_.n_vocab;
     int32_t pos[kTreeNodes];
     int32_t* tab = tree_h_;
-    int32_t* depth = tree_h_ + (size_t) kRows * kTreeSlots;
+    int32_t* depth = tree_h_ + (size_t) x_->R * kTreeSlots;
     for (int t = 0; t < N; ++t) {
         depth[t] = dep[t];
         pos[t] = (int32_t) (r.pos + dep[t]);
@@ -88,10 +89,10 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
         res = {model::Status::Error, "museglimmer: " + err};
         return true;
     }
-    head_rows_ = N;
+    head_rows_ = 0;
     batch_logits_ = nullptr;
     err.clear();
-    const int32_t* p = draw(r, 0, N, err, stream_, x_->tree + (size_t) kRows * kTreeSlots);
+    const int32_t* p = draw(r, 0, N, err, stream_, x_->tree + (size_t) x_->R * kTreeSlots);
     if (!p) {
         res = {model::Status::Error, model::pick_failure_message("museglimmer", "tree", err)};
         return true;
@@ -142,6 +143,7 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
                                 stream_);
             }
     }
+    head_rows_ = L;
     draft_commit(x_->draft.dacc, L, r.pos, stream_);
     cells_valid_ = r.pos + L;
     std::copy(out, out + L, r.row_tokens);
@@ -157,6 +159,28 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
 }
 
 bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
+    if (auto result = flush_pending_tree_commit(); !result.ok()) {
+        err = result.message;
+        return false;
+    }
+    tree_segment_ = false;
+    if (ds_ && ds_->tree_ready) {
+        ds_->tree_ready = false;
+        const auto& tr = *ds_->tree_h;
+        tree_segment_ = r.tree_accepted && r.row_tokens && !r.history_len && r.n_tokens >= 2 &&
+                        r.n_tokens <= std::min({tr.n_nodes, ds_->tree_offered + 1, kRows}) &&
+                        can_batch_tree() && draft_tree_enabled_ &&
+                        std::equal(r.tokens, r.tokens + r.n_tokens, tr.tokens);
+        // The last kept node is unknown until picks arrive. Explicit host-logit requests stage
+        // their rows with the picks, so selecting the final row needs no second synchronization.
+        if (tree_segment_ && r.logits && !tree_logits_h_) {
+            if (cudaMallocHost((void**) &tree_logits_h_, (size_t) kRows * g_.n_vocab * 4) != cudaSuccess) {
+                err = "cannot stage tree logits";
+                return false;
+            }
+            pinned_.push_back(tree_logits_h_);
+        }
+    }
     keep_before(0);
     if (stale_) {
         err = stale().message;
@@ -198,6 +222,11 @@ bool Session::batch_reserve_stage1(const model::DecodeRequest&, std::string&) {
 }
 
 bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) {
+    if (auto result = acquire_scratch(); !result.ok()) {
+        err = result.message;
+        return false;
+    }
+    tree_copy_failed_ = false;
     if (sh_->split && sh_->split->pipe_on && v.stream == sh_->split->stage0_stream) {
         SplitShared& sp = *sh_->split;
         if (sp.pipe_broken.load(std::memory_order_acquire)) {
@@ -232,7 +261,23 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         }
         return true;
     }
-    stage(v.w.tokens.data(), v.w.rows, 0, v.w.positions.data(), &v);
+    bool any_tree = false;
+    for (int i = 0; i < v.n; ++i) any_tree |= static_cast<Session*>(v.ss[i])->tree_segment_;
+    if (v.n > kTreeBatchMaxSlots || !sh_->tree_h) {
+        any_tree = false;
+        for (int i = 0; i < v.n; ++i) static_cast<Session*>(v.ss[i])->tree_segment_ = false;
+    }
+    int32_t batch_pos[kBatchRows];
+    if (any_tree) {
+        for (int i = 0; i < v.n; ++i) {
+            const auto& slot = *static_cast<Session*>(v.ss[i]);
+            const auto& seg = v.w.segs[(size_t) i];
+            for (int t = 0; t < seg.rows; ++t)
+                batch_pos[seg.row0 + t] = (int32_t) v.reqs[i].pos + (slot.tree_segment_ ? slot.ds_->tree_h->depth[t] : t);
+        }
+    }
+    key.push_back((uint64_t) any_tree);
+    stage(v.w.tokens.data(), v.w.rows, 0, any_tree ? batch_pos : v.w.positions.data(), &v);
     if (!m_.cut().split()) ++sh_->blog_gen;
     if (adapted_) key.push_back(1);
     if (m_.kv_host_vmm()) {
@@ -241,7 +286,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
             key.push_back((uint64_t) host_stage_bucket(v.reqs[i].pos + v.reqs[i].n_tokens, m_.context()));
         }
     }
-    const bool commit = ds_ && !no_context(v);
+    const bool commit = ds_ && !no_context(v) && !any_tree;
     if (batch_dev_segs()) {
         const int bslot = (int) (sh_->batch_stage_n % kStage);
         if (sh_->batch_stage_broken || core::window_sync::host_sync(sh_->batch_ev[bslot]) != cudaSuccess) {
@@ -313,8 +358,28 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
             SegKv* row = kv_h + (size_t) l * stride;
             for (int i = 0; i < v.n; ++i) row[i] = static_cast<const Session*>(v.ss[i])->caches_[(size_t) l];
         }
+        const size_t words = (size_t) sh_->R * (kTreeSlots + 1);
+        auto* tables = sh_->tree_h + bslot * words;
+        if (any_tree) {
+            auto* depths = tables + (size_t) sh_->R * kTreeSlots;
+            for (int i = 0; i < v.n; ++i) {
+                const auto& slot = *static_cast<Session*>(v.ss[i]);
+                const auto& seg = v.w.segs[(size_t) i];
+                const int32_t start = (int32_t) v.reqs[i].pos;
+                for (int t = 0; t < seg.rows; ++t) {
+                    const int row = seg.row0 + t;
+                    auto* tab = tables + (size_t) row * kTreeSlots;
+                    depths[row] = batch_pos[row] - start;
+                    tab[0] = slot.tree_segment_ ? start : INT32_MAX;
+                    if (!slot.tree_segment_) continue;
+                    const auto& tr = *slot.ds_->tree_h;
+                    for (int u = t; u >= 0; u = tr.parent[u]) tab[1 + tr.depth[u]] = start + u;
+                }
+            }
+        }
         const size_t copy_bytes = commit ? sh_->batch_dev_bytes : sh_->batch_dev_dmeta_off;
         if (cudaMemcpyAsync(sh_->batch_dev, base_h, copy_bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
+            (any_tree && cudaMemcpyAsync(sh_->tree, tables, words * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess) ||
             cudaEventRecord(sh_->batch_ev[bslot], stream_) != cudaSuccess) {
             // The copy can still own base_h even though the event was never recorded.
             (void) cudaGetLastError();
@@ -334,11 +399,183 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         for (int r = 0; r < v.w.rows; ++r) h[r * 3] = h[r * 3 + 1] = h[r * 3 + 2] = v.w.positions[(size_t) r];
         cudaMemcpyAsync(sh_->draft.cpos, h, (size_t) v.w.rows * 3 * 4, cudaMemcpyHostToDevice, stream_);
     }
+    tree_view_ = any_tree ? &v : nullptr;
+    together_ = false;
     return true;
+}
+
+// The driver's pick copy is complete. Paths increase strictly, so rewriting picks in place never
+// clobbers a later node. Leave the borrowed logits in their original rows until the next generation.
+bool Session::finish_trees(const model::BatchView& v) {
+    for (int i = 0; i < v.n; ++i) {
+        auto& slot = *static_cast<Session*>(v.ss[i]);
+        const auto& seg = v.w.segs[(size_t) i];
+        const auto& r = v.reqs[i];
+        sh_->pending_sessions[sh_->pending_count++] = &slot;
+        auto& p = slot.pending_;
+        p.pos = r.pos;
+        p.row0 = seg.row0;
+        p.segment = i;
+        p.rows = seg.rows;
+        if (!slot.tree_segment_) {
+            std::copy_n(r.tokens, seg.rows, p.tokens);
+            continue;
+        }
+        const auto& tr = *slot.ds_->tree_h;
+        auto* picks = together_ ? pick_h_ + seg.row0 : slot.pick_h_;
+        int n = 0;
+        for (int node = 0; node < seg.rows;) {
+            slot.tree_path_[n] = (uint8_t) node;
+            p.tokens[n] = tr.tokens[node];
+            const int32_t pick = picks[node];
+            picks[n++] = pick;
+            int c = node + 1;
+            while (c < seg.rows && (tr.parent[c] != node || tr.tokens[c] != pick)) ++c;
+            node = c;
+        }
+        slot.has_tree_path_ = true;
+        slot.head_rows_ = p.rows = n;
+        *r.tree_accepted = n - 1;
+        if (r.next_token) picks[seg.rows - 1] = picks[n - 1];
+        if (r.logits)
+            std::copy_n(slot.tree_logits_h_ + (size_t) slot.tree_path_[n - 1] * g_.n_vocab, g_.n_vocab, r.logits);
+    }
+    return true;
+}
+
+bool Session::can_batch_tree() const {
+    return !m_.cut().split() && !m_.adapters() && !m_.kv_host_vmm() && !m_.pack().mx8 && !m_.pack().stq_trunk() &&
+           (m_.kv_type() == KvType::I8 || m_.kv_type() == KvType::F16) && g_.n_layers <= kTreeLayers &&
+           batch_dev_segs() && sh_->tree_h && max_window() == kRows && g_.draft.block == kRows && batch_rows() >= 2 * kRows;
+}
+
+void Session::discard_pending_tree() {
+    if (!pending_.rows) return;
+    pending_ = {};
+    auto* first = sh_->pending_sessions;
+    auto* end = first + sh_->pending_count;
+    auto* last = std::remove(first, end, this);
+    std::fill(last, end, nullptr);
+    sh_->pending_count = (int) (last - first);
+}
+
+// The segment table and taps belong to one generation, even when the next user is a disjoint slot.
+model::Result Session::flush_pending_tree_commit() const {
+    if (sh_->batch_stage_broken) return {model::Status::Error, "museglimmer: batch scratch unavailable"};
+    const int n = sh_->pending_count;
+    if (!n) return {};
+    model::ModelSession* sessions[kTreeBatchMaxSlots];
+    int kept[kTreeBatchMaxSlots];
+    for (int i = 0; i < n; ++i) {
+        sessions[i] = sh_->pending_sessions[i];
+        kept[i] = sh_->pending_sessions[i]->pending_.rows;
+    }
+    return sessions[0]->decode_kept(sessions, kept, n);
+}
+
+model::Result Session::acquire_scratch() {
+    if (auto result = flush_pending_tree_commit(); !result.ok()) return result;
+    if (sh_->commit_pending && cudaStreamWaitEvent(stream_, sh_->draft_done, 0) != cudaSuccess)
+        return {model::Status::Error, "museglimmer: kept context dependency failed"};
+    return {};
+}
+
+// Reuse the staged KV descriptors until the next verify. Compact all selected paths in one grid,
+// then project only the kept taps. The positions travel with the gather, without a host upload.
+model::Result Session::decode_kept(model::ModelSession* const* sessions, const int* kept, int n) {
+    if (!sessions || !kept || n < 1 || sessions[0] != this || sh_->batch_stage_broken)
+        return {model::Status::Error, "museglimmer: invalid kept batch"};
+    if (!sh_->pending_count) {
+        // Linear rounds can have more slots than a tree batch.
+        if (n > m_.sessions()) return {model::Status::Error, "museglimmer: invalid linear batch"};
+        return {};
+    }
+    if (n > kTreeBatchMaxSlots || n != sh_->pending_count || !can_batch_tree())
+        return {model::Status::Error, "museglimmer: invalid tree batch"};
+    TreeCompactBatch tc;
+    tc.dev_kv = reinterpret_cast<const SegKv*>(static_cast<const uint8_t*>(sh_->batch_dev) + sh_->batch_dev_kv_off);
+    tc.kv_stride = sh_->batch_dev_slots;
+    tc.n_layers = g_.n_layers;
+    for (int l = 0; l < tc.n_layers; ++l)
+        tc.cell_bytes[l] = (int) kv_cell_bytes(m_.layer_kv_type(l), g_.n_kv, g_.hd);
+    KeptRows gather;
+    model::BatchWindow w;
+    model::BatchSession* peers[kTreeBatchMaxSlots];
+    for (int i = 0; i < n; ++i) {
+        auto* slot = sh_->pending_sessions[i];
+        if (!slot || sessions[i] != slot || std::find(sessions, sessions + i, sessions[i]) != sessions + i ||
+            slot->sh_ != sh_ || slot->batch_logits_gen_ != sh_->blog_gen || !slot->ds_ ||
+            kept[i] < 1 || kept[i] > slot->pending_.rows || w.rows + kept[i] > sh_->R)
+            return {model::Status::Error, "museglimmer: invalid kept prefix"};
+        peers[i] = slot;
+        const auto& p = slot->pending_;
+        const size_t need = slot->hist_.size() + kept[i];
+        if (need > slot->hist_.capacity()) slot->hist_.reserve(std::max(need, 2 * slot->hist_.capacity()));
+        w.segs.push_back({w.rows, kept[i], p.pos});
+        for (int j = 0; j < kept[i]; ++j) {
+            gather.row[w.rows] = p.row0 + (slot->has_tree_path_ ? slot->tree_path_[j] : j);
+            gather.pos[w.rows++] = (int32_t) p.pos + j;
+        }
+        if (!slot->has_tree_path_ || slot->tree_path_[kept[i] - 1] == kept[i] - 1) continue;
+        const int k = tc.n_slots++;
+        tc.w0[k] = p.pos;
+        tc.seg_idx[k] = p.segment;
+        tc.len[k] = kept[i];
+        std::copy_n(slot->tree_path_, kept[i], tc.path[k]);
+    }
+    const core::OnDevice on0(m_.device_of(0));
+    if (cudaStreamWaitEvent(stream_, sh_->draft_done, 0) != cudaSuccess)
+        return {model::Status::Error, "museglimmer: previous kept context dependency failed"};
+    // Compaction overwrites source cells. Never replay it, even if a later launch or dependency fails.
+    auto fail = [&]() -> model::Result {
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) sh_->batch_stage_broken = true;
+        for (int i = 0; i < n; ++i) {
+            auto& slot = *static_cast<Session*>(peers[i]);
+            slot.pending_ = {};
+            sh_->pending_sessions[i] = nullptr;
+            slot.stale_ = true;
+            slot.cells_valid_ = slot.head_rows_ = 0;
+            slot.has_tree_path_ = false;
+            slot.batch_logits_ = nullptr;
+            slot.draft_reset(0);
+        }
+        sh_->pending_count = 0;
+        return {model::Status::Error, "museglimmer: kept context submission failed"};
+    };
+    try {
+        tree_compact_batch(tc, stream_);
+        auto& d = sh_->draft;
+        gather_f32_rows(d.dacc, d.dtmp, g_.n_embd, sh_->R, gather, w.rows, x_->io + x_->R, d.cpos, stream_);
+        model::BatchView v{w, peers, nullptr, nullptr, n, stream_};
+        batch_commit(v, d.dtmp);
+        if (cudaGetLastError() != cudaSuccess || cudaEventRecord(sh_->draft_done, stream_) != cudaSuccess) return fail();
+        sh_->commit_pending = true;
+        for (int i = 1; i < n; ++i)
+            if (cudaStreamWaitEvent(sh_->pending_sessions[i]->stream_, sh_->draft_done, 0) != cudaSuccess) return fail();
+    } catch (...) {
+        return fail();
+    }
+    for (int i = 0; i < n; ++i) {
+        auto& slot = *sh_->pending_sessions[i];
+        auto& p = slot.pending_;
+        slot.hist_.resize((size_t) std::min<int64_t>(p.pos, (int64_t) slot.hist_.size()));
+        slot.hist_.insert(slot.hist_.end(), p.tokens, p.tokens + kept[i]);
+        slot.cells_valid_ = p.pos + kept[i];
+        note_commit(*slot.ds_, p.pos, kept[i]);
+        p = {};
+        sh_->pending_sessions[i] = nullptr;
+    }
+    sh_->pending_count = 0;
+    return {};
 }
 
 bool Session::batch_end(std::optional<cudaError_t> synced) {
     bool ok = synced == cudaSuccess;
+    if (tree_view_) {
+        const auto* v = tree_view_;
+        tree_view_ = nullptr;
+        return ok && !tree_copy_failed_ && finish_trees(*v);
+    }
     if (pipe_active_) {
         pipe_active_ = false;
         active_blog_ = nullptr;
@@ -377,8 +614,8 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     const int head = batch_has_head(v) ? v.w.rows : 0;
     bool ok = true;
     if (m_.cut().split()) ok = split_window(v.w.rows, head, sh_->blog, 0, err);
-    else body(v.w.rows, head, sh_->blog);
-    if (ok && ds_ && !no_context(v)) batch_commit(v);   // every segment's rows into its session's rings (batch_draft.cpp)
+    else body(v.w.rows, head, sh_->blog, tree_view_ != nullptr);
+    if (ok && !tree_view_ && ds_ && !no_context(v)) batch_commit(v);   // every segment's rows into its session's rings (batch_draft.cpp)
     view_ = nullptr;
     return ok;
 }
@@ -387,10 +624,23 @@ void Session::batch_take(const model::BatchView& v, int i) {
     const core::OnDevice on0(m_.device_of(0));
     const model::DecodeRequest& r = v.reqs[i];
     const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
-    const Session* lead = static_cast<const Session*>(v.ss[0]);
+    Session* lead = static_cast<Session*>(v.ss[0]);
     const float* blog = lead->active_blog_ ? lead->active_blog_ : sh_->blog;
     const int h = v.head[i];
     const int64_t V = g_.n_vocab;
+    has_tree_path_ = false;
+    if (lead->tree_view_) {
+        head_rows_ = h;
+        batch_logits_ = h ? const_cast<float*>(blog) + (size_t) (sg.row0 + sg.rows - h) * V : nullptr;
+        if (r.logits) {
+            const auto e = tree_segment_
+                ? cudaMemcpyAsync(tree_logits_h_, batch_logits_, (size_t) h * V * 4, cudaMemcpyDeviceToHost, v.stream)
+                : cudaMemcpyAsync(r.logits, batch_logits_ + (size_t) (h - 1) * V, (size_t) V * 4, cudaMemcpyDeviceToHost, v.stream);
+            if (e != cudaSuccess) lead->tree_copy_failed_ = true;
+        }
+        batch_logits_gen_ = sh_->blog_gen;
+        return;
+    }
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     hist_.insert(hist_.end(), r.tokens, r.tokens + r.n_tokens);
     cells_valid_ = r.pos + r.n_tokens;
@@ -438,7 +688,8 @@ bool Session::batch_draw_together(const model::BatchView& v) {
         if (!sp || !bk::sampler_rows_batchable(*sp)) return false;
         for (int j = 0; j < sg.rows; ++j) {
             bk::SamplerParams rp = *sp;
-            rp.counter = sp->counter + (uint64_t) j;
+            const auto& slot = *static_cast<Session*>(v.ss[i]);
+            rp.counter = sp->counter + (uint64_t) (slot.tree_segment_ ? slot.ds_->tree_h->depth[j] : j);
             sh_->batch_row_p[sg.row0 + j] = rp;
         }
     }
@@ -449,6 +700,7 @@ bool Session::batch_draw_together(const model::BatchView& v) {
 
 bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, std::string& err) {
     const core::OnDevice on0(m_.device_of(0));
+    together_ = true;
     const float* blog = active_blog_ ? active_blog_ : sh_->blog;
     bk::SamplerParams greedy;
     greedy.greedy = true;
@@ -482,17 +734,19 @@ model::Result Session::resample_row(int row, const uint32_t* allow_mask, const f
     std::string e;
     if (!active_logits() || row < 0 || row >= head_rows_) return {model::Status::Error, "museglimmer: the row is not in the last window"};
     int32_t t = 0;
-    if (!draws_.redraw(head_rows(), row, sampling_, allow_mask, bias, false, pick_, &t, e))
+    int map[kRows];
+    if (!draws_.redraw(head_rows(map), row, sampling_, allow_mask, bias, false, pick_, &t, e))
         return {model::Status::Error, "museglimmer: " + e};
     token = t;
     return {};
 }
 
 model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
-    if (!active_logits() || row0 < 0 || n < 1 || row0 + n > head_rows_)
+    if (!active_logits() || row0 < 0 || n < 1 || row0 > head_rows_ || n > head_rows_ - row0)
         return {model::Status::Error, "museglimmer: the session keeps the last window's logits only"};
     float* d_out = lp_ + bk::row_logprobs_scratch_floats(n, g_.n_vocab);
-    if (draws_.logprobs(head_rows(), row0, n, picks, top, lp_, d_out, pick_, out) != core::HeadDraws::Logprobs::ok)
+    int map[kRows];
+    if (draws_.logprobs(head_rows(map), row0, n, picks, top, lp_, d_out, pick_, out) != core::HeadDraws::Logprobs::ok)
         return {model::Status::Error, "museglimmer: the log probabilities failed"};
     return {};
 }
@@ -525,12 +779,14 @@ model::Result Session::set_low_memory(bool, int64_t&) {
 model::Result Session::copy_logits(int row, float* out) {
     const float* lg = active_logits();
     if (!lg || row < 0 || row >= head_rows_) return {model::Status::Error, "museglimmer: no logits for that row"};
+    if (batch_logits_ && has_tree_path_) row = tree_path_[row];
     if (core::device_copy(out, lg + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
         return {model::Status::Error, "museglimmer: copying the logits failed"};
     return {};
 }
 
 model::Result Session::set_history(const int32_t* tokens, int64_t n) {
+    discard_pending_tree();
     keep_before(n);
     hist_.assign(tokens, tokens + n);
     return {};

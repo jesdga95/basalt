@@ -84,6 +84,8 @@ struct HeldVideo {
     std::future<bool> reading;   // last: its end waits for the read, which writes the others
 };
 
+class Session;
+
 // The forward scratch every session of the model shares (one call at a time: each call syncs its stream before it
 // returns, and a batch window syncs every session's stream before it starts) for R rows, and the batch windows' graphs.
 // The main one holds a batch window's rows and the prompt path; `side` a decode window's, for a slot's short prompt chunk
@@ -109,7 +111,8 @@ struct Shared {
     int32_t* io = nullptr;                                               // tokens [R], positions [R]; with adapters each row's [R]
     float* gu = nullptr;                                                 // with adapters: the MLP's gate and up rows [2][R][n_ff]
     float* ad_z = nullptr;                                               // and their steps' scratch
-    int32_t* tree = nullptr;                                             // a tree window's key tables [kRows][kTreeSlots], then its rows' depths [kRows]
+    int32_t* tree = nullptr;                                             // a tree window's key tables [R][kTreeSlots], then its rows' depths [R]
+    int32_t* tree_h = nullptr;    // pinned kStage ring of tables and depths, fenced by batch_ev
     void* batch_dev = nullptr;                                           // device-staged batch segment tables (WindowSegs, AttnGroupDev[8], SegKv[L][slots], draft meta/kv)
     void* batch_dev_h = nullptr;                                         // pinned host mirror for batch_dev (kStage ring slots)
     cudaEvent_t batch_ev[kStage] = {};                                   // completion events for batch_dev_h ring slots
@@ -128,6 +131,9 @@ struct Shared {
     model::BatchShared batch;
     std::unique_ptr<HeldVideo> video;
     DraftScratch draft;                                                  // with a drafter (drafter.hpp)
+    Session* pending_sessions[kTreeBatchMaxSlots] = {};
+    int pending_count = 0;
+    bool commit_pending = false;
     cudaEvent_t draft_done = nullptr;                                    // the last drafter pass on `draft`
     void *kv_k[2] = {}, *kv_v[2] = {};                                   // ping-pong decode staging for host-VMM global KV
     uint64_t kv_cap_bytes = 0;
@@ -169,6 +175,8 @@ public:
     ~Session() override;
     bool init(std::string& err);
     // session_decode.cpp
+    void set_draft_tree(bool enable) override { draft_tree_enabled_ = enable; }
+    model::Result decode_kept(model::ModelSession* const* sessions, const int* kept, int n) override;
     model::Result decode_window(const model::DecodeRequest& r) override;
     /// The drafter's view of the target's states: tap j (0..kTaps-1) is the residual after layer kTapLayers[j], `rows`
     /// fp32 rows of n_embd at `x`, projected into the scratch's tap sum (drafter.cpp). A no-op without a drafter.
@@ -211,9 +219,10 @@ public:
     }
     static constexpr int kFullWindowSlots = 3;
     int packed_draft_rows(int slots) const override {
-        if ((slots != 3 && slots != 4) || m_.cut().split() || m_.adapters() || m_.pack().mx8 || m_.pack().has_stq ||
-            m_.kv_type() != KvType::N4 || max_window() != kRows || m_.flags().spec != kRows ||
-            g_.draft.block != kRows || batch_rows() < 4 * kRows) return 0;
+        if (slots < 2 || slots > 4 || m_.flags().spec != kRows) return 0;
+        if (m_.kv_type() != KvType::N4) return can_batch_tree() ? 2 * kRows / slots : 0;
+        if (slots == 2 || m_.cut().split() || m_.adapters() || m_.pack().mx8 || m_.pack().has_stq ||
+            max_window() != kRows || g_.draft.block != kRows || batch_rows() < 4 * kRows) return 0;
         return 2 * kRows / slots;
     }
 
@@ -250,7 +259,8 @@ protected:
     bool batch_draw_all(const model::BatchView& v, const int32_t** picks, std::string& err) override;
     const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override {
         const core::OnDevice on0(m_.device_of(0));
-        return draw(v.reqs[i], 0, v.head[i], err, v.stream);
+        const int32_t* offsets = tree_segment_ ? sh_->tree + (size_t) sh_->R * kTreeSlots + v.w.segs[(size_t) i].row0 : nullptr;
+        return draw(v.reqs[i], 0, v.head[i], err, v.stream, offsets);
     }
 public:
     // session_prompt.cpp
@@ -402,7 +412,11 @@ private:
     float* active_logits() const {
         return batch_logits_ ? (batch_logits_gen_ == sh_->blog_gen ? batch_logits_ : nullptr) : logits_;
     }
-    core::HeadRows head_rows() const { return {active_logits(), stream_, d_hist_, history_len_}; }
+    core::HeadRows head_rows(int* map) const {
+        if (!batch_logits_ || !has_tree_path_) return {active_logits(), stream_, d_hist_, history_len_};
+        std::copy_n(tree_path_, head_rows_, map);
+        return {active_logits(), stream_, d_hist_, history_len_, map};
+    }
     // A window may return with its drafter commit still running when the model has one session: no other session's call
     // can touch the shared scratch, and the next call on this stream (the drafter's block) queues behind it. With more
     // sessions every call syncs its stream before it returns (Shared). The picks are read after their own sync.
@@ -474,6 +488,22 @@ private:
     uint64_t batch_logits_gen_ = 0;
     float* lp_ = nullptr;
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;
+    bool draft_tree_enabled_ = false, tree_segment_ = false, has_tree_path_ = false;
+    float* tree_logits_h_ = nullptr;    // optional pinned staging for explicit host logits requests
+    uint8_t tree_path_[kRows] = {};
+    const model::BatchView* tree_view_ = nullptr;   // leader only, from batch_stage through batch_end
+    bool together_ = false;
+    struct Pending {
+        int rows = 0, row0 = 0, segment = 0;
+        int64_t pos = 0;
+        int32_t tokens[kBatchRows] = {};
+    } pending_;
+    bool finish_trees(const model::BatchView& v);
+    bool can_batch_tree() const;
+    void discard_pending_tree();
+    model::Result flush_pending_tree_commit() const;
+    model::Result acquire_scratch();
+    bool tree_copy_failed_ = false;
     int32_t* tree_h_ = nullptr;   // pinned staging of a tree window's key tables and depths (Shared::tree's layout)
     cudaEvent_t stage_ev_[kStage] = {};
     cudaEvent_t pipe_ev_ = nullptr;

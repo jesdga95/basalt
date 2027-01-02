@@ -501,6 +501,7 @@ public:
     virtual void set_draft_launch_hook(const std::function<void()>* hook) { (void) hook; }
     /// draft_begin for `count` sessions of this model (peers[i] after anchors[i] at pos[i], n[i] drafts), in one pass where
     /// the model can; each session's draft_end then reads its own.  The default starts each in turn.
+    virtual void set_draft_tree(bool) {}
     virtual Result draft_batch(ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n, int count);
     /// Whether draft `j` (from 0) of `n` can be in the next window, from the chances of drafts 0..j (the later ones not
     /// known yet).

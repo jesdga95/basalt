@@ -412,11 +412,163 @@ int main(int argc, char** argv) {
     // Keep the additional one-row test on one card, separate from the eight-slot split's memory budget.
     if (split) return g_failures ? 1 : 0;
     const auto& loaded = static_cast<const models::museglimmer::MuseGlimmerModel&>(*started.model);
-    const bool crowded = !loaded.pack().mx8 && !loaded.pack().has_stq && loaded.geo().draft.block == 16 &&
-                         !loaded.kv_host_vmm() && loaded.kv_type() == models::museglimmer::KvType::F16;
-    s.clear();
-    started.sessions.clear();
-    started.model.reset();
+    const bool trees = !loaded.pack().mx8 && !loaded.pack().stq_trunk() && loaded.geo().draft.block == 16 &&
+                       !loaded.kv_host_vmm() && loaded.kv_type() == models::museglimmer::KvType::F16;
+    const bool crowded = trees && s[0]->full_draft_windows(16);
+    auto verify_trees = [&] {
+        for (int slots : {2, 3, 4}) check(s[0]->packed_draft_rows(slots) == 32 / slots, "packed tree budget");
+        std::vector<int32_t> generated[kSlots];
+        kernels::SamplerParams sample[kSlots];
+        for (int i = 0; i < kSlots; ++i) {
+            sample[i].seed = 42 + i;
+            sample[i].temperature = 0.7f;
+            sample[i].top_k = 32;
+            model::DecodeRequest init;
+            init.tokens = prompts[i].data();
+            init.n_tokens = (int) prompts[i].size();
+            init.next_token = next + i;
+            need(s[i]->decode_window(init), "tree prefix");
+            pos[i] = init.n_tokens;
+            generated[i].push_back(next[i]);
+        }
+        std::vector<float> final_logits((size_t) started.model->desc().n_vocab), copied(final_logits.size());
+        auto continue_turn = [&](model::ModelSession& session, int64_t at, int32_t token, float* logits, bool pending) {
+            model::PrefillRequest q;
+            q.tokens = &token, q.n_tokens = 1, q.pos = at, q.total_tokens = (int) at + 1;
+            if (pending) {
+                q.beside = true;
+                const auto result = session.prefill_chunk(q);
+                check(result.status == model::Status::Error &&
+                          result.message == "museglimmer: unsettled tree window before beside prefill",
+                      "beside prefill rejects an unsettled tree");
+                q.beside = false;
+            }
+            need(session.prefill_chunk(q), "continue the turn");
+            int32_t follow = 323;
+            model::DecodeRequest r;
+            r.tokens = &follow, r.n_tokens = 1, r.pos = at + 1, r.logits = logits;
+            need(session.decode_window(r), "decode after continuation");
+        };
+        size_t sampled_from[kSlots] = {};
+        for (int round = 0; round < 10; ++round) {
+            const int slots = round < 4 ? 2 : round < 6 ? 3 : 4;
+            const int budget = 32 / slots;
+            const bool sampled = round >= 7;
+            int ask[kSlots], accepted[kSlots], kept[kSlots];
+            int32_t nodes[kSlots][16] = {}, draws[kSlots][16] = {};
+            const int count = slots == 2 ? 4 : slots;
+            for (int i = 0; i < count; ++i) {
+                ask[i] = budget - 1;
+                accepted[i] = -1;
+                s[i]->set_draft_tree(round != 6 || i % 2 == 0);
+                if (round == 7) sampled_from[i] = generated[i].size();
+                sample[i].counter = generated[i].size();
+            }
+            // Prepare both offers first. Verify disjoint pairs back to back with alternating leaders.
+            for (int j = 0; j < count; j += slots) {
+                need(s[j]->draft_batch(s.data() + j, next + j, pos + j, ask + j, slots), "tree drafts");
+                for (int i = j; i < j + slots; ++i) {
+                    int len = 0;
+                    nodes[i][0] = next[i];
+                    need(s[i]->draft_end(nodes[i] + 1, conf[i], ask[i], len, {}), "tree draft_end");
+                    check(len == budget - 1, "full tree budget at " + std::to_string(slots) + " slots");
+                    w[i] = {};
+                    w[i].tokens = nodes[i], w[i].n_tokens = len + 1, w[i].pos = pos[i];
+                    w[i].row_tokens = draws[i], w[i].tree_accepted = accepted + i;
+                    if (sampled) w[i].sampling = sample + i;
+                }
+            }
+            for (int j = 0; j < count; j += slots) {
+                const int start = slots == 2 && round % 2 ? 2 - j : j;
+                w[start].logits = final_logits.data();
+                need(s[start]->decode_batch(s.data() + start, w + start, slots), "tree verify");
+                for (int i = start; i < start + slots; ++i) {
+                    check((accepted[i] >= 0) == (round != 6 || i % 2 == 0), "tree and linear selection");
+                    int len = accepted[i] + 1;
+                    if (!len) {
+                        len = 1;
+                        while (len < budget && nodes[i][len] == draws[i][len - 1]) ++len;
+                    }
+                    kept[i] = len;
+                    generated[i].insert(generated[i].end(), draws[i], draws[i] + len);
+                    next[i] = draws[i][len - 1];
+                    pos[i] += len;
+                }
+                auto& lead = *s[start];
+                need(lead.copy_logits(kept[start] - 1, copied.data()), "tree copy_logits");
+                check(final_logits == copied, "tree final logits use the selected path");
+                float logp[16 * kernels::kLogprobStride] = {};
+                need(lead.row_logprobs(0, kept[start], draws[start], 0, logp), "tree row_logprobs");
+                check(!lead.row_logprobs(INT32_MAX, 2, draws[start], 0, logp).ok(), "reject overflowing row range");
+                for (int k = 0; k < kept[start]; ++k) {
+                    int32_t redraw = -1;
+                    need(lead.resample_row(k, nullptr, nullptr, redraw), "tree resample");
+                    check(redraw == draws[start][k], "redraw follows the path");
+                }
+                if (round == 0) {
+                    model::ModelSession* dup[] = {&lead, &lead};
+                    check(!lead.decode_kept(dup, kept + start, 2).ok(), "duplicate rejected before commit");
+                }
+                if (round == 2 && !j) continue;   // the other pair must settle this group before staging
+                if (round == 9) {
+                    // Omit decode_kept. The continuation must compact the selected path itself.
+                    continue_turn(lead, pos[start], next[start], final_logits.data(), true);
+                    continue;
+                }
+                if (round == 5) lead.kv_trim(pos[start]);
+                else need(lead.decode_kept(s.data() + start, kept + start, slots), "commit paths");
+            }
+        }
+        s[0]->kv_trim(0);
+        check(!s[0]->copy_logits(0, copied.data()).ok(), "trim drops borrowed logits");
+        s.clear();
+        started.sessions.clear();
+        started.model.reset();
+        auto plain = req;
+        plain.draft = false;
+        plain.spec = 0;
+        plain.sessions = 1;
+        model::Started twin;
+        need(a->start(plain, twin), "spec 0 twin");
+        auto& session = *twin.sessions[0];
+        need(session.prepare(), "prepare twin");
+        for (int i = 0; i < kSlots; ++i) {
+            model::DecodeRequest r;
+            int32_t id = 0;
+            r.tokens = prompts[i].data();
+            r.n_tokens = (int) prompts[i].size();
+            for (size_t j = 0; j < generated[i].size(); ++j) {
+                sample[i].counter = j;
+                if (j >= sampled_from[i]) r.sampling = sample + i;
+                r.next_token = &id;
+                need(session.decode_window(r), "spec 0 step");
+                check(id == generated[i][j], "tree matches spec 0");
+                r.pos += r.n_tokens;
+                r.tokens = &id;
+                r.n_tokens = 1;
+            }
+            if (i == 0) {
+                continue_turn(session, r.pos, id, copied.data(), false);
+                check(std::memcmp(final_logits.data(), copied.data(), copied.size() * sizeof(float)) == 0,
+                      "continuation after an unsettled tree matches spec 0 bit for bit");
+            }
+        }
+    };
+    if (trees) {
+        verify_trees();
+        req.kv = "int8";
+        need(a->start(req, started), "start INT8 KV");
+        for (auto& session : started.sessions) {
+            need(session->prepare(), "prepare INT8");
+            s.push_back(session.get());
+        }
+        verify_trees();
+        req.kv.clear();
+    } else {
+        s.clear();
+        started.sessions.clear();
+        started.model.reset();
+    }
     req.sessions = crowded ? 25 : 16;
     const auto large = a->start(req, started);
     if (!large.ok() && (large.status == model::Status::Refused || core::settings_refused().load())) {

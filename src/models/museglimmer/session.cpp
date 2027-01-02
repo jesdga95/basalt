@@ -16,6 +16,7 @@ Shared::~Shared() {
     for (cudaEvent_t e : batch_ev)
         if (e) cudaEventDestroy(e);
     if (batch_dev_h) cudaFreeHost(batch_dev_h);
+    if (tree_h) cudaFreeHost(tree_h);
     for (void* p : bufs) cudaFree(p);
 }
 
@@ -66,7 +67,7 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
         s.gu = f(2 * R * g.n_ff);
         s.ad_z = f((int64_t) bk::adapter::scratch_floats(bk::adapter::kMaxDests, R, g.adapter_rank));
     }
-    s.tree = (int32_t*) a((size_t) kRows * (kTreeSlots + 1) * 4);
+    s.tree = (int32_t*) a((size_t) R * (kTreeSlots + 1) * 4);
     if (main && sessions > 1 && !split) {
         auto up16 = [](size_t n) { return (n + 15) & ~(size_t) 15; };
         constexpr size_t kChunks = kBatchRows / kRows;
@@ -226,6 +227,7 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, Role role, std::string& e
     const bool ping_pong = m.kv_host_vmm() && window && n_slots >= 2;
     if (ok && ws.tickets_n && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;
     if (ok && batch_dev_bytes > 0) {
+        if (cudaMallocHost((void**) &tree_h, (size_t) kStage * R * (kTreeSlots + 1) * 4) != cudaSuccess) ok = false;
         if (cudaMallocHost(&batch_dev_h, (size_t) kStage * batch_dev_bytes) != cudaSuccess) ok = false;
         for (cudaEvent_t& e : batch_ev)
             if (ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) ok = false;
@@ -262,6 +264,7 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, Role role, std::string& e
 }
 
 Session::~Session() {
+    discard_pending_tree();
     if (stream_) cudaStreamSynchronize(stream_);
     split_sync();
     clear_graphs();
@@ -383,7 +386,7 @@ bool Session::init(std::string& err) {
     else if (ok) pinned_.push_back(pick_h_);
     if (ok && cudaMallocHost((void**) &io_h_, (size_t) kStage * 3 * kBatchRows * 4) != cudaSuccess) ok = false;
     else if (ok) pinned_.push_back(io_h_);
-    if (ok && ds_ && cudaMallocHost((void**) &tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4) != cudaSuccess) ok = false;
+    if (ok && ds_ && cudaMallocHost((void**) &tree_h_, (size_t) m_.window_rows() * (kTreeSlots + 1) * 4) != cudaSuccess) ok = false;
     else if (ok && ds_) pinned_.push_back(tree_h_);
     for (cudaEvent_t& e : stage_ev_)
         if (ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) ok = false;
