@@ -225,8 +225,9 @@ int main(int argc, char** argv) {
     if (!split) {
         struct Stage { int slots[3]; int lens[3]; };
         const Stage stages[8] = {
-            {{0, 1, 2}, {10, 10, 4}}, {{1, 2, 3}, {12, 6, 6}},
-            {{2, 3, 0}, {8, 8, 8}},   {{3, 0, 1}, {11, 8, 5}},
+            // Each first chunk needs five groups, keeping both group-count buckets at eight.
+            {{0, 1, 2}, {10, 10, 4}}, {{1, 2, 3}, {11, 6, 7}},
+            {{2, 3, 0}, {9, 8, 7}},   {{3, 0, 1}, {11, 8, 5}},
             {{0, 2, 3}, {9, 10, 5}},  {{3, 1, 0}, {6, 12, 6}},
             {{1, 3, 2}, {10, 9, 5}},  {{2, 0, 1}, {7, 11, 6}},
         };
