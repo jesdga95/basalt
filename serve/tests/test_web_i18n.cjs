@@ -367,7 +367,7 @@ for (const f of ["index.html"]) {
 // A module that draws from its own state redraws in the new language on the signal: the top bar, over the real loader.
 {
   const ctx = loadLoader({ language: "en-US" });
-  const bar = { innerHTML: "", addEventListener() {}, contains: () => false };
+  const bar = { innerHTML: "", addEventListener(type, fn) { this[type] = fn; }, contains: () => false, querySelector: () => null };
   ctx.document.addEventListener = () => {};
   ctx.document.activeElement = null;
   ctx.CSS = { escape: x => x };
@@ -385,6 +385,29 @@ for (const f of ["index.html"]) {
   assert.ok(bar.innerHTML.includes('>v0.8.0</button>'), bar.innerHTML);   // no commit: no tip
   ctx.BTBar.update({ live: { state: "idle", slots: {} }, engine: { version: "0.8.0" }, models: [], build: null });
   assert.ok(!bar.innerHTML.includes('class="ver'), "the engine's facts are not the build");
+
+  // The menu shows and copies the client API URL, even when the console has its own port.
+  let copied;
+  ctx.URL = URL;
+  ctx.BTBuddy = { hidden: () => false };
+  ctx.isSecureContext = true;
+  ctx.navigator.clipboard = { writeText(text) { copied = text; } };
+  ctx.setTimeout = ctx.clearTimeout = () => {};
+  const click = dataset => bar.click({ target: { closest: () => ({ dataset, getAttribute: () => null }) } });
+  ctx.document.baseURI = "http://127.0.0.1:8091/";
+  ctx.BT_API_ORIGIN = "http://127.0.0.1:8090/";
+  click({ dd: "more" });
+  assert.ok(bar.innerHTML.includes('aria-label="Copy API base URL"'));
+  click({ act: "copy" });
+  assert.equal(copied, "http://127.0.0.1:8090/v1");
+  assert.ok(bar.innerHTML.includes(`>${copied}</span>`));
+  delete ctx.BT_API_ORIGIN;
+  ctx.document.baseURI = "https://example.org/proxy/api-monitor?id=7#log";
+  ctx.BTBar.setPage("requests");
+  click({ act: "copy" });
+  assert.equal(copied, "https://example.org/proxy/v1");
+  assert.ok(bar.innerHTML.includes(`>${copied}</span>`));
+
   ctx.BTI18N.setLang("es");
   assert.ok(!bar.innerHTML.includes(">Console<"), "the bar redrew on the language signal");
   assert.ok(bar.innerHTML.includes(`>${ctx.BTI18N.t("topbar.console")}<`) && bar.innerHTML.includes(`aria-label="${ctx.BTI18N.t("topbar.menu")}"`), bar.innerHTML);
