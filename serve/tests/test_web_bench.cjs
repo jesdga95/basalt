@@ -152,6 +152,58 @@ const vm = require("node:vm");
     await run;
   }
 
+  // Closing or cancelling just as a fixture response resolves must not record results, advance, or reopen BTShare.
+  {
+    const okBody = { timings: { predicted_n: 10, predicted_per_second: 50, prompt_n: 10, prompt_per_second: 200 } };
+    const saved = [], shared = [], calls = [];
+    const storage = { getItem: () => null, setItem: (k, v) => saved.push([k, v]) };
+    const { ctx, hostChildren } = bootBench({ sessionStorage: storage });
+    ctx.BTShare.open = arg => shared.push(arg);
+    let releaseLast, onLast;
+    const lastPending = new Promise(resolve => { onLast = resolve; });
+    ctx.fetch = async url => {
+      calls.push(url);
+      if (calls.length < 4) return { ok: true, status: 200, json: async () => okBody };
+      return { ok: true, status: 200, json: () => new Promise(resolve => { releaseLast = () => resolve(okBody); onLast(); }) };
+    };
+    ctx.BTBench.open(() => ({ ready: true, busy: false, model: "m", gpu: "g", cpu: "c", build: "b" }), true);
+    const panel = hostChildren.at(-1);
+    const run = panel.querySelector("#bn-run").onclick();
+    await lastPending;
+    assert.equal(calls.length, 4);
+    ctx.BTBench.close();
+    releaseLast();
+    await run;
+    assert.equal(saved.length, 0, "closing as the last fixture resolves must not save results");
+    assert.equal(shared.length, 0, "closing as the last fixture resolves must not reopen BTShare");
+  }
+  {
+    const okBody = { timings: { predicted_n: 10, predicted_per_second: 50, prompt_n: 10, prompt_per_second: 200 } };
+    const saved = [], shared = [], calls = [];
+    const storage = { getItem: () => null, setItem: (k, v) => saved.push([k, v]) };
+    const { ctx, hostChildren } = bootBench({ sessionStorage: storage });
+    ctx.BTShare.open = arg => shared.push(arg);
+    let releaseFirst, onFirst;
+    const firstPending = new Promise(resolve => { onFirst = resolve; });
+    ctx.fetch = async url => {
+      calls.push(url);
+      if (calls.length === 1) return { ok: true, status: 200, json: () => new Promise(resolve => { releaseFirst = () => resolve(okBody); onFirst(); }) };
+      return { ok: true, status: 200, json: async () => okBody };
+    };
+    ctx.BTBench.open(() => ({ ready: true, busy: false, model: "m", gpu: "g", cpu: "c", build: "b" }), true);
+    const panel = hostChildren.at(-1);
+    const run = panel.querySelector("#bn-run").onclick();
+    await firstPending;
+    assert.equal(calls.length, 1);
+    panel.querySelector("#bn-cancel").onclick();
+    releaseFirst();
+    await run;
+    assert.equal(calls.length, 1, "cancelling as the first fixture resolves must not start later fixtures");
+    assert.equal(saved.length, 0, "cancelling as a fixture resolves must not save results");
+    assert.equal(shared.length, 0, "cancelling as a fixture resolves must not open BTShare");
+    assert.match(panel.innerHTML, /bench.cancelled/);
+  }
+
   const throwingStorage = {
     getItem() { throw new Error("SecurityError"); },
     setItem() { throw new Error("SecurityError"); },
