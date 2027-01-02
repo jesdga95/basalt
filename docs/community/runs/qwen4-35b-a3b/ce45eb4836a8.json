@@ -35,5 +35,5 @@
   "draft_len_struct": 6.9,
   "draft_len_prose": 1.9,
   "engine_args": "--gpu 0 --max-context 66661 --kv int8",
-  "notes": "Swift-Qwen4-35B-A3B-Heretic by johnlockejrr; GPU boost clock: 2970 MHz, memory clock: 34502 MHz, 4x16GB 6000 MHz 30-36-36-76"
+  "notes": "Swift-Qwen4-35B-A3B-Heretic by johnlockejrr; 4x16GB 6000 MHz 30-36-36-76"
 }
