@@ -478,7 +478,10 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
             // A read-ahead miss can use peer scratch on its first visit. Only pay for a second transfer
             // to the main card after the expert has earned a slot.
             bool claimed = false;
-            if (admit && (!warm || earns_slot(i))) {
+            if (peer_ram_backed_) {
+                promote_pinned(layer, lk, i);
+                claimed = true;   // queued here: not again below
+            } else if (admit && (!warm || earns_slot(i))) {
                 const int32_t slot = claim(layer, lk.experts[i], lk.host[i], copy_stream_, false, false, /*later=*/true);
                 if (slot < 0 && !use_scratch) continue;
                 claimed = slot >= 0;
@@ -530,7 +533,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                     continue;
                 // Scratch fetches stream through temporary VRAM without evicting warm copy slots; pass them to the
                 // delayed promotion path (home or copy slot) before clearing the host source for this window.
-                if (spilling || defer_home_promo) {
+                if (spilling || defer_home_promo || peer_ram_backed_) {
                     const size_t before = queue_.size();
                     promote_pinned(layer, lk, i);
                     if (defer_home_promo && peers_.empty() && !split_stage() && queue_.size() > before && queue_.back().home_to) {

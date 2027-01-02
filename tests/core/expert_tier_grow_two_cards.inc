@@ -55,6 +55,36 @@
             sp.gpus.cards.resize(2);
             sp.gpus.cards[0].device = 0;
             sp.gpus.cards[1].device = 1;
+            // A RAM backup of a peer home must not seed another copy on the main card, even on grow.
+            {
+                auto backed = sp;
+                backed.name = "peer-backed";
+                backed.lead_copies = false;
+                backed.lend_segment = 0;
+                backed.diag_tier_vram = kTotalTarget;
+                auto copies = std::make_unique<core::ExpertTier>(backed);
+                if (!open_with_ext(*copies, 0, false)) return 1;
+                const auto distinct = [&] {
+                    int on_main = 0;
+                    for (int l = 0; l < kLayers; ++l) {
+                        auto* peer = copies->peer_for(l);
+                        CHECK(peer != nullptr);
+                        for (int e = 0; e < kExperts; ++e) {
+                            if (!copies->locate(l, e).dev) continue;
+                            ++on_main;
+                            CHECK(peer && !peer->has(l, e));
+                        }
+                    }
+                    return on_main;
+                };
+                CHECK(copies->main_card_homes() == 0 && copies->peer_homes() > 0);
+                // attach seeds the base first, then opens and seeds the extension.
+                CHECK(copies->ext_live_slots() > 0);
+                const int available = kLayers * (kExperts - copies->peer_homes());
+                CHECK(distinct() == std::min<int64_t>(copies->slots(), available));
+                copies->shrink();
+                CHECK(distinct() == std::min<int64_t>(copies->slots(), available));
+            }
             auto tier_p = std::make_unique<core::ExpertTier>(sp); auto& tier = *tier_p;
             core::LoadPlan plan;
             core::ExpertTier::Reserve res;

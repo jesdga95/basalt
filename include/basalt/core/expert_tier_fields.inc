@@ -409,6 +409,7 @@ private:
     std::vector<std::unique_ptr<prefill::PeerShare>> shares_; ///< [card] the prompt share on the same card
     std::vector<uint64_t> peer_init_room_;                    ///< [card] free peer VRAM before open_slots
     bool peer_compact_ = false;                               ///< true when peer slots use exact v8 per-expert sizes
+    bool peer_ram_backed_ = false;                            ///< true when all experts stay in RAM so peer adapts copy-only
     uint64_t peer_prefill_keep(uint64_t room) const {
         if (s_.peer_prefill_reserve_bytes == 0) return 0;
         return std::min<uint64_t>(s_.peer_prefill_reserve_bytes, room / 10);

@@ -150,7 +150,9 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                     peer_slot_bytes_[(size_t) slot] =
                         (peer_compact_ && has_per_expert(l)) ? blob_bytes_at(l, e) : s_.layers[(size_t) l].blob_bytes;
                     device_home[idx] = local;   // the load sink finds the card from the expert (home_card)
-                    if (dup_left > 0) {   // the peer ranks come in routing order: the first ones past the RAM head
+                    if (peer_ram_backed_) {
+                        held.push_back(e);
+                    } else if (dup_left > 0) {   // the peer ranks come in routing order: the first ones past the RAM head
                         held.push_back(e);
                         --dup_left;
                     }
@@ -176,7 +178,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
             // size a home can leave in where there is RAM for them; without, the main card's homes stay pinned and only
             // the ext_ copies follow use. A RAM tier that also holds the lead copies is packed the same way, as its layers
             // differ in how many they hold. Any other layer has places that take any expert, one more where experts move.
-            if ((has_per_expert(l) || lead_on_) && homes_.file == 0) {
+            if ((has_per_expert(l) || lead_on_ || peer_ram_backed_) && homes_.file == 0) {
                 std::vector<uint64_t>& off = place_off_[(size_t) l];
                 off.push_back(0);
                 for (int e = 0; e < n_expert_; ++e)   // the places are numbered in the experts' order
@@ -742,6 +744,7 @@ void ExpertTier::seed_copies_enqueue(int64_t n_each, bool base_shares) {
         for (int64_t r = 0; r < n_expert_ && placed < n; ++r) {
             const int e = ranked(l, (int) r);
             if (!pinned(l, e) || res_[(size_t) l * n_expert_ + e] >= 0) continue;
+            if (peer_ram_backed_ && peer_blob(l, e) != nullptr) continue;
             const uint64_t stamp = lead_on_ ? core::policy::seed_stamp(top, placed) : 0;
             if (!place_with_reloc(l, e, homes_.main == 0, stamp)) { if (sized) continue; break; }
             ++placed;

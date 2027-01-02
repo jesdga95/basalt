@@ -687,6 +687,7 @@ void ExpertTier::refill(int n) {
     const int64_t nb = base_slots();
     const auto owned = [&](int l, int e) {   // resident, or on its way to a slot
         if (res_[(size_t) l * n_expert_ + e] >= 0) return true;
+        if (peer_ram_backed_ && peer_blob(l, e) != nullptr) return true;
         const auto in = [&](int64_t lo, int64_t c) {
             return std::find(owner_.begin() + lo, owner_.begin() + lo + c, e) != owner_.begin() + lo + c;
         };

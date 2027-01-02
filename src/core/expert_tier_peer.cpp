@@ -189,28 +189,32 @@ int32_t ExpertTier::oldest_peer_slot(int layer, uint64_t& best_stamp, uint16_t& 
     int32_t slot = -1;
     best_stamp = ~0ull;
     best_looks = std::numeric_limits<uint16_t>::max();
+    uint64_t best_cap = ~0ull;
     const int64_t lo = (int64_t) layer * homes_.peer;
     for (int64_t s = lo; s < lo + homes_.peer; ++s) {
+        if ((size_t) s >= peer_slot_bytes_.size()) continue;
+        const uint64_t cap = peer_slot_bytes_[(size_t) s];
+        if (cap < need_bytes) continue;
         const int32_t po = peer_owner_[(size_t) s];
         if (po < 0) continue;
         const uint64_t st = stamp_[base + po];
         if (st == tick_) continue;
         const int rank = (int) (s - lo);
         if (peer_slot_busy(layer, peer_card_of(layer, rank), peer_local_of(layer, rank))) continue;
-        if (exact_size) {
-            if ((size_t) s >= peer_slot_bytes_.size() || peer_slot_bytes_[(size_t) s] != need_bytes ||
-                blob_bytes_at(layer, po) != need_bytes)
-                continue;
-        }
+        if (exact_size && (cap != need_bytes || blob_bytes_at(layer, po) != need_bytes)) continue;
         if (vram_by_use()) {
             const uint16_t lv = looks_[base + po];
-            if (slot < 0 || core::policy::yields_before(lv, st, best_looks, best_stamp)) {
+            const bool better = slot < 0 || core::policy::yields_before(lv, st, best_looks, best_stamp) ||
+                                (lv == best_looks && st == best_stamp && cap < best_cap);
+            if (better) {
                 best_looks = lv;
                 best_stamp = st;
+                best_cap = cap;
                 slot = (int32_t) s;
             }
-        } else if (st < best_stamp) {
+        } else if (st < best_stamp || (st == best_stamp && cap < best_cap)) {
             best_stamp = st;
+            best_cap = cap;
             slot = (int32_t) s;
         }
     }
@@ -218,17 +222,21 @@ int32_t ExpertTier::oldest_peer_slot(int layer, uint64_t& best_stamp, uint16_t& 
 }
 
 bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
-    const bool exact_peer = exact_places(layer) || (peer_compact_ && has_per_expert(layer));
+    const bool exact_peer = !peer_ram_backed_ && (exact_places(layer) || (peer_compact_ && has_per_expert(layer)));
     if (homes_.peer == 0 || lead_on_ || (exact_peer && !home_swaps_) || ram_in_flight(layer, e))
         return false;
+    // RAM-backed: one exchange per layer in flight, or one window's repeat misses queue up and the next window waits for all
+    if (peer_ram_backed_ && peer_layer_busy(layer)) return false;
     const uint64_t need = blob_bytes_at(layer, e);
-    if (tiered_ram(layer) ? max_home_place_cap(layer) == 0 : free_place(layer, need) < 0)
+    if (!peer_ram_backed_ && (tiered_ram(layer) ? max_home_place_cap(layer) == 0 : free_place(layer, need) < 0))
         return false;
     // On exact-size compact peer tiers, cap concurrent peer home swaps so a slower peer PCIe link stays hidden
     // behind the decode window, using a round-robin layer gate when the cap is hit so later layers are never starved.
     constexpr size_t kMaxPeerMoves = 6;
     if (exact_peer && !peer_gate_.allow(layer, n_layers_, peer_moves_.size(), kMaxPeerMoves, peer_layer_busy(layer)))
         return false;
+    for (int64_t s = (int64_t) layer * homes_.peer; s < (int64_t) (layer + 1) * homes_.peer; ++s)
+        if (peer_owner_[(size_t) s] == e) return false;
     uint64_t oldest = ~0ull;
     uint16_t best_looks = 0;
     const int32_t slot = oldest_peer_slot(layer, oldest, best_looks, need, exact_peer);
@@ -252,7 +260,7 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
         // On compact peer tiers, when main cannot admit (main's victims are all too warm), still allow L2 overflow
         // into cold peer slots so total GPU hit rate stays maximized instead of dropping warm experts to CPU/RAM.
         double main_gbps = 0.0, peer_gbps = 0.0;
-        const bool uniform = !has_per_expert(layer);
+        const bool uniform = !has_per_expert(layer) || peer_ram_backed_;
         if (uniform || exact_peer) peer_bandwidths(layer, main_gbps, peer_gbps);
         const float em = ema_main_.empty() ? 0.0f : ema_main_[(size_t) layer];
         const float ep = ema_peer_.empty() ? 0.0f : ema_peer_[(size_t) layer];
@@ -264,15 +272,16 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
     const int32_t out_e = peer_owner_[(size_t) slot];
     if (out_e < 0) return false;
     const uint64_t in_bytes = need;
-    const uint64_t out_bytes = blob_bytes_at(layer, out_e);
+    const uint64_t out_bytes = peer_ram_backed_ ? 0 : blob_bytes_at(layer, out_e);
     if (exact_peer && (in_bytes != out_bytes || out_bytes != peer_slot_bytes_[(size_t) slot]))
         return false;
-    const int32_t place = take_home_place(layer, e, out_bytes);
-    if (place < 0) return false;   // nowhere for the peer's home to go: it stays
+    const int32_t place = peer_ram_backed_ ? -1 : take_home_place(layer, e, out_bytes);
+    uint8_t* const to = place >= 0 ? place_ptr(layer, place, out_e) : nullptr;
+    if (!peer_ram_backed_ && place < 0) return false;   // nowhere for the peer's home to go: it stays
     // `slot` is global (peer_owner_'s); the card is told its own number for it
     const int rank = (int) (slot - (int64_t) layer * homes_.peer);
     const int32_t local = peer_local_of(layer, rank);
-    peer_moves_.push_back({layer, e, out_e, local, place, place_ptr(layer, place, out_e), src, in_bytes, out_bytes});
+    peer_moves_.push_back({layer, e, out_e, local, place, to, src, in_bytes, out_bytes});
     peer_moves_.back().card = peer_card_of(layer, rank);
     peer_owner_[(size_t) slot] = e;
     ++promoted_;
@@ -282,7 +291,8 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
 
 void ExpertTier::rebalance_peer(int layer, const int32_t* ids, int k) {
     if (s_.diag_tier_frozen || peers_.empty() || homes_.peer == 0 || homes_.main != 0 || homes_.file != 0) return;
-    if (lead_on_ || has_per_expert(layer) || !cuda_pinned(layer) || free_places_[(size_t) layer].empty()) return;
+    if (lead_on_ || !cuda_pinned(layer)) return;
+    if (!peer_ram_backed_ && (has_per_expert(layer) || free_places_[(size_t) layer].empty())) return;
     const uint32_t obs = ema_obs_[(size_t) layer];
     if (obs < 8u || (obs & 3u) != 0u) return;
     double main_gbps = 0.0, peer_gbps = 0.0;
@@ -298,20 +308,27 @@ void ExpertTier::rebalance_peer(int layer, const int32_t* ids, int k) {
         const int e = ids[i];
         if (e < 0 || e >= n_expert_) continue;
         const int32_t ms = res_[base + e];
-        if (ms < 0 || busy_[(size_t) ms] || !pinned(layer, e)) continue;
+        if (ms < 0 || busy_[(size_t) ms] || !pinned(layer, e) || peer_blob(layer, e) != nullptr) continue;
+        bool on_peer = false;
+        for (int64_t s = (int64_t) layer * homes_.peer; s < (int64_t) (layer + 1) * homes_.peer; ++s)
+            if (peer_owner_[(size_t) s] == e) { on_peer = true; break; }
+        if (on_peer) continue;
         const uint16_t lv = vram_by_use() ? looks_[base + e] : 1;
         if (hot_m < 0 || lv > hot_looks) { hot_m = e; hot_looks = lv; }
     }
+    const uint64_t in_bytes = hot_m >= 0 ? blob_bytes_at(layer, hot_m) : 0;
     uint64_t oldest = ~0ull;
     uint16_t best_looks = 0;
-    const int32_t slot = hot_m >= 0 ? oldest_peer_slot(layer, oldest, best_looks) : -1;
+    const int32_t slot = hot_m >= 0 ? oldest_peer_slot(layer, oldest, best_looks, in_bytes) : -1;
     if (slot < 0 || (vram_by_use() && best_looks > hot_looks)) return;
     const int32_t out_e = peer_owner_[(size_t) slot];
-    const int32_t place = take_place(layer, slot_stride);
+    const int32_t place = peer_ram_backed_ ? -1 : take_place(layer, slot_stride);
+    uint8_t* const to = place >= 0 ? place_ptr(layer, place, out_e) : nullptr;
+    const uint64_t out_bytes = peer_ram_backed_ ? 0 : slot_stride;
     const int rank = (int) (slot - (int64_t) layer * homes_.peer);
     const int32_t local = peer_local_of(layer, rank);
-    peer_moves_.push_back({layer, hot_m, out_e, local, place, place_ptr(layer, place, out_e), ram_ptr(layer, hot_m),
-                           slot_stride, slot_stride});
+    peer_moves_.push_back({layer, hot_m, out_e, local, place, to, ram_ptr(layer, hot_m),
+                           peer_ram_backed_ ? in_bytes : slot_stride, out_bytes});
     peer_moves_.back().card = peer_card_of(layer, rank);
     peer_owner_[(size_t) slot] = hot_m;
     ema_main_[(size_t) layer] = std::max(0.0f, ema_main_[(size_t) layer] - 1.0f);
