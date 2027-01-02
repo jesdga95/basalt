@@ -96,7 +96,7 @@ public:
     /// Main card bytes each arrangement leaves free.
     struct Reserve {
         uint64_t copies = 0;       ///< beside slots that are all copies, which a long prompt borrows
-        uint64_t homes = 0;        ///< beside homes, which stay through a prompt at the full context
+        uint64_t homes = 0;        ///< beside homes before any temporary prompt loan
         /// ... and this much more for each expert a layer leaves off the main card (a keep_homes prompt's staging of it), so
         /// the homes and the staging's room come from one reading of the free memory
         uint64_t per_off = 0;
@@ -144,11 +144,13 @@ public:
     /// Release all copy slots for a long prompt. Homes stay. reclaim reopens the same count, optionally
     /// restoring the displaced copies in recency order before returning.
     void lend_all();
-    /// On failure no_room distinguishes a lend that can safely stay out from a query, allocation or restore error.
+    /// Homes are always reclaimed, even when disposable copies are skipped. On failure no_room distinguishes
+    /// a lend that can safely stay out from a query, allocation or restore error.
     bool reclaim(std::string& err, bool restore = false, bool* no_room = nullptr, bool defer_peer = false);
     bool has_deferred_restore() const { return !deferred_queue_.empty(); }
-    /// Whether lend() can give up part of the base or extension arena (ExpertTierSpec::lend_segment, copies, a segmented arena).
+    /// Whether lend() can give up part of the base or extension arena.
     bool partial_lend() const { return !live_.empty() || ext_partial_lend(); }
+    bool homes_whole() const { return homes_out_.empty() && cache_.mapped_bytes() >= cache_.full_mapped_bytes(); }
     /// Leaves `bytes` device bytes free above the floor by giving up the fewest slots: the ones beside the base arena,
     /// then each layer's last base slots in proportion to its share (the arena's tail holds every layer's last ones).
     /// First the most recently used experts of each layer move into the slots it keeps. False, with nothing given up,
@@ -157,7 +159,8 @@ public:
     /// towards the request. Use it after the final lend and finish using it before reclaim() or lend_all().
     /// `preserve` estimates the bytes at the beginning of a scratch loan worth saving displaced copies in.
     /// The first `staged_layers` can also use copies farther into the loan before scratch overwrites them.
-    bool lend(uint64_t bytes, bool scratch = false, uint64_t preserve = 0, int staged_layers = 0);
+    /// Only temporary buffers released before reclaim() may borrow homes. Scratch never aliases a home.
+    bool lend(uint64_t bytes, bool scratch = false, uint64_t preserve = 0, int staged_layers = 0, bool allow_homes = false);
     /// A displaced expert that lies entirely in the first `untouched` bytes of the mapped scratch loan.
     /// The caller may read it until those bytes are used for scratch or the loan ends.
     const uint8_t* lent_copy(int layer, int expert, uint64_t untouched) const;
@@ -174,7 +177,7 @@ public:
     /// Queue up to n displaced copies for free slots after launch. They land at the next settle().
     void refill(int n);
     int64_t mapped_ext() const { const int64_t m = ext_.mapped_bytes(); return m > (int64_t) ext_lent_bytes_ ? m - (int64_t) ext_lent_bytes_ : 0; }
-    bool lend_bytes(uint64_t bytes, bool scratch = false, uint64_t preserve = 0, int staged_layers = 0);
+    bool lend_bytes(uint64_t bytes, bool scratch = false, uint64_t preserve = 0, int staged_layers = 0, bool allow_homes = false);
     bool reclaim_to(int64_t boundary, std::string& err);
     /// An explicit new --vram-reserve-mib (`mib` < 0: the start's): the one time the size is planned again after the
     /// start. The slots that fit above the new reserve are opened; the response reports them.
