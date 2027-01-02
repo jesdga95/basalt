@@ -136,7 +136,7 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
 std::vector<uint64_t> cell_sizes(const Geometry& g, KvFmt kv, bool mtp) {
     std::vector<uint64_t> per;
     for (int i = 0; i < g.sdsa_layers(); ++i) per.insert(per.end(), {(uint64_t) kv_row_bytes(kv), (uint64_t) kIdxRowBytes});
-    if (mtp) per.insert(per.end(), {(uint64_t) kv_row_bytes(KvFmt::Bf16), (uint64_t) kIdxRowBytes});
+    if (mtp) per.insert(per.end(), {(uint64_t) kv_row_bytes(mtp_format(kv)), (uint64_t) kIdxRowBytes});
     return per;
 }
 
@@ -454,7 +454,7 @@ bool Session::init(std::string& err) {
         kv_layers_.reserve((size_t) n_kv);
         kv_layer_cs_.reserve((size_t) n_kv);
         for (int i = 0; i < n_kv; ++i) {
-            const KvFmt fmt = (mtp && i == g_.sdsa_layers()) ? KvFmt::Bf16 : m_.kv_fmt();
+            const KvFmt fmt = (mtp && i == g_.sdsa_layers()) ? mtp_format(m_.kv_fmt()) : m_.kv_fmt();
             const uint64_t row_b = (uint64_t) kv_row_bytes(fmt);
             uint8_t* p = (uint8_t*) pk_.add(row_b, m_.context(), err, /*host_vmm=*/true);
             if (!p) return false;
@@ -471,7 +471,7 @@ bool Session::init(std::string& err) {
         const size_t tag_bytes = kv_tail_tag_bytes();
         size_t data_bytes = 0;
         for (int i = 0; i < n_kv; ++i) {
-            const KvFmt fmt = (mtp && i == g_.sdsa_layers()) ? KvFmt::Bf16 : m_.kv_fmt();
+            const KvFmt fmt = (mtp && i == g_.sdsa_layers()) ? mtp_format(m_.kv_fmt()) : m_.kv_fmt();
             data_bytes += kv_tail_data_bytes(fmt);
         }
         const size_t all_tag_bytes = (size_t) n_kv * tag_bytes;
@@ -498,7 +498,7 @@ bool Session::init(std::string& err) {
             uint8_t* td = tail_base ? tail_base + data_off : nullptr;
             int32_t* tt = tail_base ? reinterpret_cast<int32_t*>(tail_base + data_bytes + caches_.size() * tag_bytes) : nullptr;
             mtp_cache_ = SdsaCache{kv_layers_[caches_.size()], (uint8_t*) idx_at[caches_.size()],
-                                   KvFmt::Bf16, kv_layer_cs_[caches_.size()], idx_cs_, td, tt};
+                                   mtp_format(m_.kv_fmt()), kv_layer_cs_[caches_.size()], idx_cs_, td, tt};
         }
     } else {
         std::vector<void*> at;
@@ -510,7 +510,9 @@ bool Session::init(std::string& err) {
         caches_.assign((size_t) g_.sdsa_layers(), SdsaCache{});
         for (size_t i = 0; i < caches_.size(); ++i)
             caches_[i] = SdsaCache{(uint8_t*) at[2 * i], (uint8_t*) at[2 * i + 1], m_.kv_fmt(), cs_, 0};
-        if (mtp) mtp_cache_ = SdsaCache{(uint8_t*) at[2 * caches_.size()], (uint8_t*) at[2 * caches_.size() + 1], KvFmt::Bf16, cs_, 0};
+        if (mtp)
+            mtp_cache_ = SdsaCache{(uint8_t*) at[2 * caches_.size()], (uint8_t*) at[2 * caches_.size() + 1],
+                                   mtp_format(m_.kv_fmt()), cs_, 0};
     }
     // the state: one fixed region, backed with the first position (its pages zeroed; settle(0) clears the states)
     uint8_t* fixed = (uint8_t*) pk_.add_fixed(fixed_bytes(g_, mtp, w_.R), err);

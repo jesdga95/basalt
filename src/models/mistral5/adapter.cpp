@@ -77,7 +77,7 @@ public:
     // their stream
     bool blas_own_workspaces() const override { return true; }
     // --kv: the sparse attention's caches, the release's FP8 rows or int8 rows of the same size
-    model::KvFormats kv_formats() const override { return {{"fp8"}, {"int8"}}; }
+    model::KvFormats kv_formats() const override { return {{"fp8"}, {"int8"}, {"nvfp4"}}; }
     bool kv_resident_host() const override { return true; }
     // --draft-vocab: the MTP head's tokens; --diag-tensor-link: the tensor pair's link
     bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions&, int&) const override {

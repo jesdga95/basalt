@@ -18,7 +18,7 @@ void test_attend_and_q8_parity(cudaStream_t st) {
     const size_t q8_bytes = basalt::kernels::native_q8_1_bytes(kHeads * kSdsaHeadDim, 16);
     void *d_q8_fused = zeros<uint8_t>(q8_bytes), *d_q8_ref = zeros<uint8_t>(q8_bytes);
 
-    for (KvFmt fmt : {KvFmt::Fp8, KvFmt::Int8, KvFmt::Bf16}) {
+    for (KvFmt fmt : {KvFmt::Fp8, KvFmt::Int8, KvFmt::Bf16, KvFmt::Nvfp4}) {
         SdsaCache cache{};
         cache.fmt = fmt;
         cache.kv = zeros<uint8_t>((size_t) n_keys * kv_row_bytes(fmt));
@@ -150,19 +150,7 @@ void test_attend_and_q8_parity(cudaStream_t st) {
         const auto h_kv = host(cache.kv, (size_t) n_keys * kv_row_bytes(fmt));
         const size_t rb = kv_row_bytes(fmt);
         auto decode_vec = [&](int64_t key, int part, double out_v[kSdsaHeadDim]) {
-            const uint8_t* row = h_kv.data() + (size_t) key * rb;
-            if (fmt == KvFmt::Bf16) {
-                const uint16_t* bp = reinterpret_cast<const uint16_t*>(row) + part * kSdsaHeadDim;
-                for (int d = 0; d < kSdsaHeadDim; ++d) out_v[d] = (double) host_bf16(bp[d]);
-            } else {
-                float sc[4];
-                std::memcpy(sc, row + 2 * kSdsaHeadDim, sizeof(sc));
-                for (int d = 0; d < kSdsaHeadDim; ++d) {
-                    const uint8_t c = row[part * kSdsaHeadDim + d];
-                    const double raw = fmt == KvFmt::Fp8 ? (double) host_e4m3(c) : (double) (int8_t) c;
-                    out_v[d] = raw * (double) sc[part * 2 + (d >= 128 ? 1 : 0)];
-                }
-            }
+            decode_kv_vec(h_kv.data() + (size_t) key * rb, part, fmt, out_v, host_e4m3, host_bf16);
         };
         // Check ALL multi-chunk rows (nk > 64) against FP64 for sdsa_attend_rows (strictly < 5e-3)
         // and row 3 (nk = 2048) against FP64 for both sdsa_attend and sdsa_attend_rows.
@@ -213,7 +201,7 @@ void test_attend_and_q8_parity(cudaStream_t st) {
 }
 
 // TP=2 8-head specialization parity: sdsa_attend and sdsa_attend_rows at heads=8 vs FP64 CPU ref
-// and bit-exact vs heads=16 padded with 8 zero heads (across Fp8, Int8, Bf16).
+// and bit-exact vs heads=16 padded with 8 zero heads (across Fp8, Int8, Bf16, Nvfp4).
 void test_attend_h8_parity(cudaStream_t st) {
     constexpr int kH8 = 8, kH16 = 16, kTop = 2048, kRows = 4;
     const int64_t n_keys = 3072;
@@ -235,7 +223,7 @@ void test_attend_h8_parity(cudaStream_t st) {
     float *o8 = zeros<float>((size_t) kRows * kH8 * kSdsaHeadDim), *o16 = zeros<float>((size_t) kRows * kH16 * kSdsaHeadDim);
     float *or8 = zeros<float>((size_t) kRows * kH8 * kSdsaHeadDim), *or16 = zeros<float>((size_t) kRows * kH16 * kSdsaHeadDim);
     void* scr = zeros<uint8_t>(std::max(attn_scratch_bytes(kRows, kH8, kTop, n_keys), attn_scratch_bytes(kRows, kH16, kTop, n_keys)));
-    for (KvFmt fmt : {KvFmt::Fp8, KvFmt::Int8, KvFmt::Bf16}) {
+    for (KvFmt fmt : {KvFmt::Fp8, KvFmt::Int8, KvFmt::Bf16, KvFmt::Nvfp4}) {
         SdsaCache c{}; c.fmt = fmt; c.kv = zeros<uint8_t>((size_t) n_keys * kv_row_bytes(fmt));
         kv_store(dk, dv, kSdsaHeadDim, d_all, (int) n_keys, c, st);
         sdsa_attend(dq8, kH8 * kSdsaHeadDim, d_qpos, d_sel, kRows, kH8, kTop, scale, c, n_keys, scr, o8, st);
@@ -254,18 +242,7 @@ void test_attend_h8_parity(cudaStream_t st) {
         const auto hkv = host(c.kv, (size_t) n_keys * kv_row_bytes(fmt));
         const size_t rb = kv_row_bytes(fmt);
         auto dec = [&](int64_t key, int part, double out_v[kSdsaHeadDim]) {
-            const uint8_t* row = hkv.data() + (size_t) key * rb;
-            if (fmt == KvFmt::Bf16) {
-                const uint16_t* bp = reinterpret_cast<const uint16_t*>(row) + part * kSdsaHeadDim;
-                for (int d = 0; d < kSdsaHeadDim; ++d) out_v[d] = (double) host_bf16(bp[d]);
-            } else {
-                float sc[4];
-                std::memcpy(sc, row + 2 * kSdsaHeadDim, sizeof(sc));
-                for (int d = 0; d < kSdsaHeadDim; ++d) {
-                    const uint8_t cd = row[part * kSdsaHeadDim + d];
-                    out_v[d] = (fmt == KvFmt::Fp8 ? (double) host_e4m3(cd) : (double) (int8_t) cd) * (double) sc[part * 2 + (d >= 128)];
-                }
-            }
+            decode_kv_vec(hkv.data() + (size_t) key * rb, part, fmt, out_v, host_e4m3, host_bf16);
         };
         double max_abs = 0.0, max_abs_r = 0.0;
         for (int h = 0; h < kH8; ++h) {

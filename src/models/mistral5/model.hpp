@@ -351,8 +351,13 @@ private:
     std::vector<Session*> sessions_;
 };
 
+/// The MTP cache uses NVFP4 with an NVFP4 target and BF16 otherwise.
+constexpr KvFmt mtp_format(KvFmt kv) { return kv == KvFmt::Nvfp4 ? kv : KvFmt::Bf16; }
+
 /// A K/V format by the name --kv gives it.
-constexpr const char* kv_name(KvFmt kv) { return kv == KvFmt::Fp8 ? "fp8" : "int8"; }
+constexpr const char* kv_name(KvFmt kv) {
+    return kv == KvFmt::Nvfp4 ? "nvfp4" : kv == KvFmt::Fp8 ? "fp8" : "int8";
+}
 /// --draft-vocab FILE (empty: the shipped list; `none`: the whole head), set while the flags are read.
 std::string& draft_vocab_file();
 /// --diag-tensor-link p2p|host (empty: p2p when the cards reach each other), set while the flags are read.

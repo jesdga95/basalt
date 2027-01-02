@@ -72,7 +72,7 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
     z.pool = z.cells + all_states;
     const uint64_t tail_cache = kv_host_vmm
                                     ? (uint64_t) z.slots * ((uint64_t) g.sdsa_layers() * kv_tail_layer_bytes(kv) +
-                                                            (mtp ? kv_tail_layer_bytes(KvFmt::Bf16) : 0))
+                                                            (mtp ? kv_tail_layer_bytes(mtp_format(kv)) : 0))
                                     : 0;
     const uint64_t need_states = kv_host_vmm ? all_states : core::policy::slot_state_room(state, z.slots, req.diag_tier_frozen);
     z.need = z.cells + need_states + tail_cache + batch_bytes(g, z.batch_rows, z.verify_rows, context) + kModuleRoom;

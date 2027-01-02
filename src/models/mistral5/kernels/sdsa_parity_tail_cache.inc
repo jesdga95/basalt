@@ -9,6 +9,7 @@ void test_tail_cache_4way(cudaStream_t st, int heads) {
     static_assert(kKvTailSets == 4096 && kKvTailWays == 4 && kKvTailSlots == 16384);
     static_assert(kKvTailTagInts == kKvTailSlots + kKvTailSets);
     static_assert(kv_tail_data_bytes(KvFmt::Fp8) == ((16384ull * 528ull + 255ull) & ~255ull));
+    static_assert(kv_tail_data_bytes(KvFmt::Nvfp4) == 16384ull * 288ull);
     static_assert(kv_tail_data_bytes(KvFmt::Bf16) == ((16384ull * 1024ull + 255ull) & ~255ull));
     static_assert(kv_tail_tag_bytes() == ((20480ull * 4ull + 255ull) & ~255ull));
     static_assert(8ull * kv_tail_layer_bytes(KvFmt::Fp8) + kv_tail_layer_bytes(KvFmt::Bf16) ==
@@ -80,7 +81,7 @@ void test_tail_cache_4way(cudaStream_t st, int heads) {
         return s;
     };
 
-    for (KvFmt fmt : {KvFmt::Fp8, KvFmt::Int8, KvFmt::Bf16}) {
+    for (KvFmt fmt : {KvFmt::Fp8, KvFmt::Int8, KvFmt::Bf16, KvFmt::Nvfp4}) {
         const size_t rb = kv_row_bytes(fmt);
         uint8_t* d_kv = zeros<uint8_t>((size_t) kKeys * rb);
         SdsaCache c{};

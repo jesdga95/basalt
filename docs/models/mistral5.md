@@ -166,11 +166,12 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   copy of the running state to host memory even if the document is never edited. The server also keeps the
   prefix IDs. After an edit beyond that point the unchanged prefix can be restored and the revised document
   reused for another question. With the option off, ordinary document checkpoints work as before.
-- **Context:** the cache is small: the DeltaProduct state does not grow, each sparse attention layer keeps one FP8 row
-  of 528 bytes and one indexer row of 132 bytes a position, and the MTP block keeps one BF16 row of 1,024 bytes and one
-  indexer row. The pool's cells take about 6.4 KB a position:
-  16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.
-  `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. When parking a
+- **Context** Each sparse attention layer stores a 528-byte FP8 or INT8 row and a 132-byte FP8 indexer row
+  (padded to 144 bytes in the pool). With either format, MTP adds a 1,024-byte BF16 row and its own indexer row.
+  `--kv nvfp4` rotates keys and values with a Hadamard transform and stores each layer's row, including MTP, in
+  288 bytes. The indexer stays FP8. See [precision](../precision/mistral5.md) for the quality cost.
+  With FP8 and MTP, the pool uses about 6.4 KB per position (106 MiB at 16,384 positions, 1.6 GiB at 262,144
+  and 6.4 GiB at 1,048,576) plus 201 MiB of fixed state per slot. When parking a
   conversation previously restored into the same slot and retained buffers fit the cache budget and host RAM floor,
   Mistral 5 reuses the restored cell buffers up to 16 tokens before the prior tail (covering the MTP row rewritten at
   `pos - 1`) and copies only the tail delta, in both `--kv-resident host` and packed VRAM layouts. With one slot on one card or
@@ -178,9 +179,10 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   a conversation needs it (a peer primary only when its card supports lazy VMM backing for the KV array). The
   engine checks that the full context fits at startup. Fixed placements and expert homes still reserve the full amount.
   Extra copies can speed up decode, but reclaiming their space for a long prompt can delay the first token.
-- **Host KV (`--kv-resident host`):** keeps the small indexer keys and a per-slot 16,384-slot 4-way set-associative VRAM
-  row cache (~`67 MiB` without MTP, ~`83 MiB` with MTP) in VRAM, and backs the larger SDSA KV rows in pinned host RAM
-  mapped via NVIDIA host NUMA VMM, staging them incrementally during prompt prefill. At `--max-context 1048576` with
+- **Host KV (`--kv-resident host`)** keeps the indexer keys and a 4-way set-associative cache of 16,384 rows per layer
+  in VRAM. Each slot uses about 67 MiB for the row cache with FP8 or INT8 (83 MiB with MTP), or 37 MiB with NVFP4
+  (41 MiB with MTP). The full SDSA KV rows live in pinned host RAM
+  mapped via NVIDIA host NUMA VMM. The engine stages them incrementally during prompt prefill. At `--max-context 1048576` with
   `--kv fp8`, this shrinks the KV pool from `5,581` to `1,361 MiB` (`-4.12 GiB`), freeing VRAM for more resident expert homes
   (e.g., `133` -> `185` experts/layer on a 32 GiB card). Tradeoff: reads over PCIe add latency during long-context prefill
   and decode (~`10%` prefill and ~`14–31%` decode slower depending on placement and context length), so use it when you need
@@ -315,7 +317,7 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
   the previous three identify a unique next numeric token, and three completed rows can identify a table's input
   columns in the last 4,096 prompt tokens (the mapping must be unique and agree with the start of any unfinished
   row). The model verifies every token and keeps only the matching prefix. Sampling and grammars keep the ordinary window.
-- `--kv fp8|int8`: the attention cache's rows (default fp8).
+- `--kv fp8|int8|nvfp4`: the attention cache's rows (default fp8).
 - `--diag-tensor-link host|p2p`: with `--gpu-mode tensor`, the link the two cards' sums use (default: P2P when both cards
   have peer access, else host memory).
 
@@ -344,3 +346,22 @@ read. Drafted conversation rows move by about 5% between two runs.
 
 The 5060 Ti alone (`--gpu 1`, same flags) decodes 87 / 86 / 87 tok/s without the drafter and 115 / 503 / 109 with it, and reads a
 16K prompt at 5,627 tok/s.
+
+### FP8 and NVFP4 with MTP
+
+One RTX 5090 at 475 W, `--spec 4`, 131,072 positions, 15 CPU workers and the same frozen expert placement
+(220 GPU copies per layer on average). Each row is a fresh engine in run order, with `basalt-bench --seed 1`,
+the three decode fixtures and `-p 16384` (14,856 actual prompt tokens with this tokenizer). Values are tokens/s.
+The single-slot pool, including 201 MiB of fixed state, used 1,023 MiB with FP8 and 691 MiB with NVFP4.
+
+| Run | Cache | Conversation | Structured output | Prose | Prompt read |
+| --- | --- | ---: | ---: | ---: | ---: |
+| A1 | FP8 | 144.3 | 143.2 | 209.7 | 10,295 |
+| B1 | NVFP4 | 155.7 | 137.4 | 208.3 | 10,281 |
+| B2 | NVFP4 | 155.9 | 137.8 | 208.7 | 10,288 |
+| A2 | FP8 | 144.4 | 142.2 | 208.7 | 10,295 |
+
+NVFP4 gained 7.9% on conversation and lost 3.6% on structured output. The structured replies differed
+(7,447 tokens with FP8 and 7,680 with NVFP4), and draft acceptance fell from 92–93% to about 90%.
+Prose and prompt read changed by less than 1%. Frozen placement leaves the saved memory unused.
+See [cache quality](../precision/mistral5.md#nvfp4-cache-quality) for the precision cost.

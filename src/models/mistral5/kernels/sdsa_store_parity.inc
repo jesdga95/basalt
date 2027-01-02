@@ -1,6 +1,7 @@
 // Compare four independent, strided cache destinations against the original per-segment launches.
+template <int H>
 void test_store_batch(KvFmt fmt) {
-    constexpr int R = 16, H = 4, D = kSdsaHeadDim, Q = H * kIdxDim, K = kIdxDim + H, ld = 2 * D + 32;
+    constexpr int R = 16, D = kSdsaHeadDim, Q = H * kIdxDim, K = kIdxDim + H, ld = 2 * D + 32;
     const auto input = seeded_uniform(R * ld, -2, 2, 67);
     auto* kv = dev(input);
     auto* q = dev(seeded_uniform(R * Q, -2, 2, 68));
@@ -44,18 +45,24 @@ void test_store_batch(KvFmt fmt) {
         double abs = 0, rel = 0;
         for (int r = 0; r < rows; ++r) {
             const auto* row = bytes.data() + (((r + rows) % slots) * R + pos[r]) * cs;
+            double values[2 * D];
+            std::copy_n(input.data() + r * ld, 2 * D, values);
+            if (fmt == KvFmt::Nvfp4) {
+                hadamard256(values);
+                hadamard256(values + D);
+            }
             for (int i = 0; i < 2 * D; ++i) {
-                const double value = input[r * ld + i];
-                const double e = std::abs(kv_host(row, i / D, i % D, fmt) - value);
+                const double value = values[i];
+                const double e = std::abs(kv_row_host(row, i / D, i % D, fmt, e4m3) - value);
                 abs = std::max(abs, e);
                 if (value) rel = std::max(rel, e / std::abs(value));
             }
         }
-        expect(abs < (fmt == KvFmt::Fp8 ? 0.13 : 0.008), "sdsa_store_batch: KV rounding");
+        expect(abs < (fmt == KvFmt::Nvfp4 ? 1.25 : fmt == KvFmt::Fp8 ? 0.13 : 0.008), "sdsa_store_batch: KV rounding");
         const double us = time_us(store, 100);
         const double traffic = (double) rows * ((2 * D + Q + K + Q + H) * 4 + (int) kv_row_bytes(fmt) + (int) kIdxRowBytes);
-        std::printf("sdsa_store_batch fmt=%d rows=%d: KV vs FP64 max abs %.3e relative %.3e, %.2f us (%.1f GB/s)\n",
-                    (int) fmt, rows, abs, rel, us, traffic / (us * 1000));
+        std::printf("sdsa_store_batch fmt=%d heads=%d rows=%d: KV vs FP64 max abs %.3e relative %.3e, %.2f us (%.1f GB/s)\n",
+                    (int) fmt, H, rows, abs, rel, us, traffic / (us * 1000));
         cudaFree(p);
         cudaFree(t);
     }
