@@ -200,6 +200,7 @@ class QuietWaitPolicy(unittest.TestCase):
             raise queue.Empty
 
         engine.lines.get.side_effect = get
+        engine.lines.get_nowait.side_effect = queue.Empty  # no backlog at the deadline
         with mock.patch.object(process.time, 'monotonic', clock):
             gen = engine.generate([], 10, {}, threading.Event())
             with self.assertRaises(EngineSilent):
