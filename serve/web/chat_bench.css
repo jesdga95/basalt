@@ -56,13 +56,13 @@
 #chat .bb .tw { margin: 0 0 8px; overflow-x: auto; }
 #chat .bb table { border-collapse: collapse; font-size: 13px; }
 #chat .bb th, #chat .bb td { padding: 4px 10px; border: 1px solid var(--line); text-align: left; vertical-align: top; }
-#chat .bb th { font-weight: 650; background: #0A0D10; }
+#chat .bb th { font-weight: 650; background: var(--inset); }
 #chat .bb th[align=right], #chat .bb td[align=right] { text-align: right; }
 #chat .bb th[align=center], #chat .bb td[align=center] { text-align: center; }
 #chat .bb hr { margin: 10px 0; border: 0; border-top: 1px solid var(--line); }
 #chat .bb blockquote { margin: 0 0 8px; padding-left: 10px; border-left: 2px solid var(--line); color: var(--fg-2); }
-#chat .bb code { font: 400 12.5px/1.4 var(--font-mono); padding: 1px 4px; border-radius: 4px; background: #0A0D10; }
-#chat .cc { margin: 0 0 8px; border: 1px solid var(--line); border-radius: 6px; background: #0A0D10; overflow: hidden; }
+#chat .bb code { font: 400 12.5px/1.4 var(--font-mono); padding: 1px 4px; border-radius: 4px; background: var(--inset); }
+#chat .cc { margin: 0 0 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--inset); overflow: hidden; }
 #chat .cc .cch { display: flex; align-items: center; justify-content: space-between; height: 26px; padding: 0 4px 0 10px; border-bottom: 1px solid var(--line-soft); font: 400 11px/1 var(--font-mono); color: var(--fg-3); }
 #chat .cc .cch button { display: grid; place-items: center; width: 24px; height: 22px; border-radius: 3px; color: var(--fg-3); }
 #chat .cc .cch button:hover { color: var(--fg); background: var(--basalt-800); }
@@ -78,7 +78,7 @@
 #chat .tc { min-width: 0; }
 #chat .tch { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; height: 26px; padding: 0; background: none; border: 0; text-align: left; color: var(--fg-2); font: 500 12.5px/1 var(--font-sans); }
 #chat .tch:not([disabled]):hover .tv { color: var(--fg); }
-#chat .tch .ti { flex: none; display: grid; place-items: center; width: 20px; height: 20px; border: 1px solid var(--line); border-radius: 5px; color: var(--fg-3); background: #090B0D; }
+#chat .tch .ti { flex: none; display: grid; place-items: center; width: 20px; height: 20px; border: 1px solid var(--line); border-radius: 5px; color: var(--fg-3); background: var(--bg); }
 #chat .tch .ti .ic { width: 12px; height: 12px; }
 #chat .tc.open .ti { color: var(--accent); border-color: var(--accent-line); }
 #chat .tch .tv { flex: none; color: var(--fg-2); }
@@ -101,11 +101,11 @@
 #chat .wk.open > .wkh .ti { color: var(--accent); border-color: var(--accent-line); }
 #chat .wkb { margin: 4px 0 0 9px; padding: 2px 0 2px 18px; border-left: 1px solid var(--line-soft); }
 #chat .wtx { margin: 2px 0 4px; color: var(--fg-2); font-size: 13px; }
-#chat .tr { margin: 0 0 8px; padding: 8px 10px; max-height: 220px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; border: 1px solid var(--line); border-radius: 6px; background: #0A0D10; font: 400 12px/1.45 var(--font-mono); color: var(--fg-2); }
+#chat .tr { margin: 0 0 8px; padding: 8px 10px; max-height: 220px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; border: 1px solid var(--line); border-radius: 6px; background: var(--inset); font: 400 12px/1.45 var(--font-mono); color: var(--fg-2); }
 #chat .tb { margin-bottom: 8px; padding-left: 10px; border-left: 1px solid var(--line); color: var(--fg-2); font-size: 13px; }
 /* a config change Salty suggests, in his bubble: the settings that change, a line for what matters, and a bar with Apply */
 #chat .cm.wc { width: 88%; }
-#chat .bb .cfg { margin: 12px 0 4px; overflow: hidden; border: 1px solid var(--line); border-radius: 6px; background: #0A0D10; }
+#chat .bb .cfg { margin: 12px 0 4px; overflow: hidden; border: 1px solid var(--line); border-radius: 6px; background: var(--inset); }
 #chat .cfg pre { margin: 0; padding: 10px 12px; max-height: 260px; overflow: auto; }
 #chat .bb .cfg code { display: block; padding: 0; background: none; font: 400 12.5px/20px var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 #chat .cfg .rm, #chat .cfg .ad { display: block; padding-left: 2ch; text-indent: -2ch; }
@@ -146,7 +146,7 @@
 .bnp .br[data-s="running"] .bv { color: var(--accent); }
 .bnp .bf { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-top: 16px; min-height: 32px; }
 .bnp .bs { margin: 0; font: 400 12.5px/1.4 var(--font-sans); color: var(--fg-3); }
-.shr .bs .btn.q { background: #090B0D; }
+.shr .bs .btn.q { background: var(--bg); }
 /* very wide windows (a 4K screen at 100%): the whole console scales up, so it lays out as a 1920-2560 px window would */
 @media (min-width: 2600px) { :root { zoom: 1.33; --vw: calc(1vw / 1.33); --vh: calc(1vh / 1.33); } }
 @media (min-width: 3200px) { :root { zoom: 1.6; --vw: calc(1vw / 1.6); --vh: calc(1vh / 1.6); } }

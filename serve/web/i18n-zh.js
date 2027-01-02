@@ -357,6 +357,7 @@ window.BASALT_LOCALES.zh = {
   "topbar.copyAddress": "复制地址",
   "topbar.copyModelTitle": "复制模型名称",
   "topbar.copyBuild": "复制版本和提交",
+  "topbar.lightTheme": "浅色主题",
   "topbar.language": "语言",
   "topbar.buddy": "显示 Salty",
   "topbar.sleepModel": "休眠",

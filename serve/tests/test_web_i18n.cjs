@@ -139,7 +139,7 @@ function loadLoader({ stored, language, hold = false, missing = [] } = {}) {
     removeChild(el) { this.children.splice(this.children.indexOf(el), 1); el.parentNode = null; return el; },
   };
   ctx.document = {
-    documentElement: {},
+    documentElement: { dataset: {} },
     head: ctx.head,
     getElementById: () => null,
     readyState: "complete",
@@ -367,7 +367,8 @@ for (const f of ["index.html"]) {
 // A module that draws from its own state redraws in the new language on the signal: the top bar, over the real loader.
 {
   const ctx = loadLoader({ language: "en-US" });
-  const bar = { innerHTML: "", addEventListener() {}, contains: () => false };
+  const bar = { innerHTML: "", addEventListener(k, fn) { this[k] = fn; }, contains: () => false, querySelector: () => null };
+  ctx.BTBuddy = { hidden: () => false };
   ctx.document.addEventListener = () => {};
   ctx.document.activeElement = null;
   ctx.CSS = { escape: x => x };
@@ -389,6 +390,20 @@ for (const f of ["index.html"]) {
   assert.ok(!bar.innerHTML.includes(">Console<"), "the bar redrew on the language signal");
   assert.ok(bar.innerHTML.includes(`>${ctx.BTI18N.t("topbar.console")}<`) && bar.innerHTML.includes(`aria-label="${ctx.BTI18N.t("topbar.menu")}"`), bar.innerHTML);
   assert.notEqual(ctx.BTI18N.t("topbar.console"), "Console");
+
+  const click = dataset => bar.click({ target: { closest: () => ({ dataset, getAttribute: () => null }) } });
+  click({ dd: "more" });
+  assert.ok(bar.innerHTML.includes(ctx.BTI18N.t("topbar.lightTheme")));
+  assert.ok(bar.innerHTML.includes('aria-checked="false" data-k="theme"'));
+  click({ act: "theme" });
+  assert.equal(ctx.saved["basalt-theme"], "light");
+  assert.ok(bar.innerHTML.includes('aria-checked="true" data-k="theme"'));
+  const root = { dataset: {} };
+  vm.runInNewContext(fileList.src[1], { window: {}, document: { documentElement: root }, localStorage: { getItem: k => ctx.saved[k] } });
+  assert.equal(root.dataset.theme, "light");
+  ctx.localStorage.setItem = () => { throw Error("denied"); };
+  click({ act: "theme" });
+  assert.equal(ctx.document.documentElement.dataset.theme, "dark");
   assert.equal(ctx.reloads, 0);
 }
 

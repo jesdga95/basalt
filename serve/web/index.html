@@ -17,6 +17,10 @@
 <link rel="stylesheet" href="web/config.css">
 <link rel="stylesheet" href="web/rtl.css">
 <script>
+// Apply the saved palette before the first paint, including on the lock screen.
+try {
+  if (localStorage.getItem("basalt-theme") === "light") document.documentElement.dataset.theme = "light";
+} catch (_) { /* storage unavailable, keep the dark default */ }
 // the language files: each dictionary loads when its language is picked (web/i18n.js)
 window.BASALT_LOCALE_FILES = {
   en: { name: "English", src: "web/i18n-en.js" },
