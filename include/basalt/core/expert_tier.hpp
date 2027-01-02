@@ -17,6 +17,7 @@
 #include "basalt/platform/clock.hpp"
 #include "basalt/program/expert_spill.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/core/peer_join.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/route_lossy.hpp"
@@ -264,6 +265,16 @@ public:
 
     /// The copies under way land: every expert is in its place. A prompt reads the places, so it comes first.
     void settle(bool drain_restore = true);
+    /// Register the primary stream's wait before queuing the sum and any copies behind it.
+    void arm_peer_join(PeerExperts& p, uint32_t* release, uint32_t value) { peer_join_.arm(p, release, value); }
+    bool finish_peer(PeerExperts& p, std::string& err, bool before_pump = false) {
+        return peer_join_.finish(p, tier_failed_, err, before_pump);
+    }
+    bool finish_peer_window(std::string& err) {
+        if (peer_join_.finish_window(peers_, tier_failed_, err)) return true;
+        if (err.empty()) err = s_.name + ": the expert tier failed during the window";
+        return false;
+    }
     /// Resident sources without stamping or promoting. All null for a file-only expert.
     struct Source {
         const uint8_t* dev = nullptr;

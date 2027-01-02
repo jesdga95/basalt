@@ -28,7 +28,7 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     for (int c = 0; c < c_end; ++c) {   // the compressor commits the drafter does not read run beside it (on their cards)
         ToCard there(*this, c);
         op_[(size_t) c]->commit_window(pos, stream_);
-        op_[(size_t) c]->end_window();   // what is still queued runs while it drafts
+        if (!op_[(size_t) c]->end_window(err)) return {model::Status::Error, err};
     }
     prepare_row0(anchor, pos);
     return {};
@@ -95,7 +95,7 @@ model::Result Session::draft_batch(ModelSession* const* peers, const int32_t* an
         for (int c = 0; c < c_end; ++c) {
             ToCard there(*s, c);
             s->op_[(size_t) c]->commit_window(pos[i], s->stream_);
-            s->op_[(size_t) c]->end_window();
+            if (!s->op_[(size_t) c]->end_window(err)) return {model::Status::Error, err};
         }
         s->prepare_row0(anchors[i], pos[i]);
     }

@@ -261,7 +261,7 @@ bool Session::step(const int32_t* tokens, int T, int64_t pos, bool want_out, int
         // Early reads and their deferred projection or deferred peer share may still be in flight.
         for (int c = 0; c < nc_; ++c) {
             ToCard there(*this, c);
-            if (op_[(size_t) c]) op_[(size_t) c]->end_window();
+            if (op_[(size_t) c]) (void) op_[(size_t) c]->end_window(err_, /*pump=*/false);
             (void) cudaStreamSynchronize(stream_);
             (void) cudaStreamSynchronize(mix_st_);
             (void) cudaStreamSynchronize(eng_st_);
@@ -495,7 +495,10 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     }
     if (tail_pending && !run_tail(g_.n_layers - 1, pos, T)) return false;
     if (!want_out && !next && !logits_out) {
-        for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
+        for (int c = 0; c < nc_; ++c) {
+            ToCard there(*this, c);
+            if (!op_[(size_t) c]->end_window(err_)) return false;
+        }
         for (int c = 0; c < nc_; ++c) DS_CUDA(core::window_sync::host_sync(stream_on(c)));
         return true;
     }
@@ -520,7 +523,10 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
             head_vstate_.record(false, T);
         }
     }
-    for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
+    for (int c = 0; c < nc_; ++c) {
+        ToCard there(*this, c);
+        if (!op_[(size_t) c]->end_window(err_)) return false;
+    }
     if (T > 1) {
         if (draw_kernel_) {
             if (sampling_.n_drawn > 0)

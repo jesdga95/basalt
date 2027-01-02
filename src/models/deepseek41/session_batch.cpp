@@ -86,6 +86,11 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     err_.clear();
     LossyWindow lossy(*this);
     if (batch_layers(v)) return true;
+    // An early exit between layers can leave a deferred join ahead of the batch stream's next sync.
+    for (int c = 0; c < nc_; ++c) {
+        ToCard there(*this, c);
+        (void) op_[(size_t) c]->end_window(err_, /*pump=*/false);
+    }
     err = err_.empty() ? "deepseek41: the batch window failed" : err_;
     return false;
 }
@@ -94,6 +99,7 @@ bool Session::batch_forward_stage0(const model::BatchView& v, std::string& err) 
     err_.clear();
     LossyWindow lossy(*this, 0, 1);
     if (batch_layers_stage0(v)) return true;
+    (void) op_[0]->end_window(err_, /*pump=*/false);
     err = err_.empty() ? "deepseek41: stage 0 failed" : err_;
     return false;
 }
@@ -102,6 +108,7 @@ bool Session::batch_forward_stage1(const model::BatchView& v, std::string& err) 
     err_.clear();
     LossyWindow lossy(*this, head_, head_ + 1);
     if (batch_layers_stage1(v)) return true;
+    (void) op_[(size_t) head_]->end_window(err_, /*pump=*/false);
     err = err_.empty() ? "deepseek41: stage 1 failed" : err_;
     return false;
 }
@@ -411,7 +418,10 @@ bool Session::batch_layers(const model::BatchView& v) {
     hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, cur_, st);
     rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps, normed_, st);
     if (!run_batch_head(v, R, st)) return false;
-    for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
+    for (int c = 0; c < nc_; ++c) {
+        ToCard there(*this, c);
+        if (!op_[(size_t) c]->end_window(err_)) return false;
+    }
     return true;   // the leader stays on the head card, where its take and draw are served from
 }
 
@@ -424,8 +434,7 @@ bool Session::batch_layers_stage0(const model::BatchView& v) {
     hc_post(ffn_sum_, x2_, coef_f_[(xcut_ - 1) & 1], kHcCoef, R, (int) n, x_, stream_);
     ops_->adapt_window(xcut_ - 1, At::Stream, x_, x_, R, stream_);
     if (!hand_off_out(R)) return false;
-    op_[0]->end_window();
-    return true;
+    return op_[0]->end_window(err_);
 }
 
 // Split-pipeline stage 1 (card 1 only): hand-off in, layers [xcut_, L), head, and card 1 tier pump.
@@ -441,8 +450,7 @@ bool Session::batch_layers_stage1(const model::BatchView& v) {
     hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, cur_, st);
     rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps, normed_, st);
     if (!run_batch_head(v, R, st)) return false;
-    op_[(size_t) head_]->end_window();
-    return true;   // the leader stays on the head card, where its take and draw are served from
+    return op_[(size_t) head_]->end_window(err_);
 }
 
 }  // namespace basalt::models::deepseek41

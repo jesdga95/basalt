@@ -90,7 +90,8 @@ void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, void* stream);
 void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, const uint32_t* d_abort, void* stream);
 /// Holds the stream until *word (mapped host memory or peer-signaled device memory) equals `value`, with
 /// system-scope acquire ordering so writes issued before the word are visible to work queued after it.
-void wait_word(const uint32_t* word, uint32_t value, void* stream);
+/// On peer failure a nonzero mapped abort word also releases the wait so the caller can drain and discard the window.
+void wait_word(const uint32_t* word, uint32_t value, void* stream, const uint32_t* abort = nullptr);
 /// Spin until *flag >= value (a mapped host flag).  The value is fixed at capture, so several rings can be
 /// outstanding at once (the split verify window keeps two).
 /// `abort` (wait_abort_device_word()): the wait gives up through that word (host_wait.cuh), for a caller that reads
@@ -125,6 +126,9 @@ void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t
 /// system-scope release ordering so another GPU's `wait_word(dst, ...)` observes every prior scatter without a host
 /// round-trip.  When `*val_ptr == 0`, leaves `*dst` untouched.
 void signal_word_if_nonzero(uint32_t* dst, const uint32_t* val_ptr, void* stream);
+/// Copies `n_words` uint32_t values from host memory `src` into device memory `dst` via by-value kernel parameters
+/// (no copy-engine H2D and no PCIe read from mapped host memory).
+void put_words_u32(const uint32_t* src, uint32_t* dst, int n_words, void* stream);
 /// dst row i = src row ids[i] (row_bytes each), for n rows.
 void gather_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int64_t n, uint8_t* dst, void* stream);
 void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t width, const int32_t* hit_rows,

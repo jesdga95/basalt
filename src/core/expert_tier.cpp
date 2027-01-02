@@ -46,8 +46,10 @@ ExpertTier::~ExpertTier() {
         ram_backing_stop_ = true;
         ram_backing_.join();
     }
-    drain_direct_pending();
     std::string read_err;
+    // A pending peer join may block the copies we drain, even on teardown after a failed window.
+    (void) peer_join_.settle(tier_failed_, read_err);
+    drain_direct_pending();
     finish_reads(read_err);   // the reads write into the RAM tier or staging ring freed below
     wait_stage_all();
     finish_deferred_restore(/*cancel_queued=*/true);

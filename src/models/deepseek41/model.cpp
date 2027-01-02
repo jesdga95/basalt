@@ -114,6 +114,8 @@ void DsModel::clear_shared_prefill() const {
 
 DsModel::~DsModel() {
     clear_shared_prefill();
+    // Destroy ExpertTiers (and their PeerExperts) before CardScratch frees mapped peer join / output buffers.
+    for (auto& st : shared_tier_) st.tier.reset();
     if (vhead_proxy_ || vhead_ws_) {
         core::OnDevice here(card_device(head_card()));
         if (vhead_proxy_) cudaFree(vhead_proxy_);

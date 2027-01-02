@@ -161,16 +161,11 @@ void ExpertTier::land_all() {
 }
 
 void ExpertTier::settle(bool drain_restore) {
-    // Only a peer signaling completion on the primary card can defer its finish.
-    // A host worker owns the other shares and must collect their rows itself.
-    for (const auto& p : peers_) {
-        if (p && p->p2p_signal()) {
-            std::string pe;
-            (void) p->finish(nullptr, pe);
-        }
-    }
-    drain_direct_pending();
     std::string err;
+    if (!peer_join_.settle(tier_failed_, err))
+        basalt::log::error(s_.area.c_str(), "tier settle peer finish: %s", err.c_str());
+    drain_direct_pending();
+    err.clear();
     if (!await_reads(err)) basalt::log::error(s_.area.c_str(), "%s", err.c_str());
     wait_stage_all();
     land_all();

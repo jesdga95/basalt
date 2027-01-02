@@ -174,6 +174,28 @@ int main() {
     std::printf("  abortable wait: immediate not-ready observed: %s (diagnostic only)\n", waiting ? "yes" : "no");
     passed("abort a waiting stream", start);
 
+    // A failed peer never publishes kWant+1 in device memory. The host must be able to drain a copy already
+    // queued behind the primary stream's gap without writing to the device word or waiting on that stream.
+    watchdog.set_case("abort peer join with a pending copy");
+    start = Clock::now();
+    watchdog.reset_bell();
+    cudaStream_t copy = nullptr;
+    cudaEvent_t gap = nullptr;
+    check(cudaStreamCreateWithFlags(&copy, cudaStreamNonBlocking), "create copy stream");
+    check(cudaEventCreateWithFlags(&gap, cudaEventDisableTiming), "create primary gap");
+    bk::wait_word(seq, kWant + 1, stream, &device->abort);
+    check(cudaEventRecord(gap, stream), "record gap");
+    check(cudaStreamWaitEvent(copy, gap, 0), "wait for gap");
+    check(cudaMemcpyAsync(&host->observed, seq, sizeof(*seq), cudaMemcpyDeviceToHost, copy), "queue copy");
+    if (cudaStreamQuery(copy) != cudaErrorNotReady)
+        fail("abort peer join", "copy did not wait for the gap", host, copy);
+    SystemWord(host->abort).store(1, cuda::memory_order_release);
+    drain(*host, copy, "abort peer join with a pending copy");
+    if (host->observed != kWant) fail("abort peer join", "completion changed", host, copy);
+    check(cudaEventDestroy(gap), "destroy primary gap");
+    check(cudaStreamDestroy(copy), "destroy copy stream");
+    passed("abort peer join with a pending copy", start);
+
     watchdog.set_case("published payload");
     start = Clock::now();
     constexpr uint32_t rounds = 1000;

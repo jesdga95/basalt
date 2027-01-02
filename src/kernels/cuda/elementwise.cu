@@ -207,12 +207,12 @@ void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, const uint32_t
     check_launch("doorbell_wait");
 }
 
-__global__ void wait_word_kernel(const uint32_t* word, uint32_t value) {
-    doorbell_spin(word, value, nullptr, 1);
+__global__ void wait_word_kernel(const uint32_t* word, uint32_t value, const uint32_t* abort) {
+    doorbell_spin(word, value, abort, 256);
 }
 
-void wait_word(const uint32_t* word, uint32_t value, void* stream) {
-    wait_word_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(word, value);
+void wait_word(const uint32_t* word, uint32_t value, void* stream, const uint32_t* abort) {
+    wait_word_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(word, value, abort);
     check_launch("wait_word");
 }
 
@@ -318,6 +318,28 @@ void signal_word_if_nonzero(uint32_t* dst, const uint32_t* val_ptr, void* stream
     }
     signal_word_if_nonzero_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(dst, val_ptr);
     check_launch("signal_word_if_nonzero");
+}
+namespace {
+constexpr int kPutWordsChunk = 512;
+struct PutWordsChunk {
+    uint32_t w[kPutWordsChunk];
+};
+__global__ void put_words_u32_kernel(PutWordsChunk p, uint32_t* __restrict__ dst, int n) {
+    const int i = (int) threadIdx.x;
+    if (i < n) dst[i] = p.w[i];
+    if (i + 256 < n) dst[i + 256] = p.w[i + 256];
+}
+}  // namespace
+void put_words_u32(const uint32_t* src, uint32_t* dst, int n_words, void* stream) {
+    if (n_words <= 0 || src == nullptr || dst == nullptr) return;
+    const cudaStream_t s = (cudaStream_t) stream;
+    for (int off = 0; off < n_words; off += kPutWordsChunk) {
+        const int chunk = (n_words - off) < kPutWordsChunk ? (n_words - off) : kPutWordsChunk;
+        PutWordsChunk p;
+        for (int i = 0; i < chunk; ++i) p.w[i] = src[off + i];
+        put_words_u32_kernel<<<1, 256, 0, s>>>(p, dst + off, chunk);
+    }
+    check_launch("put_words_u32");
 }
 void gather_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int64_t n, uint8_t* dst, void* stream) {
     if (n <= 0) return;

@@ -97,8 +97,13 @@ public:
     /// `signal_val` passed to `raise()` into `dst_join` once all rows for the share have landed.  Returns true if
     /// direct P2P output was enabled; leaves the mapped host fallback active otherwise.
     bool enable_p2p_output(int dst_device, float* dst_rows, uint32_t* dst_join = nullptr);
+    /// Maps a portable pinned host word (`host_join`, allocated with cudaHostAllocPortable | cudaHostAllocMapped) into
+    /// this peer's address space so it can signal completion directly without P2P access, allowing the host to defer
+    /// `finish()` and overlap the next layer's head graph with the tail of this layer's peer compute.
+    bool enable_mapped_signal(uint32_t* host_join);
     bool p2p_output() const { return p2p_rows_ != nullptr; }
     bool p2p_signal() const { return p2p_rows_ != nullptr && p2p_join_ != nullptr; }
+    bool direct_signal() const { return p2p_join_ != nullptr; }
     bool arm(const kernels::NativeExpertLayout& L, const float* x, int64_t n_tok, int64_t k, int64_t grid_groups,
              std::string& err);
     bool preload_kernels(std::string& err);  // load launch() kernels on this device while no window runs

@@ -126,8 +126,9 @@ struct CardScratch {
     int32_t *h_ids = nullptr, *d_ids_host = nullptr;
     uint32_t *h_join = nullptr, *d_join = nullptr;   // the word a layer's weighted sum waits for (mapped)
     uint32_t* d_peer_join = nullptr;                 // on-card completion word signaled via P2P (tail of ex_rows)
+    uint32_t *h_peer_join = nullptr, *d_peer_join_mapped = nullptr;  // mapped host completion word signaled by non-P2P peer
     uint32_t join_seq = 0;                           // the value h_join was last armed with
-    uint32_t peer_join_seq = 0;                      // the value d_peer_join was last armed with
+    uint32_t peer_join_seq = 0;                      // the value peer join word was last armed with
     bool ids_read = false;                           // a layer took the mapped ids and has not cleared them yet
     std::vector<cudaGraphExec_t> share_g;            // [layer * (kMaxK + 1) + experts on the card]
     int graph_pause = 0;   // kGraphPause
@@ -223,16 +224,21 @@ public:
     void begin_token(int64_t, int n_tokens) override {
         if (tier_) tier_->begin_token(n_tokens);
     }
-    void end_window() override {
-        if (tier_) {
-            for (const auto& p : tier_->peers()) {
-                if (p) {
-                    std::string e;
-                    (void) p->finish(nullptr, e);
-                }
-            }
-            tier_->pump(-1, core::ExpertTier::kAllPieces);
+    void wait_peer_join(core::PeerExperts& peer, uint32_t seq, void* stream) {
+        if (peer.p2p_output()) {
+            // The host cannot release a wait in VRAM. Only a failed tier sets this mapped abort word.
+            tier_->arm_peer_join(peer, sc_->h_peer_join + 1, 1);
+            kernels::wait_word(d_peer_join_, seq, stream, d_peer_join_mapped_ + 1);
+        } else {
+            tier_->arm_peer_join(peer, sc_->h_peer_join, seq);
+            kernels::wait_word(d_peer_join_mapped_, seq, stream);
         }
+    }
+    bool end_window(std::string& err, bool pump = true) override {
+        if (!tier_) return true;
+        if (!tier_->finish_peer_window(err)) return false;
+        if (pump) tier_->pump(-1, core::ExpertTier::kAllPieces);
+        return true;
     }
     bool attention_batch(int il, int64_t pos0, int n_tokens, const int32_t*, const float* x, float* out, int,
                          void* stream, std::string& err) override;
@@ -370,7 +376,7 @@ private:
     ExpertPlan* h_plan_ = nullptr;
     float *h_x_ = nullptr, *h_rows_ = nullptr, *d_rows_ = nullptr, *d_x_host_ = nullptr;
     int32_t *h_ids_ = nullptr, *h_pos_ = nullptr, *d_ids_host_ = nullptr;
-    uint32_t *h_join_ = nullptr, *d_join_ = nullptr, *d_peer_join_ = nullptr;   // weighted-sum join words (mapped host / local VRAM)
+    uint32_t *h_join_ = nullptr, *d_join_ = nullptr, *d_peer_join_ = nullptr, *d_peer_join_mapped_ = nullptr;   // weighted-sum join words (mapped host / local VRAM / non-P2P peer mapped)
     int64_t staged_pos_ = -1;
     std::shared_ptr<core::ExpertTier> tier_;
     static constexpr int kMaxK = 8;                 // routed experts of a token
