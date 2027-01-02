@@ -336,6 +336,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
                   video_max_tokens=a.video_max_tokens or dialect.video_max_tokens or VIDEO_MAX_TOKENS,
                   more_samplers=more_samplers, gbnf_grammar=gbnf_grammar)
     svc.logs = logs
+    svc.monitor.enabled = a.request_monitor
     svc.idle_unload_s = a.idle_unload or 0
     svc.idle_sleep_s = a.idle_sleep or 0
     svc.min_free_vram_mib = a.min_free_vram_mib or 0

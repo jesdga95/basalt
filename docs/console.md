@@ -212,3 +212,10 @@ details. It shows the tool `name` (up to 240 characters) and the last 2,048 char
 is true, the beginning of the arguments is missing. This text is **unvalidated** (`unvalidated: true`) and may be
 incomplete or rejected. Never execute it. The preview disappears when the call ends and stays out of the request
 list, history and client streams. Only validated calls enter `tool_calls`.
+
+For sensitive requests, start `basalt serve` with `--no-request-monitor` or set `"request-monitor": false` in the
+`server` section of the config file. The monitor skips capture for every model. The Requests page and `/api/monitor`
+have no transcripts, and `/status` omits live text and tool names. Counts and timings remain available.
+
+This setting only controls monitoring. Conversation caches, chat history and logs have separate settings.
+Leave `--debug` off because it prints raw model output.

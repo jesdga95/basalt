@@ -1,5 +1,7 @@
 """GET /status: in batch mode it reports the newest live request, and clears when none runs."""
 import collections
+import contextlib
+import threading
 import time
 
 from serve.tests.test_concurrency import Slots
@@ -26,6 +28,46 @@ class Status(Slots):
         self.assertTrue(s["busy"])
         self.assertGreater(s["generated"], 0)
         t[0].join(20)
+
+    def test_monitor_off_keeps_live_counts_without_the_text(self):
+        answer = "private reply " * 6
+        self.start({"private prompt": answer})
+        self.svc.answer_room = 0                        # play the scripted reply in one pass
+        self.svc.monitor.enabled = False
+        threads, replies = self.run_all([lambda: self.chat("private prompt")])
+        self.wait_for(lambda: self.status().get("phase") == "answering", "the reply to start")
+        live = self.status()
+        self.assertGreater(live["generated"], 0)
+        self.assertNotIn("tail", live)
+        self.assertNotIn("tool", live)
+        self.assertEqual(self.get("/api/monitor"), {"enabled": False, "requests": [], "capacity": 0, "in_flight": 1})
+        threads[0].join(20)
+        self.assertEqual(replies[0].strip(), answer.strip())
+        self.assertEqual(self.get("/api/monitor")["requests"], [])
+
+    def test_monitor_off_counts_raw_streams_until_each_consumer_closes(self):
+        self.start({"go": "still generating"}, n=2, delay=0)
+        self.svc.monitor.enabled = False
+
+        def check_live(count):
+            self.assertEqual(self.get("/api/monitor"),
+                             {"enabled": False, "requests": [], "capacity": 0, "in_flight": count})
+            status = self.status()
+            self.assertEqual(status["busy"], count > 0)
+            if count:
+                self.assertGreater(status["generated"], 0)
+                self.assertNotIn("tail", status)
+                self.assertNotIn("tool", status)
+
+        # Suspend each generator at its first piece so both slots stay live without timing the requests.
+        with contextlib.closing(self.svc.run_raw([65], 32, {}, threading.Event())) as first:
+            self.assertTrue(any(kind == "piece" for kind, _ in first))
+            check_live(1)
+            with contextlib.closing(self.svc.run_raw([66], 32, {}, threading.Event())) as second:
+                self.assertTrue(any(kind == "piece" for kind, _ in second))
+                check_live(2)
+            check_live(1)
+        check_live(0)
 
     def test_cleared_after_a_request_ends(self):
         self.start({"go": "Done."})

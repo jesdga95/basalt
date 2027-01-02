@@ -184,6 +184,7 @@ window.BASALT_LOCALES.es = {
   "monitor.response": "Respuesta",
   "monitor.serverNeedsApiKey": "Este servidor necesita una clave API",
   "monitor.index.noRequestMatches": "Ninguna petición coincide.",
+  "monitor.index.disabled": "La supervisión de solicitudes está desactivada.",
   "monitor.index.noRequestsYet": "Aún sin peticiones. Las llamadas a la API aparecen aquí en cuanto llegan.",
   "monitor.read.toolCall": "Llamada a herramienta",
   "monitor.read.toolResult": "Resultado de herramienta",

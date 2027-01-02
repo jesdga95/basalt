@@ -184,6 +184,7 @@ window.BASALT_LOCALES.hu = {
   "monitor.response": "Válasz",
   "monitor.serverNeedsApiKey": "Ehhez a szerverhez API-kulcs kell",
   "monitor.index.noRequestMatches": "Egyetlen kérés sem felel meg.",
+  "monitor.index.disabled": "A kérések figyelése ki van kapcsolva.",
   "monitor.index.noRequestsYet": "Még nincsenek kérések. Az API-hívások itt jelennek meg, ahogy történnek.",
   "monitor.read.toolCall": "Eszközhívás",
   "monitor.read.toolResult": "Eszközeredmény",

@@ -184,6 +184,7 @@ window.BASALT_LOCALES.en = {
   "monitor.response": "Response",
   "monitor.serverNeedsApiKey": "This server needs an API key",
   "monitor.index.noRequestMatches": "No request matches.",
+  "monitor.index.disabled": "Request monitoring is off.",
   "monitor.index.noRequestsYet": "No requests yet. Calls to the API show up here as they happen.",
   "monitor.read.toolCall": "Tool call",
   "monitor.read.toolResult": "Tool result",
