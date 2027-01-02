@@ -7,7 +7,8 @@
 //   3) Live tier (dynamic promotion) tensor-mode stability at --max-context 65536 --kv int8 --spec 4, including the
 //      lazy full-logit re-gather (copy_logits / row_logprobs after a greedy step) and CUDA graph replay.
 //   4) Batched sessions: 4 tensor sessions decoded together through decode_batch (one row each per round),
-//      slot 0 compared against its solo plain run (step-0 logits + greedy tokens).
+//      slot 0 compared against its solo plain run (step-0 logits + greedy tokens). Then a mixed one-row and
+//      two-row batch with a rejected draft, followed by solo windows on both sessions.
 // Usage: mistral5_tp2_parity <model.basalt> [--quick] [--link auto|p2p|host] [--tier-vram N].
 // Exits 77 (skip) without two GPUs or a model path.
 #include "basalt/kernels/logprobs.hpp"
@@ -437,7 +438,22 @@ bool run_fixture_spec32(bm::ModelSession& sess, int64_t n_vocab, const std::stri
     return true;
 }
 
-// Pass 4 helper: every session prefills its own prompt, then all decode together
+// Pass 4: prefill each prompt up to the token starting its first window.
+bool prefill_batch_slot(bm::ModelSession& sess, const std::vector<int32_t>& prompt, int slot) {
+    sess.kv_trim(0);
+    if (prompt.size() == 1) return true;
+    bm::PrefillRequest pr;
+    pr.tokens = prompt.data();
+    pr.n_tokens = (int) prompt.size() - 1;
+    pr.pos = 0;
+    if (bm::Result r = sess.prefill_chunk(pr); !r.ok()) {
+        std::printf("[batch] slot %d prefill failed: %s\n", slot, r.message.c_str());
+        return false;
+    }
+    return true;
+}
+
+// Every session prefills its own prompt, then all decode together
 // through decode_batch (one row per session per round, greedy). Slot 0's step-0
 // logits and tokens are captured for comparison against its solo plain run.
 bool run_fixture_batched(std::vector<bm::ModelSession*>& sess, int64_t n_vocab, const std::string& name,
@@ -451,21 +467,10 @@ bool run_fixture_batched(std::vector<bm::ModelSession*>& sess, int64_t n_vocab, 
     std::vector<int32_t> cur((size_t) n), nextv((size_t) n, -1);
     std::vector<int64_t> pos((size_t) n, 0);
     for (int i = 0; i < n; ++i) {
-        sess[(size_t) i]->kv_trim(0);
         const std::vector<int32_t>& prompt = *prompts[(size_t) i];
-        const int64_t pf_n = (int64_t) prompt.size() - 1;
-        if (pf_n > 0) {
-            bm::PrefillRequest pr;
-            pr.tokens = prompt.data();
-            pr.n_tokens = (int) pf_n;
-            pr.pos = 0;
-            if (bm::Result r = sess[(size_t) i]->prefill_chunk(pr); !r.ok()) {
-                std::printf("[%s batch] slot %d prefill failed: %s\n", name.c_str(), i, r.message.c_str());
-                return false;
-            }
-        }
+        if (!prefill_batch_slot(*sess[(size_t) i], prompt, i)) return false;
         cur[(size_t) i] = prompt.back();
-        pos[(size_t) i] = pf_n;
+        pos[(size_t) i] = (int64_t) prompt.size() - 1;
     }
     bk::SamplerParams sp;
     sp.greedy = true;
@@ -493,6 +498,69 @@ bool run_fixture_batched(std::vector<bm::ModelSession*>& sess, int64_t n_vocab, 
         }
     }
     out0.tokens = all_tokens[0];
+    return true;
+}
+
+// Both slots keep one row. Only the first advanced its scan and convolution in place. The first solo
+// call settles the batch, the second settles a normal one-row window on the same session.
+bool run_fixture_mixed(bm::ModelSession* const* sess, int64_t n_vocab,
+                       const std::vector<const std::vector<int32_t>*>& prompts,
+                       const FixtureResult& single, const FixtureResult& multi) {
+    const FixtureResult* ref[] = {&single, &multi};
+    bk::SamplerParams sp;
+    sp.greedy = true;
+    sp.temperature = 0.0f;
+    sp.seed = 1;
+    const int32_t rejected = (multi.tokens[0] + 1) % (int) n_vocab;
+    const int32_t inputs[][2] = {{prompts[0]->back(), 0}, {prompts[1]->back(), rejected}};
+    int32_t picks[2][2] = {{-1, -1}, {-1, -1}};
+    bm::DecodeRequest batch[2];
+    for (int i = 0; i < 2; ++i) {
+        if (!prefill_batch_slot(*sess[i], *prompts[i], i)) return false;
+        batch[i].tokens = inputs[i];
+        batch[i].n_tokens = i + 1;
+        batch[i].pos = (int64_t) prompts[i]->size() - 1;
+        batch[i].row_tokens = picks[i];
+        batch[i].sampling = &sp;
+    }
+    if (bm::Result r = sess[0]->decode_batch(sess, batch, 2); !r.ok()) {
+        std::printf("[mixed] decode_batch failed: %s\n", r.message.c_str());
+        return false;
+    }
+    for (int i = 0; i < 2; ++i) {
+        int32_t cur = picks[i][0];
+        if (cur != ref[i]->tokens[0]) {
+            std::printf("[mixed] slot %d batch pick %d != solo %d\n", i, cur, ref[i]->tokens[0]);
+            return false;
+        }
+        FixtureResult settled;
+        settled.logits0.resize((size_t) n_vocab);
+        for (int step = 1; step <= 2; ++step) {
+            int32_t next = -1;
+            bm::DecodeRequest dr;
+            dr.tokens = &cur;
+            dr.n_tokens = 1;
+            dr.pos = batch[i].pos + step;
+            dr.next_token = &next;
+            dr.sampling = &sp;
+            if (step == 1) dr.logits = settled.logits0.data();
+            if (bm::Result r = sess[i]->decode_window(dr); !r.ok()) {
+                std::printf("[mixed] slot %d solo step %d failed: %s\n", i, step, r.message.c_str());
+                return false;
+            }
+            if (next != ref[i]->tokens[(size_t) step]) {
+                std::printf("[mixed] slot %d step %d pick %d != solo %d\n", i, step, next, ref[i]->tokens[(size_t) step]);
+                return false;
+            }
+            cur = next;
+        }
+        // A damaged history can still pick the expected token. Check the distribution after settling too.
+        const ParityStats s = compare_fixture({ref[i]->name, ref[i]->logits1, {}, {}}, settled);
+        std::printf("  mixed  %-7s: cosine=%.7f kl=%.5f top8=%d/8 max_abs=%.5f\n",
+                    ref[i]->name.c_str(), s.cosine, s.kl_div, s.top8_overlap, s.max_abs);
+        if (s.nan_count || s.kl_div > 0.05 || s.top8_overlap < 6 || s.cosine < 0.95 || s.max_abs > 6.0) return false;
+    }
+    std::printf("  mixed  one-row + partial keep (1/2), then two solo steps per slot -> PASS\n");
     return true;
 }
 
@@ -671,8 +739,12 @@ int main(int argc, char** argv) {
         std::vector<bm::ModelSession*> sptrs;
         for (auto& s : st.sessions) sptrs.push_back(s.get());
         const std::vector<const std::vector<int32_t>*> prompts = {&prose_ids, &conv_ids, &struct_ids, &prose_ids};
+        if (sptrs.size() != prompts.size()) {
+            std::printf("tensor batched start returned %zu sessions, expected %zu\n", sptrs.size(), prompts.size());
+            return 1;
+        }
         batch_ran = run_fixture_batched(sptrs, n_vocab, "batch", prompts, n_gen_short, batch_out, batch_tokens);
-        if (!batch_ran) return 1;
+        if (!batch_ran || !run_fixture_mixed(sptrs.data(), n_vocab, prompts, tp_frozen[2], tp_frozen[0])) return 1;
     }
 
     bool all_ok = true;

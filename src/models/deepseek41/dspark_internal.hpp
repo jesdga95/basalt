@@ -46,7 +46,8 @@ constexpr int kFF = 2304;
 constexpr int kMarkovR = 256;
 constexpr int kInjectRows = 8;       // rows of one inject launch, and of a staged verify window
 constexpr float kEps = 1e-20f;
-constexpr int kMxfp4 = 39;
+constexpr float kExpertClamp = 10.f;
+constexpr float kExpertWeightScale = 1.5f;
 constexpr int kMetaUpload = 4 * kT + kT * kT + 2;   // pos, start, n, lim, sel, the rows the head reads, the anchor
 constexpr int kMetaInts = kMetaUpload + kT;          // and the argmax of each row
 
@@ -172,10 +173,9 @@ struct DsparkDrafter::Impl {
     bool buf(T*& p, size_t count) {
         return alloc((void**) &p, count * sizeof(T));
     }
-    bool upload(const void* src, size_t bytes, void** dst, size_t pad = 0);
-    bool load(const core::FileRange& section, const std::string& ranking, int keep, std::string& err);
-    std::vector<std::vector<int>> kept_experts(const std::string& ranking, int asked);
-    bool read(const core::FileRange& section, const std::string& ranking, int keep_asked, std::string& err);
+    bool upload(const void* src, size_t bytes, void** dst);
+    bool load(const core::FileRange& section, std::string& err);
+    bool read(const core::FileRange& section, std::string& err);
     uint16_t* ring_of(int w, int l);
     void bind(int w);
     void project(const float* f, const int32_t* pos, int n, uint16_t* const* rows, int slots, cudaStream_t s);

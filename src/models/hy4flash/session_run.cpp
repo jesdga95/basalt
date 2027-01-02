@@ -70,6 +70,8 @@ bool Session::run_rows_impl(const int32_t* tokens, int R, int64_t pos0, int head
 bool Session::run_body(const int32_t* tokens, int R, int64_t pos0, int head_rows, std::string& err) {
     if (tier_) tier_->begin_token(bsegs_.empty() ? std::min(R, kMaxWindow) : R);
     if (lossy_) lossy_->publish_held(stream_);   // ahead of the rows' first router
+    if (!bsegs_.empty()) stage_batch_adapters(R);
+    else adapted_ = m_.adapters() != nullptr && adapter_ >= 0;
     struct Drain {
         Session* s;
         ~Drain() { s->drain_prefetch(); }
@@ -138,6 +140,7 @@ bool Session::run_body(const int32_t* tokens, int R, int64_t pos0, int head_rows
             bk::hc_post(mlp2_, X_, coef_, bk::kHcCoef, R, E, Xn_, stream_);
         }
         std::swap(X_, Xn_);
+        adapt_stream(l, X_, R);
         if (!m_.diag_dump().empty()) dump("l_out-" + std::to_string(l), X_, (int64_t) R * 4 * E);
         if (prefill_live_ && *prefill_live_ && l + 1 < g_.n_layers)
             (*prefill_live_)(prefill_t0_ + (int) ((int64_t) prefill_n_ * (l + 1) / g_.n_layers));
@@ -210,6 +213,7 @@ bool Session::run_layers_range(const int32_t* tokens, int R, int64_t pos0, int l
             bk::hc_post(mlp2_, X_, coef_, bk::kHcCoef, R, E, Xn_, stream_);
         }
         std::swap(X_, Xn_);
+        adapt_stream(l, X_, R);
     }
     return true;
 }
@@ -218,6 +222,7 @@ bool Session::run_layers_range(const int32_t* tokens, int R, int64_t pos0, int l
 bool Session::run_body_stage0(const int32_t* tokens, int R, int64_t pos0, std::string& err) {
     if (tier_) tier_->begin_token(R);
     if (lossy_) lossy_->publish_held(stream_);
+    if (!bsegs_.empty()) stage_batch_adapters(R);
     const int E = g_.n_embd;
     for (int t = 0; t < R; ++t)
         if (!m_.embedding_row(tokens[t], h_e_ + (size_t) t * E)) {
@@ -286,18 +291,8 @@ bool Session::run_body_stage1(const int32_t* tokens, int R, int64_t pos0, int he
 // Card-0 half of a split-pipeline hand-off (called with card 0 current): stages X_ into pinned hand_.h and drains card 0.
 bool Session::hand_off_out(int R, std::string& err) {
     const int64_t floats = (int64_t) R * 4 * g_.n_embd;
-    if (hand_.floats < floats) {
-        if (hand_.h[0]) cudaFreeHost(hand_.h[0]);
-        if (hand_.h[1]) cudaFreeHost(hand_.h[1]);
-        hand_.h[0] = hand_.h[1] = nullptr;
-        hand_.floats = 0;
-        void* p = nullptr;
-        if (cudaMallocHost(&p, (size_t) floats * 4) != cudaSuccess) { err = "no pinned room for the hand-off"; return false; }
-        hand_.h[0] = (float*) p;
-        if (cudaMallocHost(&p, (size_t) floats * 4) != cudaSuccess) { err = "no pinned room for the hand-off"; return false; }
-        hand_.h[1] = (float*) p;
-        hand_.floats = floats;
-    }
+    const int head = m_.head_card();
+    if (!hand_.reserve(floats, m_.card_device(head), cs_[(size_t) head].stream, err)) return false;
     float* const slot = hand_.h[hand_.slot];
     hand_.last = slot;
     hand_.slot ^= 1;
@@ -317,6 +312,7 @@ bool Session::hand_off_in(int R, int64_t pos0, std::string& err) {
     const int64_t floats = (int64_t) R * 4 * g_.n_embd;
     if (tier_) tier_->begin_token(R);
     if (lossy_) lossy_->publish_held(stream_);
+    if (!bsegs_.empty()) stage_batch_adapters(R);
     if (graphs_) {
         *pos_h_ = (int32_t) pos0;
         cudaMemcpyAsync(pos_d_, pos_h_, 4, cudaMemcpyHostToDevice, stream_);
@@ -335,18 +331,8 @@ bool Session::hand_off_in(int R, int64_t pos0, std::string& err) {
 // chunk's copy-out needs no wait for this one's copy-in, and card 0 stays free to run ahead of card 1's tail.
 bool Session::hand_off(int R, int64_t pos0, std::string& err) {
     const int64_t floats = (int64_t) R * 4 * g_.n_embd;
-    if (hand_.floats < floats) {
-        if (hand_.h[0]) cudaFreeHost(hand_.h[0]);
-        if (hand_.h[1]) cudaFreeHost(hand_.h[1]);
-        hand_.h[0] = hand_.h[1] = nullptr;
-        hand_.floats = 0;
-        void* p = nullptr;
-        if (cudaMallocHost(&p, (size_t) floats * 4) != cudaSuccess) { err = "no pinned room for the hand-off"; return false; }
-        hand_.h[0] = (float*) p;
-        if (cudaMallocHost(&p, (size_t) floats * 4) != cudaSuccess) { err = "no pinned room for the hand-off"; return false; }
-        hand_.h[1] = (float*) p;
-        hand_.floats = floats;
-    }
+    const int head = m_.head_card();
+    if (!hand_.reserve(floats, m_.card_device(head), cs_[(size_t) head].stream, err)) return false;
     // the copy-out goes on card 0's stream behind its last kernel: no sync before it, and the host's joins run while
     // it crosses the bus - the one wait after it covers kernel, copy and joins alike
     float* const slot = hand_.h[hand_.slot];
@@ -367,6 +353,7 @@ bool Session::hand_off(int R, int64_t pos0, std::string& err) {
     if (cudaStreamSynchronize(stream_) != cudaSuccess) { err = "the hand-off in failed"; return false; }
     if (tier_) tier_->begin_token(bsegs_.empty() ? std::min(R, kMaxWindow) : R);   // card 1's tier sees the chunk like card 0's
     if (lossy_) lossy_->publish_held(stream_);
+    if (!bsegs_.empty()) stage_batch_adapters(R);
     if (graphs_) {   // the window's first position, for its graphs' row spans (sliding-window layers)
         *pos_h_ = (int32_t) pos0;
         cudaMemcpyAsync(pos_d_, pos_h_, 4, cudaMemcpyHostToDevice, stream_);

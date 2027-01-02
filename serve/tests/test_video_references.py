@@ -13,7 +13,7 @@ from serve.tests.test_vision_cache import Eng, SVE, blobs
 class RetainedEng(Eng):
     info = {"media_cache": 1, "media_references": 1}
 
-    def encode_images(self, jobs, *, register=False):
+    def encode_images(self, jobs, *, register=False, **_):
         if not register:
             raise AssertionError("image handle fast path disabled")
         return [line + f" media=epoch:{i}" for i, line in enumerate(super().encode_images(jobs))]

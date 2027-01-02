@@ -4,7 +4,6 @@ Flash-Next's. The checkpoint stores BF16 dense tensors and NVFP4 experts, the la
 
     python3 -m unittest discover -s tools/convert -p 'test_checkpoint_qwen4moe*.py'"""
 import json
-import multiprocessing
 import subprocess
 import sys
 import tempfile
@@ -66,7 +65,7 @@ class Qwen4MoeCheckpointTest(unittest.TestCase):
         conv = self.v[L + "conv1d.weight"][:, 0, :]
         np.testing.assert_array_equal(dn.bytes("blk.0.ssm_conv1d.weight").view("<f4").reshape(-1, s.gdn_conv),
                                       conv[S.gdn_index(s.gdn_conv_channels, first, s.gdn_v_heads, s.gdn_k_heads, s.gdn_k_dim)])
-        with multiprocessing.Pool(2) as pool:
+        with S.worker_pool(2) as pool:
             z = b"".join(dn.chunks("blk.0.attn_gate.weight", pool))
             o = b"".join(dn.chunks("blk.0.ssm_out.weight", pool))
             qkv = b"".join(dn.chunks("blk.0.attn_qkv.weight", pool))
@@ -80,7 +79,7 @@ class Qwen4MoeCheckpointTest(unittest.TestCase):
         ex = C.CheckpointExperts(self.ck)
         s = self.spec
         self.assertEqual((ex.n_layers, ex.n_expert), (s.layers, s.experts))
-        with multiprocessing.Pool(2) as pool:
+        with S.worker_pool(2) as pool:
             blob = b"".join(ex.chunks(pool, group=s.experts))
         self.assertEqual(len(blob), ex.total)
 
@@ -124,7 +123,7 @@ class Qwen4MoeCheckpointTest(unittest.TestCase):
             self.assertEqual(kv[q + "head_vocab_sizes"], spec.ple_head_vocab(t)[0], q)
             ple = C.ple_table(ck, spec.ple_head_dim, layer=spec.ple_layers[t])
             self.assertEqual(ple.rows, spec.ple_rows(t))
-            with multiprocessing.Pool(2) as pool:
+            with S.worker_pool(2) as pool:
                 got = b"".join(ple.chunks(pool))
             L = PREFIX + f"layers.{spec.ple_layers[t]}.ple.ple_embedding.ngram_embedding."
             want = b"".join(S.q8_0(vals[L + f"shard_{i}.weight"].reshape(-1)) for i in range(spec.ple_parts))
@@ -135,7 +134,7 @@ class Qwen4MoeCheckpointTest(unittest.TestCase):
         ple = C.ple_table(self.ck, s.ple_head_dim)
         self.assertIsInstance(ple, C.PleFloat)
         self.assertEqual((ple.rows, ple.nbytes), (s.ple_rows(0), s.ple_rows(0) * s.ple_head_dim // 32 * 34))
-        with multiprocessing.Pool(2) as pool:
+        with S.worker_pool(2) as pool:
             got = b"".join(ple.chunks(pool))
         L = PREFIX + "layers.0.ple.ple_embedding.ngram_embedding."
         want = b"".join(S.q8_0(self.v[L + f"shard_{i}.weight"].reshape(-1)) for i in range(s.ple_parts))
@@ -145,7 +144,7 @@ class Qwen4MoeCheckpointTest(unittest.TestCase):
         s = self.spec
         ple = C.ple_table(self.ck, s.ple_head_dim, quant="iq4_nl")
         self.assertEqual((ple.type_name, ple.nbytes), ("IQ4_NL", s.ple_rows(0) * s.ple_head_dim // 32 * 18))
-        with multiprocessing.Pool(2) as pool:
+        with S.worker_pool(2) as pool:
             got = b"".join(ple.chunks(pool))
         L = PREFIX + "layers.0.ple.ple_embedding.ngram_embedding."
         want = b"".join(S.iq4_nl(self.v[L + f"shard_{i}.weight"].reshape(-1)) for i in range(s.ple_parts))

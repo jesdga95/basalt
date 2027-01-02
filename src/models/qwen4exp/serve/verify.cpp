@@ -6,6 +6,7 @@
 #include "engine.hpp"
 #include "pool_floor_room.hpp"
 #include "../cli/kv_batch.hpp"
+#include "../load/late_bytes.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/process.hpp"
@@ -217,7 +218,7 @@ int Engine::init_verify() {
         (o.gpus.mode == GpuMode::One || o.gpus.mode == GpuMode::Peer) && o.kv_disk.empty() && !o.kv_resident)
         ver.enable_series();
     if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, basalt::models::qwen4exp::window_rows(o),
-                  err, segment, single, df_on ? &dflash2 : nullptr) ||
+                  err, segment, single, df_on ? &dflash2 : nullptr, generate::solo_verify(o)) ||
         (mtp_on && !mtp.bind(wt, multi_gpu ? &mtp_head : &native_head, ver.final_R_all(), err)) ||
         (df_on && !dflash2.bind(multi_gpu ? &mtp_head : &native_head, n_vocab, err)) ||
         (dm_on && !dmtp.bind(&native_head, n_vocab, err))) {
@@ -234,6 +235,7 @@ int Engine::init_verify() {
         basalt::log::info("basalt serve", "TP=2 verifiers ready on CUDA0 + CUDA%d (zero-doorbell=%d/%d)",
                           tp.dev, (int) ver.zero_doorbell(), (int) tp.ver.zero_doorbell());
     }
+    if (df_on && o.batch == 1 && o.window_rows > o.spec) ver.enable_dflash_series();
     if (df_on && ver.max_t() > dflash2.tap_rows(0)) {
         basalt::log::error("basalt serve", "dflash2: windows of %d rows, the drafter's taps hold %d", ver.max_t(),
                            dflash2.tap_rows(0));
@@ -401,8 +403,10 @@ int Engine::capture_windows() {
     ver_b.graph_room = [this](uint64_t bytes, std::string& e) {
         return graph_room(bytes, e, "batch window graphs", nullptr, false);
     };
-    // every solo window width's graph is captured before READY, not by the first request that needs it
-    if (o.serve && stages.empty() && !ver.warm_graphs(err)) {
+    // A single DFlash series slot always runs on its bound view (solo_enter) or a batch
+    // window, never on the home session. warm_solo_graphs captures that view before READY.
+    const bool bound_only = df_on && o.batch == 1 && !solo() && o.window_rows > o.spec;
+    if (o.serve && stages.empty() && !bound_only && !ver.warm_graphs(err)) {
         basalt::log::error("basalt serve", "capturing the verify windows failed: %s", err.c_str());
         return 1;
     }

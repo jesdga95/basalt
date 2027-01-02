@@ -1,0 +1,36 @@
+{
+  "submitter": "HyacinthLo",
+  "date": "2026-12-30",
+  "commit": "01b95d0359",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "GB10",
+      "vram_gib": 122,
+      "power_w": 140,
+      "h2d_gbps": 59.2,
+      "sm_mhz": 2509
+    }
+  ],
+  "ram_gib": 122,
+  "cpu": "10x Cortex-A725 + 10x Cortex-X925, 20 cores",
+  "ram_gbps": 106.8,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 4337.3,
+  "prefill_64k_tps": 4533.7,
+  "decode_tps": 163.5,
+  "decode_conv_tps": 67.7,
+  "decode_struct_tps": 312.0,
+  "decode_prose_tps": 64.4,
+  "accept_conv_pct": 49.9,
+  "accept_struct_pct": 96.6,
+  "accept_prose_pct": 49.6,
+  "draft_len_conv": 2.1,
+  "draft_len_struct": 17.5,
+  "draft_len_prose": 1.7,
+  "engine_args": "--gpu 0 --max-context 59375 --kv int8"
+}
