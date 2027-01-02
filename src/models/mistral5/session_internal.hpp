@@ -137,8 +137,12 @@ struct BatchScratch {
         std::vector<Item> items;
     } hist;
     cudaEvent_t stage_ev[kStage] = {};
-    uint8_t** row_kv = nullptr;           // device [KV then index per sparse layer, then MTP KV][kBatchCap]
-    uint8_t** row_kv_h = nullptr;         // pinned [kStage][...]: its staging
+    uint8_t** row_kv = nullptr;                  // device [KV then index per sparse layer, then MTP KV][kBatchCap]
+    uint8_t** row_kv_h = nullptr;                // pinned [kStage][...]: its staging
+    const uint8_t** row_tail_data = nullptr;     // device [sparse attention layers + the MTP block][kBatchCap]: per-row VRAM cache data
+    const uint8_t** row_tail_data_h = nullptr;   // pinned [kStage][...]: its staging
+    int32_t** row_tail_tags = nullptr;           // device [sparse attention layers + the MTP block][kBatchCap]: per-row VRAM cache tags
+    int32_t** row_tail_tags_h = nullptr;         // pinned [kStage][...]: its staging
     GdpSeg* gseg = nullptr;               // device [kWindowSegsMax]: the segments' DeltaProduct buffers
     GdpSeg* gseg_h = nullptr;             // pinned [kStage][kWindowSegsMax]
     uint8_t* seg_of = nullptr;            // device [kBatchCap]: each row's segment index
@@ -371,6 +375,7 @@ private:
     }
     // session_state.cpp
     bool evict_graphs(int64_t keep_keys = -1);
+    bool clear_tail_tags();
     // session.cpp
     void* alloc(size_t bytes, bool& ok);
     bool settle(int64_t pos, std::string& err);
