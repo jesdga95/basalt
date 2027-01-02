@@ -16,6 +16,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+from statistics import median
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_benchmarks as cb  # noqa: E402
@@ -28,9 +29,9 @@ PRESET = "community-1"
 # The engine arguments the community preset passes (bench_main.cpp; the cards, their mode and shares are the submitter's): anything else is a lossy or off-preset run.
 ENGINE_FLAGS = {**cb.GPU_FLAGS, "--max-context": re.compile(r"\d{4,7}").fullmatch,
                 "--kv": re.compile("|".join(re.escape(k) for k in cb.KV_FORMATS)).fullmatch}
-# Band: a new row's decode_tps and prefill_16k_tps must lie in [lowest/BAND, highest*BAND] of the earlier rows of the
-# same model and GPU names in order (different quants of one card spread widely).
+# Sparse groups give context, but a relative outlier alone does not prove an invalid run.
 BAND = 2.5
+MIN_REFERENCE_ROWS = 3
 # Hard ceilings, whatever the card: above the best rows of the table.
 CAP_DECODE, CAP_PREFILL = 2000, 40000
 # prefill_64k_tps over prefill_16k_tps, bounded around the spread of the table.
@@ -51,6 +52,7 @@ class Gate:
     reasons: list = field(default_factory=list)   # why it failed (status fail) or why a person must look (human)
     notes: list = field(default_factory=list)     # facts that held, given to the model review
     new_rows: list = field(default_factory=list)
+    comparisons: list = field(default_factory=list)   # log only, outside the model's input
 
     def fail(self, msg):
         self.status = "fail"
@@ -102,6 +104,47 @@ def check_engine_args(row, label, gate):
         i += 2
 
 
+def comparison_rows(row, earlier):
+    """Use only the closest trusted group. No widening after a score misses its band."""
+    cards = row["gpus"]
+    names = [c["name"] for c in cards]
+    layout = cb.gpu_layout(row)
+    same_model = [r for r in earlier if r["model"] == row["model"] and len(r["gpus"]) == len(cards)]
+    same_cards = [r for r in same_model if [c["name"] for c in r["gpus"]] == names]
+    same_layout = [r for r in same_cards if cb.gpu_layout(r) == layout]
+
+    def same_format(r):
+        return r["quant"] == row["quant"] and r["kv"] == row["kv"]
+
+    exact = [r for r in same_layout if same_format(r)]
+    version = row.get("engine_version")
+    release = [r for r in exact if version and r.get("engine_version") == version]
+    if len(release) >= MIN_REFERENCE_ROWS:
+        return release, "same version"
+    if exact:
+        return exact, "all versions"
+    if same_layout:
+        return same_layout, "same cards and layout, other formats"
+    # A new layout may still have peers on other known cards with similar capacity and power limits.
+    known = {(c["name"], c["vram_gib"]) for r in earlier for c in r["gpus"]}
+    if all((c["name"], c["vram_gib"]) in known for c in cards):
+        def similar(a, b):
+            return all(cb.is_pos(a.get(k)) and cb.is_pos(b.get(k)) and
+                       max(a[k], b[k]) <= 1.5 * min(a[k], b[k]) for k in ("vram_gib", "power_w"))
+
+        related = [r for r in same_model if cb.gpu_layout(r) == layout and
+                   all(similar(a, b) for a, b in zip(cards, r["gpus"]))]
+        for candidates, scope in (([r for r in related if same_format(r)], "similar VRAM and power, same layout and format"),
+                                  (related, "similar VRAM and power, same layout"),
+                                  ([r for r in same_model if same_format(r) and cb.gpu_layout(r) == layout],
+                                   "same layout and format, other cards")):
+            if len({r["submitter"].lower() for r in candidates}) >= MIN_REFERENCE_ROWS:
+                return candidates, scope
+        if same_cards:
+            return same_cards, "same cards, other layouts"
+    return [], "no matching group"
+
+
 def plausible(row, earlier, label, gate):
     for key in ("decode_tps", "prefill_16k_tps", "prefill_64k_tps"):
         v = row.get(key)
@@ -118,35 +161,39 @@ def plausible(row, earlier, label, gate):
             note += f", {row['ssd_experts_gib']} GiB read from the file"
         gate.notes.append(note + ")")
 
-    def key_of(r):
-        cards = r.get("gpus")
-        if not isinstance(cards, list) or not cards or not all(isinstance(c, dict) and cb.is_text(c.get("name")) for c in cards):
-            return None
-        return r.get("model"), tuple(c["name"] for c in cards)
-
-    mine = key_of(row)
-    if mine is None:
+    gpus = row.get("gpus")
+    if not isinstance(gpus, list) or not gpus or not all(isinstance(c, dict) and cb.is_text(c.get("name")) for c in gpus):
         return
-    model, names = mine
-    hardware = f"{len(names)}x {names[0]}" if len(set(names)) == 1 else " + ".join(names)
-    # Placement is engine output. Pool earlier runs on the same ordered cards whether or not they spilled to SSD.
-    peers = [r for r in earlier if key_of(r) == mine]
+    cards = tuple(gpu["name"] for gpu in gpus)
+    layout = cb.gpu_layout(row)
+    model = row["model"]
+    peers, scope = comparison_rows(row, earlier)
+    setup = f"{model} {row['quant']} on {' + '.join(cards)} ({layout[0] or 'default'}"
+    setup += f", shares {layout[1]})" if layout[1] else ")"
     if not peers:
-        human(gate, f"{label}: no earlier row of {model} on {hardware}; only a person can judge these numbers")
+        human(gate, f"{label}: no earlier row group matches {setup}. Decode {row['decode_tps']}. "
+                    "Review placement and the individual fixture rates.")
         return
-    for key in ("decode_tps", "prefill_16k_tps"):
+    for key, ceiling in (("decode_tps", CAP_DECODE), ("prefill_16k_tps", CAP_PREFILL)):
         xs = [r[key] for r in peers if cb.is_pos(r.get(key))]
         v = row.get(key)
-        if xs and cb.is_pos(v):
-            lo, hi = min(xs) / BAND, max(xs) * BAND
+        if xs and cb.is_pos(v) and v <= ceiling:
+            center = median(xs)
+            # Allow for variation across hosts without letting a lone extreme set the range.
+            spread = median(abs(x - center) for x in xs) if len(xs) >= MIN_REFERENCE_ROWS else 0
+            factor = BAND * (1 + spread / center)
+            lo, hi = center / factor, min(ceiling, center * factor)
             if not lo <= v <= hi:
-                msg = (f"{label}: {key} {v} is outside {lo:.1f} to {hi:.1f}, the band around {len(xs)} earlier "
-                       f"row(s) of {model} on {hardware} ({min(xs)} to {max(xs)})")
-                if len(names) > 1 and len(xs) == 1:
-                    human(gate, f"{msg}; only one multi-GPU reference, please check the setup")
-                else:
-                    gate.fail(msg)
-    gate.notes.append(f"{label}: compared with {len(peers)} earlier row(s) of the same model and card layout ({hardware})")
+                detail = "Check placement and fixture rates."
+                if key == "decode_tps" and cb.is_pos(row.get("draft_len_struct")):
+                    drafts = [r["draft_len_struct"] for r in peers if cb.is_pos(r.get("draft_len_struct"))]
+                    if drafts:
+                        detail = f"Structured draft length {row['draft_len_struct']} vs median {median(drafts):.1f}."
+                human(gate, f"{label}: {key} {v} outside {lo:.1f} to {hi:.1f} "
+                            f"(median {center:.1f}, {len(xs)} rows, {scope}). {detail}")
+    names = len({r["submitter"].casefold() for r in peers})
+    gate.comparisons.append(f"{label.partition(' ')[0]}: {len(peers)} earlier rows, {names} distinct submitter names ({scope})")
+    gate.notes.append(f"{label}: compared with {len(peers)} earlier rows of {setup}, {scope}")
 
 
 def parse_run(text):
@@ -158,10 +205,11 @@ def parse_run(text):
     return row if isinstance(row, dict) else None
 
 
-def run_gate(base_files, head_files, author, changed, known_commit):
+def run_gate(base_files, head_files, author, changed, known_commit, *, current=None, owned=()):
     """base_files: {path: text} of every run file at the commit the branch started from; head_files: {path: text} of the
     added and modified run files in the pull request; author: the PR author's login; changed: [(filename, status)];
-    known_commit(sha) -> bool: the commit is a build of this repository."""
+    known_commit(sha) -> bool: the commit is a build of this repository. current is the reviewed main snapshot.
+    owned contains paths whose last merged submission came from this same GitHub account."""
     g = Gate()
     if not changed:
         g.fail("the pull request changes no file")
@@ -180,6 +228,17 @@ def run_gate(base_files, head_files, author, changed, known_commit):
     removed = [n for n, st in changed if st == "removed"]
     if len(added) + len(modified) > MAX_NEW_ROWS:
         g.fail(f"{len(added) + len(modified)} run files added or modified; at most {MAX_NEW_ROWS} per pull request")
+    if current is not None:
+        # A stale addition must never become an update to another submitter's file.
+        for path, status in changed:
+            if status == "added" and path in current:
+                action = "already on main; drop the duplicate" if current[path] == head_files.get(path) else (
+                    "path already on main; rebase and check the existing row")
+                g.fail(f"{Path(path).name}: {action}")
+            elif status != "added" and base_files.get(path) != current.get(path):
+                g.fail(f"{Path(path).name}: changed on main; rebase before updating this row")
+        base_files = current
+    if g.status == "fail":
         return g
     base_rows = {}
     for path, text in base_files.items():
@@ -228,10 +287,10 @@ def run_gate(base_files, head_files, author, changed, known_commit):
     g.new_rows = [head_rows[p] for p in added + modified]
     # Judge every PR row only against trusted base rows (never against other untrusted rows in the same PR).
     earlier = [r for p, r in base_rows.items() if p not in removed]
-    for i, path in enumerate(added + modified):
+    for path in added + modified:
         r = head_rows[path]
         is_update = path in modified
-        label = f"{'updated' if is_update else 'new'} row {i + 1} ({r['submitter']})"
+        label = f"{Path(path).stem} ({r['submitter']})"
         check_text(r, label, g)
         check_engine_args(r, label, g)
         if not known_commit(r["commit"]):
@@ -242,6 +301,8 @@ def run_gate(base_files, head_files, author, changed, known_commit):
             owners = {r["submitter"].lower(), str((before or {}).get("submitter")).lower()}
             if before is None:
                 human(g, f"{label}: the earlier file could not be read; only a person can approve this change")
+            elif len(owners) == 1 and path in owned:
+                g.notes.append(f"{label}: same GitHub account as the previous merged submission")
             elif owners != {author.lower()}:
                 human(g, f"{label}: modifies the run of '{before.get('submitter')}', which is not the pull request author "
                          f"'{author}'; only a person can approve changing someone else's numbers")
@@ -277,7 +338,7 @@ def read_tree(base, rel):
 
 
 def main(argv):
-    """community_gate.py BASE_DIR HEAD_DIR AUTHOR CHANGED.json OUT.json
+    """community_gate.py BASE_DIR HEAD_DIR AUTHOR CHANGED.json OUT.json [CURRENT_DIR OWNED.json]
 
     BASE_DIR holds docs/community/runs as it was at the commit the branch started from, HEAD_DIR the pull request's added
     and modified run files at the same paths; CHANGED: [[filename, status], ...]."""
@@ -288,9 +349,14 @@ def main(argv):
         f = Path(head) / name
         if status in ("added", "modified") and PATH_RE.fullmatch(name) and f.is_file():
             head_files[name] = f.read_text(encoding="utf-8")
-    g = run_gate(read_tree(base, RUNS_PREFIX.rstrip("/")), head_files, author, changed, git_known_commit())
+    current = read_tree(argv[6], RUNS_PREFIX) if len(argv) > 6 else None
+    owned = json.loads(Path(argv[7]).read_text()) if len(argv) > 7 else []
+    g = run_gate(read_tree(base, RUNS_PREFIX), head_files, author, changed, git_known_commit(),
+                 current=current, owned=owned)
     Path(out).write_text(json.dumps(g.to_json(), allow_nan=False))
     print(g.status)
+    for comparison in g.comparisons:
+        print(" -", comparison)
     for r in g.reasons:
         print(" -", r)
     return 0

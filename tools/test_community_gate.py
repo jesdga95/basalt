@@ -117,9 +117,9 @@ class Gate(unittest.TestCase):
         self.assertEqual(g.status, "human")
         self.assertTrue(any("not the pull request author" in x for x in g.reasons))
 
-    def test_implausible_modification_fails(self):
+    def test_outlier_modification_needs_review(self):
         path, r, who = self.owned()
-        self.assertEqual(run(added=[], modified={path: self.bumped(r, decode_tps=1.0)}, author=who).status, "fail")
+        self.assertEqual(run(added=[], modified={path: self.bumped(r, decode_tps=1.0)}, author=who).status, "human")
 
     def test_deleted_file_needs_a_person(self):
         path, r, who = self.owned()
@@ -157,7 +157,7 @@ class Gate(unittest.TestCase):
 
     def test_implausible_numbers_fail(self):
         self.assertEqual(run([good_row(decode_tps=5000)]).status, "fail")
-        self.assertEqual(run([good_row(decode_tps=5.0)]).status, "fail")
+        self.assertEqual(run([good_row(decode_tps=5.0)]).status, "human")
         self.assertEqual(run([good_row(prefill_64k_tps=90000.0)]).status, "fail")
         self.assertEqual(run([good_row(prefill_16k_tps=500.0, prefill_64k_tps=100.0)]).status, "fail")
 
@@ -205,8 +205,8 @@ class Gate(unittest.TestCase):
         outlier = pair("RTX 5080", "RTX 5070 Ti", 400.0)
         g = submit(mixed, outlier)
         self.assertEqual(g.status, "human", g.reasons)
-        self.assertIn("only one multi-GPU reference", g.reasons[0])
-        self.assertEqual(submit(mixed, outlier, count=2).status, "fail")
+        self.assertIn("median 100.0", g.reasons[0])
+        self.assertEqual(submit(mixed, outlier, count=2).status, "human")
         # A request for review must not override a ceiling or ratio failure.
         self.assertEqual(submit(mixed, dict(outlier, decode_tps=2100.0)).status, "fail")
         self.assertEqual(submit(mixed, dict(outlier, prefill_64k_tps=1.0)).status, "fail")
@@ -216,7 +216,7 @@ class Gate(unittest.TestCase):
         fast = dict(same, prefill_16k_tps=3323.9, prefill_64k_tps=4272.0)
         self.assertEqual(submit(slow, fast).status, "human")
         single = good_row(decode_tps=100.0)
-        self.assertEqual(submit(single, dict(single, decode_tps=400.0)).status, "fail")
+        self.assertEqual(submit(single, dict(single, decode_tps=400.0)).status, "human")
 
     def test_files_outside_the_runs_folder_fail(self):
         for extra in ([("src/main.cpp", "modified")], [("README.md", "modified")], [("docs/community/preset.json", "modified")],
@@ -386,7 +386,7 @@ class Gate(unittest.TestCase):
             self.assertEqual(g.status, "fail", text)
 
     def test_too_many_files_fail(self):
-        rows = [good_row(quant=f"Q{i}") for i in range(gate.MAX_NEW_ROWS + 1)]
+        rows = [good_row(submitter=f"user{i}") for i in range(gate.MAX_NEW_ROWS + 1)]
         self.assertEqual(run(rows).status, "fail")
         self.assertEqual(run(rows[:gate.MAX_NEW_ROWS]).status, "pass")
 
@@ -407,25 +407,102 @@ class Gate(unittest.TestCase):
         gate.plausible(good_row(decode_tps=float("inf")), list(BASE_ROWS.values()), "row", plausible_gate)
         self.assertEqual(plausible_gate.status, "fail")
 
+    def test_median_and_version_select_trusted_peers(self):
+        row = good_row(engine_version="new", decode_tps=400)
+        old = dict(row, engine_version="old", decode_tps=100)
+        past = [old] * 5 + [dict(row, decode_tps=v) for v in (390, 400, 410)]
+        g = gate.Gate()
+        gate.plausible(row, past, "row", g)
+        self.assertEqual(g.status, "pass")
+        self.assertIn("same version", g.notes[0])
+        g = gate.Gate()
+        gate.plausible(row, past[:-1], "row", g)
+        self.assertEqual(g.status, "human")
+        self.assertIn("median 100", g.reasons[0])
+        self.assertIn("all versions", g.reasons[0])
+
+    def test_comparison_log_counts_names_in_the_selected_group(self):
+        row = good_row(engine_version="new")
+        past = [dict(row, submitter=name) for name in ("Alice", "ALICE", "Bob")]
+        past.append(dict(row, engine_version="old", submitter="Carol"))
+        g = gate.Gate()
+        gate.plausible(row, past, "row", g)
+        self.assertEqual(g.status, "pass")
+        self.assertEqual(g.comparisons, ["row: 3 earlier rows, 2 distinct submitter names (same version)"])
+        self.assertNotIn("comparisons", g.to_json())
+        self.assertNotIn("submitter names", g.notes[0])
+
+    def test_comparisons_prefer_all_cards_mode_quant_and_kv(self):
+        r = good_row(engine_args="--gpu 0,1 --gpu-mode peer")
+        r["gpus"].append(dict(r["gpus"][0], name="second"))
+        for other in (dict(r, gpus=r["gpus"][::-1]), dict(r, gpus=r["gpus"][:1] * 2),
+                      dict(r, engine_args="--gpu 0,1 --gpu-mode tensor"), dict(r, quant="other"),
+                      dict(r, kv="other")):
+            self.assertEqual(gate.comparison_rows(r, [other, r])[0], [r])
+        self.assertEqual(gate.comparison_rows(r, [dict(r, quant="other")])[0], [dict(r, quant="other")])
+
+    def test_related_cards_need_known_hardware_and_distinct_submitters(self):
+        row = good_row()
+        other = copy.deepcopy(row)
+        other["gpus"][0]["name"] = "alternative"
+        rows = [dict(other, submitter=str(i)) for i in range(3)]
+        self.assertFalse(gate.comparison_rows(row, rows)[0])
+        rows.append(dict(row, model="unrelated"))
+        self.assertEqual(gate.comparison_rows(row, rows)[0], rows[:3])
+        rows[2]["submitter"] = rows[0]["submitter"]
+        self.assertFalse(gate.comparison_rows(row, rows)[0])
+        rows[2]["submitter"] = "distinct"
+        other["gpus"][0]["power_w"] *= 2
+        self.assertIn("other cards", gate.comparison_rows(row, rows)[1])
+        for candidate in rows[:3]:
+            candidate["quant"] = "different"
+        self.assertFalse(gate.comparison_rows(row, rows)[0])
+
+    def test_spread_is_robust_to_a_single_extreme(self):
+        row = good_row(decode_tps=300)
+        for rates, expected in (((100, 100, 1000), "human"), ((75, 100, 125), "pass")):
+            g = gate.Gate()
+            gate.plausible(row, [dict(row, decode_tps=v) for v in rates], "row", g)
+            self.assertEqual(g.status, expected, g.reasons)
+
+    def test_outlier_comment_gives_draft_context_without_accepting_it(self):
+        row = good_row(decode_tps=300, draft_len_struct=15)
+        g = gate.Gate()
+        gate.plausible(row, [dict(row, decode_tps=80, draft_len_struct=3)], "row", g)
+        self.assertEqual(g.status, "human")
+        self.assertIn("Structured draft length 15 vs median 3.0", g.reasons[0])
+
+    def test_returning_alias_must_own_this_path(self):
+        path, row, _ = self.owned()
+        head = {path: cb.canonical_row(self.bumped(row))}
+        args = (BASE, head, "another-login", [(path, "modified")], lambda s: True)
+        self.assertEqual(gate.run_gate(*args, owned=["another-path"]).status, "human")
+        self.assertEqual(gate.run_gate(*args, owned=[path]).status, "pass")
+
+    def test_concurrent_add_and_edit_cannot_overwrite_main(self):
+        row = good_row()
+        path = path_of(row)
+        head = {path: cb.canonical_row(row)}
+        update = {path: cb.canonical_row(self.bumped(row))}
+        for status, base, current in (("added", {}, head), ("added", {}, update),
+                                      ("modified", update, head), ("removed", update, {})):
+            g = gate.run_gate(base, head, "newuser", [(path, status)], lambda s: True, current=current)
+            self.assertEqual(g.status, "fail")
+            self.assertIn("main", g.reasons[0])
+        g = gate.run_gate({}, head, "newuser", [(path, "added")], lambda s: True, current=BASE)
+        self.assertEqual(g.status, "pass")
+
     def test_multi_row_pr_cannot_chain_band(self):
-        peers = [x["decode_tps"] for x in BASE_ROWS.values()
-                 if x["model"] == "Qwen3.8-Flash-Next" and x["gpus"][0]["name"] == "RTX 5090" and len(x["gpus"]) == 1]
-        hi = max(peers)
-        lo = min(peers)
-        # Step 1 sits inside [lo/BAND, hi*BAND]; step 2 exceeds hi*BAND but would pass step1*BAND if PR rows chained.
-        step1 = round(hi * 2.0, 1)
-        step2 = round(min(gate.CAP_DECODE - 1, hi * gate.BAND * 1.4), 1)
-        self.assertGreater(step2, hi * gate.BAND)
-        self.assertLessEqual(step2, step1 * gate.BAND)
-        g_up = run([good_row(quant="Q1", decode_tps=step1), good_row(quant="Q2", decode_tps=step2)])
-        self.assertEqual(g_up.status, "fail")
-        # Same check downward.
-        down1 = round(lo / 2.0, 2)
-        down2 = round(lo / (gate.BAND * 1.4), 2)
-        self.assertLess(down2, lo / gate.BAND)
-        self.assertGreaterEqual(down2, down1 / gate.BAND)
-        g_dn = run([good_row(quant="Q3", decode_tps=down1), good_row(quant="Q4", decode_tps=down2)])
-        self.assertEqual(g_dn.status, "fail")
+        base = good_row(submitter="original", decode_tps=200)
+        # The second rate would pass if the first one contributed to the median.
+        for rates in ((400, 600), (100, 70)):
+            rows = [good_row(submitter=f"user{i}", decode_tps=v) for i, v in enumerate(rates)]
+            head = {path_of(r): cb.canonical_row(r) for r in rows}
+            g = gate.run_gate({path_of(base): cb.canonical_row(base)}, head, "newuser",
+                              [(p, "added") for p in head], lambda s: True)
+            self.assertEqual(g.status, "human")
+            self.assertEqual(len(g.reasons), 1)
+            self.assertIn(Path(path_of(rows[1])).stem, g.reasons[0])
         # Two rows for an unseen GPU must both require human review rather than comparing against each other.
         r1 = good_row(quant="Q5")
         r2 = good_row(quant="Q6")
@@ -441,11 +518,11 @@ class Gate(unittest.TestCase):
         resident = dict(good_row(), submitter="olduser", decode_tps=100.0)
         spill = dict(resident, submitter="spilluser", ssd_experts=5, ssd_experts_gib=12.5, decode_tps=340.0)
         earlier = [resident, spill]
-        # 260 sits above the resident rows' own ceiling of 100*2.5 but inside the pooled band [100/2.5, 340*2.5].
+        # 260 sits above the resident rows' own ceiling of 100*2.5 but inside the pooled band [220/2.5, 220*2.5].
         g = gate.Gate()
         gate.plausible(dict(resident, submitter="newuser", decode_tps=260.0), earlier, "row", g)
         self.assertEqual(g.status, "pass", g.reasons)
-        self.assertTrue(any("same model and card" in n for n in g.notes), g.notes)
+        self.assertTrue(any("compared with 2 earlier rows" in n for n in g.notes), g.notes)
         self.assertFalse(any("SSD spill" in n for n in g.notes), g.notes)
         # A spill row of the same setup bands with the same pool and its note discloses the spill.
         g2 = gate.Gate()
@@ -495,6 +572,29 @@ class Gate(unittest.TestCase):
             Path(d, "changed.json").write_text(json.dumps([[path_of(r), "added"]]))
             gate.main(["x", str(base), str(head), "newuser", str(Path(d, "changed.json")), str(Path(d, "out.json"))])
             self.assertEqual(json.loads(Path(d, "out.json").read_text())["status"], "fail")   # git_known_commit: no origin/main here, fails closed
+
+    def test_cli_reads_current_table_and_verified_owners(self):
+        import tempfile
+        from unittest.mock import patch
+
+        row = good_row()
+        path = path_of(row)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            for name, r in (("base", row), ("current", row), ("head", self.bumped(row))):
+                f = root / name / path
+                f.parent.mkdir(parents=True)
+                f.write_text(cb.canonical_row(r), encoding="utf-8")
+            (root / "changes").write_text(json.dumps([[path, "modified"]]))
+            (root / "owners").write_text(json.dumps([path]))
+            args = ["gate", root / "base", root / "head", "alias", root / "changes", root / "result",
+                    root / "current", root / "owners"]
+            with patch.object(gate, "git_known_commit", return_value=lambda sha: True):
+                gate.main(args)
+                self.assertEqual(json.loads((root / "result").read_text())["status"], "pass")
+                (root / "current" / path).write_text(cb.canonical_row(dict(row, notes="another update")))
+                gate.main(args)
+                self.assertEqual(json.loads((root / "result").read_text())["status"], "fail")
 
 
 class Decide(unittest.TestCase):
@@ -594,6 +694,13 @@ class Workflows(unittest.TestCase):
             self.assertIn("base.sha", m.group(1))
         self.assertNotIn("head.ref", t)
         self.assertNotIn("github.head_ref", t)
+
+    def test_merge_confirmed_before_success_comment(self):
+        t = self.text("community-review.yml")
+        self.assertLess(t.index("git/ref/heads/main"), t.index("gh pr merge"))
+        self.assertIn('--match-head-commit "${HEAD_SHA}"', t)
+        self.assertLess(t.index("gh pr merge"), t.index("--jq .merged"))
+        self.assertLess(t.index("--jq .merged"), t.index("gh pr comment"))
 
     def test_actions_are_pinned_by_sha(self):
         for name in ("community-review.yml", "review.yml"):

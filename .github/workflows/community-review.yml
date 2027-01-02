@@ -36,26 +36,40 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          AUTHOR_ID: ${{ github.event.pull_request.user.id }}
         run: |
           set -euo pipefail
           gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR}/files" --jq '.[] | [.filename, .status]' | jq -s . > "${RUNNER_TEMP}/changed.json"
-          # Compare against the commit the branch started from, not main's tip: a branch made before
-          # newer runs landed would otherwise look like it removes or edits them.
+          test "$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}" --jq .head.sha)" = "$HEAD_SHA"
+          # The merge base identifies concurrent edits. The checked-out base SHA supplies current comparisons.
           MERGE_BASE=$(gh api "repos/${GITHUB_REPOSITORY}/compare/${BASE_SHA}...${HEAD_SHA}" --jq .merge_base_commit.sha)
           mkdir -p "${RUNNER_TEMP}/base" "${RUNNER_TEMP}/head"
           if git cat-file -e "${MERGE_BASE}:docs/community/runs" 2>/dev/null; then
             git archive --format=tar "${MERGE_BASE}" -- docs/community/runs | tar -x -C "${RUNNER_TEMP}/base"
           fi
+          : > "${RUNNER_TEMP}/owned.txt"
           # The head files are read only when the pull request is within the gate's size limit (it refuses a larger one
           # without reading them) and only for names that look like a run file: the name is used as a path below.
           if [ "$(jq '[.[] | select(.[1] == "added" or .[1] == "modified")] | length' "${RUNNER_TEMP}/changed.json")" -le 12 ]; then
             { jq -r '.[] | select(.[1] == "added" or .[1] == "modified") | .[0]' "${RUNNER_TEMP}/changed.json" \
                 | grep -E '^docs/community/runs/[^/]+/[0-9a-f]{12}\.json$' || true; } | while read -r f; do
+              if [[ -f "$f" ]]; then
+                # Only a unique merged PR associated with the last trusted edit can establish a returning alias.
+                last=$(git log -1 --format=%H "$BASE_SHA" -- "$f")
+                if [[ -n "$last" ]] && git diff --quiet "$last^" "$last" -- . ':(exclude)docs/community/runs/**' &&
+                  gh api "repos/${GITHUB_REPOSITORY}/commits/${last}/pulls" |
+                  jq -e --arg repo "$GITHUB_REPOSITORY" --arg id "$AUTHOR_ID" '
+                    [.[] | select(.merged_at and .base.ref == "main" and .base.repo.full_name == $repo)]
+                    | length == 1 and (.[0].user.id | tostring) == $id' >/dev/null; then
+                  echo "$f" >> "${RUNNER_TEMP}/owned.txt"
+                fi
+              fi
               mkdir -p "${RUNNER_TEMP}/head/$(dirname "$f")"
               gh api "repos/${GITHUB_REPOSITORY}/contents/${f}?ref=${HEAD_SHA}" \
                 -H "Accept: application/vnd.github.raw+json" > "${RUNNER_TEMP}/head/${f}"
             done
           fi
+          jq -R -s 'split("\n") | map(select(length > 0))' "${RUNNER_TEMP}/owned.txt" > "${RUNNER_TEMP}/owned.json"
 
       - name: Gate (deterministic checks, no secrets)
         id: gate
@@ -64,7 +78,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 tools/community_gate.py "${RUNNER_TEMP}/base" "${RUNNER_TEMP}/head" "${AUTHOR}" \
-            "${RUNNER_TEMP}/changed.json" "${RUNNER_TEMP}/gate.json"
+            "${RUNNER_TEMP}/changed.json" "${RUNNER_TEMP}/gate.json" . "${RUNNER_TEMP}/owned.json"
           echo "status=$(jq -r .status "${RUNNER_TEMP}/gate.json")" >> "${GITHUB_OUTPUT}"
 
       # A gate that did not pass never reaches the model: this step has no secrets and refuses the call.
@@ -108,7 +122,37 @@ jobs:
       - name: Plan (only the exact value "live" merges)
         env:
           MODE: ${{ vars.COMMUNITY_AUTOMERGE }}
-        run: python3 tools/community_apply.py "${RUNNER_TEMP}/outcome.json" "${MODE}" "${RUNNER_TEMP}/plan.json"
+        id: plan
+        run: |
+          python3 tools/community_apply.py "${RUNNER_TEMP}/outcome.json" "${MODE}" "${RUNNER_TEMP}/plan.json"
+          echo "merge=$(jq -r .merge "${RUNNER_TEMP}/plan.json")" >> "${GITHUB_OUTPUT}"
+
+      # The merge uses a GitHub App token that is a bypass actor of the main ruleset (--admin takes the bypass); it exists only in these two steps.
+      - name: App token for the merge
+        id: app
+        if: steps.plan.outputs.merge == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.BASALT_REVIEW_APP_CLIENT_ID }}
+          private-key: ${{ secrets.BASALT_REVIEW_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Squash-merge the reviewed commit
+        if: steps.plan.outputs.merge == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha)" != "$BASE_SHA" ]]; then
+            echo "::error::Main moved since review. Update the branch to run a fresh review."
+            exit 1
+          fi
+          gh pr merge "${PR}" --repo "${GITHUB_REPOSITORY}" --squash --admin --match-head-commit "${HEAD_SHA}"
+          test "$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}" --jq .merged)" = true
 
       # Comments (and the reaction) are posted as the GitHub App (basalt-code-review-bot) when it is configured; the token
       # is pull-requests write only. Without the App they fall back to the workflow's own token.
@@ -164,24 +208,3 @@ jobs:
           elif [ -n "$old" ]; then
             gh api -X DELETE "repos/${GITHUB_REPOSITORY}/issues/comments/${old}" >/dev/null || true
           fi
-          echo "merge=$(jq -r .merge "$plan")" >> "${GITHUB_OUTPUT}"
-        id: apply
-
-      # The merge uses a GitHub App token that is a bypass actor of the main ruleset (--admin takes the bypass); it exists only in these two steps.
-      - name: App token for the merge
-        id: app
-        if: steps.apply.outputs.merge == 'true'
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ vars.BASALT_REVIEW_APP_CLIENT_ID }}
-          private-key: ${{ secrets.BASALT_REVIEW_APP_PRIVATE_KEY }}
-          permission-contents: write
-          permission-pull-requests: write
-
-      - name: Squash-merge the reviewed commit
-        if: steps.apply.outputs.merge == 'true'
-        env:
-          GH_TOKEN: ${{ steps.app.outputs.token }}
-          PR: ${{ github.event.pull_request.number }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: gh pr merge "${PR}" --repo "${GITHUB_REPOSITORY}" --squash --admin --match-head-commit "${HEAD_SHA}"
