@@ -34,6 +34,5 @@
   "draft_len_conv": 3.0,
   "draft_len_struct": 6.9,
   "draft_len_prose": 2.1,
-  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
-  "notes": "4x32 GB DDR5-4600 (OC; AMD spec for 4x dual-rank is 3600). Same setup at 3600: 586.8 t/s decode."
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
 }

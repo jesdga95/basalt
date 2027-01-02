@@ -94,22 +94,24 @@ bool Engine::pipe_land(std::string& e) {
     return false;
 }
 
-bool Engine::kv_drain(std::string& e) {
+bool Engine::kv_drain(std::string& e, bool allow_reloan) {
     const basalt::core::OnDevice on0(home_dev());   // (the callers may be on a stage's device: this drain is CUDA0's)
     // the last window's batch commit lands before the cells move (its later stages launch at the settle)
-    if (!pipe_land(e) || !commit_settle(e) || !ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e)) || !finish_loan_return(true, e))
+    if (!pipe_land(e) || !commit_settle(e) || !ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e)) ||
+        !finish_loan_return(true, e, allow_reloan))
         return false;
     apply_pending(true);
     if (!xq_drain()) { e = "elastic KV: an adaptive swap failed"; return false; }
     if (!vis_loan_return(e)) return false;
     bool any_lent = false;
     for (const PfPart& p : pf_parts) any_lent = any_lent || !p.lent.empty();
+    const bool keep_lent = allow_reloan && pf_parts.size() == 1 && !pf_parts[0].lent.empty();
     if (any_lent) {
         loan_part_complete_ = false;
-        if (!loan_release({}, false, e)) return false;
+        if (!keep_lent && !loan_release({}, false, e)) return false;
     }
     for (const PfPart& p : pf_parts)
-        if (!p.lent.empty()) { e = "elastic KV: a prompt's loan is still out"; return false; }
+        if (!keep_lent && !p.lent.empty()) { e = "elastic KV: a prompt's loan is still out"; return false; }
     if (cudaDeviceSynchronize() != cudaSuccess) {
         e = std::string("elastic KV: ") + cudaGetErrorString(cudaGetLastError());
         return false;
@@ -378,11 +380,12 @@ bool Engine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string& e
     return kv_fit_side(kv_side(0), s, cells, e, shrink, min_cells);
 }
 
-bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_t cells, std::string& e, bool shrink, int64_t min_cells) {
+bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_t cells, std::string& e, bool shrink,
+                         int64_t min_cells, bool allow_reloan) {
     // a chunk read beside the windows reads every expert where it lies: the cells come out of free memory, else the cache
     // shrinks only once the chunk's layers are done
     if (shrink && mail_.on()) {
-        if (kv_fit_side(sd, s, cells, e, false, min_cells)) return true;
+        if (kv_fit_side(sd, s, cells, e, false, min_cells, allow_reloan)) return true;
         if (!e.empty()) return false;
         mail_.drain(beside_busy_);
     }
@@ -488,7 +491,7 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
         if (!shrink || !xc.segmented() || shrink_pass >= 16) return fail_room();
         // new cells map beside the work in flight; only a cache that gives its tail waits for it (the exchanges write the tail)
         if (!drained) {
-            if (!kv_drain(e)) return false;
+            if (!kv_drain(e, allow_reloan)) return false;
             drained = true;
         }
         const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
@@ -553,6 +556,8 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
         if (!xc.shrink(keep, e)) return false;
         if (xc.mapped_bytes() >= cache_before) return fail_room();
         const int64_t live = xc.slots();
+        if (allow_reloan && sd.idx == 0 && pf_parts.size() == 1)
+            serve_loans::retain_lent_slots_below(pf_parts[0].lent, pf_parts[0].lent_chunk, live);
         std::vector<int32_t> off;
         for (size_t i = (size_t) (sd.lb * g.n_expert), hi = std::min<size_t>((size_t) (sd.le * g.n_expert), host_res.size()); i < hi; ++i)
             if (host_res[i] >= live) {

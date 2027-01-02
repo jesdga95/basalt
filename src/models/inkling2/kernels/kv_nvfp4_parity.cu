@@ -308,6 +308,350 @@ static bool check_attention_nvfp4() {
     return ok;
 }
 
+// CPU reference over a ring buffer of arbitrary capacity (logical key `k` stored at physical cell `k % cap`).
+static void cpu_attention_ring(int pos, int window, int cap, const float* q, const float* r, const float* sink,
+                               const float* gate, const float* table, const std::vector<double>& hk_ring,
+                               const std::vector<double>& hv_ring, float scale, double* out) {
+    const int lo = window > 0 ? std::max(0, pos - window + 1) : 0;
+    const int n = pos + 1 - lo;
+    std::vector<double> scores((size_t) n);
+    for (int h = 0; h < ink::kHeads; ++h) {
+        const int g = h / (ink::kHeads / ink::kKvHeads);
+        const float* qh = q + (size_t) h * ink::kHeadDim;
+        const float* rh = r + (size_t) h * ink::kRel;
+        double m = (double) sink[h];
+        for (int i = 0; i < n; ++i) {
+            const int key = lo + i;
+            const int phys = key % cap;
+            const double* kh = hk_ring.data() + ((size_t) phys * ink::kKvHeads + g) * ink::kHeadDim;
+            double s = 0.;
+            for (int d = 0; d < ink::kHeadDim; ++d) s += (double) qh[d] * kh[d];
+            s *= (double) scale;
+            const int dist = pos - key;
+            if (dist < ink::kExtent)
+                for (int ri = 0; ri < ink::kRel; ++ri) s += (double) rh[ri] * (double) table[ri * ink::kExtent + dist];
+            scores[(size_t) i] = s;
+            m = std::max(m, s);
+        }
+        double l = std::exp((double) sink[h] - m);
+        std::vector<double> acc(ink::kHeadDim, 0.);
+        for (int i = 0; i < n; ++i) {
+            const double w = std::exp(scores[(size_t) i] - m);
+            l += w;
+            const int phys = (lo + i) % cap;
+            const double* vh = hv_ring.data() + ((size_t) phys * ink::kKvHeads + g) * ink::kHeadDim;
+            for (int d = 0; d < ink::kHeadDim; ++d) acc[(size_t) d] += w * vh[d];
+        }
+        for (int d = 0; d < ink::kHeadDim; ++d) {
+            const double gg = 1. / (1. + std::exp(-(double) gate[h * ink::kHeadDim + d]));
+            out[h * ink::kHeadDim + d] = (acc[(size_t) d] / l) * gg;
+        }
+    }
+}
+
+// Verifies: (1) non-multiple-of-64 poisoned-tail depths across T=1..8, 11, 16 (including 2nd BM32 tile) with subnormal
+// & signed-zero NVFP4 entries, (2) distinct-cache 2-segment batch dispatch, (3) true physical ring-boundary crossing
+// (ring_cap = kExtent + kDecodeRows = 1040) with poisoned unused slots, CPU ring oracle, and CUDA graph replay, and
+// (4) small-capacity multi-wrap ring (cap = 19, window = 16).
+static bool check_nvfp4_edge_cases() {
+    constexpr int rows = ink::kDecodeRows, alloc_cap = 2200;
+    std::mt19937 rng(0x77ab13);
+    std::normal_distribution<float> normal(0.f, 0.35f);
+    std::vector<float> q(rows * kOutput), r(rows * ink::kHeads * ink::kRel), sink(rows * ink::kHeads),
+        gate(rows * kOutput), table(ink::kRel * ink::kExtent);
+    for (auto* a : {&q, &r, &sink, &gate, &table})
+        for (float& x : *a) x = normal(rng);
+    std::vector<uint8_t> kp(kPeriod * kCacheCell), vp(kPeriod * kCacheCell);
+    std::vector<double> hk(kPeriod * ink::kKvHeads * ink::kHeadDim), hv(hk.size());
+    random_cache_nvfp4(rng, kp, hk);
+    random_cache_nvfp4(rng, vp, hv);
+    // Inject subnormal E4M3 scales (0x01..0x07), zero scales, negative E4M3 scales, and signed-zero codes (0x88)
+    for (int c = 0; c < 16; ++c) {
+        for (int h = 0; h < ink::kKvHeads; ++h) {
+            uint8_t* kr = kp.data() + (size_t) (c * ink::kKvHeads + h) * ink::kKvNvfp4RowBytes;
+            uint8_t* vr = vp.data() + (size_t) (c * ink::kKvHeads + h) * ink::kKvNvfp4RowBytes;
+            double* ek = hk.data() + (size_t) (c * ink::kKvHeads + h) * ink::kHeadDim;
+            double* ev = hv.data() + (size_t) (c * ink::kKvHeads + h) * ink::kHeadDim;
+            for (int g = 0; g < 8; ++g) {
+                const uint8_t sc = (uint8_t) ((c + g) & 7);
+                kr[64 + g] = sc;
+                vr[64 + g] = (uint8_t) (sc | ((c & 1) ? 0x80u : 0u));
+                const double sfk = (double) e4m3_value_cpu(kr[64 + g]);
+                const double sfv = (double) e4m3_value_cpu(vr[64 + g]);
+                for (int j = 0; j < 8; ++j) {
+                    const uint8_t bk = (c == 0) ? 0x88u : (uint8_t) (((j * 2 + 1) << 4) | (j * 2));
+                    const uint8_t bv = (c == 1) ? 0x88u : (uint8_t) (((15 - j * 2) << 4) | ((j * 2 + 8) & 15));
+                    kr[g * 8 + j] = bk;
+                    vr[g * 8 + j] = bv;
+                    ek[g * 16 + 2 * j] = e2m1_value_cpu(bk & 15u) * sfk;
+                    ek[g * 16 + 2 * j + 1] = e2m1_value_cpu(bk >> 4) * sfk;
+                    ev[g * 16 + 2 * j] = e2m1_value_cpu(bv & 15u) * sfv;
+                    ev[g * 16 + 2 * j + 1] = e2m1_value_cpu(bv >> 4) * sfv;
+                }
+            }
+        }
+    }
+    // Second distinct cache pattern for distinct-cache 2-segment batch verification
+    std::vector<uint8_t> kp2(kPeriod * kCacheCell), vp2(kPeriod * kCacheCell);
+    std::vector<double> hk2(kPeriod * ink::kKvHeads * ink::kHeadDim), hv2(hk2.size());
+    random_cache_nvfp4(rng, kp2, hk2);
+    random_cache_nvfp4(rng, vp2, hv2);
+
+    int32_t* dp = nullptr;
+    float *dq = nullptr, *dr = nullptr, *ds = nullptr, *dg = nullptr, *dt = nullptr, *dout = nullptr;
+    uint8_t *dk = nullptr, *dv = nullptr, *dk2 = nullptr, *dv2 = nullptr;
+    void* scratch = nullptr;
+    cudaStream_t st = nullptr;
+    const auto cleanup = [&]() {
+        if (st) cudaStreamDestroy(st);
+        for (void* p : {(void*) dp, (void*) dq, (void*) dr, (void*) ds, (void*) dg, (void*) dt, (void*) dout,
+                        (void*) dk, (void*) dv, (void*) dk2, (void*) dv2, scratch})
+            if (p) cudaFree(p);
+    };
+    const auto alloc = [](auto** ptr, size_t bytes) {
+        return check_cuda(cudaMalloc((void**) ptr, bytes), "edge alloc");
+    };
+    const auto up = [&](float** ptr, const std::vector<float>& v) {
+        return alloc(ptr, v.size() * 4) &&
+               check_cuda(basalt::core::device_copy(*ptr, v.data(), v.size() * 4, cudaMemcpyHostToDevice), "edge up");
+    };
+    bool ok = up(&dq, q) && up(&dr, r) && up(&ds, sink) && up(&dg, gate) && up(&dt, table) &&
+              alloc(&dk, (size_t) alloc_cap * kCacheCell) && alloc(&dv, (size_t) alloc_cap * kCacheCell) &&
+              alloc(&dk2, (size_t) 256 * kCacheCell) && alloc(&dv2, (size_t) 256 * kCacheCell) &&
+              alloc(&dp, rows * 4) && alloc(&dout, rows * kOutput * 4) &&
+              alloc(&scratch, ink::attention_decode_scratch(rows, alloc_cap)) &&
+              check_cuda(cudaStreamCreate(&st), "edge stream");
+    if (!ok) {
+        cleanup();
+        return false;
+    }
+
+    // 1. Poisoned-tail odd depths across widths T=1..8, 11, 16 (covers BM16, BM32, and 2nd BM32 tile)
+    for (const int depth : {63, 65, 127, 129, 1031}) {
+        if (!ok) break;
+        std::vector<uint8_t> kbuf((size_t) alloc_cap * kCacheCell, 0x7fu);
+        std::vector<uint8_t> vbuf((size_t) alloc_cap * kCacheCell, 0x7fu);
+        for (int c = 0; c < depth; ++c) {
+            const size_t src = (size_t) (c % kPeriod) * kCacheCell;
+            std::memcpy(kbuf.data() + (size_t) c * kCacheCell, kp.data() + src, kCacheCell);
+            std::memcpy(vbuf.data() + (size_t) c * kCacheCell, vp.data() + src, kCacheCell);
+        }
+        ok = check_cuda(basalt::core::device_copy(dk, kbuf.data(), kbuf.size(), cudaMemcpyHostToDevice), "k poison") &&
+             check_cuda(basalt::core::device_copy(dv, vbuf.data(), vbuf.size(), cudaMemcpyHostToDevice), "v poison");
+        for (const int width : {1, 2, 3, 4, 5, 6, 7, 8, 11, 16}) {
+            if (!ok) break;
+            int32_t pos[rows];
+            for (int j = 0; j < width; ++j) pos[j] = depth - width + j;
+            ok = check_cuda(basalt::core::device_copy(dp, pos, width * 4, cudaMemcpyHostToDevice), "pos");
+            if (!ok) break;
+            ink::AttnArgs a;
+            a.nvfp4 = true; a.q = dq; a.r = dr; a.sink = ds; a.rel_table = dt; a.pos = dp;
+            a.k_cache = dk; a.v_cache = dv; a.cap = alloc_cap; a.window = 0;
+            a.gate = dg; a.gate_ld = kOutput; a.min_full_keys = pos[0] + 1;
+            ink::attention_decode(a, width, depth, scratch, dout, nullptr);
+            std::vector<float> got((size_t) width * kOutput);
+            ok = check_cuda(basalt::core::device_copy(got.data(), dout, got.size() * 4, cudaMemcpyDeviceToHost), "got");
+            if (!ok) break;
+            double max_abs = 0.;
+            bool finite = true;
+            for (int j = 0; j < width; ++j) {
+                std::vector<double> ref(kOutput);
+                cpu_attention(pos[j], q.data() + (size_t) j * kOutput, r.data() + (size_t) j * ink::kHeads * ink::kRel,
+                              sink.data() + (size_t) j * ink::kHeads, gate.data() + (size_t) j * kOutput,
+                              table.data(), hk, hv, ink::AttnArgs{}.scale, ref.data(), false);
+                for (int d = 0; d < kOutput; ++d) {
+                    const float gv = got[(size_t) j * kOutput + d];
+                    finite &= std::isfinite(gv);
+                    max_abs = std::max(max_abs, std::abs((double) gv - ref[d]));
+                }
+            }
+            if (!finite || max_abs >= 0.002) {
+                std::fprintf(stderr, "poisoned-tail failure depth=%d T=%d finite=%d max_abs=%.7g\n", depth, width, finite, max_abs);
+                ok = false;
+            }
+        }
+    }
+
+    // 2. Distinct-cache 2-segment batch check: seg 0 uses (dk, dv) and seg 1 uses distinct (dk2, dv2)
+    if (ok) {
+        constexpr int depth = 193, width = 11;
+        std::vector<uint8_t> k1((size_t) 256 * kCacheCell, 0x7fu), v1((size_t) 256 * kCacheCell, 0x7fu);
+        std::vector<uint8_t> k2((size_t) 256 * kCacheCell, 0x7fu), v2((size_t) 256 * kCacheCell, 0x7fu);
+        for (int c = 0; c < depth; ++c) {
+            const size_t src = (size_t) (c % kPeriod) * kCacheCell;
+            std::memcpy(k1.data() + (size_t) c * kCacheCell, kp.data() + src, kCacheCell);
+            std::memcpy(v1.data() + (size_t) c * kCacheCell, vp.data() + src, kCacheCell);
+            std::memcpy(k2.data() + (size_t) c * kCacheCell, kp2.data() + src, kCacheCell);
+            std::memcpy(v2.data() + (size_t) c * kCacheCell, vp2.data() + src, kCacheCell);
+        }
+        int32_t pos[width];
+        for (int j = 0; j < width; ++j) pos[j] = depth - width + j;
+        ok = check_cuda(basalt::core::device_copy(dk, k1.data(), k1.size(), cudaMemcpyHostToDevice), "seg k1") &&
+             check_cuda(basalt::core::device_copy(dv, v1.data(), v1.size(), cudaMemcpyHostToDevice), "seg v1") &&
+             check_cuda(basalt::core::device_copy(dk2, k2.data(), k2.size(), cudaMemcpyHostToDevice), "seg k2") &&
+             check_cuda(basalt::core::device_copy(dv2, v2.data(), v2.size(), cudaMemcpyHostToDevice), "seg v2") &&
+             check_cuda(basalt::core::device_copy(dp, pos, sizeof(pos), cudaMemcpyHostToDevice), "seg pos");
+        if (ok) {
+            ink::AttnArgs a;
+            a.nvfp4 = true; a.q = dq; a.r = dr; a.sink = ds; a.rel_table = dt; a.pos = dp;
+            a.cap = 256; a.window = 0; a.gate = dg; a.gate_ld = kOutput;
+            a.seg.at.n = 2; a.seg.at.row0[0] = 0; a.seg.at.row0[1] = 5; a.seg.at.row0[2] = width;
+            a.seg.c[0].k = dk; a.seg.c[0].v = dv;
+            a.seg.c[1].k = dk2; a.seg.c[1].v = dv2;
+            ink::attention_decode(a, width, depth, scratch, dout, nullptr);
+            std::vector<float> got((size_t) width * kOutput);
+            ok = check_cuda(basalt::core::device_copy(got.data(), dout, got.size() * 4, cudaMemcpyDeviceToHost), "seg out");
+            for (int j = 0; j < width && ok; ++j) {
+                std::vector<double> ref(kOutput);
+                const auto& ehk = j < 5 ? hk : hk2;
+                const auto& ehv = j < 5 ? hv : hv2;
+                cpu_attention(pos[j], q.data() + (size_t) j * kOutput, r.data() + (size_t) j * ink::kHeads * ink::kRel,
+                              sink.data() + (size_t) j * ink::kHeads, gate.data() + (size_t) j * kOutput,
+                              table.data(), ehk, ehv, ink::AttnArgs{}.scale, ref.data(), false);
+                for (int d = 0; d < kOutput; ++d) {
+                    const float gv = got[(size_t) j * kOutput + d];
+                    if (!std::isfinite(gv) || std::abs((double) gv - ref[d]) >= 0.002) {
+                        std::fprintf(stderr, "distinct-seg failure row=%d d=%d\n", j, d);
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. True physical ring-boundary crossing (ring_cap = kExtent + kDecodeRows = 1040) with poisoned unused cells,
+    //    independent CPU ring oracle, and CUDA graph capture/replay for T=1 (BM16) and T=8 (BM32).
+    if (ok) {
+        constexpr int ring_cap = ink::kExtent + ink::kDecodeRows;   // 1040
+        for (const int width : {1, 8}) {
+            if (!ok) break;
+            ink::AttnArgs a;
+            a.nvfp4 = true; a.q = dq; a.r = dr; a.sink = ds; a.rel_table = dt; a.pos = dp;
+            a.k_cache = dk; a.v_cache = dv; a.cap = ring_cap; a.window = ink::kExtent;
+            a.gate = dg; a.gate_ld = kOutput;
+            cudaGraph_t gr = nullptr; cudaGraphExec_t ge = nullptr;
+            ok = check_cuda(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal), "cap0");
+            if (ok) ink::attention_decode(a, width, ink::kExtent, scratch, dout, st);
+            ok = ok && check_cuda(cudaStreamEndCapture(st, &gr), "cap1") &&
+                 check_cuda(cudaGraphInstantiate(&ge, gr, nullptr, nullptr, 0), "inst");
+            // Positions chosen so live windows [pos - 1023 .. pos] straddle physical boundary ring_cap-1 -> 0
+            for (const int base_pos : {ring_cap, ring_cap + 1, 2 * ring_cap, 2 * ring_cap + 3}) {
+                if (!ok) break;
+                int32_t pos[rows];
+                for (int j = 0; j < width; ++j) pos[j] = base_pos + j;
+                const int lo_min = std::max(0, pos[0] - ink::kExtent + 1);
+                const int p_max = pos[width - 1];
+                // Poison ALL physical ring slots with E4M3 NaN (0x7f), then populate ONLY live logical keys [lo_min..p_max]
+                std::vector<uint8_t> kbuf((size_t) ring_cap * kCacheCell, 0x7fu);
+                std::vector<uint8_t> vbuf((size_t) ring_cap * kCacheCell, 0x7fu);
+                std::vector<double> hk_ring((size_t) ring_cap * ink::kKvHeads * ink::kHeadDim, 0.);
+                std::vector<double> hv_ring((size_t) ring_cap * ink::kKvHeads * ink::kHeadDim, 0.);
+                for (int key = lo_min; key <= p_max; ++key) {
+                    const int phys = key % ring_cap;
+                    const int pat = (key * 7 + 3) % kPeriod;
+                    std::memcpy(kbuf.data() + (size_t) phys * kCacheCell, kp.data() + (size_t) pat * kCacheCell, kCacheCell);
+                    std::memcpy(vbuf.data() + (size_t) phys * kCacheCell, vp.data() + (size_t) pat * kCacheCell, kCacheCell);
+                    std::memcpy(hk_ring.data() + (size_t) phys * ink::kKvHeads * ink::kHeadDim,
+                                hk.data() + (size_t) pat * ink::kKvHeads * ink::kHeadDim,
+                                (size_t) ink::kKvHeads * ink::kHeadDim * sizeof(double));
+                    std::memcpy(hv_ring.data() + (size_t) phys * ink::kKvHeads * ink::kHeadDim,
+                                hv.data() + (size_t) pat * ink::kKvHeads * ink::kHeadDim,
+                                (size_t) ink::kKvHeads * ink::kHeadDim * sizeof(double));
+                }
+                ok = check_cuda(basalt::core::device_copy(dk, kbuf.data(), kbuf.size(), cudaMemcpyHostToDevice), "ring k") &&
+                     check_cuda(basalt::core::device_copy(dv, vbuf.data(), vbuf.size(), cudaMemcpyHostToDevice), "ring v") &&
+                     check_cuda(cudaMemcpyAsync(dp, pos, width * 4, cudaMemcpyHostToDevice, st), "pos replay") &&
+                     check_cuda(cudaGraphLaunch(ge, st), "replay") &&
+                     check_cuda(cudaStreamSynchronize(st), "replay sync");
+                if (!ok) break;
+                std::vector<float> got_graph((size_t) width * kOutput), got_direct((size_t) width * kOutput);
+                ok = check_cuda(basalt::core::device_copy(got_graph.data(), dout, got_graph.size() * 4, cudaMemcpyDeviceToHost), "gout");
+                if (!ok) break;
+                ink::attention_decode(a, width, ink::kExtent, scratch, dout, nullptr);
+                ok = check_cuda(basalt::core::device_copy(got_direct.data(), dout, got_direct.size() * 4, cudaMemcpyDeviceToHost), "dout");
+                if (!ok) break;
+                if (std::memcmp(got_graph.data(), got_direct.data(), got_graph.size() * 4) != 0) {
+                    std::fprintf(stderr, "graph replay mismatch T=%d base_pos=%d\n", width, base_pos);
+                    ok = false;
+                    break;
+                }
+                for (int j = 0; j < width && ok; ++j) {
+                    std::vector<double> ref(kOutput);
+                    cpu_attention_ring(pos[j], ink::kExtent, ring_cap, q.data() + (size_t) j * kOutput,
+                                       r.data() + (size_t) j * ink::kHeads * ink::kRel,
+                                       sink.data() + (size_t) j * ink::kHeads, gate.data() + (size_t) j * kOutput,
+                                       table.data(), hk_ring, hv_ring, ink::AttnArgs{}.scale, ref.data());
+                    for (int d = 0; d < kOutput; ++d) {
+                        const float gv = got_graph[(size_t) j * kOutput + d];
+                        if (!std::isfinite(gv) || std::abs((double) gv - ref[d]) >= 0.002) {
+                            std::fprintf(stderr, "ring-wrap CPU mismatch T=%d pos=%d d=%d\n", width, pos[j], d);
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (ge) cudaGraphExecDestroy(ge);
+            if (gr) cudaGraphDestroy(gr);
+        }
+    }
+
+    // 4. Small-capacity multi-wrap ring test (cap = 19, window = 16 -> exercises multiple modulo reductions per 64-key chunk)
+    if (ok) {
+        constexpr int small_cap = 19, small_win = 16, width = 3;
+        int32_t pos[width] = {40, 41, 42};   // live keys [25..42] -> physical slots [6..18, 0..4] (straddles cap=19)
+        const int lo_min = pos[0] - small_win + 1, p_max = pos[width - 1];
+        std::vector<uint8_t> kbuf((size_t) small_cap * kCacheCell, 0x7fu);
+        std::vector<uint8_t> vbuf((size_t) small_cap * kCacheCell, 0x7fu);
+        std::vector<double> hk_ring((size_t) small_cap * ink::kKvHeads * ink::kHeadDim, 0.);
+        std::vector<double> hv_ring((size_t) small_cap * ink::kKvHeads * ink::kHeadDim, 0.);
+        for (int key = lo_min; key <= p_max; ++key) {
+            const int phys = key % small_cap;
+            const int pat = (key * 5 + 1) % kPeriod;
+            std::memcpy(kbuf.data() + (size_t) phys * kCacheCell, kp.data() + (size_t) pat * kCacheCell, kCacheCell);
+            std::memcpy(vbuf.data() + (size_t) phys * kCacheCell, vp.data() + (size_t) pat * kCacheCell, kCacheCell);
+            std::memcpy(hk_ring.data() + (size_t) phys * ink::kKvHeads * ink::kHeadDim,
+                        hk.data() + (size_t) pat * ink::kKvHeads * ink::kHeadDim,
+                        (size_t) ink::kKvHeads * ink::kHeadDim * sizeof(double));
+            std::memcpy(hv_ring.data() + (size_t) phys * ink::kKvHeads * ink::kHeadDim,
+                        hv.data() + (size_t) pat * ink::kKvHeads * ink::kHeadDim,
+                        (size_t) ink::kKvHeads * ink::kHeadDim * sizeof(double));
+        }
+        ok = check_cuda(basalt::core::device_copy(dk, kbuf.data(), kbuf.size(), cudaMemcpyHostToDevice), "sm k") &&
+             check_cuda(basalt::core::device_copy(dv, vbuf.data(), vbuf.size(), cudaMemcpyHostToDevice), "sm v") &&
+             check_cuda(basalt::core::device_copy(dp, pos, sizeof(pos), cudaMemcpyHostToDevice), "sm pos");
+        if (ok) {
+            ink::AttnArgs a;
+            a.nvfp4 = true; a.q = dq; a.r = dr; a.sink = ds; a.rel_table = dt; a.pos = dp;
+            a.k_cache = dk; a.v_cache = dv; a.cap = small_cap; a.window = small_win;
+            a.gate = dg; a.gate_ld = kOutput;
+            ink::attention_decode(a, width, small_win, scratch, dout, nullptr);
+            std::vector<float> got((size_t) width * kOutput);
+            ok = check_cuda(basalt::core::device_copy(got.data(), dout, got.size() * 4, cudaMemcpyDeviceToHost), "sm out");
+            for (int j = 0; j < width && ok; ++j) {
+                std::vector<double> ref(kOutput);
+                cpu_attention_ring(pos[j], small_win, small_cap, q.data() + (size_t) j * kOutput,
+                                   r.data() + (size_t) j * ink::kHeads * ink::kRel,
+                                   sink.data() + (size_t) j * ink::kHeads, gate.data() + (size_t) j * kOutput,
+                                   table.data(), hk_ring, hv_ring, ink::AttnArgs{}.scale, ref.data());
+                for (int d = 0; d < kOutput; ++d) {
+                    const float gv = got[(size_t) j * kOutput + d];
+                    if (!std::isfinite(gv) || std::abs((double) gv - ref[d]) >= 0.002) {
+                        std::fprintf(stderr, "small-cap wrap mismatch j=%d d=%d\n", j, d);
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    std::printf("kv nvfp4 poisoned-tail + distinct-seg + ring-wrap(1040/19) + graph-replay: %s\n", ok ? "PASS" : "FAIL");
+    cleanup();
+    return ok;
+}
+
 // ---- bench ---------------------------------------------------------------------------------------------------------------
 
 static bool bench_attention() {
@@ -469,6 +813,7 @@ int main(int argc, char** argv) {
                 rows, ink::kHeadDim, row_bytes, mismatches, max_abs, max_rel);
 
     bool ok = mismatches == 0 && check_attention_nvfp4();
+    ok = ok && check_nvfp4_edge_cases();
     if (bench) {
         constexpr int bench_rows = 4096;
         constexpr int reps = 200;

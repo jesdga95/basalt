@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 from serve.engine.process import ProcessEngine
 from serve.server import engine_echo
@@ -104,6 +105,7 @@ class DeathNote(unittest.TestCase):
         got = note("basalt crash: error: EXCEPTION_ACCESS_VIOLATION (0xC0000005) in decode (17)\n", 0xC0000005)
         self.assertIn("crashed (0xC0000005 STATUS_ACCESS_VIOLATION)", got)
         self.assertIn("EXCEPTION_ACCESS_VIOLATION", got)
+        self.assertIn("crashed (0xC0000142 STATUS_DLL_INIT_FAILED)", note("", 0xC0000142))
 
     def test_multiline_stall_report_is_preserved(self):
         log = (
@@ -171,6 +173,15 @@ class EngineEcho(unittest.TestCase):
         engine = SimpleNamespace(loading=False, known_ctx=4096, log_ready_pos=10)
         got = self.echo(engine, ["basalt serve: error: stall", "  pool: 0 waiting", "basalt serve: info: fine"])
         self.assertEqual(got, "basalt serve: error: stall\n  pool: 0 waiting\n")
+
+    def test_a_lost_terminal_never_raises_into_the_tail(self):
+        engine = SimpleNamespace(loading=False, known_ctx=4096, log_ready_pos=0)
+        for call in ("write", "flush"):                 # a dead console fails in write, a closed pipe in flush
+            gone = mock.Mock(spec=["write", "flush"])
+            getattr(gone, call).side_effect = OSError(22, "Invalid argument")
+            with self.subTest(call=call), contextlib.redirect_stdout(gone):
+                engine_echo(engine)("basalt serve: error: stall", 100)      # raising would lose the lines after it
+                getattr(gone, call).assert_called()
 
     def test_nothing_is_echoed_before_ready(self):
         engine = SimpleNamespace(loading=False, known_ctx=4096, log_ready_pos=500)

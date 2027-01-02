@@ -284,8 +284,8 @@ class VisionCache(BothPaths):
             holding, b_done = threading.Event(), threading.Event()
             encode_pinned = v._encode_pinned
 
-            def pausing(sources, pins, need=frozenset()):
-                encoded = encode_pinned(sources, pins, need)
+            def pausing(sources, pins, need=frozenset(), stats=None):
+                encoded = encode_pinned(sources, pins, need, stats=stats)
                 if sources[0] == b"a0":                 # request A's images
                     holding.set()
                     b_done.wait(30)

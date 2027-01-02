@@ -66,7 +66,13 @@ cudaError_t Dflash2Drafter::emit_solo(int sess, cudaStream_t s) {
     return cudaSuccess;
 }
 
-// Session `sess`'s graph, captured on its first use after a draft has run the kernels once; the least recently used session's
+// Capture does not run the graph. The first regular draft still populates the mask and warms the kernels.
+bool Dflash2Drafter::warm_solo_graph(cudaStream_t s, std::string& err) {
+    cudaGraphExec_t exec = nullptr;
+    return !graphs_ || !topk_scr_ || !has_rings(0) || solo_graph(0, s, exec, err);
+}
+
+// Session `sess`'s graph, captured at warmup or on first use; the least recently used session's
 // goes when kMaxSoloGraphs are held.  Null: none, and the parts run.  False: the device failed.
 bool Dflash2Drafter::solo_graph(int sess, cudaStream_t s, cudaGraphExec_t& exec, std::string& err) {
     exec = nullptr;

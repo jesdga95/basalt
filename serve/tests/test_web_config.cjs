@@ -87,7 +87,7 @@ assert.equal(at('{ "engine": { "kv": "in|'), null); assert.equal(at('{ "ser|'), 
   const type = (value, at = value.length) => {
     field.focus(); field.value = value; field.setSelectionRange(at, at); field.input({});
   };
-  const click = (a, n) => pane.click({ target: { closest: () => ({ dataset: { a, n }, getAttribute: () => null }) } });
+  const click = (a, n, detail = 1) => pane.click({ detail, target: { closest: () => ({ dataset: { a, n }, getAttribute: () => null }) } });
   ctx.BTConfig.open(); await settle();
   assert.deepEqual(calls, [["api/config/read", { revision: null }]]);
   assert.ok(main.inert && !field.hidden && !host.hidden);
@@ -138,5 +138,94 @@ assert.equal(at('{ "engine": { "kv": "in|'), null); assert.equal(at('{ "ser|'), 
   type(original); discard = true; click("close"); await settle();
   assert.ok(host.hidden && !main.inert);
   assert.equal(calls.filter(([url]) => url === "api/config/save").length, 1, "discard leaves the file alone");
+  ctx.BTConfig.open(); await settle();
+  type(original);
+  file.revision = "v3";
+  const fetch = ctx.fetch, choices = [];
+  let reply, pauseCard = false, merged = null;
+  const requests = [];
+  ctx.fetch = async (url, opts) => {
+    if (url !== "api/config/merge") return fetch(url, opts);
+    const body = JSON.parse(opts.body), { picks } = body;
+    requests.push(body);
+    choices.push(picks);
+    if (picks.length || pauseCard) await new Promise(resolve => { reply = resolve; });
+    if (merged) return { ok: true, json: async () => ({ revision: file.revision, base: file.text, text: merged }) };
+    return { ok: true, json: async () => ({ revision: file.revision, rows: [["?", "0"], ["?", "1"]] }) };
+  };
+  await key("s", { ctrlKey: true });
+  click("mine"); click("mine");
+  assert.deepEqual(choices, [[], ["mine"]], "a double click answers only the visible decision");
+  reply(Promise.reject(new Error("offline"))); await settle();
+  assert.match(nodes[".cst"].innerHTML, /offline/);
+  click("theirs");
+  assert.deepEqual(choices.at(-1), ["file"], "a failed submission consumes no decision");
+  reply(); await settle();
+  assert.match(nodes[".cst"].innerHTML, /cfg.against/);
+  click("theirs", undefined, 2);
+  assert.equal(choices.length, 3, "a fast reply cannot turn a double click into two picks");
+  click("mine");
+  assert.deepEqual(choices.at(-1), ["file", "mine"]);
+  click("close"); await settle();
+  ctx.BTConfig.open(); await settle();
+  type(original);
+  reply(); await settle();
+  assert.ok(!field.hidden, "late merge cannot reopen a discarded conflict");
+
+  const suggestion = applied[0];
+  pauseCard = true;
+  ctx.BTConfig.open(suggestion);
+  type(original + "\n");
+  pauseCard = false;
+  reply(); await settle();
+  file.revision = "v4";
+  await key("s", { ctrlKey: true });
+  assert.equal(requests.at(-1).target, undefined, "editing abandons the card before the next disk merge");
+  click("theirs"); reply(); await settle();
+  click("mine");
+  file.revision = "v5";
+  reply(); await settle();
+  assert.deepEqual(choices.slice(-2), [["file", "mine"], []], "a new revision resets previous choices");
+
+  click("close"); await settle();
+  ctx.BTConfig.open(); await settle();
+  type(original);
+  ctx.BTConfig.open(suggestion); await settle();
+  click("theirs");
+  reply(Promise.reject(new Error("offline"))); await settle();
+  click("mine");
+  assert.deepEqual(requests.at(-1), { base: edit, text: original, picks: ["mine"], ...suggestion.card.p });
+  merged = original;
+  reply(); await settle();
+  ctx.BTChat.applied = m => applied.push(m);
+  await key("s", { ctrlKey: true });
+  assert.equal(file.text, original);
+  assert.equal(applied.length, 1, "keeping my draft does not apply the card");
+
+  merged = null;
+  type(edit);
+  pauseCard = true;
+  ctx.BTConfig.open(suggestion);
+  await key("s", { ctrlKey: true });
+  assert.equal(file.text, edit);
+  reply(); await settle();
+  assert.ok(!field.hidden, "a late card conflict cannot replace the saved draft");
+  assert.equal(field.value, edit);
+
+  // The validation for Save belongs to the draft that requested it, even if its text is entered again.
+  const priorFetch = ctx.fetch;
+  let resumeCheck;
+  ctx.fetch = async (url, opts) => {
+    const response = await priorFetch(url, opts);
+    if (url === "api/config/check") await new Promise(resolve => { resumeCheck = resolve; });
+    return response;
+  };
+  type(original);
+  const oldSave = key("s", { ctrlKey: true }); await settle();
+  click("close"); await settle();
+  ctx.BTConfig.open(); await settle();
+  type(original);
+  resumeCheck(); await oldSave; await settle();
+  assert.equal(file.text, edit, "a discarded Save cannot write the next draft");
   console.log("ok");
 })().catch(e => { console.error(e); process.exit(1); });
