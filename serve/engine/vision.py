@@ -18,8 +18,8 @@ from pathlib import Path
 from serve.engine import lifeline, vision_debug as debug
 from serve.engine.image_source import VIDEO, ImageSources, load_image
 from serve.engine.media_file import (DataUriHashCache, Media, MediaFile, MediaManifest, ReadMedia, VideoRows,
-                                     _unlink_quietly, enc_path as _enc_path, image_keys, note_image_keys, read_cached_raw,
-                                     trim_raw_keys, video_rows)
+                                     _unlink_quietly, enc_path as _enc_path, evict_media, image_keys, note_image_keys,
+                                     read_cached_raw, trim_raw_keys, trim_verified_blobs, video_rows)
 from serve.engine.vision_env import (GPU_MODES, VISION_MODES, VISION_USAGE, check_gpu, child_env, engine_args,
                                      gpu_card_name, gpu_list, gpu_text, gpus_in_play, vision_card, vision_env,
                                      vision_item, vision_mode)
@@ -258,6 +258,7 @@ class Vision:
         self.lock = threading.Lock()
         self.cache: dict[str, tuple[Path, int, int, str]] = {}  # LRU cache: file, image tokens, bytes, publish digest
         self.cache_bytes = 0
+        self.video_cache_bytes = int(cfg.get("video_cache_bytes", 0))
         self.media_cache = bool(cfg.get("media_cache", False))
         self._verified_blobs: dict[str, bytes] = {}
         self._media_handles: dict[str, str] = {}
@@ -597,7 +598,6 @@ class Vision:
                       stats: dict | None = None) -> Media:
         """One video through ENCV, cached by its bytes and the sampling asked for."""
         words = " ".join(f"{k}={opts[k]!r}" if isinstance(opts[k], float) else f"{k}={opts[k]}" for k in sorted(opts))
-        # Hash separately to avoid copying the entire clip on each follow-up turn.
         digest = hashlib.sha256(data)
         digest.update(b"\0" + words.encode())
         key = "v-" + digest.hexdigest()[:32]
@@ -626,8 +626,7 @@ class Vision:
             finally:
                 _unlink_quietly(vid)
                 _unlink_quietly(part)                                  # a failed resume may have written earlier groups
-            blob, _ = self._remember(key, out, rows.groups * rows.rows)
-            self.videos[key] = rows
+            blob, _ = self._remember(key, out, rows.groups * rows.rows, video=rows)
             _note_stats(stats, False)
             return self._carried(key, blob)
 
@@ -754,15 +753,17 @@ class Vision:
             self._cleanup_proc()
         return line
 
-    def _remember(self, key: str, out: Path, n: int, fit: tuple[int, int] | None = None) -> tuple[bytes, int]:
-        """Publish an encoder's answer: read and digest its bytes ONCE, and hand them back, so the request that
-        published them sends the very bytes it verified rather than trusting a later read of a Low-writable file."""
+    def _remember(self, key: str, out: Path, n: int, fit: tuple[int, int] | None = None,
+                  video: VideoRows | None = None) -> tuple[bytes, int]:
+        """Publish verified bytes once; the request sends them without reading the Low-writable file again."""
         try:
             blob = out.read_bytes()
             self.cache[key] = (out, n, len(blob), hashlib.sha256(blob).hexdigest())
         except BaseException:
             _unlink_quietly(out)   # no cache entry owns the renamed file yet
             raise
+        if video is not None:
+            self.videos[key] = video
         if fit is not None:
             self.__dict__.setdefault("_fits", {})[key] = fit
         self.cache_bytes += len(blob)
@@ -811,10 +812,10 @@ class Vision:
             self.videos.pop(key, None)
 
     def _evict(self) -> None:
-        for k in [k for k in self.cache if k not in self.pinned]:
-            if self.cache_bytes <= getattr(self, "cache_limit", VISION_CACHE_BYTES):
-                break
-            self._forget(k)
+        limit = getattr(self, "cache_limit", VISION_CACHE_BYTES)
+        evict_media(self.cache, self.pinned, getattr(self, "videos", {}),
+                    (limit, getattr(self, "video_cache_bytes", 0)), self._forget)
+        trim_verified_blobs(getattr(self, "_verified_blobs", {}), limit)
 
     def _quit(self):
         with self.lock:                                   # the encodes write under it: QUIT must not split one

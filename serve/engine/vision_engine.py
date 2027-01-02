@@ -36,6 +36,7 @@ class EngineVision(Vision):
         self.encoded = threading.Condition(self.lock)
         self.cache: dict[str, tuple[Path, int, int, str]] = {}
         self.cache_bytes = 0
+        self.video_cache_bytes = int(cfg.get("video_cache_bytes", 0))
         self.media_cache = bool(cfg.get("media_cache", False))
         self._verified_blobs: dict[str, bytes] = {}
         self._media_handles: dict[str, str] = {}

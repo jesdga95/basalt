@@ -35,6 +35,27 @@ def json_bytes(obj) -> bytes:
 class ChatRoutes:
     """The Handler methods behind /v1/chat/completions, /v1/responses and /v1/messages."""
 
+    def _response_scope(self):
+        auth = self.headers.get("Authorization", "")
+        credential = auth[7:].strip() if auth.lower().startswith("bearer ") else self.headers.get("x-api-key", "")
+        return (credential, self.headers.get("Origin", ""), self._session_id({}) or "")
+
+    def _stored_response(self, path, delete=False):
+        store = self._response_store()
+        if store is None or not path.startswith("/v1/responses/"):
+            return False
+        if not self._authorized() or self._foreign_page():
+            return True
+        rid = path[len("/v1/responses/"):]
+        try:
+            if "/" in rid or not rid.startswith("resp_"):
+                raise ResponsesError("response not found", code="not_found", status=404)
+            result = store.delete(self._response_scope(), rid) if delete else store.get(self._response_scope(), rid)["response"]
+            self._json(200, result)
+        except ResponsesError as e:
+            self._json(e.status, e.body())
+        return True
+
     def _openai(self, req):
         messages, tools, kw = self.svc.dialect.openai_to_messages(req)
         session = self._session_id(req)
@@ -100,6 +121,16 @@ class ChatRoutes:
             return self._json(200, result)
 
     def _responses(self, req):
+        # Only the request that acquired the conversation lease may release it.
+        self._response_lease = False
+        try:
+            return self._responses_run(req)
+        finally:
+            store = self._response_store() if hasattr(self, "_response_store") else None
+            if store is not None and self._response_lease:
+                store.release(self._response_scope(), req)
+
+    def _responses_run(self, req):
         """POST /v1/responses (serve/api/responses.py); after the stream starts, errors are response.failed."""
         try:
             ids, thinking, tools, max_new, asm, req, force, session, commit = self._responses_prepare(req)
@@ -127,7 +158,10 @@ class ChatRoutes:
                     elif kind == "done":
                         done = x
             if done is not None and done["finish"] != "cancel" and not cancel.is_set():
-                yield from asm.finish(done)
+                final_events = asm.finish(done)
+                if getattr(self, "_response_store", lambda: None)() is not None:
+                    self._response_store().put(self._response_scope(), req, asm.snapshot())
+                yield from final_events
 
         generation = events()
         try:
@@ -207,7 +241,12 @@ class ChatRoutes:
             pass
 
     def _responses_prepare(self, req):
-        responses_api.check_request(req, allow_unset_limit=bool(self.svc.max_output_tokens))
+        store = self._response_store() if hasattr(self, "_response_store") else None
+        if store is not None:
+            req = store.prepare(self._response_scope(), req)
+            self._response_lease = bool(req.get("conversation"))
+        responses_api.check_request(req, stateful=store is not None,
+                                    allow_unset_limit=bool(self.svc.max_output_tokens))
         session = self._session_id(req)
         messages = responses_api.input_messages(req, self.svc.dialect.late_system)
         items = req.get("input")
