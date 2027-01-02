@@ -537,8 +537,8 @@ tokenizer.flag = {default = "{root}/pack/full/tokenizer", path = true, by_hand =
 tokenizer.help = "tokenizer directory for the mock engine (a byte tokenizer if absent)"
 tokenizer.doc = {type = "directory", default = "`pack/full/tokenizer`", text = "The mock engine's tokenizer (a byte tokenizer if absent)."}
 open.flag = {action = "switch"}
-open.help = "open the local page in the browser once the model is ready"
-open.doc = {type = "switch", default = "off", text = "Open the web page when ready."}
+open.help = "open the local page in the browser once the model is ready; with an API key the page arrives with a one-time token and connects itself"
+open.doc = {type = "switch", default = "off", text = "Open the web page when ready. With `api-key`, the page arrives with a one-time token in its address and connects itself: the exchange is loopback-only and spent on one use, and a spent or expired token leaves the key form as it was. [console](../console.md)"}
 max-output-tokens.flag = {value = "N", type = "budget", default = 0, scope = "entry"}
 max-output-tokens.help = "ceiling on generated tokens per request or streaming input chunk (0: no ceiling)"
 max-output-tokens.doc = {type = "integer", default = "`0`", text = "Cap generated tokens per request or streaming input chunk. An unset limit uses the smaller of this ceiling and the remaining context. Zero disables the ceiling."}

@@ -674,6 +674,9 @@ def main() -> int:
                 s.on_loaded()
         # A fast engine can finish while the registration thread prepares the tokenizer.
         if a.open:
+            if shared.api_key:
+                nonlocal page
+                page = shared.bootstrap.arm_open(page)
             open_when_ready(router.front, page, now=bool(a.mock_engine or a.lazy))
         if not a.mock_engine and not a.lazy and first is not None:
             if multi or first in router.pools:

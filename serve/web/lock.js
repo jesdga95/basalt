@@ -67,5 +67,5 @@ const BTLock = (function () {
     if (!shown) return;
     shown = false; host.hidden = true; host.replaceChildren(); document.body.classList.remove("locked");
   }
-  return { init, show, hide, key };
+  return { init, show, hide, key, keep };
 })();
