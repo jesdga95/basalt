@@ -68,6 +68,12 @@ void guard_drafts_cases(const PackVocab& pv, const std::string& jo, std::string&
             CHECK(g.begin(two_tools, nullptr, 0, err));
             const int32_t opened[] = {0, 2, 3, 4};   // <tool_call>\n<function=get_
             CHECK(g.scan(opened, 4, 0) == -1);
+            // A failed packed-copy preview must leave the original choice and counters intact.
+            int32_t broken[] = {5, 7, 8, 9, 7, 11, 13, 15};
+            int32_t legal[] = {6, 7, 8, 9, 7, 11, 13, 14};
+            CHECK(g.refine_drafts(broken, 8, 8, false, false, false).kept < 8);
+            CHECK(g.refine_drafts(legal, 8, 8, false, false, false).kept == 8);
+            CHECK(g.drafts_pruned() == 0 && g.drafts_proposed() == 0);
             // Drafts: ["weather", "hello"(illegal!), "Paris"] -> prune at 1, complete with ">\n", "<parameter=", "city", ">\n"
             int32_t d1[8] = {5, 15, 11};
             const auto r1 = g.refine_drafts(d1, 3, 8, true, true);

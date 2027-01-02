@@ -139,10 +139,13 @@ if(BUILD_TESTING)
     # no load before a programmatic dependent's grid dependency wait reads more than the audited data: the shared
     # and Qwen4 kernels' SASS against tools/pdl_order.allow (no GPU)
     if(BASALT_MODEL_QWEN4EXP)
+      # These targets mix host C++ and CUDA. cuobjdump fails on host-only objects.
+      set(_pdl_objects)
+      foreach(_target IN ITEMS kernels kernels_tile model_qwen4exp_kernels model_qwen4exp_peer model_qwen4exp_peer_tiles)
+        list(APPEND _pdl_objects "$<FILTER:$<TARGET_OBJECTS:${_target}>,INCLUDE,[.]cu[.]o$>")
+      endforeach()
       add_test(NAME pdl_order COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_pdl_order.py
-               --cuobjdump ${_pdl_cuobjdump}
-               $<TARGET_OBJECTS:kernels> $<TARGET_OBJECTS:kernels_tile> $<TARGET_OBJECTS:model_qwen4exp_kernels>
-               $<TARGET_OBJECTS:model_qwen4exp_peer> $<TARGET_OBJECTS:model_qwen4exp_peer_tiles>
+               --cuobjdump ${_pdl_cuobjdump} ${_pdl_objects}
                COMMAND_EXPAND_LISTS)
       set_property(TEST pdl_order APPEND PROPERTY LABELS cpu)
     endif()

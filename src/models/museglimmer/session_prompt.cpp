@@ -72,7 +72,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     bool staged = false;
     const int64_t end = r.pos + r.n_tokens + std::max<int64_t>(r.rows_after, 0);   // the read's stop
     int windows = 0;
-    const int grid = prompt_grid(m_.pack(), m_.cut(), m_.flags().prompt_cache_every, adapter_ >= 0);
+    const int grid = active_prompt_grid();
     if (r.n_images > 0) {
         m_.encoder().release();   // the prompt path's buffers back, should a request read rows without images_done
         m_.pair_encoder().release();
@@ -112,6 +112,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
             for (const PromptPath::PictureRows& p : pics) std::fill_n(hist_.end() - n + p.at, p.n, g_.image_token);
             head_rows_ = 0;     // no logits for these rows
+            batch_logits_ = nullptr;
         } else if (r.beside) {   // the side scratch, launched direct (a graph holds the scratch it was captured on)
             if (!sh_->side) return {model::Status::Error, "museglimmer: a chunk beside the windows of a start without them"};
             x_ = sh_->side.get();
@@ -446,7 +447,8 @@ model::Result Session::encode_images(const std::vector<std::vector<uint8_t>>& fi
         const model::Result paired = encode_large_image_pair(files[i], files[i + 1], patches[i], patches[i + 1], first, second);
         if (paired.status == model::Status::NotImplemented) return batch(i, files.size());
         if (!paired.ok()) return paired;
-        if (!done(i, std::move(first)) || !done(i + 1, std::move(second)))
+        const bool on = done(i, std::move(first));
+        if (!done(i + 1, std::move(second)) || !on)
             return {model::Status::Error, "museglimmer: a picture's rows could not be written"};
         begin = i + 2;
     }
@@ -455,8 +457,8 @@ model::Result Session::encode_images(const std::vector<std::vector<uint8_t>>& fi
 
 // A video as MuseGlimmerVideoProcessor reads it: frames sampled at `fps` (at most max_frames, an even count), each resized
 // to the video plan as it is decoded, each pair encoded as one group; a group's time is its first frame's.
-model::Result Session::encode_video(const std::string& path, double fps, int max_frames,
-                                    const std::function<bool(const std::vector<float>& rows, int n)>& group, int& groups,
+model::Result Session::encode_video(const std::string& path, double fps, int max_frames, int from,
+                                    const std::function<VideoNext(const std::vector<float>& rows, int n)>& group, int& groups,
                                     model::ImageGrid& grid, std::vector<double>& times) {
     if (model::Result r = lend_encoder(); !r.ok()) return r;
     vision::ImageEncoder& enc = m_.encoder();
@@ -465,8 +467,10 @@ model::Result Session::encode_video(const std::string& path, double fps, int max
     const int most = std::min(max_frames, vg.video_max_frames);
     const double rate = vision::sample_rate(fps, vg);
     const int cell = vg.video_cell();
-    vo.sample = [&](int64_t total, double src_fps) { return vision::sample_frames(total, src_fps, rate, most); };
-    vo.canvas = [&](int w, int h) {
+    vo.fps = rate;
+    vo.max_frames = most;
+    vo.sample = [&vg, rate, most](int64_t total, double src_fps) { return vision::sample_frames(total, src_fps, rate, most); };
+    vo.canvas = [&vg, cell](int w, int h) {
         const vision::ImagePlan p = vision::plan_video(w, h, vg);
         return basalt::vision::Size{p.w(cell), p.h(cell)};
     };
@@ -475,17 +479,51 @@ model::Result Session::encode_video(const std::string& path, double fps, int max
         return basalt::vision::Image{r.w, r.h, std::move(r.px)};
     };
     vo.max_held_pixels = 1ll << 30;   // twice what 600 frames of the plan's largest size hold
-    basalt::vision::Video v;
+    std::unique_ptr<HeldVideo> held = std::move(sh_->video);
+    if (!held || held->path != path) {
+        held = std::make_unique<HeldVideo>();
+        held->path = path;
+        held->reading = std::async(std::launch::async, [h = held.get(), vo] { return basalt::vision::read_video(h->path, vo, h->v, h->err); });
+    }
+    const basalt::vision::Video& v = held->v;
     std::string err;
-    if (!basalt::vision::read_video(path, vo, v, err)) return {model::Status::Error, "museglimmer: " + err};
+    VideoNext next = VideoNext::Go;
+    const auto put = [&](const std::vector<float>& rows, int n) {
+        next = std::max(next, group(rows, n));   // the groups encoded together are all given: a later Go changes nothing
+        return next == VideoNext::Go;
+    };
+    if (held->reading.valid()) {   // the frames are decoded and resized on the CPU: the windows go on meanwhile
+        while (held->reading.wait_for(std::chrono::milliseconds(1)) != std::future_status::ready) {
+            if (encode_turn_ && !encode_turn_()) return {model::Status::Error, "museglimmer: stopped"};
+            if (!put({}, 0)) {
+                if (next == VideoNext::Pause) sh_->video = std::move(held);
+                return {model::Status::Error, "museglimmer: stopped"};
+            }
+        }
+        if (!held->reading.get()) return {model::Status::Error, "museglimmer: " + held->err};
+    }
     const int n = (int) v.indices.size();
     int per = 0;
-    if (!enc.encode_frames(v.frames, n, v.canvas.w, v.canvas.h, group, per, err)) return {model::Status::Error, "museglimmer: " + err};
+    if (!enc.encode_frames(v.frames, n, v.canvas.w, v.canvas.h, from, put, per, err)) {
+        if (next == VideoNext::Pause) sh_->video = std::move(held);
+        return {model::Status::Error, "museglimmer: " + err};
+    }
     groups = (n + 1) / 2;
     grid = {v.canvas.w / cell, v.canvas.h / cell};
     times.clear();
     for (int g = 0; g < groups; ++g) times.push_back((double) v.indices[(size_t) (2 * g)] / (v.fps > 0 ? v.fps : 24.0));
     return {};
+}
+
+// The encoder holds the prompt path's buffers. A window uses those only when it stages keys and values from host memory.
+model::ModelSession::EncodeTurns Session::encode_turns() const {
+    const bool apart = m_.sessions() > 1 && !m_.kv_host_vmm() && !m_.cut().split();
+    return apart ? EncodeTurns::InsideImage : EncodeTurns::None;
+}
+
+void Session::set_encode_turn(std::function<bool()> turn) {
+    encode_turn_ = std::move(turn);
+    m_.encoder().set_turn(encode_turn_);
 }
 
 void Session::images_done() {
@@ -527,6 +565,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         cells_valid_ = pos + t0;
     }
     head_rows_ = 0;   // no logits for these rows
+    batch_logits_ = nullptr;
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the picture failed"};
     stale_ = false;
     return {};

@@ -1,0 +1,50 @@
+{
+  "submitter": "Renaninou",
+  "date": "2027-01-02",
+  "commit": "2a5a792609",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 27.5,
+      "sm_mhz": 3060,
+      "mem_mhz": 16801
+    },
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "4.0 x4",
+      "h2d_gbps": 7.2,
+      "sm_mhz": 3082,
+      "mem_mhz": 16801
+    }
+  ],
+  "ram_gib": 32,
+  "cpu": "Intel Core i7-14700K, 20 cores",
+  "ram_gbps": 95.1,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "ple_io": "direct",
+  "prefill_16k_tps": 6444.6,
+  "prefill_64k_tps": 7494.1,
+  "decode_tps": 645.9,
+  "decode_conv_tps": 399.0,
+  "decode_struct_tps": 826.5,
+  "decode_prose_tps": 330.3,
+  "accept_conv_pct": 60.4,
+  "accept_struct_pct": 91.8,
+  "accept_prose_pct": 52.3,
+  "draft_len_conv": 2.9,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.1,
+  "ssd_experts": 0,
+  "engine_args": "--gpu 0,1 --gpu-mode tensor --max-context 66661 --kv int8",
+  "notes": "Official NVFP4 pack, stock DFlash 2 drafter. Offsets +300 MHz core, +3000 MHz memory. Selected run, session average decode 637.3. Card 1 sits in a chipset x4 slot, no P2P."
+}

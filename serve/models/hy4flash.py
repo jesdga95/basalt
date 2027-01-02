@@ -308,6 +308,8 @@ class Hy4Flash(Dialect):
         t = self.tags
         self.stop_texts = (t.end,)
         self.reasoning_close = t.think_end
+        # closed without a sentence, the model goes on thinking in its answer
+        self.reasoning_wrap_up = "\n\nI have thought about this long enough; time to give my answer." + t.think_end
         self.image_pad, self.image_start = t.image_pad, t.image_start
 
     def effort_level(self, level):

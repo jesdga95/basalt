@@ -2,6 +2,7 @@
 // layers' body and the draw.
 #include "models/museglimmer/session_internal.hpp"
 
+#include "basalt/core/device.hpp"
 #include "basalt/core/device_take.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"
@@ -119,6 +120,12 @@ KvSegs Session::kv_segs(int l) const {
         s.c[0] = caches_[(size_t) l];
         return s;
     }
+    if (batch_dev_segs()) {
+        const auto* base_d = static_cast<const uint8_t*>(sh_->batch_dev);
+        s.dev_at = reinterpret_cast<const bk::WindowSegs*>(base_d);
+        s.dev_c = reinterpret_cast<const SegKv*>(base_d + sh_->batch_dev_kv_off) + (size_t) l * (size_t) sh_->batch_dev_slots;
+        return s;
+    }
     s.at = view_->w.device_segs();
     for (int i = 0; i < view_->n; ++i) s.c[i] = static_cast<const Session*>(view_->ss[i])->caches_[(size_t) l];
     return s;
@@ -127,7 +134,12 @@ KvSegs Session::kv_segs(int l) const {
 // The attention of `rows` rows in groups of up to kRows (its split scratch holds kRows rows), each group's segments
 // those of its rows: a row's arithmetic does not depend on the rows beside it.
 void Session::attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st) {
-    for (int r0 = 0; r0 < rows; r0 += kRows) {
+    const bool dev_batch = a.kv.dev_c != nullptr;
+    const AttnGroupDev* grp_base = dev_batch
+        ? reinterpret_cast<const AttnGroupDev*>(static_cast<const uint8_t*>(sh_->batch_dev) + sh_->batch_dev_grp_off) +
+              (a.sh.window > 0 ? 0 : (kBatchRows / kRows))
+        : nullptr;
+    for (int r0 = 0, ci = 0; r0 < rows; r0 += kRows, ++ci) {
         const int n = std::min(kRows, rows - r0);
         Attn g = a;
         g.q = a.q + (size_t) r0 * qd;
@@ -136,7 +148,11 @@ void Session::attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st) {
         g.act = static_cast<uint16_t*>(a.act) + (size_t) r0 * qd;
         if (a.stq_suh) g.stq_r0 = a.stq_r0 + r0;
         if (a.tree) g.tree = a.tree + (size_t) r0 * kTreeSlots;
-        if (a.kv.at.n > 0) {   // the segments that hold rows r0 .. r0 + n - 1, their first rows from r0
+        if (dev_batch) {
+            g.dev_grp = grp_base + ci;
+            g.dev_rg = a.sh.window > 0 ? sh_->batch_rg_win : sh_->batch_rg_glob;
+            g.dev_ngrp = std::min(n, a.sh.window > 0 ? sh_->batch_ngrp_win : sh_->batch_ngrp_glob);
+        } else if (a.kv.at.n > 0) {   // the segments that hold rows r0 .. r0 + n - 1, their first rows from r0
             g.kv.at.n = 0;
             for (int k = 0; k < a.kv.at.n; ++k) {
                 const int b = std::max(a.kv.at.row0[k], r0), e = std::min(a.kv.at.row0[k + 1], r0 + n);
@@ -351,7 +367,8 @@ void Session::layers(Shared& x, int device, int l0, int l1, int rows, cudaStream
         Attn a;
         a.q = x.qp, a.pos = pos, a.gate = x.qg + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m_.layer_kv_type(l);
         a.kv = p.kv;
-        // chunk_bound already reaches its 64-block limit at 1024 keys. The grid can cover the whole context
+        a.max_chunks = attn_max_chunks(s, core::plan_sms());   // the planning card's, so a split computes one card's bits
+        // chunk_bound already reaches its limit, at most 64 blocks, at 1024 keys. The grid can cover the whole context
         // on every replay. Each row still selects its own chunks from its staged position on the device.
         a.max_keys = s.window > 0 ? s.window : std::max<int64_t>(1024, m_.context());
         a.scratch = x.attn_scr;
@@ -466,7 +483,12 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, st
     }
     sampling_ = sp;
     sp.row_offsets = offsets;
-    bk::sample_tokens(logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
+    const float* lg = active_logits();
+    if (!lg) {
+        err = "no active logits";
+        return nullptr;
+    }
+    bk::sample_tokens(lg, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
     if (const cudaError_t ce = cudaMemcpyAsync(pick_h_, pick_, (size_t) rows * 4, cudaMemcpyDeviceToHost, st);
         ce != cudaSuccess) {
         err = std::string("pick copy: ") + cudaGetErrorString(ce);

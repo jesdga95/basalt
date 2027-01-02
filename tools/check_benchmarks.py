@@ -21,7 +21,8 @@ TESTS = ("conv", "struct", "prose")   # the decode fixtures of the preset
 TEST_TPS = tuple(f"decode_{t}_tps" for t in TESTS)
 TEST_ACCEPT = tuple(f"accept_{t}_pct" for t in TESTS)
 TEST_DRAFT = tuple(f"draft_len_{t}" for t in TESTS)
-OPTIONAL = {"notes", "cpu", "ram_gbps", "ple_io", "engine_args", "engine_version", *TEST_TPS, *TEST_ACCEPT, *TEST_DRAFT}
+SSD_EXPERT_KEYS = ("ssd_experts", "ssd_experts_gib")   # where the routed experts live; recorded, no part of a row's id or setup
+OPTIONAL = {"notes", "cpu", "ram_gbps", "ple_io", "engine_args", "engine_version", *TEST_TPS, *TEST_ACCEPT, *TEST_DRAFT, *SSD_EXPERT_KEYS}
 GPU_KEYS = {"name", "vram_gib", "power_w", "pcie", "h2d_gbps", "sm_mhz", "mem_mhz"}
 MAX_ENGINE_ARGS = 300
 PCIE = re.compile(r"[1-9](\.0)? x(1|2|4|8|16|32)")
@@ -54,6 +55,12 @@ def is_num(v):
 
 def is_pos(v):
     return is_num(v) and v > 0
+
+
+def is_ssd(row):
+    """True when the row records routed experts only the file holds. A missing or zero field draws no spill note."""
+    v = row.get("ssd_experts")
+    return isinstance(v, int) and not isinstance(v, bool) and v > 0
 
 
 def is_text(v):
@@ -136,6 +143,16 @@ def check_row(r, err):
     for key in TEST_ACCEPT:
         if key in r and not (is_num(r[key]) and 0 <= r[key] <= 100):
             err(f"{key} must be a number from 0 to 100")
+    if "ssd_experts" in r and (isinstance(r["ssd_experts"], bool) or not isinstance(r["ssd_experts"], int) or r["ssd_experts"] < 0):
+        err("ssd_experts must be an integer >= 0")
+    if "ssd_experts_gib" in r and not is_pos(r["ssd_experts_gib"]):
+        err("ssd_experts_gib must be a number > 0")
+    # The regime is stated, never implied: the GiB figure carries the count it describes, and a run reading
+    # experts from the file says how many and how much.
+    if "ssd_experts_gib" in r and "ssd_experts" not in r:
+        err("a row with ssd_experts_gib must report ssd_experts")
+    if is_ssd(r) and not is_pos(r.get("ssd_experts_gib")):
+        err("ssd_experts > 0 requires ssd_experts_gib to be a number > 0")
     if "engine_args" in r and not (is_text(r["engine_args"]) and len(r["engine_args"]) <= MAX_ENGINE_ARGS and not CONTROL.search(r["engine_args"])):
         err(f"engine_args must be a non-empty string of at most {MAX_ENGINE_ARGS} characters, without control characters")
     elif "engine_args" in r and isinstance(r.get("gpus"), list):
@@ -160,7 +177,7 @@ def check_row(r, err):
 
 ROW_ORDER = ("submitter", "date", "commit", "engine_version", "preset", "model", "gpus", "ram_gib", "cpu", "ram_gbps", "os",
              "quant", "kv", "ple_io", "prefill_16k_tps", "prefill_64k_tps", "decode_tps", *TEST_TPS, *TEST_ACCEPT, *TEST_DRAFT,
-             "engine_args", "notes")
+             *SSD_EXPERT_KEYS, "engine_args", "notes")
 GPU_ORDER = ("name", "vram_gib", "power_w", "pcie", "h2d_gbps", "sm_mhz", "mem_mhz")
 RUNS_DIR = "runs"
 PRESET_FILE = "preset.json"

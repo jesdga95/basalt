@@ -34,6 +34,7 @@ class Dialect:
     call_newlines = 2                       # newlines the model writes between its thinking and a call
     image_pad = "<|image_pad|>"             # the prompt token that stands for one row of an image's embeddings
     image_start = "<|vision_start|>"        # the token an image's pad run follows ("" : every pad is an image row)
+    image_end = ""                          # optional closing token; when set, streaming wrappers must close after the pad run
     video_pad = ""                          # the prompt token for one row of a video group ("": the model reads no video)
     video_marker = ""                       # what the template writes for a video, replaced by video_text
     video_max_tokens = 0                    # one video's merged tokens when --video-max-tokens is not given (0: the server's)
@@ -104,6 +105,9 @@ class Dialect:
     def configure_tool_calls(self, parser, force: str | None, parallel: bool = True) -> None:
         """Pass request-level tool-call constraints (`force`, `parallel`) to `parser`."""
 
+    def configure_streaming(self, parser, stream_tool_args: bool = False) -> None:
+        """Pass optional streaming behavior to a parser."""
+
     def literal_tags(self, controls) -> dict[str, str]:
         """Texts that stay plain text inside a message, with the private-use mark standing for each while the
         prompt is rendered."""
@@ -121,6 +125,10 @@ class Dialect:
     def forced_opening(self, name: str | None) -> str:
         """The text that opens a call to tool `name` (None: any tool), for a forced tool choice."""
         raise NotImplementedError
+
+    def required_opening(self, tools: list[dict], encode) -> str:
+        """The opening when the grammar requires a call and the model chooses among several tools."""
+        return self.forced_opening(None)
 
     def unguarded_opening(self, name: str, tools: list[dict]) -> str:
         """The opening for a named tool when no grammar constrains the continuation."""

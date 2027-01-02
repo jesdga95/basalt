@@ -65,6 +65,8 @@ Protocol (one line each):
     `ERR media rows needed <place,...>` asks for the records of those this request has to read again.
     `ENCV <video> <out> [k=v ...]`: one `ENC OK <groups> <nx> <ny> <ms> <time,...>`, or `ENC ERR`. At start a
     `VIDEO on|off ...` line says whether the encoder reads video.
+    `INFO encode_yields=1`: after `EYIELD` an encode may end early with `ENC YIELDED <n>`, `n` the images answered or the
+    video's groups written so far. The server asks for the other images, or for the same video with `from=<n>`.
   * Requests share one pipe, serialized by the service FIFO (batch: by the `ctl` lock).
 """
 from __future__ import annotations
@@ -430,6 +432,7 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
         0xC00000FD: "STATUS_STACK_OVERFLOW",
         0xC0000135: "STATUS_DLL_NOT_FOUND",
         0xC000013A: "STATUS_CONTROL_C_EXIT",
+        0xC0000142: "STATUS_DLL_INIT_FAILED",
         0xC0000374: "STATUS_HEAP_CORRUPTION",
         0xC0000409: "STATUS_STACK_BUFFER_OVERRUN",
         0xE06D7363: "C++ exception",
