@@ -376,7 +376,7 @@ class GpuChoice(unittest.TestCase):
         e.lines, e.batch, e.ended, e.unloaded = q.Queue(), 0, False, False
         e.proc = SimpleNamespace(poll=lambda: None)
         sent = []
-        e._send = sent.append
+        e._send = lambda text, **_: sent.append(text)
         for line in ("ENC OK 64 8 8 12\n", "ENC OK 16 4 4 3\n"):
             e.lines.put(line)
         self.assertEqual(e.encode_images([("/a", "/a.sve"), ("/b", "/b.sve")]), ["OK 64 8 8 12", "OK 16 4 4 3"])
