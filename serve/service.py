@@ -516,10 +516,11 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                         with self.status_lock:
                                             st["reused"] = min(int(run_last["reused"]), len(ids))
                                 last_print = self._progress(last_print, st=st)
-                                for ev in _coalesce(evs, not more_now):
+                                evs_out = _coalesce(evs, not more_now)
+                                for ev in evs_out:
                                     if ev.kind == "reasoning":
                                         reasoning_parts.append(ev.text or "")
-                                for ev in _coalesce(evs, not more_now):
+                                for ev in evs_out:
                                     yield "event", ev
                                 if evs:
                                     last_out = time.monotonic()
