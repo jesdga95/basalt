@@ -407,7 +407,8 @@ void Session::decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t*
         bk::moe_plan(ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_,
                      ex.tally(mw.layer));
     }
-    bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
+    const ExpertLayer& el = m_.pack().experts[(size_t) mw.layer];
+    bk::NativeExpertLayout L = bk::native_expert_layout(el.gu_type, el.d_type, LT, g_.n_ff_exp);
     bk::native_expert_gateless(L, g_.clamp);
     L.colmajor_down = m_.tier() && m_.tier()->fmt(mw.layer).sparse_down;
     L.down_sectors = m_.tier() && m_.tier()->fmt(mw.layer).down_sectors;

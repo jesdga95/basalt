@@ -402,9 +402,18 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         basalt::log::info("basalt mistral5", "draft head: a 2-bit copy of its %lld rows, %.0f MiB", (long long) dv,
                           (double) basalt::kernels::mx_screen_bytes((int) E, dv) / (1 << 20));
     }
-    for (const ExpertLayer& el : pack_.experts)
-        if (el.blob_bytes != (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17)
-            return fail("experts.layout: a blob is not an MXFP4 [up | down] expert of the geometry");
+    bool all_mxfp4 = true;
+    for (const ExpertLayer& el : pack_.experts) {
+        basalt::kernels::NativeExpertLayout L = basalt::kernels::native_expert_layout(el.gu_type, el.d_type, g.n_latent, g.n_ff_exp);
+        basalt::kernels::native_expert_gateless(L, g.clamp);
+        if (el.blob_bytes != L.bytes)
+            return fail("experts.layout: blob size mismatch for layer types " + std::to_string(el.gu_type) + "/" +
+                        std::to_string(el.d_type) + " (got " + std::to_string(el.blob_bytes) + ", expected " +
+                        std::to_string(L.bytes) + ")");
+        if (el.gu_type != 39 || el.d_type != 39) all_mxfp4 = false;
+    }
+    if (!all_mxfp4)
+        basalt::log::info("basalt mistral5", "experts: non-MXFP4 GGUF expert layout enabled (generic CUDA + CPU kernels)");
 
     // [vision] the encoder's weights in page-locked RAM; an encode borrows its buffers from the expert tier's slots
     if (req.vision) {
@@ -549,9 +558,12 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
         s.host.bytes = [kv_host] { return kv_host; };
         reads.planned_ram_bytes += kv_host;
     }
-    s.sparse_down = true;
+    bool all_mxfp4 = true;
+    for (const ExpertLayer& el : pack_.experts)
+        if (el.gu_type != 39 || el.d_type != 39) all_mxfp4 = false;
+    s.sparse_down = all_mxfp4;
     // The final layer is the drafter. Its weights keep the pack layout.
-    if (slots_ == 1 && mtp_ && req.gpus.cards.size() <= 1 && g.n_moe == 28 && layers == g.n_moe + 1 &&
+    if (all_mxfp4 && slots_ == 1 && mtp_ && req.gpus.cards.size() <= 1 && g.n_moe == 28 && layers == g.n_moe + 1 &&
         g.n_expert == 512 && g.n_used == 10 && (req.expert_cache <= 0 || req.diag_tier_frozen))
         s.mxfp4_sector_layers = g.n_moe;
     if (req.gpus.cards.size() <= 1 && req.expert_cache <= 0 && !req.diag_tier_frozen &&

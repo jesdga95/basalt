@@ -90,7 +90,7 @@ struct TierExperts::Impl {
     std::vector<cpu::ExpertJobMulti> jobs;
     std::vector<int> job_of;
     std::vector<int> job_miss;           // [pairs] a job's expert among the layer's distinct ones off the cards
-    kernels::NativeExpertLayout layout{};   // the card's experts' kernels, which a second card runs too (same bits)
+    std::vector<kernels::NativeExpertLayout> layouts;   // per-layer layout for peer launches
     std::vector<int32_t> kind;              // [pairs] a visit's pairs the second card computes (2)
     std::vector<uint8_t> peer_ran;          // [card] a launch of this visit is outstanding on it
     std::thread server;
@@ -159,7 +159,7 @@ struct TierExperts::Impl {
             }
             if (!any) continue;
             std::string err;
-            if (!ps[c]->launch_layout(layer, layout, x_m, ids_m, rows, k, kind.data(), err, out_m, rows <= kRows)) {
+            if (!ps[c]->launch_layout(layer, layouts[(size_t) layer], x_m, ids_m, rows, k, kind.data(), err, out_m, rows <= kRows)) {
                 fail("the second card: " + err);
                 return;
             }
@@ -471,8 +471,12 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.routes.reset(tab_n);
     p.peer_card.assign(tab_n, -1);
     p.peer_ran.assign(tier.peers().size(), 0);
-    p.layout = kernels::native_expert_layout(39, 39, g.n_latent, g.n_ff_exp);
-    kernels::native_expert_gateless(p.layout, g.clamp);
+    p.layouts.reserve(m.pack().experts.size());
+    for (const ExpertLayer& el : m.pack().experts) {
+        kernels::NativeExpertLayout L = kernels::native_expert_layout(el.gu_type, el.d_type, g.n_latent, g.n_ff_exp);
+        kernels::native_expert_gateless(L, g.clamp);
+        p.layouts.push_back(L);
+    }
     p.blob.assign(tab_n, nullptr);
     p.jobs.resize((size_t) p.pairs);
     p.job_of.assign((size_t) g.n_expert, -1);

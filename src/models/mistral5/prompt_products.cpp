@@ -10,6 +10,7 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/log.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
@@ -190,9 +191,30 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
     mx::run(dn, st);
 }
 
+namespace {
+void* g_tail_xq = nullptr;
+size_t g_tail_xq_cap = 0;
+}  // namespace
+
 void PromptPath::quantize_latent(const float* lat, int rows, cudaStream_t st) {
-    const int LT = m_.geo().n_latent;
+    const Geometry& g = m_.geo();
+    const int LT = g.n_latent;
     mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
+    if (rows * g.n_used <= bk::kPlanMaxPairs) {
+        bool all_mxfp4 = true;
+        for (const ExpertLayer& el : m_.pack().experts)
+            if (el.gu_type != 39 || el.d_type != 39) all_mxfp4 = false;
+        if (!all_mxfp4) {
+            const size_t need = (size_t) rows * (size_t) (LT / 32) * 36u;
+            if (need > g_tail_xq_cap) {
+                if (g_tail_xq) cudaFree(g_tail_xq);
+                g_tail_xq_cap = need;
+                if (cudaMalloc(&g_tail_xq, g_tail_xq_cap) != cudaSuccess)
+                    throw std::runtime_error("mistral5 prompt tail: q8_1 alloc failed");
+            }
+            bk::quantize_q8_1_rows(lat, rows, LT, g_tail_xq, st);
+        }
+    }
 }
 
 void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st, bool lat_ready) {
@@ -201,10 +223,163 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     if (!lat_ready) quantize_latent(lat, rows, st);
     if (staging_ && routed_) return experts_routed(l, lat, ids, rows, out, st);
     if (staging_) cudaStreamWaitEvent(st, copied_[l % banks_], 0);
-    const bool colmajor_dn = m_.tier() && m_.tier()->fmt(l).sparse_down;
-    expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
-                    reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, ids, rows,
-                    (int64_t) rows * g.n_used, out, st, colmajor_dn, m_.tier() && m_.tier()->fmt(l).down_sectors);
+
+    const ExpertLayer& el = m_.pack().experts[(size_t) l];
+    if (el.gu_type != 39 || el.d_type != 39) {
+        const int LT = g.n_latent, F = g.n_ff_exp, k = g.n_used;
+        auto align256 = [](size_t b) { return (b + 255) & ~(size_t) 255; };
+        const size_t avail = ExpertBufs::hidden_bytes(g, rows_);
+        // For small tail chunks (rows * k <= kPlanMaxPairs), skip MXFP8 expansion and read
+        // the compressed experts directly once via native_expert_grouped.
+        const int pairs = rows * k;
+        if (pairs <= bk::kPlanMaxPairs && g_tail_xq) {
+            bk::NativeExpertLayout Ll = bk::native_expert_layout(el.gu_type, el.d_type, LT, F);
+            bk::native_expert_gateless(Ll, g.clamp);
+            const size_t off_start = align256((size_t) pairs * sizeof(unsigned long long));
+            const size_t off_ng = off_start + align256((size_t) (pairs + 2) * sizeof(int32_t));
+            const size_t off_scr = off_ng + 256;
+            const size_t need = off_scr + bk::native_expert_scratch_bytes(Ll, pairs);
+            if (need <= avail) {
+                uint8_t* base = static_cast<uint8_t*>(eb_.xq_h);
+                auto* grp_ptr = reinterpret_cast<unsigned long long*>(base);
+                auto* grp_start = reinterpret_cast<int32_t*>(base + off_start);
+                auto* ng = reinterpret_cast<int32_t*>(base + off_ng);
+                void* scr = base + off_scr;
+                bk::moe_plan(ids, rows, k, NE,
+                             reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
+                             grp_ptr, grp_start, ng, eb_.dst, eb_.tok, st);
+                bk::native_expert_grouped(Ll, grp_ptr, grp_start, ng, eb_.dst, eb_.tok,
+                                          std::min(pairs, NE), pairs, g_tail_xq, scr, out, st,
+                                          std::min(pairs, NE));
+                if (l == 0) pass_rows_ += rows;
+                if (staging_ && !hold_ && l + 1 == g.n_moe && pass_timed_ &&
+                    cudaEventRecord(pass_ev_[1], st) == cudaSuccess)
+                    timed_rows_ = pass_rows_;
+                if (staging_ && !hold_) {
+                    cudaEventRecord(done_[l % banks_], st);
+                    if (l + 1 < g.n_moe) {
+                        std::string err;
+                        if (!issue(l + 1, rows, st, err)) throw std::runtime_error(err);
+                    }
+                }
+                return;
+            }
+        }
+        // Non-MXFP4 GGUF expert layer: dequantize small L2-resident batches of experts to block_mxfp8 and run
+        // FP8 block-scaled tensor cores with the fused relu2 -> MXFP8 epilogue.
+        struct MxDeqScratch {
+            int32_t* h_bounds = nullptr;
+            int32_t* h_b_loc = nullptr;
+            int32_t* d_b_loc = nullptr;
+            int ne_cap = 0;
+            enum { kSlots = 64 };
+            void ensure(int ne) {
+                if (ne > ne_cap) {
+                    if (h_bounds) cudaFreeHost(h_bounds);
+                    if (h_b_loc) cudaFreeHost(h_b_loc);
+                    if (d_b_loc) cudaFree(d_b_loc);
+                    ne_cap = ne;
+                    const size_t stride = (size_t) (ne_cap + 1) * sizeof(int32_t);
+                    if (cudaHostAlloc((void**) &h_bounds, stride, cudaHostAllocDefault) != cudaSuccess ||
+                        cudaHostAlloc((void**) &h_b_loc, stride * kSlots, cudaHostAllocDefault) != cudaSuccess ||
+                        cudaMalloc(&d_b_loc, stride * kSlots) != cudaSuccess)
+                        throw std::runtime_error("mistral5 prompt mx-deq: bounds alloc failed");
+                }
+            }
+        };
+        static MxDeqScratch ms;
+        constexpr int target_nb = 16;
+        const size_t mat_bytes = (size_t) F * (size_t) (LT / 128) * 132u;
+        const size_t kStride = align256(mat_bytes);
+        const int max_nb_by_mem = (int) ((avail / 2) / kStride);
+        const int nb_cap = std::max(1, std::min(target_nb, max_nb_by_mem));
+        if ((size_t) nb_cap * kStride + align256(mx::act_bytes(1, F)) > avail)
+            throw std::runtime_error("mistral5 prompt mx-deq: scratch exceeds hidden_bytes");
+
+        uint8_t* w_buf = static_cast<uint8_t*>(eb_.xq_h);
+        const size_t w_buf_bytes = align256((size_t) nb_cap * kStride);
+        uint8_t* relu2_buf = w_buf + w_buf_bytes;
+        const size_t relu2_cap = avail - w_buf_bytes;
+
+        ms.ensure(NE);
+        bk::moe_sort(ids, rows, k, NE, eb_.sort_scr, eb_.bounds, eb_.tok, eb_.dst, nullptr, st);
+        cudaMemcpyAsync(ms.h_bounds, eb_.bounds, (size_t) (NE + 1) * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+        if (cudaStreamSynchronize(st) != cudaSuccess)
+            throw std::runtime_error("mistral5 prompt mx-deq: bounds sync failed");
+
+        int slot_i = 0;
+        for (int e0 = 0; e0 < NE;) {
+            if (ms.h_bounds[e0] == ms.h_bounds[e0 + 1]) { ++e0; continue; }
+            int e1 = e0;
+            while (e1 < NE && e1 - e0 < nb_cap) {
+                const int next_cnt = ms.h_bounds[e1 + 1] - ms.h_bounds[e0];
+                if (e1 > e0 && mx::act_bytes(next_cnt, F) > relu2_cap) break;
+                ++e1;
+            }
+            const int r_start = ms.h_bounds[e0];
+            const int cnt = ms.h_bounds[e1] - r_start;
+            const int nb = e1 - e0;
+            if (cnt > 0) {
+                if (mx::act_bytes(cnt, F) > relu2_cap)
+                    throw std::runtime_error("mistral5 prompt mx-deq: single expert exceeded relu2 scratch");
+                if (slot_i > 0 && slot_i % MxDeqScratch::kSlots == 0) cudaStreamSynchronize(st);
+                const int sidx = slot_i % MxDeqScratch::kSlots;
+                int32_t* h_bl = ms.h_b_loc + (size_t) sidx * (NE + 1);
+                int32_t* d_bl = ms.d_b_loc + (size_t) sidx * (NE + 1);
+                for (int j = 0; j <= nb; ++j) h_bl[j] = ms.h_bounds[e0 + j] - r_start;
+                cudaMemcpyAsync(d_bl, h_bl, (size_t) (nb + 1) * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+                mx::plan_blocks(d_bl, nb, eb_.blk, st);
+
+                bk::iq_dequant_experts_mxfp8(el.gu_type,
+                                             reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE + e0),
+                                             0, nb, F, LT, w_buf, kStride, st);
+
+                mx::Product up;
+                up.base = w_buf;
+                up.stride = kStride;
+                up.w_rows = F;
+                up.w_cols = LT;
+                up.n = nb;
+                up.act = route_act_;
+                up.act_rows = rows;
+                up.bounds = d_bl;
+                up.blk_off = eb_.blk;
+                up.blocks = mx::max_blocks(cnt, nb);
+                up.ids = eb_.tok + r_start;
+                up.relu2_act = relu2_buf;
+                up.relu2_rows = cnt;
+                up.relu2_cap = g.clamp;
+                mx::run(up, st);
+
+                bk::iq_dequant_experts_mxfp8(el.d_type,
+                                             reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE + e0),
+                                             0, nb, LT, F, w_buf, kStride, st);
+
+                mx::Product dn;
+                dn.base = w_buf;
+                dn.stride = kStride;
+                dn.w_rows = LT;
+                dn.w_cols = F;
+                dn.n = nb;
+                dn.act = relu2_buf;
+                dn.act_rows = cnt;
+                dn.bounds = d_bl;
+                dn.blk_off = eb_.blk;
+                dn.blocks = mx::max_blocks(cnt, nb);
+                dn.dst_ids = eb_.dst + r_start;
+                dn.dst = out;
+                dn.ld_dst = LT;
+                mx::run(dn, st);
+                ++slot_i;
+            }
+            e0 = e1;
+        }
+    } else {
+        const bool colmajor_dn = m_.tier() && m_.tier()->fmt(l).sparse_down;
+        expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
+                        reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, ids, rows,
+                        (int64_t) rows * g.n_used, out, st, colmajor_dn, m_.tier() && m_.tier()->fmt(l).down_sectors);
+    }
     if (l == 0) pass_rows_ += rows;
     if (staging_ && !hold_ && l + 1 == g.n_moe && pass_timed_ && cudaEventRecord(pass_ev_[1], st) == cudaSuccess) timed_rows_ = pass_rows_;
     if (staging_ && !hold_) {
