@@ -21,7 +21,7 @@ for the drafter. The directory needs only `config.json`, `model.safetensors.inde
 `--mmproj` for text only. A standalone drafter GGUF also works with [`--dspark`](../model-file/deepseek.md#deepseek-pack).
 
 1017 packs on [Hugging Face](https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt), built from Unsloth's GGUFs:
-`DeepSeek-V4.1-Flash-1017-UD-IQ1_M` (about 260 GB) and `-UD-IQ2_XXS` (about 285 GB, closer to BF16, slower when experts spill to disk). Its layout and the DSpark section: [model file](../model-file/deepseek.md#deepseek-pack).
+`DeepSeek-V4.1-Flash-1017-UD-IQ1_M.basalt` (about 260 GB) and `DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS.basalt` (about 285 GB, closer to BF16, slower when experts spill to disk). Its layout and the DSpark section: [model file](../model-file/deepseek.md#deepseek-pack).
 
 Unsloth's `-UD-Q2_K_XL` (about 343 GB, MXFP4 and IQ3_S down experts, a Q5_K Engram table) has no published pack; it converts
 from the GGUF and is the closest to BF16 ([precision](../precision/deepseek41.md#against-the-bf16-reference)):
@@ -37,7 +37,7 @@ layout and payload bounds, matches its token IDs when it carries a token table, 
 target layers declared by the target to agree with the drafter. Attaching a drafter with `--into` checks the same
 fields against the destination pack. BF16 and MXFP8 projections are supported, including `fc.weight`.
 
-An NVFP4 pack, `DeepSeek-V4.1-Flash-1017-NVFP4` (about 428 GB, made from NVIDIA's NVFP4 checkpoint), loads too: NVFP4
+An NVFP4 pack, `DeepSeek-V4.1-Flash-1017-NVFP4.basalt` (about 428 GB, made from NVIDIA's NVFP4 checkpoint), loads too: NVFP4
 routed experts, the FP8 projections as Q8_0, the MXFP4 Engram table (a UD set's Engram may be IQ4_NL, Q2_0, Q4_K,
 Q5_K, Q6_K, MXFP4 or MXFP8). It is meant for
 machines whose RAM holds most of its experts (about 320 GB or more); with less, most experts are read from the SSD and decode
@@ -62,7 +62,7 @@ STQ-Trellis (`PAIR1`, `experts.layout` v8) packs use Hadamard-rotated trellis co
 | `DeepSeek-V4.1-Flash-1214-STQ-3.250bpw.basalt` | 3.25 | 374.4 GiB | ~217 GiB | 256 GB+ / multi-GPU |
 | `DeepSeek-V4.1-Flash-1214-STQ-2.750bpw.basalt` | 2.75 | 342.8 GiB | ~185 GiB | 192 to 256 GB |
 | `DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt` | 2.25 | 311.1 GiB | ~154 GiB | 192 GB |
-| `DeepSeek-V4.1-Flash-1214-STQ-1.750bpw.basalt` | 1.75 | 279.5 GiB | 122.1 GiB | 128 to 192 GB (Linux) |
+| `DeepSeek-V4.1-Flash-1214-STQ-1.750bpw-v2.basalt` | 1.75 | 279.5 GiB | 122.1 GiB | 128 to 192 GB (Linux) |
 
 **1017 checkpoint packs** — Q8_0 trunk, Q6_K output head, Q5_K Engram table (read from disk), Q8_0 DSpark drafter and vision projector. Published on [Hugging Face](https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1017-STQ-Basalt) ([precision](../precision/deepseek41.md#against-the-bf16-reference)):
 
