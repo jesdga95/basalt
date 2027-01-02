@@ -54,7 +54,8 @@ struct RunArgs {
     int64_t n_ff = 0;                 ///< expert intermediate width (multiple of 128)
     int64_t cap_rows = kCapRows;      ///< row capacity the scratch buffer was sized for
     int max_group = kMaxGroup;        ///< expert capacity the scratch buffer was sized for
-    const float* x = nullptr;         ///< [T, n_embd] FP32 token activations
+    const float* x = nullptr;         ///< [T, n_embd] FP32 token activations (mutually exclusive with x_f16)
+    const uint16_t* x_f16 = nullptr;  ///< optional [T, n_embd] FP16 token activations (used when x == nullptr)
     const int32_t* src_ids = nullptr; ///< [rows_total] absolute row -> token index in `x`
     float* dm = nullptr;              ///< [rows_total, n_embd] FP32 output rows
     float* h_out = nullptr;           ///< optional [rows_total, n_ff] FP32 SwiGLU rows (for routed adapters)

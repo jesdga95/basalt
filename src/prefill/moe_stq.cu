@@ -267,12 +267,12 @@ __global__ void __launch_bounds__(32) stq_moe_write_batch_kernel(BatchParam p, E
 
 // ---- Stage 1: dual gate+up input Hadamard-128 (4 warps = 4 tokens in parallel, 1 barrier) + coalesced STG.128 -----
 
-template<int T_TILE>
+template<int T_TILE, bool X_F16>
 __device__ __forceinline__ void in_stage(unsigned bx, unsigned by, unsigned bz, unsigned tx,
                                          __half (*sm_hi)[8][4][16], const Expert* __restrict__ descs,
                                          const TileWork* __restrict__ work, const int32_t* __restrict__ src_ids,
-                                         const float* __restrict__ x, __half* __restrict__ hi, float* __restrict__ inv,
-                                         int n_embd, int n_ff) {
+                                         const float* __restrict__ x, const uint16_t* __restrict__ x_f16,
+                                         __half* __restrict__ hi, float* __restrict__ inv, int n_embd, int n_ff) {
     bk::pdl_wait();
     bk::pdl_launch_dependents();
     const int tid = (int) by;
@@ -299,7 +299,15 @@ __device__ __forceinline__ void in_stage(unsigned bx, unsigned by, unsigned bz, 
         const float2 su1 = __half22float2(vec2[(n_embd + n_ff + i0 + 2) >> 1]);
 
         const int tok = src_ids[tw.row0 + lt0 + warp];
-        const float4 xv = *reinterpret_cast<const float4*>(x + (size_t) tok * (size_t) n_embd + (size_t) i0);
+        float4 xv;
+        if constexpr (X_F16) {
+            const uint2 h4 = *reinterpret_cast<const uint2*>(x_f16 + (size_t) tok * (size_t) n_embd + (size_t) i0);
+            const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&h4.x));
+            const float2 hi2 = __half22float2(*reinterpret_cast<const __half2*>(&h4.y));
+            xv = make_float4(lo.x, lo.y, hi2.x, hi2.y);
+        } else {
+            xv = *reinterpret_cast<const float4*>(x + (size_t) tok * (size_t) n_embd + (size_t) i0);
+        }
 
         float vg[4] = {xv.x * sg0.x, xv.y * sg0.y, xv.z * sg1.x, xv.w * sg1.y};
         float vu[4] = {xv.x * su0.x, xv.y * su0.y, xv.z * su1.x, xv.w * su1.y};
@@ -341,13 +349,14 @@ __device__ __forceinline__ void in_stage(unsigned bx, unsigned by, unsigned bz, 
     }
 }
 
-template<int T_TILE>
+template<int T_TILE, bool X_F16>
 __global__ void __launch_bounds__(kHad) stq_moe_in_kernel(const Expert* descs, const TileWork* work,
-                                                          const int32_t* src_ids, const float* x, __half* hi,
-                                                          float* inv, int n_embd, int n_ff) {
+                                                          const int32_t* src_ids, const float* x,
+                                                          const uint16_t* x_f16, __half* hi, float* inv, int n_embd,
+                                                          int n_ff) {
     alignas(16) __shared__ __half sm_hi[2][8][4][16];
-    in_stage<T_TILE>(blockIdx.x, blockIdx.y, blockIdx.z, threadIdx.x, sm_hi, descs, work, src_ids, x, hi, inv, n_embd,
-                     n_ff);
+    in_stage<T_TILE, X_F16>(blockIdx.x, blockIdx.y, blockIdx.z, threadIdx.x, sm_hi, descs, work, src_ids, x, x_f16, hi,
+                            inv, n_embd, n_ff);
 }
 
 // ---- Stage 2: 4-warp band-pair WS8 / WS16 / WS32 / WS64 (0 bar.sync inside K-loop) --------------------------------
@@ -698,8 +707,13 @@ void launch_pipeline(const BatchParam& bp, int total_tiles, const ScratchView& s
     ck("write_batch");
 
     bk::PdlScope pdl(true, /*first_plain=*/false);
-    bk::launch_pdl(stq_moe_in_kernel<T_TILE>, grd_in, dim3(kHad), 0, st, sc.descs, sc.work, a.src_ids, a.x, sc.hi,
-                   sc.inv, n_embd, n_ff);
+    if (a.x != nullptr) {
+        bk::launch_pdl(stq_moe_in_kernel<T_TILE, false>, grd_in, dim3(kHad), 0, st, sc.descs, sc.work, a.src_ids, a.x,
+                       nullptr, sc.hi, sc.inv, n_embd, n_ff);
+    } else {
+        bk::launch_pdl(stq_moe_in_kernel<T_TILE, true>, grd_in, dim3(kHad), 0, st, sc.descs, sc.work, a.src_ids,
+                       nullptr, a.x_f16, sc.hi, sc.inv, n_embd, n_ff);
+    }
     ck("in");
 
     if constexpr (T_TILE == 8) {
@@ -798,6 +812,10 @@ void run(const Batch& b, const RunArgs& a, void* stream) {
     if (b.n > kMaxGroup || b.n > a.max_group) {
         basalt::log::error("basalt", "prefill stq: batch size %d exceeds limit %d", b.n,
                            std::min(kMaxGroup, a.max_group));
+        std::exit(1);
+    }
+    if (a.x == nullptr && a.x_f16 == nullptr) {
+        basalt::log::error("basalt", "prefill stq: missing input activation pointer (x and x_f16 both null)");
         std::exit(1);
     }
     if (a.n_embd <= 0 || a.n_ff <= 0 || a.n_embd % kHad != 0 || a.n_ff % kHad != 0) {

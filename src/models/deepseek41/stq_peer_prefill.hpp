@@ -62,6 +62,9 @@ public:
     bool has_reduce() const;
     /// True when open() fell back to half-size FP16 activations (`d_x_`) on tight peer VRAM (callers must pass `x_f16_main`).
     bool fp16_x_only() const;
+    /// True when the peer card can execute STQ-PAIR1 experts via fused on-the-fly block-MMA (`moe_stq`), which
+    /// natively consumes FP16 activations at all row counts.
+    bool supports_pair1() const;
 
     /// Launches one layer asynchronously on an internal worker thread (one persistent worker thread created in open(),
     /// joined in close() — never spawn a fresh std::thread per layer!).
@@ -69,8 +72,9 @@ public:
     /// Copies `experts` metadata and all `tok` indices synchronously into internal pinned staging BEFORE returning,
     /// so caller vectors may be destroyed right after `run()` returns.
     /// Writes each expert's output rows to `dst_main + e.out_off * n_embd` on main_device.
-    /// When `x_f16_main` is non-null and every expert in `experts` uses the large FP16 GEMM path (> 24 rows),
-    /// transfers pre-converted FP16 activations (half the P2P copy volume) and gathers directly in FP16.
+    /// When `x_f16_main` is non-null and every expert in `experts` uses either the fused PAIR1 path (any row count) or
+    /// the legacy FP16 GEMM path (> 24 rows), transfers pre-converted FP16 activations (half the copy volume) and reads
+    /// them directly in FP16 on the peer card.
     /// When `w_main` is non-null (`w_len > 0`) and `has_reduce()` is true, accumulates weighted expert outputs on the
     /// peer card into a single [n_tokens][n_embd] FP32 buffer and copies only that reduced buffer to `dst_main` at the
     /// end of the layer (cutting P2P return volume by up to K/2 and avoiding H2D/P2P PCIe contention).
