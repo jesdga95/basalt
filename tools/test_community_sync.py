@@ -8,7 +8,9 @@ import io
 import json
 import os
 import re
+import subprocess
 import sys
+import tempfile
 import unittest
 import urllib.error
 from pathlib import Path
@@ -39,49 +41,110 @@ class FakeR2:
         self.objects[(bucket, key)] = body
 
 
-class Rows(unittest.TestCase):
-    def test_run_rows_are_the_files(self):
-        runs = real_runs()
-        out = cs.run_rows(runs)
-        self.assertEqual(len(out), len(runs))
-        for (rel, row), (i, model, data) in zip(runs, out):
-            self.assertEqual((i, model, json.loads(data)), (Path(rel).stem, row["model"], cs.stored_row(row)))
-            self.assertNotIn("\n", data)
-
-    def test_unknown_quant_is_stored_capitalised(self):
-        self.assertEqual(cs.stored_row({"model": "m", "quant": "unknown"})["quant"], "Unknown")
-        row = {"model": "m", "quant": "NVFP4"}
-        self.assertIs(cs.stored_row(row), row)
-
-    def test_run_rows_rejects_nonfinite(self):
-        with self.assertRaises(ValueError):
-            cs.run_rows([("runs/m/0123456789ab.json", {"model": "m", "decode_tps": float("inf")})])
-        with self.assertRaises(ValueError):
-            cs.run_rows([("runs/m/0123456789ab.json", {"model": "m", "decode_tps": float("nan")})])
-
-
 class Snapshot(unittest.TestCase):
     def test_ordered_by_date_then_id(self):
-        rows = [("b", "m", '{"date":"2026-02-01"}'), ("c", "m", '{"date":"2026-01-01"}'), ("a", "m", '{"date":"2026-02-01"}'),
-                ("d", "m", '{}')]
+        rows = [{"run_id": "b", "date": "2026-02-01"}, {"run_id": "c", "date": "2026-01-01"},
+                {"run_id": "a", "date": "2026-02-01"}, {"run_id": "d"}]
         self.assertEqual(json.loads(cs.snapshot(PRESET, rows)),
-                         {"preset": PRESET, "runs": [{}, {"date": "2026-01-01"}, {"date": "2026-02-01"}, {"date": "2026-02-01"}]})
+                         {"preset": PRESET, "runs": [rows[3], rows[1], rows[2], rows[0]]})
         self.assertEqual(cs.snapshot(PRESET, []), b'{"preset":"basalt-bench --community","runs":[]}')
 
-    def test_the_real_runs_each_once_unchanged(self):
+    def test_the_real_runs_each_once_with_their_file_ids(self):
         runs = real_runs()
-        snap = json.loads(cs.snapshot(PRESET, cs.run_rows(runs)))
+        sources = {rel: (f"docs/community/{rel}", "a" * 40) for rel, _ in runs}
+        rows = cs.run_rows(runs, sources)
+        body = cs.snapshot(PRESET, rows)
+        self.assertNotIn(b"\n", body)
+        snap = json.loads(body)
         self.assertEqual(snap["preset"], PRESET)
-        key = lambda r: json.dumps(r, sort_keys=True)  # noqa: E731
-        self.assertEqual(sorted(map(key, snap["runs"])), sorted(key(cs.stored_row(r)) for _, r in runs))
-        dates = [r.get("date") or "" for r in snap["runs"]]
-        self.assertEqual(dates, sorted(dates))
+        expected = sorted(runs, key=lambda pair: (pair[1]["date"], Path(pair[0]).stem))
+        for (rel, row), item in zip(expected, snap["runs"], strict=True):
+            self.assertEqual(item.pop("run_id"), Path(rel).stem)
+            self.assertEqual(item.pop("run_path"), f"docs/community/{rel}")
+            self.assertEqual(item.pop("submission_commit"), "a" * 40)
+            self.assertEqual(item, {**row, "quant": "Unknown"} if row["quant"] == "unknown" else row)
 
-    def test_sync_writes_the_one_object(self):
+    def test_unknown_quant_is_stored_capitalised(self):
+        rel = "runs/m/0123456789ab.json"
+        row = {"model": "m", "quant": "unknown"}
+        out = cs.run_rows([(rel, row)], {rel: (rel, "a" * 40)})
+        self.assertEqual(out[0]["quant"], "Unknown")
+        self.assertEqual(row["quant"], "unknown")
+
+    def test_snapshot_rejects_nonfinite(self):
+        for value in (float("inf"), float("nan")):
+            with self.assertRaises(ValueError):
+                cs.snapshot(PRESET, [{"run_id": "a", "decode_tps": value}])
+
+    def test_missing_submission_is_not_the_engine_commit(self):
+        with self.assertRaisesRegex(RuntimeError, "no submission commit"):
+            cs.run_rows([("runs/m/0123456789ab.json", {"commit": "0123456789"})], {})
+
+
+class History(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.runs = [(rel, {**row, "notes": "original result"}) for rel, row in real_runs()[:2]]
+
+    def git(self, *args):
+        return subprocess.check_output(["git", "-c", "user.name=test", "-c", "user.email=test@example.com",
+                                        "-c", "commit.gpgsign=false", *args], cwd=self.repo, text=True).strip()
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(tmp.name)
+        self.root = self.repo / cb.DEFAULT_DIR
+        self.git("init", "-q")
+        for rel, row in self.runs:
+            path = self.root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(cb.canonical_row(row), encoding="utf-8")
+        (self.root / cb.PRESET_FILE).write_text(cb.canonical_preset(PRESET), encoding="utf-8")
+        self.git("add", cb.DEFAULT_DIR)
+        self.git("commit", "-qm", "submit both runs")
+
+    def test_update_moves_only_the_edited_submission_link(self):
+        first = self.git("rev-parse", "HEAD")
+        (rel, row), (other, _) = self.runs
+        (self.root / rel).write_text(cb.canonical_row({**row, "notes": "updated result"}), encoding="utf-8")
+        self.git("commit", "-qam", "update one run")
+        update = self.git("rev-parse", "HEAD")
+        self.git("commit", "--allow-empty", "-qm", "unrelated change")
+
+        problems, runs = cb.check_dir(self.root)
+        self.assertEqual(problems, [])
         r2 = FakeR2()
-        rows = cs.run_rows(real_runs())
-        cs.sync(r2, PRESET, rows, log=lambda m: None)
-        self.assertEqual(r2.objects, {(cs.SNAPSHOT_BUCKET, cs.SNAPSHOT_KEY): cs.snapshot(PRESET, rows)})
+        cs.sync(r2, PRESET, cs.run_rows(runs, cs.run_sources(self.root)), log=lambda m: None)
+        self.assertEqual(list(r2.objects), [(cs.SNAPSHOT_BUCKET, cs.SNAPSHOT_KEY)])
+        snap = json.loads(r2.objects[cs.SNAPSHOT_BUCKET, cs.SNAPSHOT_KEY])
+        by_path = {r["run_path"]: r for r in snap["runs"]}
+        updated = by_path[f"docs/community/{rel}"]
+        self.assertEqual(updated["run_id"], Path(rel).stem)
+        self.assertEqual(updated["commit"], row["commit"])
+        self.assertEqual(updated["submission_commit"], update)
+        self.assertEqual(by_path[f"docs/community/{other}"]["submission_commit"], first)
+
+    def test_uncommitted_result_cannot_link_to_an_older_revision(self):
+        rel, row = self.runs[0]
+        (self.root / rel).write_text(cb.canonical_row({**row, "notes": "not submitted"}), encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "uncommitted"):
+            cs.run_sources(self.root)
+
+    def test_shallow_checkout_cannot_attribute_every_run_to_head(self):
+        self.git("commit", "--allow-empty", "-qm", "unrelated change")
+        self.git("clone", "-q", "--depth=1", self.repo.as_uri(), "shallow")
+        with self.assertRaisesRegex(RuntimeError, "shallow"):
+            cs.run_sources(self.repo / "shallow" / cb.DEFAULT_DIR)
+
+    def test_the_secret_never_reaches_the_output(self):
+        err = urllib.error.HTTPError("https://x", 403, "x", {"Authorization": SECRET}, io.BytesIO(b"<Error><Code>AccessDenied</Code></Error>"))
+        with mock.patch.dict(os.environ, ENV), mock.patch("builtins.print") as pr, \
+                mock.patch("urllib.request.urlopen", side_effect=err):
+            self.assertEqual(cs.main(["x", str(self.root)]), 1)
+        out = " ".join(str(c.args[0]) for c in pr.call_args_list)
+        self.assertIn("AccessDenied", out)
+        self.assertNotIn(SECRET, out)
 
 
 class Signing(unittest.TestCase):
@@ -165,21 +228,14 @@ class Main(unittest.TestCase):
                 mock.patch.object(cs, "R2", side_effect=AssertionError("called")):
             self.assertEqual(cs.main(["x", str(ROOT / "docs" / "nonexistent")]), 1)
 
-    def test_the_secret_never_reaches_the_output(self):
-        err = urllib.error.HTTPError("https://x", 403, "x", {"Authorization": SECRET}, io.BytesIO(b"<Error><Code>AccessDenied</Code></Error>"))
-        with mock.patch.dict(os.environ, ENV, clear=True), mock.patch("builtins.print") as pr, \
-                mock.patch("urllib.request.urlopen", side_effect=err):
-            self.assertEqual(cs.main(["x", str(ROOT / "docs" / "community")]), 1)
-        out = " ".join(str(c.args[0]) for c in pr.call_args_list)
-        self.assertIn("AccessDenied", out)
-        self.assertNotIn(SECRET, out)
-
 
 class Workflow(unittest.TestCase):
     text = (ROOT / ".github/workflows/community-sync.yml").read_text()
 
     def test_triggers(self):
-        self.assertRegex(self.text, r"push:\s+branches: \[main\]\s+paths:\s+- \"docs/community/runs/\*\*\"\s+- \"docs/community/preset.json\"")
+        self.assertRegex(self.text, r'push:\s+branches: \[main\]\s+paths:\s+- "docs/community/runs/\*\*"\s+'
+                                    r'- "docs/community/preset.json"\s+- "tools/community_sync.py"')
+        self.assertIn("fetch-depth: 0", self.text)
         self.assertIn("workflow_dispatch:", self.text)
         self.assertIn("github.ref == 'refs/heads/main'", self.text)
 

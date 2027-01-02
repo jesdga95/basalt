@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish the community run files as the snapshot the landing page serves (stdlib only).
+"""Publish the community run files as the snapshot the landing page serves (stdlib and Git, full checkout).
 
     community_sync.py [DIR]       DIR is docs/community by default
 
@@ -19,6 +19,7 @@ import hmac
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import urllib.error
@@ -36,24 +37,49 @@ ENV = ("R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "CLOUDFLARE_ACCOUNT_ID")
 RETRIES = 4
 
 
-def stored_row(row):
-    """The row as the snapshot holds it: the registry's label for a pack it could not identify is "Unknown", and a run
-    file from before that wrote it in lower case."""
-    return {**row, "quant": "Unknown"} if row.get("quant") == "unknown" else row
+def run_sources(root):
+    """Map each path relative to the community folder to its repo path and last change on main."""
+    def git(*args):
+        try:
+            return subprocess.run(["git", "-C", root, *args], capture_output=True, check=True, encoding="utf-8", timeout=60).stdout
+        except (OSError, subprocess.SubprocessError) as e:
+            raise RuntimeError(f"cannot read community run history: {e}") from e
+
+    shallow, prefix = git("rev-parse", "--is-shallow-repository", "--show-prefix").splitlines()
+    if shallow == "true":
+        raise RuntimeError("community sync needs full Git history; a shallow boundary looks like a submission")
+    if git("status", "--porcelain", "--", cb.RUNS_DIR):
+        raise RuntimeError("community run files have uncommitted changes")
+
+    # One newest-first walk for the whole folder. A rename adds the file at its new path.
+    history = git("log", "--first-parent", "--no-renames", "--relative", "--format=:%H", "--name-only", "--", cb.RUNS_DIR)
+    sources = {}
+    for line in history.splitlines():
+        if line.startswith(":"):
+            sha = line[1:]
+        elif line.startswith(cb.RUNS_DIR + "/") and line not in sources:
+            sources[line] = (prefix + line, sha)
+    return sources
 
 
-def run_rows(runs):
-    """[(id, model, data)] for the (relative path, row) pairs of check_benchmarks.check_dir: data is the row as compact JSON
-    (stored_row's)."""
-    return [(Path(rel).stem, row["model"], json.dumps(stored_row(row), ensure_ascii=False, separators=(",", ":"), allow_nan=False))
-            for rel, row in runs]
+def run_rows(runs, sources):
+    """Keep the benchmark's build commit. The filename identifies the setup, even for an older GPU layout."""
+    rows = []
+    for rel, row in runs:
+        if rel not in sources:
+            raise RuntimeError(f"no submission commit for {rel}")
+        path, sha = sources[rel]
+        data = {**row, "run_id": Path(rel).stem, "run_path": path, "submission_commit": sha}
+        if data.get("quant") == "unknown":
+            data["quant"] = "Unknown"
+        rows.append(data)
+    return rows
 
 
 def snapshot(preset, rows):
-    """The bytes the landing Worker serves for /api/runs: {"preset", "runs"}, the runs ordered by date and then id. Each
-    run is its stored JSON, unchanged."""
-    ordered = sorted(rows, key=lambda r: (json.loads(r[2]).get("date") or "", r[0]))
-    return ('{"preset":' + json.dumps(preset, ensure_ascii=False) + ',"runs":[' + ",".join(r[2] for r in ordered) + "]}").encode("utf-8")
+    """The bytes the landing Worker serves for /api/runs, ordered by date and then setup id."""
+    ordered = sorted(rows, key=lambda r: (r.get("date") or "", r["run_id"]))
+    return json.dumps({"preset": preset, "runs": ordered}, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
 
 def _hmac(key, msg):
@@ -147,7 +173,7 @@ def main(argv):
     preset = cb.loads_strict(cb.read_text(os.path.join(root, cb.PRESET_FILE)))["preset"]
     r2 = R2(os.environ["CLOUDFLARE_ACCOUNT_ID"], os.environ["R2_ACCESS_KEY_ID"], os.environ["R2_SECRET_ACCESS_KEY"])
     try:
-        sync(r2, preset, run_rows(runs))
+        sync(r2, preset, run_rows(runs, run_sources(root)))
     except RuntimeError as e:
         print(f"sync failed: {e}")
         return 1

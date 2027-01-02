@@ -14,10 +14,12 @@
 
 Release archives omit `docs/community/` and `tools/check_benchmarks.py`. Clone the repository at your release tag and pass `--community-dir CLONE/docs/community` to `basalt-bench --community`. Run the checker and commit the row from that clone, then open a pull request from your fork. The archive alone cannot submit a run.
 
-The row records the executable version (`engine_version`) and commit, the registered model name
+The row records the executable version (`engine_version`) and build revision (`commit`), the registered model name
 (`model`), the weight format (`quant`) and the KV cache format (`kv`). UD packs that mix expert
 block types use the UD tag in their name, for example `IQ2_XS`. A pack whose expert types were chosen by
 layer names them all, for example `Q6_K-Q5_K`. Compare rows for the same model.
+
+The build revision identifies the code that ran the benchmark, not the commit that submitted the result. In [the runs data](https://basaltllm.com/api/runs), `submission_commit` is the last commit that changed the run file (`run_path`). Its filename without `.json` is the setup's `run_id`, which stays the same when the result is updated or the list is reordered.
 
 The preset selects INT8 KV when the model supports it and does not mark it experimental. Otherwise it
 uses the model's registered community format: FP8 for DeepSeek and ERNIE-5.5-Flash, experimental
