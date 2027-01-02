@@ -125,9 +125,10 @@ private:
 
 #if defined(__linux__)
 namespace detail {
-/// True when Linux block device `major:minor` under `sysfs_root` (e.g. "/sys/dev/block") is a direct physical block
-/// device or an unencrypted md raid0/raid1/linear array (or partition thereof) over direct physical slaves.
-bool is_direct_physical_block_in(unsigned major, unsigned minor, const char* sysfs_root);
+/// Direct physical devices and their partitions qualify under either policy. Only Automatic also admits small
+/// bursts on md raid0/raid1/linear arrays whose members are all direct physical devices.
+bool is_direct_physical_block_in(unsigned major, unsigned minor, const char* sysfs_root,
+                                 ReadScheduling scheduling = ReadScheduling::Automatic);
 }  // namespace detail
 #endif
 
