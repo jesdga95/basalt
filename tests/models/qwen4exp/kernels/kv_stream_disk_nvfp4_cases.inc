@@ -304,6 +304,27 @@ int test_nvfp4_prefill_and_prefix_reuse(const std::string& dir) {
         ++bad;
     }
 
+    // A window at the flushed boundary has no work. If the first layer is already at a
+    // shorter prefix, the other layer can still need its tail read from disk.
+    {
+        const auto before = disk.counters();
+        bool rewound = true;
+        if (!disk.prepare_decode_pos(n_blocks * s.page_size, s.page_size, rewound, err) || rewound ||
+            disk.counters().disk_reads != before.disk_reads || disk.flushed_blocks(0) != n_blocks ||
+            disk.flushed_blocks(1) != n_blocks) {
+            std::fprintf(stderr, "  nvfp4 forward window changed the prefix: %s\n", err.c_str());
+            ++bad;
+        }
+        disk.rewind_blocks(0, n_blocks - 1);
+        const int64_t pos = (n_blocks - 1) * s.page_size + 1;
+        if (!disk.prepare_decode_pos(pos, s.page_size, rewound, err) || !rewound ||
+            disk.counters().disk_reads != before.disk_reads + 1 || disk.flushed_blocks(0) != n_blocks - 1 ||
+            disk.flushed_blocks(1) != n_blocks - 1) {
+            std::fprintf(stderr, "  nvfp4 missed a rewind on the second layer: %s\n", err.c_str());
+            ++bad;
+        }
+    }
+
     // 2. Partial tail block: prepare_decode_pos rewinds it to the ring, read back from the disk page.
     {
         const int64_t pos = (n_blocks - 2) * 4 + 2;   // inside block n_blocks - 2

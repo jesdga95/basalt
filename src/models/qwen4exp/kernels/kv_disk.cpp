@@ -512,8 +512,14 @@ bool KvDiskBacking::prepare_decode_pos(int64_t pos, int64_t page_size, bool& rew
     rewound = false;
     if (!wait_async_flush(err)) return false;
     if (!initialized_.load(std::memory_order_acquire) || pos < 0 || page_size <= 0) return true;
-    drain_prefetch();
     const int64_t blk = pos / page_size;
+    // NVFP4 has no read-ahead queue. A forward window needs no worker round trip after the
+    // stage flush above. A rewind on any layer still drains before touching the ring or file.
+    if (fmt_ == kKvQ4 && !has_error() &&
+        std::none_of(layers_.begin(), layers_.end(), [blk](const LayerState& l) {
+            return l.registered && blk < l.flushed_blocks;
+        })) return true;
+    drain_prefetch();
     const bool partial = (pos % page_size) != 0;
     for (int l = 0; l < n_layers_; ++l) {
         LayerState& L = layers_[(size_t) l];
