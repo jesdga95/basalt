@@ -383,7 +383,10 @@ wait for it, so steady traffic cannot hold it off. A later POST replaces a queue
 `400`. While the model sleeps, the reserve is kept and applied at the wake (`200 {"status": "asleep"}`), as when it is not loaded.
 `GET /v1/status` shows `vram.pending` (the queued reserve, or `null`), `vram.applied` and `vram.error` (the engine refused
 the queued one). With [several models loaded](configuration/models.md#several-models-loaded-at-once), every loaded model applies
-the reserve and the answer lists each one's in `models`.
+the reserve and the answer lists each one's in `models`. For a replica pool, the answer lists each GPU in `replicas`
+and returns `202` while any replica is pending. If a queued resize fails, the server cancels unstarted work for that
+pool and tries to restore the last reserves accepted by the whole pool. A newer accepted POST takes precedence.
+Check `vram.error` on the shown model for a refusal, including one on a secondary GPU.
 
 ## Flight recorder: `POST /v1/trace`
 
