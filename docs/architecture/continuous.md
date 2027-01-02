@@ -218,10 +218,14 @@ Other chunk widths, restored prefixes and media requests keep that grid as well.
 can shift a cut into an attention tile and change the next token.
 
 When MTP chats are already running on one integrated GPU, a cold text read of at least 16,384 rows
-can give them a window every 4,096 rows instead of 8,192. This reduces their longest pause at the
-cost of extra turns before the new reply. The experts must all be resident and the read must support
-8,192 rows. A shorter prompt, a restored prefix or a picture keeps the usual chunks. So does a split
-that would put a new tail below the expert cutoff or into the short-read windows.
+can give them a window every 4,096 rows instead of 8,192. The experts must all be resident and
+the read must support 8,192 rows. A shorter prompt, a restored prefix or a picture keeps the usual
+chunks. So does a split that would put a new tail below the expert cutoff or into the short-read windows.
+
+On the finer grid, run at least one window when a slot is ready. Start another only while less
+than a third of the preceding chunk time has elapsed. The usual budget of half the chunk time
+can make the new chat wait longer when there are more turns. Running chats can produce fewer
+tokens during the read, with shorter pauses between them.
 
 A model whose cost a row is not smooth in a window's rows has its rounds shaped by what they measured (`measured_rounds`,
 `batch_plan.hpp`); every other model keeps one group up to its row limit and drafts every round. When the model also reports

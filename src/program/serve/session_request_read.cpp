@@ -395,7 +395,8 @@ Flow SessionRequest::read_to(int64_t to) {
                 if (r.ok() && at < text_end && !beside) {
                     mark_first_phase(FirstTokenTiming::Other);
                     if (!prompt_decode_windows(start, [&] { return rt_.read_window_ready(); },
-                                               [&] { return rt_.next_batch_window(); })) return Flow::error;
+                                               [&] { return rt_.next_batch_window(); },
+                                               between && rt_.session().prefill_short_turns())) return Flow::error;
                     if (!rt_.drain_split_pipeline()) return Flow::error;
                     mark_first_phase(FirstTokenTiming::Slots);
                     if (runtime_.halted()) { cancelled = true; return Flow::quit; }
@@ -486,7 +487,8 @@ Flow SessionRequest::read_to(int64_t to) {
     if (stride && between) {
         mark_first_phase(FirstTokenTiming::Other);
         if (!prompt_decode_windows(chunk_start, [&] { return rt_.read_window_ready(); },
-                                   [&] { return rt_.next_batch_window(); })) return Flow::error;
+                                   [&] { return rt_.next_batch_window(); },
+                                   rt_.session().prefill_short_turns())) return Flow::error;
         if (!rt_.drain_split_pipeline()) return Flow::error;
         mark_first_phase(FirstTokenTiming::Slots);
         if (runtime_.halted()) { cancelled = true; return Flow::quit; }

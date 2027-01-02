@@ -253,6 +253,8 @@ public:
     /// positions) or at the read's end, each on a worker thread beside the other sessions' decode windows, so the model's
     /// prefill_chunk makes its card current itself and shares no scratch with decode windows; 0: reads stay exclusive.
     virtual int prefill_window_rows() const { return 0; }
+    /// Between more frequent cuts, spend a third of the chunk time on ready windows instead of half.
+    virtual bool prefill_short_turns() const { return false; }
     /// Chunk grid of a batch admission while no other slot is actively decoding (still bounded for BYIELD). Defaults to
     /// prefill_window_rows(); streaming-MoE models can return a wider chunk here so solo reads on slots >= 1 do not
     /// stream their RAM expert tier twice as often.
