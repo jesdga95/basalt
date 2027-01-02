@@ -158,6 +158,13 @@ class QuotedCallValues(unittest.TestCase):
                     self.assertEqual({e.kind for e in events}, {"content"})
                     self.assertEqual("".join(e.text for e in events), text)
 
+    def test_a_closer_in_single_characters_ends_an_unstreamed_call(self):
+        text = f"{CALL_START}{FUNC_START}write_file>\n{FUNC_END}{CALL_END}after"
+        parser = OutputParser(thinking=False, tools=[SCHEMA], stream_tools=False)
+        events = [e for ch in text for e in parser.feed(ch)] + parser.finish()
+        self.assertEqual([e.call.name for e in events if e.kind == "tool_call"], ["write_file"])
+        self.assertEqual("".join(e.text for e in events if e.kind == "content"), "after")
+
     def test_hold_back_matches_reference_across_edge_cases(self):
         def ref_hold_back(text, tags):
             best = 0
