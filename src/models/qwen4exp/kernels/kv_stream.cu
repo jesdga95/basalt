@@ -505,13 +505,13 @@ __device__ __forceinline__ void disk_ring_copy_one(const QsaAttnPools& slots, co
                host.v_scale + rblk * half_scale_elems, d.half_scale_bytes, (int) threadIdx.x, (int) blockDim.x);
 }
 
-__device__ void disk_wait_doorbell(const KvDiskDev& d, unsigned long long* abort_word, unsigned long long timeout_ns,
-                                   int prep_failed) {
+__device__ void disk_wait_doorbell(const KvDiskDev& d, unsigned long long* abort_word, unsigned long long timeout_ns) {
     if (blockIdx.x != 0 || threadIdx.x != 0) return;
     auto abort_host = [&](uint32_t code) {
         if (abort_word != nullptr) { *abort_word = wait_abort_code_of(kWaitHostRelease, code, __LINE__, 0); __threadfence_system(); }
     };
-    if (prep_failed != 0) { abort_host(1); return; }
+    // Only the waiter needs this immutable flag again. Keeping it live across the ring copies spills on SM121.
+    if (d.dev_ctl->prep_failed != 0) { abort_host(1); return; }
     const uint64_t target = d.dev_ctl->active_seq;
     if (target == 0) return;
     if (d.doorbell->failed != 0) { d.dev_ctl->wait_failed = 1; abort_host(1); return; }
@@ -650,14 +650,13 @@ __global__ void __launch_bounds__(128) disk_ring_wait_kernel(QsaAttnPools slots,
                                                              unsigned long long timeout_ns) {
     pdl_launch_dependents();
     pdl_wait();
-    const int prep_failed = d.dev_ctl->prep_failed;
-    const int n_ring = (prep_failed == 0) ? d.dev_ctl->ring_count : 0;
+    const int n_ring = d.dev_ctl->prep_failed == 0 ? d.dev_ctl->ring_count : 0;
     if (n_ring > 0) {
         for (int idx = (int) blockIdx.x; idx < n_ring; idx += (int) gridDim.x)
             disk_ring_copy_one(slots, host, (int64_t) d.ring_blocks[idx], (int64_t) d.ring_slots[idx], d);
         __syncthreads();
     }
-    disk_wait_doorbell(d, abort_word, timeout_ns, prep_failed);
+    disk_wait_doorbell(d, abort_word, timeout_ns);
 }
 
 __global__ void __launch_bounds__(128) disk_copy_staging_kernel(QsaAttnPools slots, KvDiskDev d) {

@@ -86,8 +86,7 @@ __global__ void __launch_bounds__(128) disk_ring_wait_shared_seg_kernel(QsaSegTa
                                                                         unsigned long long* abort_word,
                                                                         unsigned long long timeout_ns) {
     pdl_launch_dependents(); pdl_wait();
-    const int prep_failed = d.dev_ctl->prep_failed;
-    const int n_ring = (prep_failed == 0) ? d.dev_ctl->ring_count : 0;
+    const int n_ring = d.dev_ctl->prep_failed == 0 ? d.dev_ctl->ring_count : 0;
     if (n_ring > 0) {
         const QsaAttnPools shared_pools = t.slots[0].pools();
         for (int idx = (int) blockIdx.x; idx < n_ring; idx += (int) gridDim.x)
@@ -95,7 +94,7 @@ __global__ void __launch_bounds__(128) disk_ring_wait_shared_seg_kernel(QsaSegTa
                                (int64_t) d.ring_slots[idx], d);
         __syncthreads();
     }
-    disk_wait_doorbell(d, abort_word, timeout_ns, prep_failed);
+    disk_wait_doorbell(d, abort_word, timeout_ns);
 }
 
 __global__ void __launch_bounds__(128) disk_copy_staging_shared_seg_kernel(QsaSegTable t, KvDiskDev d) {
