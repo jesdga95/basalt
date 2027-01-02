@@ -201,6 +201,14 @@ See [video requests and limits](docs/running.md#video).
   [changelog](docs/changelog/index.md), [contributing](CONTRIBUTING.md).
 - **Coding agents:** In a Basalt checkout, ask your agent to read [AGENTS.md](AGENTS.md) and follow [CONTRIBUTING.md](CONTRIBUTING.md) before changing or benchmarking Basalt.
 
+## Community ports
+
+These are independent forks maintained outside this repository. Please report issues to their maintainers.
+
+- [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) — community Ada Lovelace (`sm_89`) port.
+- [Basalt-4090](https://github.com/antoinewakim/Basalt-4090) — single-card RTX 4090 fork built on Basalt-Ada.
+- [Basalt-KVMem-4080-STQ](https://github.com/evilroc-pixel/Basalt-KVMem-4080-STQ) — experimental Muse Glimmer STQ + KVMem paged-KV fork for 16 GB Ada cards.
+
 ## Credits
 
 - **Code:** [Strata](https://github.com/Niko1221/Strata) (MIT), where Basalt started; [Infernix](https://github.com/Wallawalla47/Infernix)
