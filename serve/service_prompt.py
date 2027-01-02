@@ -11,11 +11,13 @@ from serve.api.grammar import tool_grammar_enabled
 from serve.engine.errors import EngineStarting, ModelBusy
 from serve.frontend import (EFFORT_TIERS, VIDEO_SAMPLING, ToolsWithDeferred, effort_kwargs, forced_call, images_of,
                             mark_think_literals, media_of, unmark_think_literals)
-from serve.prompt import CTX_SLACK, PromptText, log_shortening, overflow_error, replace_surrogates, room_error
+from serve.prompt import (CTX_SLACK, ContextOverflow, PromptText, log_shortening, overflow_error, pictures_error,
+                          replace_surrogates, room_error)
 from serve.prompt_prefix_cache import PromptPrefixCache
 from serve.engine.image_source import POLICY, USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND, ImageRefused
 from serve.engine.media_file import image_memo
 from serve.engine.vision import IMAGE_WAITING_BYTES, VIDEO_REQUEST_BYTES, _unlink_quietly
+from serve.engine.vision_debug import image_size
 from serve.service_core import EFFORT_TEXT, LIVE_EVERY_S, LIVE_MIN_S, READ_PRINT_EVERY, _refuse_images, slot_tag
 
 
@@ -56,7 +58,10 @@ class ServicePrompt:
     def chat_tools(self, choice, tools, raw_tools=None):
         """Resolve tool choice once for prompt rendering, reply parsing and the forced opening."""
         def opening(name):
-            if name and not (self.grammar_engine and tool_grammar_enabled(self.grammar, raw_tools, tools)):
+            guarded = self.grammar_engine and tool_grammar_enabled(self.grammar, raw_tools, tools)
+            if name is None and guarded:
+                return self.dialect.required_opening(tools, lambda text: self.tok.encode(text, parse_special=False))
+            if name and not guarded:
                 return self.dialect.unguarded_opening(name, tools)
             return self.dialect.forced_opening(name)
 
@@ -297,7 +302,7 @@ class ServicePrompt:
         `force` (frontend.forced_call): the opening of the call the reply must make.  Without thinking it ends the
         prompt; with thinking, run() writes it once the thinking is over.  `image_access`: what this request's
         connection may name as an image; without one, the remote policy."""
-        self.embeddings.path = None
+        self.embeddings.path, self.embeddings.counts = None, False
         kwargs = self.thinking_kwargs(kwargs)
         try:
             return self._prepare(messages, tools, kwargs, max_new, force, image_access or self.image_sources)
@@ -350,7 +355,7 @@ class ServicePrompt:
 
     def count_media_tokens(self, messages, tools, kwargs, force, image_access, media):
         """Count even an over-context prompt. No generation will consume the embeddings."""
-        self.embeddings.path = None
+        self.embeddings.path, self.embeddings.counts = None, True
         try:
             return len(self._prompt_ids(messages, tools, self.thinking_kwargs(kwargs), force, image_access, media))
         finally:
@@ -378,6 +383,11 @@ class ServicePrompt:
         if media:
             try:
                 results, ms = self._encode_media(media, images, videos, image_access)
+            except ContextOverflow as e:                # of the pictures alone: the text's tokens come on top
+                text = self.encode_prompt(messages, tools, kwargs, [""] * len(videos) if videos else None, force)
+                e.prompt += len(text) - len(images)
+                print(f"[server] error: {e}", flush=True)
+                raise
             except ValueError as e:                     # a refused image or video: the client gets the 400
                 kept = self._without_unreadable(messages, image_access) if retry else None
                 if kept is None:
@@ -659,6 +669,13 @@ class ServicePrompt:
             with self.status_lock:
                 self.status["queued"] -= 1
 
+    def _too_long(self, rows: dict[int, int], images: list[bytes]) -> ContextOverflow | None:
+        """The refusal of a prompt whose pictures read so far (`rows` by place) do not fit the context, before the others are."""
+        ctx = self.engine.max_context
+        if 0 < ctx < sum(rows.values()) and len(rows) < len(images):
+            return pictures_error(rows, [image_size(data) or (0, 0) for data in images], ctx)
+        return None
+
     def _encode_items(self, media, images, videos, image_access):
         def encode() -> tuple[list, float]:
             started = time.monotonic()
@@ -672,7 +689,7 @@ class ServicePrompt:
             return results, (time.monotonic() - started) * 1000
 
         # before the fifo: a slow source must not hold the turn
-        with image_memo(self.vision):
+        with image_memo(self.vision, None if getattr(self.embeddings, "counts", False) else self._too_long):
             read = iter(self.vision.read(images, image_access)) if images else iter(())
             datas, video_bytes = [], 0
             for item in media:

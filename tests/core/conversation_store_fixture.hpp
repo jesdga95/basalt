@@ -387,4 +387,7 @@ void read_without_buffers(const std::string& dir, uint64_t id);
 void bad_block_after_its_reader_left(const std::string& dir, uint64_t id);
 void compressed_rows(const std::string& dir);
 void fp16_pooled_rows(const std::string& dir);
+void known_prefix_blocks_skip_reads(const std::string& dir, uint64_t id);
+void known_prefix_blocks_missing_file_fallback(const std::string& dir, uint64_t id);
+void known_prefix_blocks_clamped_and_trimmed(const std::string& dir, uint64_t id);
 }  // namespace conversation_store_test

@@ -345,6 +345,15 @@ the error for little more. Prefill does not move: the batched prompt path takes 
 since a window of five rows asks the CPU for five rows of every expert it computes. The 20-chunk quick check overstates the low
 boosts by about half (its text is easier: base PPL 2.2717 there against 2.7314 over all 100).
 
+When off-GPU experts spill to disk (`homes_.file > 0`), `--route-tail-skip` automatically shifts its per-token linear and L2
+drop budget toward weak disk misses while tightening the RAM tail cap progressively with the disk fraction. On pinned `UD-IQ1_M`
+at 80.6% off-GPU disk spill (`--diag-tier-frozen --diag-tier-vram 12 --diag-tier-ram 72`, 511 teacher-forced `--serve score_top=256`
+rows against flag-off), mean KLD drops by 37–65% at the same `R` (`skip 5`: `0.0348 -> 0.0202`, `p99 0.695 -> 0.392`,
+`max 2.77 -> 0.86`, `top-1 97.1% -> 98.2%`; `skip 4`: `0.0539 -> 0.0342`, `p99 0.872 -> 0.565`, `top-1 96.1% -> 97.7%`;
+`skip 3`: `0.0965 -> 0.0337`, `p99 1.507 -> 0.595`, `max 3.95 -> 1.48`, `top-5 99.8%`). On interleaved cold-SSD ABBA (`--evict`),
+`skip 3` beats rank-only `skip 4` (`conv +11.4%`, `prose +7.3%`, `-52%` disk reads at `-37.5%` KLD) and beats rank-only `skip 5`
+on every quality metric while running `+26.3%` (`conv`) / `+28.7%` (`prose`) faster.
+
 Reproduce (the base is [basalt-kld-bases](https://huggingface.co/datasets/jesdga/basalt-kld-bases)):
 
 ```sh

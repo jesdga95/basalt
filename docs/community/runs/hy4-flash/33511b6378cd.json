@@ -1,0 +1,39 @@
+{
+  "submitter": "puiul",
+  "date": "2026-12-26",
+  "commit": "14a54d7236",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Hy4-flash",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 575,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 28.3,
+      "sm_mhz": 2880,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 504,
+  "cpu": "AMD EPYC 7663, 48 cores",
+  "ram_gbps": 156.7,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "fp16",
+  "prefill_16k_tps": 3443.2,
+  "prefill_64k_tps": 5494.5,
+  "decode_tps": 135.0,
+  "decode_conv_tps": 90.6,
+  "decode_struct_tps": 163.8,
+  "decode_prose_tps": 89.0,
+  "accept_conv_pct": 74.2,
+  "accept_struct_pct": 97.4,
+  "accept_prose_pct": 55.6,
+  "draft_len_conv": 1.8,
+  "draft_len_struct": 5.4,
+  "draft_len_prose": 1.4,
+  "engine_args": "--gpu 0 --max-context 56544",
+  "notes": "Pack on ZFS with 16K records."
+}

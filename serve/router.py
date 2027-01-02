@@ -57,6 +57,26 @@ def gib(mib: int) -> str:
     return f"{mib / 1024:.1f} GiB"
 
 
+class _PoolResize:
+    """One POST's identity and the reserves to restore if a queued replica fails."""
+
+    def __init__(self, pool, prior):
+        self.jobs = {}
+        self.before = {}
+        self.inherited = False
+        for replica in pool:
+            with replica.vram_cv:
+                # A superseded POST or its recovery may have reached only part
+                # of the pool. Keep the last settled values until all succeed.
+                if prior and "result" not in prior.jobs.get(replica, {}):
+                    self.before = prior.before
+                    self.inherited = True
+                    break
+                # A later refused POST may still be rolling back on this GPU.
+                # Use the settled job's target, not the transient engine value.
+                self.before[replica] = prior.jobs[replica]["reserve_mib"] if prior else replica.vram_reserve
+
+
 class Router(RouterQueue, RouterStatus):
     clock = staticmethod(time.time)                     # when a request arrived and how long it waited (tests set it)
 
@@ -94,6 +114,9 @@ class Router(RouterQueue, RouterStatus):
             self.active[self._front] = None
         self.created = time.time()
         self.cv = threading.Condition()
+        self._vram_lock = threading.Lock()
+        self._vram_batches = {}  # pool primary -> latest queued POST and its last settled reserves
+        self._vram_reserve = None  # last accepted reserve, inherited by services registered during startup
         self.queue: collections.deque[Turn] = collections.deque()
         self.running = 0                                # granted requests that have not left
         self.swap = None                                # the swap under way: {"svc", "from", "victims", "phase", "since"}
@@ -194,7 +217,9 @@ class Router(RouterQueue, RouterStatus):
             if replicas:
                 self.pools[svc] = replicas
                 self.primary.update((r, svc) for r in replicas)
-            self.engines.extend(self.replicas_for(svc))
+            for replica in self.replicas_for(svc):
+                replica.vram_reserve = self._vram_reserve
+                self.engines.append(replica)
             self.services.append(svc)
             if self._front is None:
                 self._front = svc
@@ -233,7 +258,10 @@ class Router(RouterQueue, RouterStatus):
     def shown(self):
         """The status routes show a swap target, an externally held model, the current model, or the first."""
         with self.cv:
-            target = self.swap["svc"] if self.swap else self.external_sleep or self.current
+            return self._shown_locked()
+
+    def _shown_locked(self):
+        target = self.swap["svc"] if self.swap else self.external_sleep or self.current
         return target or self.front
 
     def limited_context(self, svc) -> int | None:
@@ -611,29 +639,93 @@ class Router(RouterQueue, RouterStatus):
     def vram(self, reserve_mib):
         """POST /v1/vram: the reserve is the machine's, so every loaded model applies it, and a model loaded later too.
         The answer is the shown model's; with several loaded, `models` has each one's."""
-        active = self.shown()
+        # Keep the same POST order on every model and replica, without holding cv across engine calls.
+        with self._vram_lock:
+            return self._dispatch_vram(reserve_mib)
+
+    def _dispatch_vram(self, reserve_mib):
         with self.cv:
-            others = [s for s in self.active if s is not active] if len(self.active) > 1 else []
-        replicas = [r for s in (active, *others) for r in self.replicas_for(s)]
-        for svc in self.engines:
-            if svc not in replicas:
-                svc.vram_reserve = reserve_mib
-        result = self._vram_of(active, reserve_mib)
+            active = self._shown_locked()
+            others = [s for s in self.active if s is not active]  # a swap target may still be loading
+            pools = {s: tuple(self.pools[s]) for s in (active, *others) if s in self.pools}
+            replicas = {r for s in (active, *others) for r in pools.get(s, (s,))}
+        result = self._vram_of(active, reserve_mib, pools.get(active))
+        with self.cv:
+            # Include services registered during the call. Later registrations inherit this value in add_service.
+            self._vram_reserve = reserve_mib
+            inactive = [(s, tuple(self.pools.get(s, ()))) for s in self.services if s not in replicas]
+        for svc, pool in inactive:
+            if not hasattr(svc.engine, "vram"):
+                for replica in pool or (svc,):
+                    replica.vram_reserve = reserve_mib
+                continue
+            try:
+                self._vram_of(svc, reserve_mib, pool)
+            except (ValueError, EngineDied) as e:
+                print(f"[server] warning: VRAM reserve not applied to {svc.model} ({e})", flush=True)
         if not others:
             return result
         rows = [{"model": active.model, **result}]
         for svc in others:
             try:
-                rows.append({"model": svc.model, **self._vram_of(svc, reserve_mib)})
+                rows.append({"model": svc.model, **self._vram_of(svc, reserve_mib, pools.get(svc))})
             except (ValueError, EngineDied) as e:      # the shown model's answer stands; this one says why it did not apply
                 rows.append({"model": svc.model, "status": "error", "error": str(e)})
+        if any(row["status"] == "pending" for row in rows):
+            result = {**result, "status": "pending", "reserve_mib": reserve_mib}
         return {**result, "models": rows}
 
-    def _vram_of(self, svc, reserve_mib) -> dict:
-        result = svc.vram(reserve_mib)
-        if svc in self.pools:
-            return {**result, "replicas": [{"gpu": r.gpu_index, **(result if r is svc else r.vram(reserve_mib))}
-                                          for r in self.pools[svc]]}
+    def _recover_vram_pool(self, svc, batch):
+        with self._vram_lock:
+            if self._vram_batches.get(svc) is not batch or not batch.jobs:
+                return  # a newer POST took ownership, or another peer already handled the failure
+            batch.jobs.clear()  # keep the baseline even if restoration itself has to queue
+            for replica, reserve in batch.before.items():
+                try:
+                    replica.restore_pool_reserve(reserve)
+                except Exception as e:
+                    print(f"[server] warning: could not restore VRAM reserve on {svc.model} GPU {replica.gpu_index} ({e})",
+                          flush=True)
+
+    def _vram_of(self, svc, reserve_mib, pool) -> dict:
+        if not pool:
+            return svc.vram(reserve_mib)
+        batch = _PoolResize(pool, self._vram_batches.get(svc))
+        # The router still owns the POST lock. Restore accepted requests through the same
+        # queues if a later replica refuses, including any pending reserve we replaced.
+        rollback = []
+        results = {}
+        try:
+            for replica in (svc, *(r for r in pool if r is not svc)):
+                results[replica] = replica.vram(reserve_mib, rollback=rollback)
+            for replica, job, _ in rollback:
+                with replica.vram_cv:
+                    # A worker can finish between submission and registration.
+                    if "error" in job:
+                        raise job["error"]
+                    if "result" not in job:
+                        job["on_failure"] = lambda: self._recover_vram_pool(svc, batch)
+                    batch.jobs[replica] = job
+        except Exception:
+            # A synchronous refusal can still leave a queued or failed repair.
+            # Keep the settled baseline, but leave an older pending batch in
+            # charge of any displaced jobs that rollback puts back.
+            if not batch.inherited:
+                batch.jobs.clear()
+                self._vram_batches[svc] = batch
+            for replica, job, displaced in reversed(rollback):
+                try:
+                    replica.rollback_vram(job, displaced)
+                except Exception as e:
+                    print(f"[server] warning: could not restore VRAM reserve on {svc.model} GPU {replica.gpu_index} ({e})",
+                          flush=True)
+            raise
+        result = {**results[svc], "replicas": [{"gpu": r.gpu_index, **results[r]} for r in pool]}
+        if any(row["status"] == "pending" for row in results.values()):
+            self._vram_batches[svc] = batch
+            result.update(status="pending", reserve_mib=reserve_mib)
+        else:
+            self._vram_batches.pop(svc, None)
         return result
 
     def trace(self):

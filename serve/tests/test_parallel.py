@@ -643,6 +643,35 @@ class ParallelService(ParallelCase):
         self.assertLessEqual(len(yields), max(1, len(long_q) // ProcessEngine.PASS_MIN), yields)
         self.assertFalse(any(self.engine.slot_busy))
 
+    def test_a_long_prompt_gets_its_turn_while_short_ones_keep_coming(self):
+        self.start(4, slot_cache=True, continuous=True, left=True, ready=131072)
+        stop, errors, done = threading.Event(), [], []
+
+        def go(name):
+            k = 0
+            while not stop.is_set():
+                k += 1
+                try:
+                    self.assertEqual(self.chat(f"{name} {k}", max_tokens=64)["choices"][0]["message"]["content"], "ok, done.")
+                except Exception as e:   # noqa: BLE001 - reported below
+                    errors.append(e)
+                    return
+                if name.startswith("long"):
+                    done.append(not stop.is_set())
+                    return
+        shorts = [threading.Thread(target=go, args=("word " * 180 + f"short {i}",)) for i in range(6)]
+        for t in shorts:
+            t.start()
+        time.sleep(0.3)
+        a = threading.Thread(target=go, args=("long " * 700,))
+        a.start()
+        a.join(30)
+        stop.set()
+        for t in shorts + [a]:
+            t.join(60)
+        self.assertEqual((errors, done), ([], [True]), "not answered before the others stopped")
+        self.assertFalse(any(self.engine.slot_busy))
+
     def test_a_long_request_waiting_its_turn_does_not_block_the_free_slot(self):
         """Two long requests wait for a slot. The first reads; the second is next in the slot line and may not read before
         the first has ended. A short request takes the slot that is free meanwhile."""

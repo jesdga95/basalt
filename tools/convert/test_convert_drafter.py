@@ -158,10 +158,9 @@ class DrafterTest(unittest.TestCase):
             self.assertTrue(verify_pack.verify(str(out_mtp), str(g_tpl), workers=1))
 
             # Mtp.expert_chunks(pool) must be bit-exact against single-threaded Mtp.expert_chunks().
-            import multiprocessing
             mtp = S.Mtp(self.src)
             serial = list(mtp.expert_chunks())
-            with multiprocessing.Pool(2) as pool:
+            with S.worker_pool(2) as pool:
                 parallel = list(mtp.expert_chunks(pool))
             self.assertEqual(parallel, serial)
 
