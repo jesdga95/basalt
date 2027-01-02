@@ -225,6 +225,13 @@ class ProjectorTypes(unittest.TestCase):
         self.assertEqual(out[1], 0x3F80)                      # a tie, and 0x3F80 has the even mantissa
         self.assertEqual(out[2], 0x3F81)                      # past the midpoint
 
+    def test_f16_preserves_nan_and_inf_bits(self):
+        import numpy as np
+        src = np.array([0x7C00, 0xFC00, 0x7C01, 0xFC01, 0x7E00, 0xFE00, 0x7FFF, 0xFFFF], dtype="<u2")
+        out = np.frombuffer(pack_vision._f16_to(src.tobytes(), "BF16"), dtype="<u2")
+        want = np.array([0x7F80, 0xFF80, 0x7FC0, 0xFFC0, 0x7FC0, 0xFFC0, 0x7FFF, 0xFFFF], dtype="<u2")
+        np.testing.assert_array_equal(out, want)
+
 
 if __name__ == "__main__":
     unittest.main()

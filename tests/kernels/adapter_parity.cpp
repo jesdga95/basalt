@@ -375,7 +375,7 @@ void experts(int in, int out, int count, int rank, Num ft) {   // 6
         const Vals h((size_t) kPairs * in, ht, 1.0f);
         const Dev dh(h.raw);
         Dev dy(base.raw);
-        ka::window_experts(table.at<ka::Factors>(), {dm.at<int32_t>(), 1, 1}, plan, dh.p, ht, paired, in, dy.at<float>(), out, nullptr);
+        ka::window_experts(table.at<ka::Factors>(), {dm.at<int32_t>(), 1, 1}, plan, dh.p, ht, paired, in, dy.at<float>(), out, nullptr, rank + 3);
         const auto got = dy.get();
         std::vector<bool> ran((size_t) kPairs);
         bool ok = true, still = true, bits = true;
@@ -690,6 +690,9 @@ int main() {
     experts(512, 2048, 256, 2, Num::BF16);
     experts(512, 2048, 256, 2, Num::F16);
     experts(640, 2560, 512, 1, Num::F32);
+    // Each mixed window also contains rank + 3. Check the last compact and first wide table.
+    experts(512, 2048, 5, 253, Num::F16);
+    experts(512, 2048, 5, 254, Num::F16);
     experts(512, 2048, 5, 280, Num::BF16);
     experts(512, 2048, 5, 304, Num::F16);
     experts(512, 2048, 5, 509, Num::F32);

@@ -67,7 +67,8 @@ void Verifier::WindowRecorder::adapt_experts(int64_t l, int tile, const kernels:
                                                                    L.swiglu_limit, L.gate_softcap, L.up_softcap)
                                      : kernels::native_expert_hidden(L, scratch, (int64_t) T * K, cs);
     kernels::adapter::window_experts(g.adapters->slots(adapter_place(l, Proj::ExpertDown), v_.device_), {v_.ad_, 1, g.adapters->stride()}, p,
-                                     h, tile == 0 ? Num::F32 : tile == 46 ? Num::BF16 : Num::F16, tile != 0, (int) L.n_ff, down, (int) N, cs);
+                                     h, tile == 0 ? Num::F32 : tile == 46 ? Num::BF16 : Num::F16, tile != 0, (int) L.n_ff, down, (int) N,
+                                     cs, g.adapters->rank(adapter_place(l, Proj::ExpertDown)));
 }
 
 void Verifier::WindowRecorder::adapt_experts_v8_dev(int64_t l, int64_t n_embd, int64_t n_ff,
@@ -85,7 +86,7 @@ void Verifier::WindowRecorder::adapt_experts_v8_dev(int64_t l, int64_t n_embd, i
     p.pairs = T * (int) K; p.used = (int) K; p.experts = (int) NE;
     kernels::adapter::window_experts(g.adapters->slots(adapter_place(l, Proj::ExpertDown), v_.device_),
                                      {v_.ad_, 1, g.adapters->stride()}, p, h, Num::F32, false, (int) n_ff, down,
-                                     (int) N, cs);
+                                     (int) N, cs, g.adapters->rank(adapter_place(l, Proj::ExpertDown)));
 }
 
 void Verifier::WindowRecorder::adapt_shared(AdShared& step, kernels::NativeSharedWeights& nw) {

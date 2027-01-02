@@ -18,7 +18,7 @@ struct PairPos {   // the tiles' activation rows (full 16-element groups)
     __device__ static int at(int i) { return xt::xh_pos(i); }
 };
 
-template <class Pos, class H>
+template <class Pos, class H, int Capacity>
 __device__ __forceinline__ void window_expert_stage(int i, int tid, const Factors* slots, const RowMap& map,
                                                     const WindowExperts& p, const H* h, int in, float* down, int out) {
     const int groups = *p.groups;
@@ -29,7 +29,7 @@ __device__ __forceinline__ void window_expert_stage(int i, int tid, const Factor
     if (e < 0 || e >= p.experts || ad < 0) return;
     const Factors f = slots[(int64_t) ad * map.stride];
     if (f.rank == 0) return;
-    __shared__ float z[kMaxRank];
+    __shared__ float z[Capacity];
     __shared__ float part[4][2 * 4];
     Factors fe = f;
     const size_t esz = f.type == Num::F32 ? 4u : 2u;
@@ -98,10 +98,10 @@ __device__ __forceinline__ void chunk_expert_stage(int bx, int gdx, int q, int t
     }
 }
 
-template <class Pos, class H>
+template <class Pos, class H, int Capacity>
 __global__ void window_kernel(const Factors* slots, const RowMap map, const WindowExperts p, const H* h, int in, float* down, int out) {
     pdl_wait();
-    window_expert_stage<Pos, H>((int) blockIdx.x, (int) threadIdx.x, slots, map, p, h, in, down, out);
+    window_expert_stage<Pos, H, Capacity>((int) blockIdx.x, (int) threadIdx.x, slots, map, p, h, in, down, out);
 }
 
 template <class H, class Y, int Stride>
@@ -113,12 +113,16 @@ __global__ void chunk_kernel(const Factors f, const __grid_constant__ ChunkExper
 }  // namespace
 
 void window_experts(const Factors* slots, const RowMap& map, const WindowExperts& plan, const void* h, Num h_num, bool paired,
-                    int in, float* down, int out, void* stream) {
+                    int in, float* down, int out, void* stream, int max_rank) {
     if (plan.pairs < 1) return;
     const auto cs = (cudaStream_t) stream;
     const auto go = [&](auto tag, auto pos) {
         using H = decltype(tag);
-        launch_pdl(window_kernel<decltype(pos), H>, dim3((unsigned) plan.pairs), kThreads, 0, cs, slots, map, plan, (const H*) h, in, down, out);
+        const dim3 grid((unsigned) plan.pairs);
+        if (max_rank <= 256)
+            launch_pdl(window_kernel<decltype(pos), H, 256>, grid, kThreads, 0, cs, slots, map, plan, (const H*) h, in, down, out);
+        else
+            launch_pdl(window_kernel<decltype(pos), H, kMaxRank>, grid, kThreads, 0, cs, slots, map, plan, (const H*) h, in, down, out);
     };
     if (h_num == Num::F32 && !paired) go(float{}, SamePos{});
     else if (h_num == Num::F16 && paired) go(__half{}, PairPos{});

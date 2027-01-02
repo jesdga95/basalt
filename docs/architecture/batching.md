@@ -84,8 +84,9 @@ its solo read's 16) and ask to fold only beside company (`prompt_fold_with_compa
 the server says another request waits (`BGEN ... more=1`) or another slot still reads its prompt, and a request that
 arrives alone reads in one go as before. Only a read that goes to a batch slot folds, and only a prompt that the model's
 own read cuts into windows too (`prompt_fold_read_limit`; Mistral 5 returns the rows its read runs as windows, so a
-longer prompt keeps reading as chunks). A model whose forced rows' picks are never used (`prompt_fold_headless`) asks
-for no head on them, so a window made only of such rows skips the head.
+longer prompt keeps reading as chunks). `prompt_fold_at` answers for the rows themselves (Muse Glimmer reads a chunk's
+first 16 rows as windows, so only a tail that ends among them folds). A model whose forced rows' picks are never used
+(`prompt_fold_headless`) asks for no head on them, so a window made only of such rows skips the head.
 A tail past the turn checkpoint that fits the model's `first_window_rows` (`tail_in_first_window`) is not read apart: the
 first decode window holds it whole, its rows before the last forced and the last one giving the first token.
 
@@ -356,10 +357,11 @@ rows.
 
 - **Kernel parity:** each segment-aware kernel against the same segments run one call each, bitwise
   (`<model>_kernels_parity`).
-- **Batch check** (`--diag-batch-check`, `model/batch_check.hpp`): through the session interface only, windows of 1 to 3
-  rows of each session alone from a fresh start (the prompt read again from position 0, twice: a session that does not repeat
-  itself alone is reported, since its bits depend on its history), then the same windows with every session started fresh and
-  batched in order, in reverse order and in pairs; every row's pick and each window's logits bitwise the alone run's. A
+- **Batch check** (`--diag-batch-check`, `model/batch_check.hpp`): through the session interface only, each
+  session runs windows of one to three rows up to its own draft limit. With drafting off it runs one row per window.
+  Each session runs alone twice, reading the prompt from position 0 each time. The check reports any session whose
+  results differ between these two runs. It then repeats the same windows with all sessions starting fresh and batched
+  in order, in reverse order and in pairs. Every pick and each window's logits must match the solo run bit for bit. A
   window is compared only with one that followed the same windows: a session's state moves with each window it runs, so a
   solo window and a batch window run one after the other on the same state are not comparable.
   The control pass reruns the company pass from a fresh start and must match it bitwise: it shows a late commit.

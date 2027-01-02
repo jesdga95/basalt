@@ -81,8 +81,9 @@ struct WindowExperts {
     int used = 0;                      ///< picks of a row
     int experts = 0;
 };
+/// max_rank bounds every adapter in slots at this place, including those idle when the graph is captured.
 void window_experts(const Factors* slots, const RowMap& map, const WindowExperts& plan, const void* h, Num h_num, bool paired,
-                    int in, float* down, int out, void* stream);
+                    int in, float* down, int out, void* stream, int max_rank = kMaxRank);
 
 /// Consecutive segments of a prompt's expert walk: rows bounds[q] .. bounds[q + 1] are expert[q]'s. h starts at row h_start.
 struct ChunkExperts {

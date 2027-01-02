@@ -105,10 +105,11 @@ slots beside them adapt. The engine logs which at the start; no flag.
   experts load, falling back to a read-only file mapping if anonymous allocation fails.
 - **Slots follow routing:** an expert that keeps missing takes the slot used longest ago, on either card.
 - **Experts in the file:** The pinned RAM tier caches file experts. A decode step starts each file read in a RAM slot that
-  holds a least recently used expert outside the lookup. On a single card with compact IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S or
-  STQ/EXL3 experts, ready RAM hits can be staged over PCIe through non-evicting fetch scratch under the adaptive PCIe/CPU split
-  while preserving delayed VRAM promotions. The CPU handles its share and waits for the read before computing each file miss.
-  The final TIER report gives the share of GPU bus copies and the count of experts read into RAM.
+  holds a least recently used expert outside the lookup. On a single card or in a layer split with compact IQ1_S, IQ1_M,
+  IQ2_XXS, IQ2_XS, IQ2_S or STQ/EXL3 experts, ready RAM hits can be staged over PCIe through non-evicting fetch scratch
+  under the adaptive PCIe/CPU split while preserving delayed VRAM promotions. The CPU handles its share and waits for the
+  read before computing each file miss. The final TIER report gives the share of GPU bus copies and the count of experts
+  read into RAM.
 - **Context:** `--max-context` from 1,024 up to the pack's 1,048,576, default 8,192. Caches grow with position (a short chat maps
   a few MiB, a 1M context about 0.97 GiB) into the memory the tier leaves free. A value past the maximum, or whose caches need more
   than half the free memory, is refused; a quarter or more gives a warning.
@@ -179,6 +180,15 @@ modes it runs.
   configurations, packs containing any STQ/EXL3 layer, single-worker pools and `--reproducible` keep the fixed
   small-row rule. Outside `--reproducible`, that rule skips experts already being copied to the card. Read-ahead and
   decode use their own schedules.
+- On one card with an all-STQ pack whose off-card experts are all in RAM, a prompt chunk of at least 1,536 tokens copies experts
+  of the next layer to the card while that layer's attention runs: the ones the last chunk routed most rows to, then the
+  expert profile's order (expert number order without a profile). As many as the link brings in 0.8 of the time it had before the
+  last layers read theirs, both measured as the read goes (`prefillp::stq_ahead_fit`; one for every 256 tokens before anything
+  is measured); at most 64 where the layer has no last chunk to go by, 128 where it has, and one for every 32 tokens of the
+  chunk (`prefillp::stq_ahead_count`). The last chunk counts while the prompt's workspace stays open: a read that gives way to
+  other slots' windows between chunks, or continues after a picture, is back at the limit of 64. The count follows the
+  machine's times, the output does not depend on it. The buffer (128 expert blobs) is taken last, only when it fits beside the margin a prompt leaves free:
+  then the log says `copies ahead`, and `no copies ahead` when it did not fit. Not with a peer card, and not while the pack's experts are read from the file.
 - Short prompts and chunk tails under 48 tokens run through batched decode windows beside the hot VRAM expert tier without
   lending it (`lends=0`), avoiding tier eviction and refill overhead on short multi-turn or agentic follow-ups.
 - The engine reads experts that neither a card nor the RAM tier holds from the pack file. On Linux it bypasses the OS
@@ -227,12 +237,19 @@ window takes the drafts that pay: of the windows of 1 to 6 rows, the one with th
 chances (calibrated by how often drafts of that chance were accepted) and the round times this machine measured for each window
 size (`include/basalt/spec/draft_policy.hpp`). The block drafts at most one token more than the last window used, and at least 2.
 `--spec N` caps the window (default 8, the most; 6, the last accepted token plus the whole block, with `--suffix-draft 0`).
-`--spec 0` turns it off. Each drafter stage keeps its 32 most routed experts (`--draft-experts`, default 32; 64, 96, 128 or 0 for all), ranked by
-`data/profiles/deepseek41-dspark-3x128.prof`, the same file for a pack with fewer routed experts of its own. The start line:
+`--spec 0` turns it off. Each drafter stage keeps its 32 most routed experts (`--draft-experts`, default 32; 64, 96, 128
+or 0 for all). The ranking in `data/profiles/deepseek41-dspark-3x128.prof` applies even to packs with fewer target experts.
+If you request fewer than 128 experts and the ranking is missing, empty or invalid, startup and `--gpu-plan` warn and
+account for all 128 experts per stage. This can take several GiB more VRAM. The startup line shows the number actually loaded.
 
 ```
 basalt deepseek41: drafter on GPU 0: 2.41 GiB, 32 of 128 experts per stage, windows of at most 6 tokens (--spec 0: off)
 ```
+
+The drafter uses a 128-token attention window and a SwiGLU clamp of 10 for routed and shared experts. The router uses
+sqrtsoftplus (GGUF gate ID `4`), normalizes the selected expert weights and scales them by 1.5. Older GGUFs may omit
+these settings. The loader rejects conflicting values, target layer or mask IDs outside the target model's ranges, and
+overlapping tensor data.
 
 ### What it costs
 

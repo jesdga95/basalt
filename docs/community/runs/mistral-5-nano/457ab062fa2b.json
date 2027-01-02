@@ -1,0 +1,47 @@
+{
+  "submitter": "pefman",
+  "date": "2026-12-30",
+  "commit": "09a63c2896",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "RTX 5080",
+      "vram_gib": 16,
+      "power_w": 360,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 35.7,
+      "sm_mhz": 2872,
+      "mem_mhz": 14801
+    },
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "4.0 x4",
+      "h2d_gbps": 4.9,
+      "sm_mhz": 2842,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 63,
+  "cpu": "Intel Core i7-14700K, 20 cores",
+  "ram_gbps": 39.8,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 5286.8,
+  "prefill_64k_tps": 9380.4,
+  "decode_tps": 213.1,
+  "decode_conv_tps": 81.8,
+  "decode_struct_tps": 447.8,
+  "decode_prose_tps": 80.4,
+  "accept_conv_pct": 45.3,
+  "accept_struct_pct": 97.0,
+  "accept_prose_pct": 48.1,
+  "draft_len_conv": 2.1,
+  "draft_len_struct": 17.1,
+  "draft_len_prose": 1.5,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 59375 --kv int8"
+}

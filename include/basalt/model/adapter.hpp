@@ -272,6 +272,12 @@ public:
     /// Whether a chunk read beside the windows is paced by the step budget (model/beside.hpp). false: the rounds run as
     /// soon as they are ready and the chunk is never held, the card's stream priorities sharing it between them.
     virtual bool prefill_beside_paced() const { return true; }
+    /// Called on the serving thread before a chunk at `pos` reads beside the windows: a model that must finish its
+    /// previous decode window on shared window scratch before the worker starts runs that step here.
+    virtual Result beside_begin(int64_t pos) {
+        (void) pos;
+        return {};
+    }
     /// Called on the serving thread at every turn of a beside read's loop, between rounds: a model whose chunk posts work
     /// that must not run beside a window (state the windows also use) runs it here.
     virtual void beside_service() {}
@@ -463,6 +469,8 @@ public:
     virtual int64_t prompt_fold_read_limit() const { return INT64_MAX; }
     /// With prompt folding on: true when a slot's forced prompt rows ask for no head (their picks are never used).
     virtual bool prompt_fold_headless() const { return false; }
+    /// With prompt folding on: whether positions [at, at + rows) may fold into decode windows without changing arithmetic.
+    virtual bool prompt_fold_at(int64_t at, int64_t rows) const { (void) at; (void) rows; return true; }
     /// Rows the first decode window of a request may hold when it reads a prompt's tail (the rows past a turn checkpoint).
     /// A session returning more than 1 reads `history` and draws by window row, also when only next_token is asked.
     virtual int first_window_rows() const { return 1; }
@@ -501,6 +509,10 @@ public:
     /// session that makes its drafts in turn may stop before the first draft `need` rules out (when set): no window
     /// would verify it, so only its time is at stake.
     virtual Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need);
+    /// Whether the drafts returned by the last draft_end() were drawn from a proposal distribution
+    /// (so verification may keep row 0 by the p/q check instead of drawing directly from the target).
+    /// std::nullopt means unknown; callers keep the conservative lookup guard when sampling.
+    virtual std::optional<bool> last_drafts_drawn() const { return std::nullopt; }
     /// Rows row0..row0+n of the last decoded window: picks[t]'s log probability and the row's `top` likeliest tokens,
     /// kernels::kLogprobStride floats a row to the host `out` (basalt/kernels/logprobs.hpp).
     virtual Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out);
@@ -570,6 +582,8 @@ public:
     virtual int64_t disk_min_tokens() const { return 8192; }
     /// Positions per pooled indexer row in the conversation disk store (1 when the model has no pooled rows).
     virtual int64_t disk_row_cells() const { return 1; }
+    /// Cells below `positions` whose bytes in cells_source() no later forward pass changes (all of them unless a layer rings).
+    virtual int64_t disk_immutable_cells(int64_t positions) const { return positions; }
     /// The routed experts of decode so far: `lookups` the main card or the CPU served, `hits` the main card's share of
     /// those, `offloaded` what a bus copy or another card served, `files` those of `lookups`
     /// read from the file, `peer` the part of `offloaded` a second card held (the rest crossed a bus).

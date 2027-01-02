@@ -73,6 +73,15 @@ int Engine::init_slots() {
     bt_start = Clock::now();
     drive.d.plan = ver.plan_sink();
     drive.d.pcie_num = std::max(0, std::min(256, (int) (o.pcie_frac * 256.0 + 0.5)));
+    const bool off_gpu = !ver.zero_doorbell() && xcache.resident() < g.n_layers * g.n_expert;
+    const bool already_logged =
+        drive.d.src == &src && src.complement_ready() && src.resident_bytes() > 0 && !src.complement_pinned();
+    if (off_gpu && !already_logged && drive.d.pcie_num > 0 && drive.d.src != nullptr) {
+        bool any_pcie = false;
+        for (int64_t l = 0; l < g.n_layers && !any_pcie; ++l) any_pcie = drive.d.src->pcie_layer(l);
+        if (!any_pcie)
+            basalt::log::info("basalt", "PCIe expert fetch disabled: off-GPU experts are not page-locked/mapped");
+    }
     drive.d.fixed_costs = o.reproducible;
     // (the idle link; the windows measure what the copies reach beside the pool)
     drive.d.bus_gbps = main_link_gbps;   // the probe seeds it; the batch windows' own copies then set it (Engine::measure_link)
@@ -361,6 +370,14 @@ int Engine::serve() {
     warm_solo_graphs();
     warm_batch_graphs();
     warm_dflash2_commit();
+    // With just the bound verifier set, put the slot's draft graph in that room before the prompt and
+    // elastic KV size themselves from free memory. A declined capture still runs the draft in parts.
+    if (df_on && !df_early_off && ver.series_rows() > 0) {
+        if (std::string e; !dflash2.warm_solo_graph(ver.stream(), e)) {
+            basalt::log::error("basalt serve", "%s", e.c_str());
+            return 1;
+        }
+    }
     warm_prompt_path(static_cast<Session&>(*started.sessions[0]));
     if (o.diag_batch_check) {   // after the warm-up serving runs, so the check meets the engine as a request does
         init_repro_kv_budget();

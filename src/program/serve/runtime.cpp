@@ -315,6 +315,7 @@ void Runtime::clear_conversation_cache() {
         basalt::platform::release_free_heap();
     }
     const basalt::core::ConversationStore::Cleared gone = disk.clear();
+    clear_disk_prefixes();
     basalt::log::info("basalt serve", "conversation cache cleared: %zu parked conversations (%zu MiB) and %zu on disk "
                       "(%llu MiB)", parked, ram_bytes >> 20, gone.conversations, (unsigned long long) (gone.bytes >> 20));
     std::printf("CACHE conversations=%zu ram_mib=%zu disk_conversations=%zu disk_mib=%llu\n", parked, ram_bytes >> 20,
@@ -401,7 +402,7 @@ bool Runtime::admit_streamed(uint64_t need, basalt::core::ConversationFloor floo
     const auto t0 = Clock::now();
     const auto beat = [] { basalt::core::progress_beat(); };
     // what holds RAM beside the parked conversations: the K/V kept for the next park, the images on their way to disk
-    (void) conversations->take_reuse();
+    conversations->drop_retained();
     for (auto& sc : conversations->take_spilled())
         if (!disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter)) disk.put(std::move(sc), disk_queue_cap());
     disk.flush(beat);

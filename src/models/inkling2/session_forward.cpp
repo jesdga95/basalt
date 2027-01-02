@@ -162,6 +162,15 @@ void Session::run_layer(const Visit& v, const float* hid, const float* const* bl
                         (uint64_t) Lx.down_off & ~(uint64_t) 15, x.pf_sink_, k.pf_st);
         k.pf_on = true;
     };
+    // the output projection into L2 while the attention runs, on the fill side stream; a deep full-attention visit's
+    // keys and values would push it out before it is read, and a wide window's attention loses more to the fill's reads
+    // than the projection gains
+    if (k.out_blocks > 0 && rows <= Scratch::kOutFillRows && !defer_guess) {
+        k.fl_on = k.fl_pending = true;   // before anything that can fail, so the join and the drain cover it
+        if (cudaEventRecord(k.fl_ev, k.stream) != cudaSuccess || cudaStreamWaitEvent(k.fl_st, k.fl_ev, 0) != cudaSuccess)
+            throw std::runtime_error("inkling2: the output projection fill's fork failed");
+        l2_fill(w.out, out_bytes(), k.out_blocks, x.fl_sink_, k.fl_st);
+    }
     if (has_prev_guess && !defer_guess) launch_guess_prefetch();
     // convolutions, clips, caches (the attention prepares them)
     ap.pos = x.pos_d_;
@@ -326,11 +335,15 @@ void Session::run_layer(const Visit& v, const float* hid, const float* const* bl
     mf.resid = x.resid_;
     mf.out = out;
     mf.tap = tap;
-    // the next visit's input projection into L2 on its own side stream, from when the card's experts are done
-    // through the merge's wait on the CPU pool; it only reads, and joins with the other side streams
+    // the next visit's input projection into L2 on its own side stream: through the merge's wait on the CPU pool, or
+    // beside the down half when the card holds every expert; it only reads, and joins with the other side streams
     const auto fill_next = [&] {
+        // a card without the guesses: a wide window's read-ahead of its experts would push the projection out
+        if (!k.guess_pf && !guess) return;
         if (k.fl_blocks <= 0 || vi + 1 >= (int) g_.visits.size() || m_.card_of(g_.visits[(size_t) vi + 1].layer) != card)
             return;
+        // a bf16 trunk's planes are not what decode reads, so there is nothing to fill for it
+        if (m_.layer(g_.visits[(size_t) vi + 1].layer).proj_bf16 != nullptr) return;
         k.fl_on = k.fl_pending = true;   // before anything that can fail, so the join and the drain cover it
         if (cudaEventRecord(k.fl_ev, k.stream) != cudaSuccess || cudaStreamWaitEvent(k.fl_st, k.fl_ev, 0) != cudaSuccess)
             throw std::runtime_error("inkling2: the projection fill's fork failed");
@@ -346,6 +359,8 @@ void Session::run_layer(const Visit& v, const float* hid, const float* const* bl
             fork_open_ = false;
             experts_finish(ec, mf, rows, k.stream);
         } else {
+            // On cards that already prefetch guessed experts, leave the down pass the full read bandwidth.
+            if (!k.guess_pf) fill_next();
             experts_down(ec, mf, rows, k.stream);
         }
     } else {   // Q8_0 / other native expert formats (e.g. DQ8 packs' layers 20-23)
@@ -530,21 +545,23 @@ bool Session::drain_fills() noexcept {
     return out;
 }
 
-// The projection fill's grid on `device`: two blocks a multiprocessor, or 0 when its L2 is smaller than a projection and
-// the most a visit's guess or read-ahead requests together (that many experts' gate and up parts, any layer). A size
-// screen only: nothing keeps the filled lines in L2.
-int Session::fill_blocks(int device) const {
+// The multiprocessors of `device` when its L2 holds `bytes` of a projection beside the most a visit's guess requests (that
+// many experts' gate and up parts, any layer; a card that leaves the guess out needs no room for it), else 0. A card
+// without the guess still reads experts ahead for wide windows, and fill_next leaves those windows out. A size screen
+// only: nothing keeps the filled lines in L2.
+int Session::fill_sms(int device, size_t bytes) const {
     int sms = 0, l2 = 0;
     if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
         cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, device) != cudaSuccess)
         return 0;
     size_t guess = 0;
-    for (int l = 0; l < g_.n_layers; ++l) {
-        const LayerWeights& w = m_.layer(l);
-        const bk::NativeExpertLayout Lx = bk::native_expert_layout(w.gu_type, w.d_type, g_.n_embd, g_.n_ff_exp);
-        guess = std::max(guess, (size_t) std::max(Scratch::kGuessExperts, kAheadExperts) * (size_t) Lx.down_off);
-    }
-    return proj_bytes() + guess <= (size_t) l2 ? 2 * sms : 0;
+    if (guess_prefetch_fits(device))
+        for (int l = 0; l < g_.n_layers; ++l) {
+            const LayerWeights& w = m_.layer(l);
+            const bk::NativeExpertLayout Lx = bk::native_expert_layout(w.gu_type, w.d_type, g_.n_embd, g_.n_ff_exp);
+            guess = std::max(guess, (size_t) std::max(Scratch::kGuessExperts, kAheadExperts) * (size_t) Lx.down_off);
+        }
+    return bytes + guess <= (size_t) l2 ? sms : 0;
 }
 
 // A card's side streams join its window stream.

@@ -95,7 +95,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
         budget_req = sampling
         budget_ready = False
         sampling = self.with_defaults(sampling)
-        stream_tool_args = self._stream_tool_args_enabled(sampling)
+        stream_tool_args = (self._stream_tool_args_enabled(sampling) and stream_tools
+                            and bool((sampling or {}).get("stream")))
         # A request that runs its thinking at its own temperature needs the tag that ends it: the engine reads the
         # reply's picks, so the serve sends the token id, or the ordinary tokens that spell it. Apply the model and
         # launch defaults first so they get the same IDs as an explicit request.
@@ -408,7 +409,9 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                     if (not closed_early
                                             and (can_close_thinking(parser, detok)
                                                  or (self.dialect.closes_message_for_call
-                                                     and parser.state == "reasoning" and not detok.pending()))):
+                                                     and (parser.state == "reasoning"
+                                                          or getattr(parser, "continues_reasoning", lambda: False)())
+                                                     and not detok.pending()))):
                                         n -= 1              # the end token is not part of the reply
                                         ended_thinking = True
                                         break

@@ -1,0 +1,39 @@
+{
+  "submitter": "kennuardo",
+  "date": "2027-01-02",
+  "commit": "a4cfc94f79",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "Qwen3.8-Flash-Next",
+  "gpus": [
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 300,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 28.0,
+      "sm_mhz": 3037,
+      "mem_mhz": 15401
+    }
+  ],
+  "ram_gib": 247,
+  "cpu": "AMD Ryzen Threadripper PRO 3975WX, 32 cores",
+  "ram_gbps": 135.1,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 5135.8,
+  "prefill_64k_tps": 6058.8,
+  "decode_tps": 197.3,
+  "decode_conv_tps": 135.4,
+  "decode_struct_tps": 229.1,
+  "decode_prose_tps": 136.2,
+  "accept_conv_pct": 73.4,
+  "accept_struct_pct": 97.9,
+  "accept_prose_pct": 67.2,
+  "draft_len_conv": 2.3,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 1.7,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "Uncensored fine-tune, NVFP4-DQ8 (Q8_0 dense). LACT offsets, core/mem MHz: 5070 Ti +190/+3200, stock 300 W. 8x32 GB DDR4 RDIMM, 8 channels."
+}
