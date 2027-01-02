@@ -648,8 +648,8 @@ __global__ void router_select_dual_kernel(const float* __restrict__ logits, cons
                                     ids + (size_t) b * k, weights ? weights + (size_t) b * k : nullptr, sh, held, prior);
     } else {
         const int t = b - n_tokens;
-        router_select_token<false>(logits_next + (size_t) t * n_expert, bias_next, n_expert, k_ahead, scale, gate,
-                                   ahead_ids + (size_t) t * k_ahead, nullptr, sh, ResidentTabs{}, 0.f);
+        router_select_token<false, false, true>(logits_next + (size_t) t * n_expert, bias_next, n_expert, k, scale, gate,
+                                                ahead_ids + (size_t) t * k_ahead, nullptr, sh, ResidentTabs{}, 0.f, k_ahead);
     }
 }
 
@@ -661,7 +661,7 @@ void router_with_lookahead_impl(const float* x, const W* gate, const float* bias
                                 int32_t* ids, int32_t* ahead_ids, float* weights, void* stream) {
     if (n_tokens <= 0) return;
     if (a.n_expert < 1 || a.n_expert > kMaxExpert || a.n_embd % 128 || a.n_embd > 4 * kMaxVec * kLogitThreads ||
-        a.k < 1 || a.k > 16 || a.k > a.n_expert || k_ahead < 1 || k_ahead > 16 || k_ahead > a.n_expert)
+        a.k < 1 || a.k > 16 || a.k > a.n_expert || k_ahead < 1 || k_ahead > a.k)
         basalt::throw_invalid("router_with_lookahead: unsupported geometry");
     cudaStream_t st = (cudaStream_t) stream;
     const auto dispatch = [&] {

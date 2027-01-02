@@ -108,8 +108,8 @@ int Session::lookahead_count(int il, int T) const {
     std::string e;
     const core::ExpertTier* tier = ops_->expert_tier(e);
     if (!tier || !tier->has_file_experts(il + 1 - m_.tier_lo(card_))) return 0;
-    // Top half of router picks sit furthest above the top-k cutoff and survive 1-layer residual drift; scales across any n_used.
-    int k_ahead = std::clamp(g_.n_used / 2, 1, 8);
+    // Top-k mean margin gate admits at most n_used - 1 ranks per token (1..2 on flat tokens, 5..6 on sharp ones); cap at 8.
+    int k_ahead = std::clamp(g_.n_used - 1, 1, 8);
     if (lossy_ && lossy_->route_tail_skip() > 0) k_ahead = std::min(k_ahead, lossy_->route_tail_skip());
     return T * k_ahead;
 }

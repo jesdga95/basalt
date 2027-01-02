@@ -25,10 +25,10 @@ struct SelectScratch {
 // k-th score from below (k distinct experts reach it), so only experts at or above it can rank below k, and they are
 // ranked among themselves.
 // kPrior (--route-prior): the experts `held` holds gain `prior` on the score the rank is taken from; their weights stay s.
-template <bool kPrior, bool kSigmoid10 = false>
+template <bool kPrior, bool kSigmoid10 = false, bool kAheadMeanGate = false>
 __device__ void router_select_token(const float* __restrict__ logits, const float* __restrict__ bias, int n_expert,
                                     int k, float scale, int gate, int32_t* __restrict__ ids, float* __restrict__ weights,
-                                    SelectScratch& sh, const ResidentTabs& held, float prior) {
+                                    SelectScratch& sh, const ResidentTabs& held, float prior, int k_emit = 0) {
     if constexpr (kSigmoid10) {
         n_expert = 512;
         k = 10;
@@ -97,15 +97,38 @@ __device__ void router_select_token(const float* __restrict__ logits, const floa
         return;
     }
     __syncthreads();
+    int my_rank = k;
     if (cand) {
         int rank = 0;
         for (int j = 0; j < sh.n; ++j) rank += (sh.lb[j] > b) | ((sh.lb[j] == b) & (sh.le[j] < e));
         if (rank < k) {
-            sh.sel[rank] = s;
-            ids[rank] = e;
+            if constexpr (kAheadMeanGate) {
+                sh.sel[rank] = b;
+                my_rank = rank;
+            } else {
+                sh.sel[rank] = s;
+                ids[rank] = e;
+            }
         }
     }
     __syncthreads();
+    if constexpr (kAheadMeanGate) {
+        if (my_rank < k_emit) {
+            bool keep = false;
+            if (k == 1) {
+                keep = isfinite(sh.sel[0]);
+            } else {
+                const float b_hi = sh.sel[0], b_lo = sh.sel[k - 1];
+                if (isfinite(b_hi) && isfinite(b_lo) && b_hi > b_lo) {
+                    float sum = 0.f;
+                    for (int r = 0; r < k; ++r) sum += sh.sel[r] - b_lo;
+                    keep = (sh.sel[my_rank] - b_lo) * (float) k >= sum;
+                }
+            }
+            ids[my_rank] = keep ? e : -1;
+        }
+        return;
+    }
     // A lane per selected rank. Every lane folds the same scores in rank order.
     if (!weights || e >= k) return;
     if (gate == 2) {   // softmax over the chosen logits, the largest first

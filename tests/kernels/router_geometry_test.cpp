@@ -243,6 +243,180 @@ bool bf16_logits() {
     return cudaGetLastError() == cudaSuccess;
 }
 
+bool test_lookahead_mean_gate() {
+    auto host_ahead = [](const float* logits, const float* bias, const RouterArgs& a, int k_ahead) {
+        const int n = a.n_expert;
+        std::vector<float> b(n);
+        for (int e = 0; e < n; ++e) {
+            const float s = (a.gate == RouterGate::SqrtSoftplus)
+                                ? std::sqrt(logits[e] > 20.f ? logits[e] : std::log1p(std::exp(logits[e])))
+                                : (a.gate == RouterGate::Sigmoid ? 1.f / (1.f + std::exp(-logits[e])) : logits[e]);
+            const float v = bias ? s + bias[e] : s;
+            b[e] = std::isnan(v) ? -INFINITY : v;
+        }
+        std::vector<int> idx(n);
+        std::iota(idx.begin(), idx.end(), 0);
+        std::stable_sort(idx.begin(), idx.end(), [&](int x, int y) { return b[x] > b[y]; });
+        std::vector<int32_t> out(k_ahead, -1);
+        if (a.k == 1) {
+            if (std::isfinite(b[idx[0]])) out[0] = idx[0];
+            return out;
+        }
+        const float b_hi = b[idx[0]], b_lo = b[idx[a.k - 1]];
+        if (std::isfinite(b_hi) && std::isfinite(b_lo) && b_hi > b_lo) {
+            float sum = 0.f;
+            for (int r = 0; r < a.k; ++r) sum += b[idx[r]] - b_lo;
+            for (int r = 0; r < k_ahead; ++r)
+                if ((b[idx[r]] - b_lo) * (float) a.k >= sum) out[r] = idx[r];
+        }
+        return out;
+    };
+    auto to_bf16 = [](const std::vector<float>& f) {
+        std::vector<uint16_t> u(f.size());
+        for (size_t i = 0; i < f.size(); ++i) {
+            uint32_t bits;
+            std::memcpy(&bits, &f[i], sizeof(bits));
+            u[i] = (uint16_t) (bits >> 16);
+        }
+        return u;
+    };
+    // 1. Controlled distributions (Softmax with zero gate_next so biased score == bias_next) + affine invariance.
+    {
+        constexpr int NE = 100, D = 256, K = 8, KA = 7;
+        RouterArgs a;
+        a.n_expert = NE;
+        a.n_embd = D;
+        a.k = K;
+        a.gate = RouterGate::Softmax;
+        a.weight_scale = 1.f;
+        struct Case { const char* name; std::vector<float> top; int want_keep; };
+        const std::vector<Case> cases = {
+            {"linear", {8, 7, 6, 5, 4, 3, 2, 1}, 4},
+            {"sharp5", {10, 9.5f, 9.2f, 9.0f, 8.8f, 1.0f, 0.8f, 0.5f}, 5},
+            {"sharp2", {10, 9.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f}, 2},
+            {"dom1",   {10, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f}, 1},
+            {"flat",   {3, 3, 3, 3, 3, 3, 3, 3}, 0},
+            {"allnan", {NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN}, 0},
+        };
+        const std::vector<float> x(D, 1.f), g0((size_t) NE * D, 0.f);
+        Dev<float> dx(x), dg0(g0), dl(NE), dla(NE), dw(K);
+        Dev<int32_t> di(K), dia(KA);
+        for (const auto& c : cases) {
+            std::vector<float> bnext(NE, c.name[0] == 'a' ? NAN : (c.name[0] == 'f' ? 3.f : -10.f));
+            for (int r = 0; r < K; ++r) bnext[7 + r * 3] = c.top[r];
+            Dev<float> db(bnext);
+            router_with_lookahead(dx.p, dg0.p, nullptr, dg0.p, db.p, 1, a, KA, dl.p, dla.p, di.p, dia.p, dw.p, nullptr);
+            if (cudaGetLastError() != cudaSuccess) return false;
+            const auto got = dia.down(KA);
+            int kept = 0;
+            for (int r = 0; r < KA; ++r) {
+                if (got[r] >= 0) ++kept;
+                const int32_t exp_id = (r < c.want_keep) ? (7 + r * 3) : -1;
+                if (got[r] != exp_id) {
+                    std::printf("lookahead_mean_gate %s r=%d got=%d want=%d\n", c.name, r, got[r], exp_id);
+                    return false;
+                }
+            }
+            if (kept != c.want_keep) return false;
+            // Affine invariance: b' = 3.7 * b + 100.0 yields identical ahead_ids.
+            if (c.want_keep > 0) {
+                std::vector<float> baff(NE);
+                for (int e = 0; e < NE; ++e) baff[e] = 3.7f * bnext[e] + 100.f;
+                Dev<float> dba(baff);
+                router_with_lookahead(dx.p, dg0.p, nullptr, dg0.p, dba.p, 1, a, KA, dl.p, dla.p, di.p, dia.p, dw.p, nullptr);
+                if (cudaGetLastError() != cudaSuccess || dia.down(KA) != got) {
+                    std::printf("lookahead_mean_gate affine invariance failed on %s\n", c.name);
+                    return false;
+                }
+            }
+        }
+    }
+    // 2. Bitwise identity on layer L (FP32 and BF16) + exact host_ahead match across T={1,4,8} and ne={100,256}.
+    std::mt19937 rng(20270102);
+    std::normal_distribution<float> nrm(0.f, 1.f);
+    for (int ne : {100, 256}) {
+        for (int nd : {256, 5120}) {
+            for (int T : {1, 4, 8}) {
+                RouterArgs a;
+                a.n_expert = ne;
+                a.n_embd = nd;
+                a.k = 8;
+                a.gate = RouterGate::SqrtSoftplus;
+                a.weight_scale = 1.5f;
+                constexpr int KA = 7;
+                std::vector<float> x((size_t) T * nd), g((size_t) ne * nd), gn((size_t) ne * nd), b(ne), bn(ne);
+                for (auto& v : x) v = nrm(rng);
+                for (auto& v : g) v = nrm(rng) * 1.5f / std::sqrt((float) nd);
+                for (auto& v : gn) v = nrm(rng) * 1.5f / std::sqrt((float) nd);
+                for (auto& v : b) v = nrm(rng) * 0.05f;
+                for (auto& v : bn) v = nrm(rng) * 0.05f;
+                // FP32
+                {
+                    Dev<float> dx(x), dg(g), dgn(gn), db(b), dbn(bn);
+                    Dev<float> dl_ref((size_t) T * ne), dw_ref((size_t) T * a.k);
+                    Dev<int32_t> di_ref((size_t) T * a.k);
+                    router(dx.p, dg.p, db.p, T, a, dl_ref.p, di_ref.p, dw_ref.p, nullptr);
+                    Dev<float> dl((size_t) T * ne), dla((size_t) T * ne), dw((size_t) T * a.k);
+                    Dev<int32_t> di((size_t) T * a.k), dia((size_t) T * KA);
+                    router_with_lookahead(dx.p, dg.p, db.p, dgn.p, dbn.p, T, a, KA, dl.p, dla.p, di.p, dia.p, dw.p, nullptr);
+                    if (cudaGetLastError() != cudaSuccess) return false;
+                    const auto lref = dl_ref.down((size_t) T * ne), lgot = dl.down((size_t) T * ne);
+                    const auto iref = di_ref.down((size_t) T * a.k), igot = di.down((size_t) T * a.k);
+                    const auto wref = dw_ref.down((size_t) T * a.k), wgot = dw.down((size_t) T * a.k);
+                    if (std::memcmp(lref.data(), lgot.data(), lref.size() * 4) != 0 || iref != igot ||
+                        std::memcmp(wref.data(), wgot.data(), wref.size() * 4) != 0) {
+                        std::printf("lookahead FP32 layer-L bitwise mismatch ne=%d nd=%d T=%d\n", ne, nd, T);
+                        return false;
+                    }
+                    const auto la = dla.down((size_t) T * ne);
+                    const auto ag = dia.down((size_t) T * KA);
+                    for (int t = 0; t < T; ++t) {
+                        const auto want = host_ahead(la.data() + (size_t) t * ne, bn.data(), a, KA);
+                        for (int r = 0; r < KA; ++r)
+                            if (ag[(size_t) t * KA + r] != want[r]) {
+                                std::printf("lookahead FP32 ahead mismatch ne=%d nd=%d T=%d t=%d r=%d\n", ne, nd, T, t, r);
+                                return false;
+                            }
+                    }
+                }
+                // BF16
+                {
+                    const auto gb = to_bf16(g), gnb = to_bf16(gn);
+                    Dev<float> dx(x), db(b), dbn(bn);
+                    Dev<uint16_t> dg(gb), dgn(gnb);
+                    Dev<float> dl_ref((size_t) T * ne), dw_ref((size_t) T * a.k);
+                    Dev<int32_t> di_ref((size_t) T * a.k);
+                    router_bf16(dx.p, dg.p, db.p, T, a, dl_ref.p, di_ref.p, dw_ref.p, nullptr);
+                    Dev<float> dl((size_t) T * ne), dla((size_t) T * ne), dw((size_t) T * a.k);
+                    Dev<int32_t> di((size_t) T * a.k), dia((size_t) T * KA);
+                    router_bf16_with_lookahead(dx.p, dg.p, db.p, dgn.p, dbn.p, T, a, KA, dl.p, dla.p, di.p, dia.p, dw.p, nullptr);
+                    if (cudaGetLastError() != cudaSuccess) return false;
+                    const auto lref = dl_ref.down((size_t) T * ne), lgot = dl.down((size_t) T * ne);
+                    const auto iref = di_ref.down((size_t) T * a.k), igot = di.down((size_t) T * a.k);
+                    const auto wref = dw_ref.down((size_t) T * a.k), wgot = dw.down((size_t) T * a.k);
+                    if (std::memcmp(lref.data(), lgot.data(), lref.size() * 4) != 0 || iref != igot ||
+                        std::memcmp(wref.data(), wgot.data(), wref.size() * 4) != 0) {
+                        std::printf("lookahead BF16 layer-L bitwise mismatch ne=%d nd=%d T=%d\n", ne, nd, T);
+                        return false;
+                    }
+                    const auto la = dla.down((size_t) T * ne);
+                    const auto ag = dia.down((size_t) T * KA);
+                    for (int t = 0; t < T; ++t) {
+                        const auto want = host_ahead(la.data() + (size_t) t * ne, bn.data(), a, KA);
+                        for (int r = 0; r < KA; ++r)
+                            if (ag[(size_t) t * KA + r] != want[r]) {
+                                std::printf("lookahead BF16 ahead mismatch ne=%d nd=%d T=%d t=%d r=%d\n", ne, nd, T, t, r);
+                                return false;
+                            }
+                    }
+                }
+            }
+        }
+    }
+    std::printf("lookahead_mean_gate: PASS\n");
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -356,6 +530,7 @@ int main() {
                         compare("select", ne, k, g, has_bias, T, ids, w, want, false);
                     }
                 }
+    if (!test_lookahead_mean_gate()) return 1;
     std::printf("router_geometry_test: %ld tokens checked, %ld bad\n", g_checked, g_bad);
     return g_bad ? 1 : 0;
 }

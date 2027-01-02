@@ -62,8 +62,9 @@ void router_select(const float* logits, const float* bias, int n_tokens, const R
                    void* stream);
 
 /// Fused dual-router for layer L and speculative 1-layer-ahead lookahead for layer L+1 from the same input `x`.
-/// Layer L's `(logits, ids, weights)` match `router` / `router_bf16` bit-for-bit; `ahead_ids` [T][k_ahead] holds
-/// the top-`k_ahead` (1 <= k_ahead <= 16) experts of `gate_next` + `bias_next` (without `--route-prior`).
+/// Layer L's `(logits, ids, weights)` match `router` / `router_bf16` bit-for-bit; `ahead_ids` [T][k_ahead]
+/// (1 <= k_ahead <= a.k) holds the top-`k_ahead` experts of `gate_next` + `bias_next` (without `--route-prior`)
+/// whose biased score meets or exceeds the token's top-`a.k` mean (affine-invariant margin gate), or `-1` otherwise.
 void router_with_lookahead(const float* x, const float* gate, const float* bias,
                            const float* gate_next, const float* bias_next,
                            int n_tokens, const RouterArgs& a, int k_ahead,
