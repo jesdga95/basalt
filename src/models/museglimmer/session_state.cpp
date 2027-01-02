@@ -140,6 +140,10 @@ model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positi
     core::CellCopyPlan plan;
     if (src == nullptr || !cells_plan(*src, positions, plan))
         return {model::Status::Refused, "museglimmer: incompatible positional caches"};
+    return copy_cells(plan, positions);
+}
+
+model::Result Session::copy_cells(const core::CellCopyPlan& plan, int64_t positions) {
     std::string err;
     if (!plan.drain(err)) {
         cells_valid_ = 0;
@@ -297,33 +301,36 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
 }
 
 model::Result Session::copy_idle_end(ModelSession& from, int64_t positions) {
-    if (idle_copy_limit() <= 0 || !can_copy_cells_from(from, positions))
+    const auto* f = dynamic_cast<const Session*>(&from);
+    core::CellCopyPlan plan;
+    if (idle_copy_limit() <= 0 || !f || !cells_plan(*f, positions, plan))
         return {model::Status::Error, "museglimmer: cannot copy this idle slot"};
-    if (model::Result r = copy_cells_from(from, positions); !r.ok()) return r;
     core::RunningState src, dst;
     if (model::Result r = from.running_state(positions, true, src); !r.ok()) return r;
     if (model::Result r = running_state(positions, false, dst); !r.ok()) return r;
-    auto copy_regions = [](const std::vector<core::DeviceRegion>& s, const std::vector<core::DeviceRegion>& d,
-                           cudaStream_t st, int dev) -> bool {
+    // Copy the rings with the global cells so a failed enqueue drains all streams and invalidates the slot.
+    const auto rings = [&](const std::vector<core::DeviceRegion>& s, const std::vector<core::DeviceRegion>& d,
+                           void* from_stream, void* to_stream, int dev) {
         if (s.size() != d.size()) return false;
-        const core::OnDevice on(dev);
         for (size_t i = 0; i < s.size(); ++i) {
             if (s[i].bytes != d[i].bytes) return false;
-            if (s[i].bytes == 0) continue;
-            if (!s[i].dev || !d[i].dev) return false;
-            if (cudaMemcpyAsync(d[i].dev, s[i].dev, s[i].bytes, cudaMemcpyDeviceToDevice, st) != cudaSuccess) return false;
+            plan.contiguous(d[i].dev, s[i].dev, s[i].bytes, dev, static_cast<cudaStream_t>(to_stream),
+                            static_cast<cudaStream_t>(from_stream));
         }
-        return cudaStreamSynchronize(st) == cudaSuccess;
+        return true;
     };
     if (src.further.size() != dst.further.size() ||
-        !copy_regions(src.regions, dst.regions, stream_, m_.device_of(0)) ||
-        (!src.peer_regions.empty() && !copy_regions(src.peer_regions, dst.peer_regions, static_cast<cudaStream_t>(dst.peer_stream), dst.peer_device)))
-        return {model::Status::Error, "museglimmer: copying idle slot rings failed"};
-    for (size_t i = 0; i < src.further.size(); ++i)
-        if (!copy_regions(src.further[i].regions, dst.further[i].regions, static_cast<cudaStream_t>(dst.further[i].stream), dst.further[i].device))
-            return {model::Status::Error, "museglimmer: copying idle slot rings failed"};
-    const auto* f = static_cast<const Session*>(&from);
-    hist_.assign(f->hist_.begin(), f->hist_.begin() + (ptrdiff_t) std::min<size_t>((size_t) positions, f->hist_.size()));
+        !rings(src.regions, dst.regions, src.stream, dst.stream, m_.device_of(0)) ||
+        !rings(src.peer_regions, dst.peer_regions, src.peer_stream, dst.peer_stream, dst.peer_device))
+        return {model::Status::Error, "museglimmer: idle slot ring layout mismatch"};
+    for (size_t i = 0; i < src.further.size(); ++i) {
+        const auto& a = src.further[i];
+        const auto& b = dst.further[i];
+        if (!rings(a.regions, b.regions, a.stream, b.stream, b.device))
+            return {model::Status::Error, "museglimmer: idle slot ring layout mismatch"};
+    }
+    if (model::Result r = copy_cells(plan, positions); !r.ok()) return r;
+    hist_.assign(f->hist_.begin(), f->hist_.begin() + (ptrdiff_t) positions);
     return running_restored(positions, src.head.data());
 }
 

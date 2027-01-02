@@ -22,7 +22,7 @@ void SessionRequest::pass_blocks(bool rows) {
 // near the prompt's end: the cut would leave a short part of its own, as at the turn's checkpoint.
 void SessionRequest::limit_parts() {
     const int64_t lag = rt_.session().checkpoint_lag_rows();
-    if (!rt_.session().prefill_pictures_as_text() || rt_.session().prompt_fold_window() > 1 || rt_.session().prefill_yieldable()) return;
+    if (!rt_.session().prefill_pictures_as_text() || rt_.session().prefill_yieldable()) return;
     int64_t* late = late_media_;
     for (int64_t* cut : {&media_prefix_at, &media_at})
         if (*cut != turn_at && lag_turn_checkpoint(*cut, *cut, n - 1, lag)) *late++ = std::exchange(*cut, -1);
@@ -46,6 +46,7 @@ Flow SessionRequest::read_to(int64_t to) {
     int64_t ck_to = part_checkpoint(to) ? to : -1;
     const auto batch_read = [&] { return batch_first || (runtime_.slot0_solo() && runtime_.admit_slot == 0); };
     const auto fold_window = [&] {
+        if (as_text && !blocks_.empty()) return 1;   // keep pictures and their text on the same prompt path
         const int rows = rt_.session().prompt_fold_window();
         if (rows <= 1 || !rt_.session().prompt_fold_with_company()) return rows;
         // alone, the prompt reads in one go: sharing windows pays beside other requests
@@ -506,6 +507,7 @@ Flow SessionRequest::read_to(int64_t to) {
 // session, so every row's bits are those of the same work run alone. `failed`: a window failed (its ERR is out).
 basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest& pr, bool& failed) {
     basalt::model::ModelSession& ses = rt_.session();
+    if (const basalt::model::Result s = ses.beside_begin(pr.pos); !s.ok()) return s;
     basalt::model::PrefillRequest req = pr;
     std::atomic<int64_t> reached{-1};
     const int64_t base = pr.pos;

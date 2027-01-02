@@ -160,21 +160,23 @@ void ConversationStore::drop_read(const std::string& name, uint64_t entry_id, co
 }
 
 bool ConversationStore::load(const Match& m, SavedConversation& out, std::string& error,
-                             std::unique_ptr<ConversationKvRead>* kv_read) {
+                             std::unique_ptr<ConversationKvRead>* kv_read, DiskBlocks* blocks_out) {
+    if (blocks_out) *blocks_out = {};
     try {
-        return load_checked(m, out, error, kv_read);
+        return load_checked(m, out, error, kv_read, blocks_out);
     } catch (const std::bad_alloc&) {
         // Windows refuses an allocation once the commit limit is reached, whatever RAM is free: the image is not
         // read, its files stay, and the request reads its prompt.
         out = SavedConversation{};
         if (kv_read) kv_read->reset();
+        if (blocks_out) *blocks_out = {};
         error = "conversation store: allocation failed";
         return false;
     }
 }
 
 bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std::string& error,
-                                     std::unique_ptr<ConversationKvRead>* kv_read) {
+                                     std::unique_ptr<ConversationKvRead>* kv_read, DiskBlocks* blocks_out) {
     std::shared_lock<std::shared_mutex> publication(publish_mu_);   // the files are the indexed ones while they open
     std::shared_ptr<Job> job;
     std::string name;
@@ -568,6 +570,11 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
         at.state_a = img.live.state_a; at.state_b = img.live.state_b; at.state_c = img.live.state_c; at.state_d = img.live.state_d;
         at.state_e = img.live.state_e;
         img.checkpoints.push_back(std::move(at));
+    }
+    if (blocks_out && h.n_blocks > 0 && B == kBlockCells) {
+        const size_t n_whole = std::min<size_t>(blocks.size(), (size_t) (P / kBlockCells));
+        blocks_out->keys.assign(blocks.begin(), blocks.begin() + (std::ptrdiff_t) n_whole);
+        blocks_out->stored_tokens = P;
     }
     out = std::move(img);
     if (kv_read) {

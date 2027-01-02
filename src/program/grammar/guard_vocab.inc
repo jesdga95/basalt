@@ -183,9 +183,10 @@ bool after_head(std::string_view text, std::string_view& rest) {
 // note, without the blanks around it.
 std::string_view recipient(std::string_view header, std::string_view role) {
     header = trim(header);
-    if (header.starts_with(role)) header.remove_prefix(role.size());
+    if (header.starts_with(role)) header = trim(header.substr(role.size()));
+    // A different role can quote a recipient. Require the first head before looking for a retry.
     std::string_view rest;
-    if (!after_head(header, rest)) return {};
+    if (!header.starts_with(skip_blank(tool_form().call_head)) || !after_head(header, rest)) return {};
     const std::string& note = tool_form().call_note;
     return trim(note.empty() ? rest : rest.substr(0, rest.find(note)));
 }

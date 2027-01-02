@@ -232,21 +232,27 @@ __device__ __forceinline__ void unpack_raw_tile(const RawKvTile<K>& rt, KvTile& 
         __half* dst = isv ? &sm.v[j][col] : &sm.k[j][col];
         if constexpr (K == KvKind::Nvfp4) {
             const uint2 u = *reinterpret_cast<const uint2*>(rptr + col / 2);
-            const __half2_raw sh = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) rptr[kHeadDim / 2 + col / 16], __NV_E4M3);
-            const unsigned sc_u = __byte_perm(*reinterpret_cast<const unsigned*>(&sh), *reinterpret_cast<const unsigned*>(&sh), 0x1010u);
-            const __half2 k16384 = __half2half2(__ushort_as_half(0x7400u));
-            const __half2 sc = *reinterpret_cast<const __half2*>(&sc_u);
+            const unsigned short sh =
+                __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(rptr[kHeadDim / 2 + col / 16]), __NV_E4M3).x;
+            const unsigned sc2 = static_cast<unsigned>(sh) | (static_cast<unsigned>(sh) << 16);
             auto dec8 = [&](uint32_t codes) {
-                uint32_t r[4];
-#pragma unroll
-                for (int e = 0; e < 4; ++e) {
-                    const uint32_t b = (codes >> (8 * e)) & 0xffu;
-                    const uint32_t h14 = ((b & 0x08u) << 12) | ((b & 0x07u) << 9) |
-                                         ((b & 0x80u) << 24) | ((b & 0x70u) << 21);
-                    const __half2 v = __hmul2(__hmul2(*reinterpret_cast<const __half2*>(&h14), k16384), sc);
-                    r[e] = *reinterpret_cast<const uint32_t*>(&v);
-                }
-                return make_uint4(r[0], r[1], r[2], r[3]);
+                uint4 out;
+                asm("{\n"
+                    ".reg .b8 b0, b1, b2, b3;\n"
+                    ".reg .b32 t0, t1, t2, t3;\n"
+                    "mov.b32 {b0, b1, b2, b3}, %4;\n"
+                    "cvt.rn.f16x2.e2m1x2 t0, b0;\n"
+                    "cvt.rn.f16x2.e2m1x2 t1, b1;\n"
+                    "cvt.rn.f16x2.e2m1x2 t2, b2;\n"
+                    "cvt.rn.f16x2.e2m1x2 t3, b3;\n"
+                    "mul.rn.f16x2 %0, t0, %5;\n"
+                    "mul.rn.f16x2 %1, t1, %5;\n"
+                    "mul.rn.f16x2 %2, t2, %5;\n"
+                    "mul.rn.f16x2 %3, t3, %5;\n"
+                    "}\n"
+                    : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
+                    : "r"(codes), "r"(sc2));
+                return out;
             };
             *reinterpret_cast<uint4*>(dst) = dec8(u.x);
             *reinterpret_cast<uint4*>(dst + 8) = dec8(u.y);

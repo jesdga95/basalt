@@ -1,6 +1,5 @@
 """Qwen4-MoE expert conversion on CPU and CUDA."""
 import json
-import multiprocessing
 import subprocess
 import sys
 import tempfile
@@ -27,7 +26,7 @@ class Bf16ExpertsTest(unittest.TestCase):
             spec, vals = build(d, experts=experts)
             ex = C.CheckpointExperts(C.Checkpoint(d))
             self.assertTrue(ex.quantized)
-            with multiprocessing.Pool(2) as pool:
+            with S.worker_pool(2) as pool:
                 return spec, vals, ex, b"".join(ex.chunks(pool, group=spec.experts))
 
     def test_per_expert_and_fused_agree_and_follow_the_quantizer(self):
@@ -59,7 +58,7 @@ class Bf16ExpertsTest(unittest.TestCase):
                 z[f"n_{l}"] = n
             np.savez(d / "stats.npz", **z)
             ex = C.CheckpointExperts(C.Checkpoint(d), str(d / "stats.npz"))
-            with multiprocessing.Pool(2) as pool:
+            with S.worker_pool(2) as pool:
                 got = b"".join(ex.chunks(pool, group=E))
         l, e = L - 1, 1
         x2, h2, n = z[f"x2_{l}"], z[f"h2_{l}"], z[f"n_{l}"]
@@ -94,7 +93,7 @@ class Bf16ExpertsTest(unittest.TestCase):
                 z[f"hh_{l}"] = np.einsum("eij,ekj->eik", hb, hb)
             np.savez(d / "stats.npz", **z)
             ex = C.CheckpointExperts(C.Checkpoint(d), str(d / "stats.npz"))
-            with multiprocessing.Pool(2) as pool:
+            with S.worker_pool(2) as pool:
                 got = b"".join(ex.chunks(pool, group=E))
         l, e = 0, 1
         n = z[f"n_{l}"]
@@ -214,7 +213,7 @@ class CudaExpertsTest(unittest.TestCase):
             out = []
             for dev in ("cpu", "cuda"):
                 ex = C.CheckpointExperts(C.Checkpoint(d), path, dev, batch=3)
-                with multiprocessing.Pool(2) as pool:
+                with S.worker_pool(2) as pool:
                     out.append(b"".join(ex.chunks(pool, group=spec.experts)))
             self.assertEqual(len(out[1]), ex.total)
             return out

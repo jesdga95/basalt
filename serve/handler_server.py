@@ -5,6 +5,7 @@ import os
 import socket
 import sys
 import threading
+from contextlib import ExitStack
 from http.server import ThreadingHTTPServer
 
 from serve.router import Router
@@ -103,24 +104,26 @@ def serve_http(target: Service | Router, *, make_handler, api_origin_script,
     if split:
         names |= host_names_for(web_host, shared.allowed_hosts, shared.trusted_origins)
     shared.host_names = names
-    if router.services:                                 # with models still to register, they start it
-        router.start_telemetry()
-    if not split:
-        httpd = _server((host, port), make_handler(router), sock)
-        httpd.ui_state = UIState(router)
-    else:
-        # the API on an address of its own is named to the page; on any address or the page's, the page uses its own host
-        api_host = None if host in ("0.0.0.0", "", "::") or host == web_host else url_host(host)
-        httpd = _server((host, port), make_handler(router, surface="api", web_port=web_port), sock)
-        try:
-            web = Server((web_host, web_port), make_handler(router, surface="web",
-                                                            api_script=api_origin_script(api_host, port)))
-        except OSError:
-            httpd.server_close()
-            raise
-        web.ui_state = UIState(router)
-        httpd.web = web
-        threading.Thread(target=web.serve_forever, daemon=True).start()
-    httpd.router = router
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    return httpd
+    handler = make_handler(router, surface="api", web_port=web_port) if split else make_handler(router)
+    with ExitStack() as rollback:
+        httpd = _server((host, port), handler, sock)
+        rollback.callback(httpd.server_close)
+        if split:
+            # A separate API host is named to the page, otherwise it uses its own host.
+            api_host = None if host in ("0.0.0.0", "", "::") or host == web_host else url_host(host)
+            page = make_handler(router, surface="web", api_script=api_origin_script(api_host, port))
+            httpd.web = Server((web_host, web_port), page)
+        (httpd.web or httpd).ui_state = UIState(router)
+        if router.services:                            # otherwise registration starts the sampler
+            previous = getattr(shared, "telemetry", None)
+            router.start_telemetry()
+            if shared.telemetry is not previous:
+                rollback.callback(shared.telemetry.stop)
+        if httpd.web is not None:
+            threading.Thread(target=httpd.web.serve_forever, daemon=True).start()
+            # shutdown waits for serve_forever, so only register it after start succeeds.
+            rollback.callback(httpd.web.shutdown)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        httpd.router = router
+        rollback.pop_all()
+        return httpd
