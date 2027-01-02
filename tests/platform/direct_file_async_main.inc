@@ -68,13 +68,17 @@ int main(int argc, char** argv) {
         f.close();
         test_bounded_opens();
         test_mapped_elsewhere();
+        test_long_reads_beside_a_view();
         test_failed_read_names_error();
-        test_close_with_reads_in_flight();
+        test_close_with_reads_in_flight(ReadScheduling::Automatic, DirectFile::alignment());
+        // At the large-read threshold, Automatic would use shards on physical storage.
+        test_close_with_reads_in_flight(ReadScheduling::InlineOnPhysical, 256u << 10);
         const unsigned maxes[] = {1u, 2u, 3u, 7u, 17u};   // one slot and a batch across the boundary
         for (unsigned max : maxes) test_wait_bounds_and_wakes(max);
         test_indefinite_idle_after_reads(false);
         test_submit_batch_and_overflow();
-        test_large_reads_beside_small_ones();
+        test_large_reads_beside_small_ones(ReadScheduling::Automatic);
+        test_large_reads_beside_small_ones(ReadScheduling::InlineOnPhysical);
 #if defined(__linux__)
         test_deep_batch_without_descriptors();
 #endif

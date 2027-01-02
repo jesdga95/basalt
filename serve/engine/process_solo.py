@@ -12,7 +12,7 @@ from serve.api.logprobs import parse_line as logprob_line, token as logprob_toke
 from serve.engine.errors import EngineDied, EngineError
 from serve.engine.media_file import MEDIA_NEEDED, MediaFile
 from serve.prompt import PromptText
-from serve.engine.process_control import ProgressDeadline, _WAKE, _attach_wake
+from serve.engine.process_control import DeadlinePassed, ProgressDeadline, ProgressPump, _NO_LINE, _WAKE, _attach_wake
 from serve.engine.process_lines import request_err
 
 _BURST_MAX = 64
@@ -136,6 +136,7 @@ class EngineSolo:
             stamps.setdefault("admitted", time.time())
         done = False
         clock = ProgressDeadline(self.silence_s, len(ids))
+        pump = ProgressPump(lines, clock, 0.0)
         beat = time.monotonic()
         soft_sent = False
         lp = None                                         # the P line of the next T line (logprobs)
@@ -168,28 +169,23 @@ class EngineSolo:
                     yield tok
                     continue
                 burst_state.more = False
-                wait = 10.0
-                if clock.allow > 0:
-                    wait = min(wait, clock.deadline() - time.monotonic())
-                    if wait <= 0:
-                        done = True                       # nothing is listening: no STOP, no drain
-                        raise self._silent(f"the engine said nothing for "
-                                           f"{time.monotonic() - clock.progress_at:.0f} s during "
-                                           "the request", run)
-                if pending_lines:
-                    line = pending_lines.popleft()
-                else:
-                    try:
-                        line = lines.get(timeout=min(wait, 0.5))     # polls plain Event; WakeEvent wakes at once
-                    except queue.Empty:
-                        if cancel.is_set():
-                            return
-                        if clock.expired(time.monotonic()):
-                            continue                          # enforce the expired deadline before another heartbeat
-                        if time.monotonic() - beat >= 10.0:
-                            beat = time.monotonic()
-                            yield None                        # 10 s heartbeat
-                        continue
+                try:
+                    line = pending_lines.popleft() if pending_lines else pump.next()
+                except DeadlinePassed:
+                    done = True                           # nothing is listening: no STOP, no drain
+                    raise self._silent(f"the engine said nothing for "
+                                       f"{time.monotonic() - clock.progress_at:.0f} s during "
+                                       "the request", run) from None
+                if line is _NO_LINE:
+                    if cancel.is_set():
+                        return
+                    if clock.expired(time.monotonic()):
+                        continue  # check the backlog before sending an overdue heartbeat
+                    if time.monotonic() - beat >= 10.0:
+                        beat = time.monotonic()
+                        yield None
+                    continue
+                pump.note_line()
                 if line is _WAKE:
                     continue
                 if line is None:

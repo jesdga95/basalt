@@ -46,9 +46,17 @@ public:
         return room < lookup ? (int) room : lookup;
     }
 
+    /// Whether equality-conditioned lookup adoption must be blocked for this request and draft batch.
+    /// The guard is only needed when sampling with drawn drafts enabled and the draft producer either
+    /// reported drawn drafts or left their origin unknown.
+    static constexpr bool lookup_needs_guard(bool sampled, bool draw_drafts, bool origin_known,
+                                             bool origin_drawn) noexcept {
+        return sampled && draw_drafts && (!origin_known || origin_drawn);
+    }
+
     /// Whether a lookup proposal may replace neural drafts when `allow_override` is false.
-    /// Under sampling, conditioning adoption on `lookup0 == draft0` changes whether row 0 uses the p/q check
-    /// or a direct draw from p, biasing the marginal away from `lookup0`.
+    /// Under sampling with drawn drafts, conditioning adoption on `lookup0 == draft0` changes whether row 0 uses
+    /// the p/q check or a direct draw from p, biasing the marginal away from `lookup0`.
     static constexpr bool lookup_adopt_allowed(int n_draft, int32_t lookup0, int32_t draft0,
                                                bool allow_override, bool sampled) noexcept {
         if (n_draft <= 0 || allow_override) return true;

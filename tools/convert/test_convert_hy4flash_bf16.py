@@ -517,17 +517,76 @@ class Hy4FlashBf16Test(unittest.TestCase):
         s1 = g1.write(self.t / "sharded-00001-of-00002.gguf")
         s2 = g2.write(self.t / "sharded-00002-of-00002.gguf")
         out = self.t / "sharded.basalt"
-        convert.convert_bf16(self.args(gguf=[str(s1)], out=str(out)))
+        pool = S.worker_pool(2)
+        with mock.patch.object(S, "worker_pool", return_value=pool), mock.patch.object(pool, "shutdown", wraps=pool.shutdown) as stop:
+            convert.convert_bf16(self.args(gguf=[str(s1)], out=str(out)))
+        stop.assert_called_once_with(wait=True, cancel_futures=True)
         self.assertTrue(verify_pack.verify(str(out), [str(s1), str(s2)], 2))
 
         # Invalid --dfly must be rejected before Pool creation / heavy conversion work starts.
         bad_dfly = self.t / "bad_dfly.safetensors"
         bad_dfly.write_bytes(self.dfly.read_bytes()[:-1])
-        with mock.patch("hy4flash_bf16.multiprocessing.Pool", side_effect=AssertionError("pool must not start")):
+        with mock.patch("hy4flash_bf16.S.worker_pool", side_effect=AssertionError("pool must not start")):
             with self.assertRaises(SystemExit):
                 convert.convert_bf16(self.args(dfly=str(bad_dfly), out=str(self.t / "never.basalt")))
         self.assertFalse((self.t / "never.basalt").exists())
         self.assertFalse((self.t / "never.basalt.partial").exists())
+
+    def test_verify_engram_error_computed_once_and_guarded(self):
+        m = self.build()
+        pack = self.t / "out.basalt"
+        # Valid pack: engram_error runs once instead of 1 + len(q["engram"]) times.
+        with mock.patch.object(H, "engram_error", wraps=H.engram_error) as err:
+            self.assertTrue(verify_pack.verify(str(pack), str(self.gguf), 2))
+        self.assertEqual(err.call_count, 1)
+
+        # Failed compare on chunk 0 of a multi-chunk table leaves a partial histogram:
+        # engram_error must not run and no bogus rounding-error mismatch may be reported.
+        off, _ = m.section("engram")
+        with open(pack, "r+b") as f:
+            f.seek(off)
+            b = f.read(1)
+            f.seek(off)
+            f.write(bytes([b[0] ^ 1]))
+        log = io.StringIO()
+        try:
+            with mock.patch.object(H, "ENGRAM_VALUES_PER_JOB", TABLE_ROWS * WIDTH // 2), \
+                    mock.patch.object(H, "engram_error", wraps=H.engram_error) as err, \
+                    contextlib.redirect_stdout(log):
+                self.assertFalse(verify_pack.verify(str(pack), str(self.gguf), 2))
+        finally:
+            with open(pack, "r+b") as f:
+                f.seek(off)
+                f.write(b)
+        err.assert_not_called()
+        self.assertIn("FAIL engram: the bytes at 0 differ", log.getvalue())
+        self.assertNotIn("Engram rounding error", log.getvalue())
+
+        # Empty engram_ranges leaves h[0] as None: fail cleanly instead of raising AttributeError.
+        orig_init = H.Plan.__init__
+
+        def empty_engram(plan_self, *a, **kw):
+            orig_init(plan_self, *a, **kw)
+            plan_self.engram_ranges = []
+
+        log = io.StringIO()
+        with mock.patch.object(H.Plan, "__init__", empty_engram), \
+                mock.patch.object(H, "engram_error", wraps=H.engram_error) as err, \
+                contextlib.redirect_stdout(log):
+            self.assertFalse(verify_pack.verify(str(pack), str(self.gguf), 2))
+        err.assert_not_called()
+        self.assertIn("FAIL engram: no source values", log.getvalue())
+        self.assertNotIn("Engram rounding error", log.getvalue())
+
+        # When compare succeeds but recorded error stats disagree, report mismatch after one call.
+        real_err = H.engram_error
+        log = io.StringIO()
+        with mock.patch.object(H, "engram_error",
+                               side_effect=lambda hist: {**real_err(hist), "exact_fraction": -1.0}) as err, \
+                contextlib.redirect_stdout(log):
+            self.assertFalse(verify_pack.verify(str(pack), str(self.gguf), 2))
+        self.assertEqual(err.call_count, 1)
+        self.assertIn("FAIL meta's Engram rounding error differs from a repeat", log.getvalue())
 
 
 if __name__ == "__main__":

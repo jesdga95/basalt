@@ -82,7 +82,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.reserve = pl.reserve;
     c.kv_full = pl.conv;
     c.runtime = runtime_b;
-    p.host.pinned = pl.host_embedding;
+    p.host.pinned = pl.host_embedding + pl.host_draft_selectors;
     // Size the verdict against the post-placement free the load refuses against (see kRuntimeBytes).
     const uint64_t free_b = place_free > c.weights ? place_free - c.weights : 0;
     if (kv_auto) {   // plan()'s choice: every cell in VRAM, else the mixed layout

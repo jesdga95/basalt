@@ -251,6 +251,9 @@ void lay_batch_drafts(BatchScratch& b, const Geometry& g, int rows, A&& a) {
 template <class A>
 void lay_row_kv(BatchScratch& b, const Geometry& g, A&& a) {
     b.row_kv = (uint8_t**) a((size_t) (2 * g.sdsa_layers() + 1) * kBatchCap * sizeof(void*));
+    const size_t tail_ptrs = (size_t) (g.sdsa_layers() + 1) * kBatchCap * sizeof(void*);
+    b.row_tail_data = (const uint8_t**) a(tail_ptrs);
+    b.row_tail_tags = (int32_t**) a(tail_ptrs);
     b.gseg = (GdpSeg*) a((size_t) bk::kWindowSegsMax * sizeof(GdpSeg));
     b.seg_of = (uint8_t*) a((size_t) kBatchCap);
     b.tap_row = (float**) a((size_t) kBatchCap * sizeof(float*));
@@ -316,6 +319,8 @@ BatchScratch::~BatchScratch() {
     if (io_h) cudaFreeHost(io_h);
     if (dr.io_h) cudaFreeHost(dr.io_h);
     if (row_kv_h) cudaFreeHost(row_kv_h);
+    if (row_tail_data_h) cudaFreeHost(row_tail_data_h);
+    if (row_tail_tags_h) cudaFreeHost(row_tail_tags_h);
     if (gseg_h) cudaFreeHost(gseg_h);
     if (seg_of_h) cudaFreeHost(seg_of_h);
     if (tap_row_h) cudaFreeHost(tap_row_h);
@@ -362,10 +367,16 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, i
         err = "cannot pin the batch's row destinations";
         return false;
     }
+    const size_t row_tab_bytes = (size_t) kStage * (g.sdsa_layers() + 1) * kBatchCap * sizeof(void*);
     if (cudaHostAlloc((void**) &b.row_kv_h, (size_t) kStage * (2 * g.sdsa_layers() + 1) * kBatchCap * sizeof(void*), cudaHostAllocDefault) !=
         cudaSuccess) {
         b.row_kv_h = nullptr;
         err = "cannot pin the batch's row tables";
+        return false;
+    }
+    if (cudaHostAlloc((void**) &b.row_tail_data_h, row_tab_bytes, cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc((void**) &b.row_tail_tags_h, row_tab_bytes, cudaHostAllocDefault) != cudaSuccess) {
+        err = "cannot pin the batch's row cache tables";
         return false;
     }
     if (cudaHostAlloc((void**) &b.picks_h, (size_t) kBatchCap * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
@@ -410,7 +421,7 @@ Session::~Session() {
     }
     if (stream_) cudaStreamSynchronize(stream_);
     m_.unregister_session(this);
-    if (backed_ > 0 || pk_.backed() > 0) pk_.trim(0, m_.kv_pool());
+    if (backed_ > 0 || pk_.backed() > 0 || pk_.backing() > 0) pk_.trim(0, m_.kv_pool());
     for (cudaEvent_t& e : stage_ev_)
         if (e) cudaEventDestroy(e);
     graphs_.clear();
@@ -456,15 +467,42 @@ bool Session::init(std::string& err) {
         cs_ = kv_layer_cs_[0];
         cells_ = kv_layers_[0];
         idx_cells_ = (uint8_t*) *std::min_element(idx_at.begin(), idx_at.end());
+        // Pack all layers' host-VMM VRAM cache rows then tag arrays into one allocation and init all tags to 0xff.
+        const size_t tag_bytes = kv_tail_tag_bytes();
+        size_t data_bytes = 0;
+        for (int i = 0; i < n_kv; ++i) {
+            const KvFmt fmt = (mtp && i == g_.sdsa_layers()) ? KvFmt::Bf16 : m_.kv_fmt();
+            data_bytes += kv_tail_data_bytes(fmt);
+        }
+        const size_t all_tag_bytes = (size_t) n_kv * tag_bytes;
+        const size_t total_tail = data_bytes + all_tag_bytes;
+        uint8_t* tail_base = nullptr;
+        if (total_tail > 0) {
+            bool ok = true;
+            tail_base = (uint8_t*) alloc(total_tail, ok);
+            if (!ok || cudaMemsetAsync(tail_base + data_bytes, 0xff, all_tag_bytes, stream_) != cudaSuccess) {
+                (void) cudaGetLastError();
+                err = "cannot allocate the host-VMM KV VRAM cache";
+                return false;
+            }
+        }
+        size_t data_off = 0;
         caches_.assign((size_t) g_.sdsa_layers(), SdsaCache{});
-        for (size_t i = 0; i < caches_.size(); ++i)
-            caches_[i] = SdsaCache{kv_layers_[i], (uint8_t*) idx_at[i], m_.kv_fmt(), kv_layer_cs_[i], idx_cs_};
-        if (mtp)
+        for (size_t i = 0; i < caches_.size(); ++i) {
+            uint8_t* td = tail_base ? tail_base + data_off : nullptr;
+            int32_t* tt = tail_base ? reinterpret_cast<int32_t*>(tail_base + data_bytes + i * tag_bytes) : nullptr;
+            data_off += kv_tail_data_bytes(m_.kv_fmt());
+            caches_[i] = SdsaCache{kv_layers_[i], (uint8_t*) idx_at[i], m_.kv_fmt(), kv_layer_cs_[i], idx_cs_, td, tt};
+        }
+        if (mtp) {
+            uint8_t* td = tail_base ? tail_base + data_off : nullptr;
+            int32_t* tt = tail_base ? reinterpret_cast<int32_t*>(tail_base + data_bytes + caches_.size() * tag_bytes) : nullptr;
             mtp_cache_ = SdsaCache{kv_layers_[caches_.size()], (uint8_t*) idx_at[caches_.size()],
-                                   KvFmt::Bf16, kv_layer_cs_[caches_.size()], idx_cs_};
+                                   KvFmt::Bf16, kv_layer_cs_[caches_.size()], idx_cs_, td, tt};
+        }
     } else {
         std::vector<void*> at;
-        cs_ = pk_.add_cells(cell_sizes(g_, m_.kv_fmt(), mtp), m_.context(), at, err, false);
+        cs_ = pk_.add_cells(cell_sizes(g_, m_.kv_fmt(), mtp), m_.context(), at, err, false, /*shareable=*/true);
         if (cs_ == 0) return false;
         cells_ = (uint8_t*) *std::min_element(at.begin(), at.end());
         idx_cs_ = 0;

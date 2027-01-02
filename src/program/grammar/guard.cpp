@@ -31,12 +31,15 @@ bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t
     first_mask_.clear();
     state_.after_header = n_prompt > 0 && prompt[n_prompt - 1] == pv_.block_header;
     has_grammar_ = (bool) rg.grammar;
+    if (rg.grammar) state_.st = GrammarState(rg.grammar, rg.triggers);
     unique_keys_ = has_grammar_ && rg.unique_json_keys;
     hold_calls_ = has_grammar_ && !tool_form().call_start.empty() && pv_.header_end >= 0 && !call_names_.empty();
     header_open_ = -1;
     role_.clear();
     head_.clear();
-    if (hold_calls_) {
+    track_messages_ = hold_calls_ || (has_grammar_ && pv_.header_end >= 0 && !tool_form().think_to.empty() &&
+                                     !reply_form().answer_header.empty());
+    if (track_messages_) {
         size_t last = 0;
         for (int32_t t : pv_.framing)
             if (const size_t at = tool_form().call_join.rfind(pv_.vocab->bytes(t)); at != std::string::npos && at >= last) header_open_ = t, last = at;
@@ -47,28 +50,17 @@ bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t
             role_ = trim(join);
             head_ = role_ + tool_form().call_head;
         }
-        // the reply starts in its first message's header, which the prompt has begun: <start>role
+        // Replay the whole current turn. A thought can follow an update that already addressed the user.
         size_t at = n_prompt;
-        while (at > 0 && prompt[at - 1] != header_open_ && prompt[at - 1] != pv_.header_end) --at;
-        state_.header = at > 0 && prompt[at - 1] == header_open_;
-        for (; state_.header && at < n_prompt; ++at)
-            if (prompt[at] >= 0 && (size_t) prompt[at] < pv_.vocab->size()) state_.said += pv_.vocab->bytes((int32_t) prompt[at]);
-        state_.begun = std::min(begin_header(0, state_.said), head_.size());
-        // a reply that goes on: the prompt holds its messages so far, behind the last turn's end. They count as in hold_call():
-        // the text since the last framing token names the recipient, with or without a control token before it.
-        at = n_prompt;
         while (at > 0 && !is_end((int32_t) prompt[at - 1])) --at;
-        std::string header;
-        for (bool open = false; at < n_prompt && !state_.addressed; ++at) {
+        for (; at < n_prompt; ++at) {
             const int32_t token = (int32_t) prompt[at];
+            if (token < 0 || (size_t) token >= pv_.vocab->size()) continue;
+            const bool in_thought = state_.draft != Draft::none;
             if (token == pv_.header_end)
-                state_.addressed = open ? trim(header).starts_with(role_) && says(recipient(header, role_)) : says(bare_recipient(header));
-            if (is_framing(token)) {
-                open = token == header_open_;
-                header.clear();
-            } else if (token >= 0 && (size_t) token < pv_.vocab->size()) {
-                header += pv_.vocab->bytes(token);
-            }
+                note_recipient(state_, state_.header ? recipient(state_.said, role_) : bare_recipient(state_.said));
+            note_said(state_, token, pv_.vocab->bytes(token));
+            if (in_thought && token == pv_.header_end && state_.draft != Draft::none) state_.opens = false;
         }
     }
     if (!rg.grammar) {
@@ -79,7 +71,6 @@ bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t
         on_ = true;
         return true;
     }
-    state_.st = GrammarState(rg.grammar, rg.triggers);
     // A reply of blocks under a grammar from the first answer token: thinking blocks, then the answer block. A lazy
     // grammar (tool calls) finds its own start.
     state_.blocks = pv_.block_header >= 0 && !rg.triggers.lazy();
@@ -151,6 +142,20 @@ bool Guard::guard_call_tokens(const State& s) const {
                            !pv_.framing.empty() && s.st.active());
 }
 
+// A thought can recap a recipient header. Only a request tool can interrupt it without a message boundary.
+const std::string* Guard::note_recipient(State& s, std::string_view to) const {
+    const auto& text = tool_form().text_recipients;
+    const bool reserved = to == tool_form().think_to || std::find(text.begin(), text.end(), to) != text.end();
+    const auto tool = reserved ? call_names_.end() : std::find(call_names_.begin(), call_names_.end(), to);
+    if (s.draft != Draft::none && tool == call_names_.end()) {
+        s.draft = Draft::text;
+        return nullptr;
+    }
+    if (says(to)) s.addressed = true;
+    if (!to.empty()) s.draft = to == tool_form().think_to ? Draft::text : Draft::none;
+    return tool == call_names_.end() ? nullptr : &*tool;
+}
+
 Guard::Hold Guard::hold_call(State& s, int32_t token, const std::string& b) const {
     const ToolForm& form = tool_form();
     const bool framing = is_framing(token);
@@ -159,11 +164,8 @@ Guard::Hold Guard::hold_call(State& s, int32_t token, const std::string& b) cons
         if (unnamed(s)) return Hold::refused;
         if (std::string_view(s.said).ends_with(form.call_start)) return Hold::refused;   // the tag broke off
         const std::string_view to = s.header ? recipient(s.said, role_) : bare_recipient(s.said);
-        if (says(to)) s.addressed = true;
-        if (!to.empty()) s.draft = to == form.think_to ? Draft::text : Draft::none;
-        else if (s.draft != Draft::none) s.draft = Draft::text;   // a bare header end stays in the same message
-        const auto tool = std::find(call_names_.begin(), call_names_.end(), to);
-        return tool != call_names_.end() && s.st.start(form.call_head + *tool + form.call_join_end) ? Hold::started : Hold::pass;
+        const auto* tool = note_recipient(s, to);
+        return tool && s.st.start(form.call_head + *tool + form.call_join_end) ? Hold::started : Hold::pass;
     }
     if (s.header && (framing || begin_header(s.begun, b) == std::string::npos)) return Hold::refused;   // only its own end ends a header
     if (framing) return Hold::pass;
@@ -197,8 +199,8 @@ void Guard::note_said(State& s, int32_t token, const std::string& b) const {
     if (s.st.active() || is_framing(token)) {
         s.said.clear();
         s.opens = !s.st.active() && token == pv_.header_end;
-        if (!s.opens) s.draft = Draft::none;
-        s.header = !s.st.active() && token == header_open_;
+        s.header = !s.st.active() && token == header_open_ && s.draft == Draft::none;
+        if (!s.opens && token != header_open_) s.draft = Draft::none;
         s.begun = 0;
         return;
     }
@@ -330,6 +332,9 @@ bool Guard::feed_state(State& s, int32_t token) const {
         s.st.reset();
         return accept_ok();
     }
+    const bool recap = track_messages_ && !s.st.active() && token == pv_.header_end && s.draft != Draft::none;
+    if (track_messages_ && !hold_calls_ && !s.st.active() && token == pv_.header_end)
+        note_recipient(s, s.header ? recipient(s.said, role_) : bare_recipient(s.said));
     if (guard_call_tokens(s)) {
         const Hold held = hold_call(s, token, b);
         if (held == Hold::refused) return false;
@@ -339,9 +344,16 @@ bool Guard::feed_state(State& s, int32_t token) const {
             return accept_ok();
         }
     }
+    if (recap) {
+        // A quoted header neither starts a JSON answer nor arms the next tag as a call.
+        s.st.reset();
+        note_said(s, token, b);
+        s.opens = false;
+        return accept_ok();
+    }
     const bool accepted = unique_keys_ ? accept_with_keys(s, token, b) : s.st.accept(b, token);
     if (accepted) {
-        if (hold_calls_) note_said(s, token, b);
+        if (track_messages_) note_said(s, token, b);
         if (s.blocks) s.phase = Phase::answer;
         s.can_open_think = false;
         return accept_ok();

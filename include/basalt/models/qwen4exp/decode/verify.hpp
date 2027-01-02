@@ -123,12 +123,16 @@ public:
     /// The current card's one-time kernel checks and tables (and the kernel modules they load), which `init` needs: a
     /// start runs it before the expert cache is sized, so the free memory the cache is sized from has them out.
     static void prepare_device();
+    /// Whether the local device-planned tail covers every row of a solo NVFP4 window.
+    static bool device_window(const ModelGeometry& g, int64_t k, int rows);
     /// The planner must respect this verifier's capacity even when kVerifyMaxT is larger.
     int max_t() const { return max_t_; }
     /// The bytes of the device arena init carved.
     uint64_t arena_held() const { return arena_held_; }
     /// Additional complete series width, captured on first use in a lone slot.
     void enable_series() { allow_series_ = true; }
+    /// A single DFlash slot provisions one exact shape, and only on a complete device tail.
+    void enable_dflash_series() { if (dm_rows_ == max_t_ && max_t_ > solo_max_t()) series_rows_ = max_t_; }
     int series_rows() const { return series_rows_; }
     /// Startup widths 1 through solo_max_t size the split vocabulary head. The series graph is separate.
     int solo_max_t() const { return max_t_ < solo_max_t_ ? max_t_ : solo_max_t_; }
@@ -367,10 +371,10 @@ public:
     void set_wait_event(cudaEvent_t e) { wait_ev_ = e; }
     void set_dflash2_taps(uint16_t* taps, int64_t ld, std::vector<int> layers, bool hc_mean = false);
     /// A solo window's graph records this once its layers (so its taps) are done (a one-card chain of one stage,
-    /// either zero-doorbell or a single-GPU device-planned tail), else null: the block drafter's commit of the
+    /// zero-doorbell or device-planned tail with at most one peer), else null: the block drafter's commit of the
     /// window's rows may start there, beside the window's head.
     cudaEvent_t df_taps_event() const {
-        return lb_ == 0 && next_ == nullptr && (!tail_on() || (peer_ == nullptr && xpeers_.empty() && tp_sync_ == nullptr))
+        return lb_ == 0 && next_ == nullptr && (!tail_on() || (xpeers_.empty() && tp_sync_ == nullptr))
             ? df_taps_ev_ : nullptr;
     }
     /// `f` runs on the calling thread of the next solo `run` (right after launch for a zero-doorbell window, or once
