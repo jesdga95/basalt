@@ -149,7 +149,7 @@ void ExpertTier::close_promo_stage() {
 }
 
 void ExpertTier::promote(int layer, const Lookup& lk) {
-    if (s_.diag_tier_frozen) return;
+    if (s_.diag_tier_frozen || ext_grow_async_) return;
     const bool pin_ok = cuda_pinned(layer);
     if (!pin_ok && promo_stage_ == nullptr) return;
     for (int i = 0; i < lk.k; ++i) {

@@ -371,7 +371,8 @@ bool ExpertTier::lend_ext(uint64_t base_need, int main_layers, uint64_t slot_byt
 }
 
 bool ExpertTier::lend(uint64_t bytes, bool scratch, uint64_t preserve, int staged_layers, bool allow_homes) {
-    if (tier_failed_ || (!scratch && lent_bytes_) || ext_lent_bytes_ || !partial_lend() || lent_per_layer_ > 0 || !cache_.valid())
+    if (tier_failed_ || (!scratch && lent_bytes_) || ext_lent_bytes_ ||
+        (!partial_lend() && !(homes_.main > 0 && ext_per_layer_ > 0)) || lent_per_layer_ > 0 || !cache_.valid())
         return false;
     uint64_t free_b = 0, total_b = 0;
     std::string why;
@@ -384,7 +385,8 @@ bool ExpertTier::lend(uint64_t bytes, bool scratch, uint64_t preserve, int stage
 }
 
 bool ExpertTier::lend_bytes(uint64_t miss, bool scratch, uint64_t preserve, int staged_layers, bool allow_homes) {
-    if (tier_failed_ || (!scratch && lent_bytes_) || ext_lent_bytes_ || !partial_lend() || lent_per_layer_ > 0 ||
+    if (tier_failed_ || (!scratch && lent_bytes_) || ext_lent_bytes_ ||
+        (!partial_lend() && !(homes_.main > 0 && ext_per_layer_ > 0)) || lent_per_layer_ > 0 ||
         !cache_.valid() || miss > INT64_MAX)
         return false;
     if (has_deferred_restore() && !finish_deferred_restore(/*cancel_queued=*/true)) return false;
@@ -421,6 +423,7 @@ bool ExpertTier::lend_bytes(uint64_t miss, bool scratch, uint64_t preserve, int 
                           (double) (ext_mapped - ext_.mapped_bytes()) / 1073741824.0, (long long) slots(), (long long) had);
         return true;
     }
+    if (!partial_lend()) return miss <= beside && lend_ext_only(beside);
     if (live_.empty()) return false;
     if (homes_.main > 0 && (!allow_homes || !s_.segment_homes || scratch || !homes_whole())) return false;
     const int64_t mapped = cache_.mapped_bytes() - (int64_t) lent_bytes_;

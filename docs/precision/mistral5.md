@@ -171,6 +171,32 @@ diverge on mixed homes (4 of 6 prompts diverged at `150/362`; copies-only `512` 
 tokens). Pinned ABBA decode latency at 475 W (ms/window): conversation `7.343 → 5.778`, structured `9.908 → 7.340`,
 prose `5.813 → 4.362`.
 
+### Exclusive-mode lendable `ext_` copies (moving tier, refill active)
+
+With moving-tier adaptive promotions and prompt shrink/refill active (not `--diag-tier-frozen`), `207` permanent main-card
+homes / `305` RAM / `0` file per layer (`--kv fp8 --spec 4 --max-running 2 --max-context 204800 --diag-tier-ram 360
+--ram-reserve-mib 12288 --conversation-cache-mib 12288`, RTX 5090, driver `620.85.02`, CUDA 13.0, 417 conversations /
+491,059 scored assistant rows, 2,000 conversation bootstrap resamples with seed 0, `0` skipped, `0` target tokens
+outside top-256), comparing `b63e609` (`229→226/512`, `759,365` promotions, `83.8%` VRAM) against `b47c0a3`
+(`261→258/512`, `771,936` promotions, `88.1%` VRAM):
+
+- **Reference:** `ref_mistral5_nano_assistant.safetensors` (SHA-256
+  `d4d448ec63c1a6eb5415fc2d46d8449e8f35dcda899d12b7015999d71a532f76`).
+- **Pack note:** scored on `NemoChonk-Nano-95B-A7B-Heretic-MXFP4.basalt` (a fine-tune rather than stock Preview), so
+  absolute numbers reflect the fine-tune vs the stock reference; the paired delta (`b47c0a3 − b63e609`) isolates the
+  placement and async refill change.
+
+| Metric | `b63e609` (`base`) | `b47c0a3` (`head`) | Paired delta (`head − base`) |
+| --- | ---: | ---: | ---: |
+| Mean KLD | 0.031173 ± 0.001527 | 0.031195 ± 0.001522 | +0.000022 ± 0.000039 |
+| Top-1 agreement | 94.4005% ± 0.1629% | 94.4345% ± 0.1647% | +0.0340 ± 0.0192 pp |
+| Mean `dp` (top) | −1.1779% ± 0.0552% | −1.1763% ± 0.0551% | +0.0016 ± 0.0060 pp |
+| `ln(PPL Q / ref)` | 0.032710 ± 0.001710 | 0.032706 ± 0.001702 | −0.000004 ± 0.000124 |
+| `PPL Q / ref` | 1.033251 ± 0.001767 | 1.033247 ± 0.001759 | −0.00041% ± 0.01237% rel |
+| Suite wall time | 1127.8 s (`407.8 s` CPU) | 1036.3 s (`303.2 s` CPU) | −91.5 s (−8.1%) |
+
+All paired quality deltas are within noise (KLD +0.57σ, top-1 +1.77σ, `ln(PPL)` −0.03σ).
+
 ### Approximate tanh in the squared ReLU, and weighted copy slots beside the homes
 
 These runs also read prompts with a chunk-16 tensor-core DeltaProduct scan, which is not part of this path: they bound the

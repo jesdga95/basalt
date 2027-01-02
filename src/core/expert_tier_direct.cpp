@@ -1,4 +1,5 @@
 // src/core/expert_tier_direct.cpp - unified-memory direct file->VRAM streaming path (shared host staging ring + SM copy).
+#include "basalt/core/device.hpp"
 #include "basalt/core/expert_tier.hpp"
 
 #include "basalt/core/region_copy.hpp"
@@ -578,6 +579,53 @@ bool ExpertTier::await_direct_ssd(cudaStream_t main, std::string& err) {
     }
     direct_pending_.clear();
     finish_dispatch(true);
+    return true;
+}
+
+bool ExpertTier::lend_ext_only(uint64_t beside) {
+    settle();
+    if (tier_failed_) return false;
+    const int64_t had = slots();
+    shrink();
+    if (tier_failed_ || ext_per_layer_) return false;
+    basalt::log::info(s_.area.c_str(), "VRAM expert tier lends %.2f GiB: %lld of its %lld slots stay (permanent homes)",
+                      (double) beside / 1073741824.0, (long long) slots(), (long long) had);
+    return true;
+}
+
+bool ExpertTier::eligible_for_async_grow() const {
+    return homes_.main > 0 && !reads_.is_open() && !direct_vram_ssd_ && !keeping_for_prompt() && peers_.empty() &&
+           !tier_failed_ && !base_zero_pending_ && !ext_loan_zero_pending_ && !ext_grow_async_ &&
+           !ext_partial_lend() && !s_.refill_beside_windows &&
+           ext_per_layer_ == 0 && ext_n_ >= 1 && per_layer_ < n_expert_ && cache_.valid();
+}
+
+bool ExpertTier::can_grow_async() const {
+    return eligible_for_async_grow() && pending_.empty() && queue_.empty() && peer_moves_.empty();
+}
+
+bool ExpertTier::grow_async(bool live_fit) {
+    if (!can_grow_async()) return grow(live_fit);
+    grow_start(live_fit);
+    if (!bulk_pending_.empty() || !d2d_pending_.empty() || ext_zero_pending_ || ext_loan_zero_pending_) {
+        ext_grow_async_ = true;
+        (void) poll_bulk();   // Also handle an immediately failed submission.
+    }
+    return !tier_failed_ && !bulk_submit_failed_;
+}
+
+bool ExpertTier::poll_bulk() {
+    if (bulk_pending_.empty() && d2d_pending_.empty() && !ext_zero_pending_ && !ext_loan_zero_pending_) {
+        ext_grow_async_ = false;
+        return true;
+    }
+    const cudaError_t status = cudaStreamQuery(copy_stream_);
+    if (status == cudaErrorNotReady) return false;
+    if (status != cudaSuccess) {
+        basalt::log::error(s_.area.c_str(), "tier refill query: %s", cudaGetErrorString(status));
+        bulk_submit_failed_ = true;   // Drain and roll back reservations instead of publishing the copies.
+    }
+    if (!finish_bulk()) tier_failed_ = true;
     return true;
 }
 

@@ -69,6 +69,7 @@ void ExpertTier::apply(const PeerMove& m) {
 // A layer's copies were claimed after its last lookup and before anything else reads its places: they land together,
 // in the order they were claimed, before its next lookup.
 void ExpertTier::land(int layer) {
+    if (ext_grow_async_ && !poll_bulk()) return;
     finish_bulk();
     if (tier_failed_) return;
     issue(layer, 0);
@@ -350,7 +351,7 @@ const uint8_t* ExpertTier::peer_blob(int layer, int e) const {
 
 bool ExpertTier::all_on_main() const {
     if (tier_failed_ || n_layers_ <= 0 || n_expert_ <= 0 || !pending_.empty() || !queue_.empty() || !bulk_pending_.empty() ||
-        ext_zero_pending_ || has_deferred_restore())
+        ext_zero_pending_ || ext_loan_zero_pending_ || has_deferred_restore())
         return false;
     const size_t total = (size_t) n_layers_ * (size_t) n_expert_;
     if (slots() < (int64_t) total || res_.size() < total) return false;

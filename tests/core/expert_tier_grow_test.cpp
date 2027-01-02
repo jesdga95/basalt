@@ -107,6 +107,7 @@ bool verify_all_resident(core::ExpertTier& tier, int dev, const std::vector<uint
 }  // namespace
 
 #include "expert_tier_visits.hpp"
+#include "expert_tier_lending.hpp"
 
 int main() {
     int n_dev = 0;
@@ -756,6 +757,8 @@ int main() {
             platform::close_fd(mfd);
         }
     }
+
+    check_lending(make_spec, open_with_ext, h_rows, data, blob, one_each);
 
 #include "expert_tier_grow_test_segmented.inc"
 

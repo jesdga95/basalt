@@ -157,6 +157,7 @@ bool ExpertTier::place_with_reloc(int layer, int e, bool allow_base, uint64_t st
 bool ExpertTier::finish_bulk() {
     const bool base_ok = base_ready();
     if (bulk_pending_.empty() && d2d_pending_.empty() && !ext_zero_pending_ && !ext_loan_zero_pending_) {
+        ext_grow_async_ = false;
         const bool ok = base_ok && !bulk_submit_failed_;
         bulk_submit_failed_ = false;
         return ok;
@@ -226,8 +227,7 @@ bool ExpertTier::finish_bulk() {
     d2d_pending_.clear();
     bulk_pending_.clear();
     bulk_submit_failed_ = false;
-    ext_zero_pending_ = false;
-    ext_loan_zero_pending_ = false;
+    ext_zero_pending_ = ext_loan_zero_pending_ = ext_grow_async_ = false;
     return ok;
 }
 
@@ -477,13 +477,12 @@ bool ExpertTier::plan_ext(std::string& err) {
     if (per_layer_ >= n_expert_ || !cache_.valid() || no_ext_source || no_ext_filler) {
         ext_n_ = 0;
     } else {
-        const int64_t uniform_ext = core::policy::grow_slots(free_b, reserve_ + modules_, free_floor_, one_each_, per_layer_, n_expert_, cap_per_layer_);
+        const uint64_t r = reserve_ + modules_;
+        const int64_t uniform_ext = core::policy::grow_slots(free_b, r, free_floor_, one_each_, per_layer_, n_expert_, cap_per_layer_);
         const int64_t limit = cap_per_layer_ >= 0 && cap_per_layer_ < n_expert_ ? cap_per_layer_ : n_expert_;
         const int64_t max_ext = std::max<int64_t>(0, limit - per_layer_);
-        ext_n_ = any_per_expert()
-            ? std::max(uniform_ext, fit_tiered_ext_slots(free_b, reserve_ + modules_, free_floor_, max_ext))
-            : uniform_ext;
-        if (!rebalance_weighted_base(free_b, reserve_ + modules_, err)) return false;
+        ext_n_ = any_per_expert() ? std::max(uniform_ext, fit_tiered_ext_slots(free_b, r, free_floor_, max_ext)) : uniform_ext;
+        if (!rebalance_weighted_base(free_b, r, err)) return false;
     }
     if (!core::policy::holds_exact(exact_per_layer_, per_layer_, ext_n_)) {
         err = core::exact_slots_refusal(s_.expert_cache, per_layer_ + ext_n_, " per layer", free_b,
@@ -541,6 +540,7 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
     open_fetch_scratch(/*after_reclaim=*/token_ > 0); open_promo_stage();
     return true;
 }
+
 int64_t ExpertTier::ext_n(int layer) const {
     if (ext_per_layer_ == 0) return 0;
     return ext_lo_.empty() ? ext_per_layer_ : ext_lo_[(size_t) layer + 1] - ext_lo_[(size_t) layer];
@@ -599,7 +599,7 @@ int64_t ExpertTier::fit_ext_slots(int64_t cap, bool live_fit) const {
 }
 
 void ExpertTier::grow_start(bool live_fit) {
-    if (tier_failed_ || ext_lent_bytes_ || cache_.mapped_bytes() < cache_.full_mapped_bytes()) return;
+    if (ext_grow_async_ || tier_failed_ || ext_lent_bytes_ || cache_.mapped_bytes() < cache_.full_mapped_bytes()) return;
     if (ext_partial_lend()) {
         const bool can_widen = ext_per_layer_ < ext_n_ && fit_ext_slots(ext_n_, live_fit) > ext_per_layer_;
         if (!can_widen) {

@@ -34,6 +34,7 @@ private:
                      uint64_t usable, uint64_t eff_ram_reserve, uint64_t tier_extra, uint64_t est_ram_bytes,
                      bool ram_given, bool log_ram_floor, bool commit_short, core::LoadPlan& reads, std::string& err);
     bool plan_ext(std::string& err);
+    bool lend_ext_only(uint64_t beside);
     bool reopen_base(int64_t n, std::string& err);
     /// A slot's copy on its way. `out` >= 0: the home it replaces is on its way to RAM place `place`.
     /// `stage` >= 0: pinned host staging slot holding a copy of a pageable RAM source until the transfer lands.
@@ -305,7 +306,7 @@ private:
     std::vector<D2dPending> d2d_pending_;   ///< D2D slot relocations queued on copy_stream_ for multi-class bin-packing
     std::vector<BulkPending> deferred_queue_; ///< peer-homed refills deferred past decode to avoid PCIe contention
     bool base_zero_pending_ = false;        ///< base arena zeroed on stream 0, not yet synced against copy_stream_
-    bool ext_zero_pending_ = false, ext_loan_zero_pending_ = false;   ///< ext_ / returned tail memset awaiting sync
+    bool ext_zero_pending_ = false, ext_loan_zero_pending_ = false, ext_grow_async_ = false;   ///< ext_ / returned tail memset or async refill awaiting sync
     bool bulk_submit_failed_ = false;
     bool tier_failed_ = false;              ///< a failed zero/drain could not be recovered safely
     std::vector<Pending> pending_;          ///< issued copies not landed yet

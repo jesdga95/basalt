@@ -6,6 +6,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/log.hpp"
 #include "models/mistral5/decode_copies_state.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/pass_plan.hpp"
@@ -597,6 +598,59 @@ void PromptPath::stage_kv_wait(cudaStream_t st) {
     const cudaError_t e = cudaStreamWaitEvent(st, kv_copied_, 0);
     if (e != cudaSuccess)
         throw std::runtime_error("mistral5: host-KV stage wait failed: " + core::cuda_error_text(e));
+}
+
+bool PromptPath::restore_tier(cudaStream_t st, std::string& err, int64_t boundary, bool defer_peer) {
+    if (!m_.experts()->release_copies(st, err)) return false;
+    core::ExpertTier* tier = m_.tier();
+    if (boundary >= 0) {
+        if (!tier->reclaim_to(boundary, err)) return false;
+        defer_peer = false;
+    } else {
+        // Only a capacity shortfall can leave the copies lent. Decode windows can still read the experts from RAM.
+        bool no_room = false;
+        if (!tier->reclaim(err, true, &no_room, defer_peer)) {
+            if (!no_room) return false;
+            basalt::log::warn("basalt mistral5", "the caches kept part of the expert copies: %s", err.c_str());
+            err.clear();
+        }
+        if (!m_.vram_loan()) {
+            const bool drain_restore = !defer_peer;
+            if (tier->eligible_for_async_grow()) {
+                if (!m_.experts()->prompt_begin(st, err, drain_restore)) {
+                    (void) tier->grow(/*live_fit=*/true);
+                    return false;
+                }
+                // PromptPath::begin() can leave pending_ work and learn() can enqueue queue_ work; a second
+                // prompt_begin() settles those with log_rows == 0 so grow_async() sees an idle copy queue.
+                if (!tier->can_grow_async() && tier->eligible_for_async_grow() &&
+                    !m_.experts()->prompt_begin(st, err, drain_restore)) {
+                    (void) tier->grow(/*live_fit=*/true);
+                    return false;
+                }
+                if (cudaStreamSynchronize(st) != cudaSuccess) {
+                    (void) tier->grow(/*live_fit=*/true);
+                    err = "cannot restore the expert tables after the prompt";
+                    return false;
+                }
+                if (tier->can_grow_async()) {
+                    if (!tier->grow_async(/*live_fit=*/true)) {
+                        err = "cannot restore the expert tier copies after the prompt";
+                        return false;
+                    }
+                    return true;
+                }
+            }
+            if (!tier->grow(/*live_fit=*/true)) {
+                err = "cannot restore the expert tier copies after the prompt";
+                return false;
+            }
+        }
+    }
+    if (!m_.experts()->prompt_begin(st, err, /*drain_restore=*/!defer_peer)) return false;
+    if (cudaStreamSynchronize(st) == cudaSuccess) return true;
+    err = "cannot restore the expert tables after the prompt";
+    return false;
 }
 
 }  // namespace basalt::models::mistral5

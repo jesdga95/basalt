@@ -141,6 +141,13 @@ public:
     /// Splits `grow` into async open/enqueue and final stream sync so multi-card callers can overlap cards.
     void grow_start(bool live_fit = false);
     bool grow_finish();
+    /// Async exclusive-mode refill: opens/enqueues `ext_` on `copy_stream_` without blocking.
+    /// poll_bulk() returns true once no bulk work remains in flight (commits on success, rolls back on error).
+    bool eligible_for_async_grow() const;
+    bool can_grow_async() const;
+    bool grow_async(bool live_fit = false);
+    bool ext_grow_in_flight() const { return ext_grow_async_; }
+    bool poll_bulk();
     /// Release all copy slots for a long prompt. Homes stay. reclaim reopens the same count, optionally
     /// restoring the displaced copies in recency order before returning.
     void lend_all();
@@ -345,6 +352,7 @@ public:
 
     /// The VRAM slots open now, every layer's.
     int64_t slots() const { return live_base() + ext_live_slots(); }
+    uint64_t ext_bytes() const { return ext_per_layer_ > 0 ? (uint64_t) ext_.bytes() : 0; }
     int64_t ext_per_layer() const { return ext_per_layer_; }
     int64_t ext_live_slots() const;
     /// Open slots and bytes by card, main card first. gpu_slots sums the counts.
