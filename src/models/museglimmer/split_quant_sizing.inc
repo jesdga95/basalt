@@ -310,6 +310,7 @@ void check_mx8_sizing(const basalt::model::GpuCards& c) {
               "--gpu-plan agrees with both MXFP8 embedding placements");
 
         ask.req.kv_host_vmm = ask.req.kv_host_vmm_auto = true;
+        check(agrees(ask.cards[0].total, fit), "auto keeps the embedding on a roomy card");
         const uint64_t free = full;   // the window graphs still need room
         const auto automatic = plan_auto_placement(p8, ask.req, ctx, kv, free, true, te_bytes, 0);
         const uint64_t gran = basalt::core::vmm::supported() ? basalt::core::vmm::granularity() : 0;
@@ -328,17 +329,18 @@ void check_mx8_sizing(const basalt::model::GpuCards& c) {
         const uint64_t pins = te_bytes + (host ? 2 * gcell * ctx : 0);
         const auto layout = place(ask.cards[0].total, pins);
         const uint64_t limit = all_weights + layout.workspace + layout.reserve + layout.conv + runtime;
-        const auto host_agrees = [&](uint64_t free, uint64_t weights) {
+        const auto host_agrees = [&](uint64_t free, uint64_t budget, bool mapped) {
             ask.cards[0].free = free;
-            ask.host_pinnable = pins;
+            ask.host_pinnable = budget;
             basalt::model::MemoryPlan plan;
             plan_memory(ask, plan);
             return plan.why.empty() && plan.cards.size() == 1 && plan.cards[0].runtime == runtime &&
-                   plan.cards[0].weights == weights;
+                   plan.cards[0].weights == all_weights - (mapped ? embd_vram : 0) &&
+                   plan.host.pinned == pins - (mapped ? 0 : te_bytes);
         };
         check(layout.map_embd_host == host && !place(ask.cards[0].total, pins - 1).map_embd_host,
               "host KV gets its pins before the embedding even with ample VRAM");
-        check(host_agrees(limit, host ? all_weights - embd_vram : all_weights) && host_agrees(limit - 1, all_weights - embd_vram),
+        check(host_agrees(limit, pins, host) && host_agrees(limit - 1, pins, true) && host_agrees(limit, pins - 1, false),
               host ? "--gpu-plan maps the embedding with host KV even when the table fits on the card"
                    : "--gpu-plan falls back to the base runtime term without host VMM");
         ask.req.kv_host_vmm_auto = true;

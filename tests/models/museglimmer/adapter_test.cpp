@@ -209,9 +209,10 @@ int main(int argc, char** argv) {
               "card at exact fit keeps token_embd on GPU");
 
         const uint64_t tight_vram = full_need - 1;
-        const auto host_kv = [&](std::optional<uint64_t> pins) {
-            return mg::decide_single_card_placement(p, all_weights, ws_bytes, res_bytes, conv_bytes, full_need, true, pins, true);
+        const auto host_kv = [&](std::optional<uint64_t> pins, bool known = true) {
+            return mg::decide_single_card_placement(p, all_weights, ws_bytes, res_bytes, conv_bytes, full_need, known, pins, true);
         };
+        check(!host_kv(te_bytes, false).map_embd_host, "a failed VRAM query keeps the embedding on the card with host KV");
         check(host_kv(te_bytes).map_embd_host && host_kv(te_bytes).embd_fits_card &&
                   !host_kv(te_bytes - 1).map_embd_host && !host_kv(std::nullopt).map_embd_host,
               "host KV maps a fitting embedding only with enough known spare pins");
