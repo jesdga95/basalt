@@ -103,6 +103,11 @@
                 return false;
             }
         }
+        if (!m_.pack().engram.layers.empty()) {
+            if (!stage_.start(err)) return false;
+            basalt::log::info("basalt deepseek41",
+                              "Engram staging worker: next layer's rows dequantized and copied off the submission thread");
+        }
         return true;
     }
 
@@ -126,6 +131,11 @@
     void cancel_ahead() override {
         finish_reads(ahead_);
         ahead_ = EngramReads{};
+        ahead_seeded_ = false;
+    }
+    void adopt_ahead(prefill_detail::EngramReads&& r) override {
+        ahead_seeded_ = !r.open.empty();
+        ahead_ = std::move(r);
     }
 
     void open_split_shares(int total_tokens, bool allow_skip = true) override;
@@ -149,6 +159,8 @@
     }
 
     void detach() override {
+        stage_.drain();
+        stage_.stop();
         sync_streams();
         close_split_shares();
         cancel_ahead();
@@ -193,6 +205,10 @@
                 return false;
             }
             if (cd_[c].stage_free) cudaEventRecord(cd_[c].stage_free, st_[c]);
+        }
+        if (!m_.pack().engram.layers.empty() && !stage_.start(err)) {
+            detach();
+            return false;
         }
         return true;
     }

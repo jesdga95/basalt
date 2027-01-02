@@ -50,6 +50,16 @@ namespace {
         if (e_ != cudaSuccess) return fail(std::string(#call) + ": " + cudaGetErrorString(e_));         \
     } while (0)
 
+// DS_CUDA for the staging worker: the error goes to the job's own string (err_ is the submitting thread's).
+#define DS_CUDA_TO(err, call)                                                                           \
+    do {                                                                                                \
+        cudaError_t e_ = (call);                                                                        \
+        if (e_ != cudaSuccess) {                                                                        \
+            (err) = std::string(#call) + ": " + cudaGetErrorString(e_);                                 \
+            return false;                                                                               \
+        }                                                                                               \
+    } while (0)
+
 double ms_since(std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
     return std::chrono::duration<double, std::milli>(b - a).count();
 }
@@ -70,6 +80,8 @@ public:
         }
     }
     ~PrefillImpl() override {
+        stage_.drain();
+        stage_.stop();
         detach();
         for (int il = 0; il < g_.n_layers && (size_t) il * 3 + 2 < ev_.size(); ++il) {
             core::OnDevice here(dev_[(size_t) m_.card_of(il)]);
@@ -110,7 +122,7 @@ public:
                   std::string& err, const model::PrefillCallbacks& callbacks,
                   const int32_t* next_tokens = nullptr, int next_n = 0) {
         if (pos0 == 0) {
-            cancel_ahead();
+            if (ahead_.pos0 != 0) cancel_ahead();   // keep chunk-1 reads adopted for pos0 == 0
             hist.clear();
             for (int c = 0; c < nc_; ++c) op_[c]->reset();
         }
@@ -228,42 +240,42 @@ private:
         for (size_t k : order) issue_layer_read(r, k, tokens, T, pos0, hist);
     }
 
-    void finish_reads(EngramReads& r) {
-        std::string ignored;
-        for (size_t k = 0; k < r.open.size(); ++k)
-            if (r.open[k]) m_.engram_reader().collect(r.tickets[k], ignored);
-        r.open.clear();
-    }
+    void finish_reads(EngramReads& r) { prefill_detail::drain_engram_reads(m_, r); }
 
     // Fills `card`'s rows_all with one Engram layer's rows ahead of that layer, on the card's staging stream, so the
     // H2D and the dequant land under the layers that run before it. A raw format the card expands (`iq_dequant_f32` or
     // `engram_dequant_mxfp8_f32` for MXFP8)
     // crosses as its own bytes and is dequantized there; any other expands on the CPU into two pinned pieces, a piece's
     // slot refilled only once its own copy is done. The layer's stream waits on stage_ready where it reads the rows;
-    // the work waits on stage_free, the previous user of rows_all.
-    bool stage_engram(size_t k, int card, int T, const EngramInfo& en, int n_cols, EngramReads& cur, EngramTiming& t) {
+    // the work waits on stage_free, the previous user of rows_all. Runs on the StageWorker thread (or the caller for
+    // the late-ticket path), so it touches only cd_, dev_, host_, m_ and the job's own `cur`, `t` and `err`.
+    bool stage_engram_work(size_t k, int card, int T, const EngramInfo& en, int n_cols, EngramReads& cur,
+                           EngramTiming& t, std::string& err) {
         Card& cd = cd_[(size_t) card];
         core::OnDevice here(dev_[(size_t) card]);
         const size_t nr = (size_t) T * (size_t) n_cols;
         const size_t piece = (size_t) (prefillp::kEngramRows / 2) * (size_t) n_cols;   // rows one host piece holds
         float* const base = host_->engram_rows;
+        // The worker owns the posted layer's ticket and clears its open flag as it takes it over: while a job is
+        // outstanding the submitting thread never reads cur.open[k] (cur_ssd_busy skips stage_k_, stage_ahead
+        // returns on outstanding) and every other cur field this job touches is read-only.
         cur.open[k] = 0;
         const auto io0 = std::chrono::steady_clock::now();
-        if (!m_.engram_reader().collect(cur.tickets[k], err_)) return false;
+        if (!m_.engram_reader().collect(cur.tickets[k], err)) return false;
         t.io += ms_since(io0, std::chrono::steady_clock::now());
         const size_t raw_bytes = nr * en.row_bytes;
-        DS_CUDA(cudaStreamWaitEvent(cd.stage_st, cd.stage_free, 0));
+        DS_CUDA_TO(err, cudaStreamWaitEvent(cd.stage_st, cd.stage_free, 0));
         if (nr > 0 && en.row_values == 256 && raw_bytes <= cd.stage_raw_bytes) {
             if (en.type == kEngramMxfp8 && en.row_bytes == engram_row_bytes(kEngramMxfp8, 256)) {
-                DS_CUDA(cudaMemcpyAsync(cd.stage_raw, raw(cur, k), raw_bytes, cudaMemcpyHostToDevice, cd.stage_st));
+                DS_CUDA_TO(err, cudaMemcpyAsync(cd.stage_raw, raw(cur, k), raw_bytes, cudaMemcpyHostToDevice, cd.stage_st));
                 engram_dequant_mxfp8_f32(cd.stage_raw, (int64_t) nr * 256, cd.rows_all, cd.stage_st);
-                DS_CUDA(cudaEventRecord(cd.stage_ready, cd.stage_st));
+                DS_CUDA_TO(err, cudaEventRecord(cd.stage_ready, cd.stage_st));
                 return true;
             }
             if (en.row_bytes == kernels::iq_row_bytes(en.type, 256) && kernels::embed_type_supported(en.type)) {
-                DS_CUDA(cudaMemcpyAsync(cd.stage_raw, raw(cur, k), raw_bytes, cudaMemcpyHostToDevice, cd.stage_st));
+                DS_CUDA_TO(err, cudaMemcpyAsync(cd.stage_raw, raw(cur, k), raw_bytes, cudaMemcpyHostToDevice, cd.stage_st));
                 kernels::iq_dequant_f32(en.type, cd.stage_raw, (int64_t) nr * 256, cd.rows_all, cd.stage_st);
-                DS_CUDA(cudaEventRecord(cd.stage_ready, cd.stage_st));
+                DS_CUDA_TO(err, cudaEventRecord(cd.stage_ready, cd.stage_st));
                 return true;
             }
         }
@@ -271,32 +283,39 @@ private:
             const size_t np = std::min(piece, nr - p0);
             float* const rows_f = base + (q & 1) * piece * 256;
             const auto slot0 = std::chrono::steady_clock::now();
-            DS_CUDA(cudaEventSynchronize(cd.stage_host[q & 1]));
+            DS_CUDA_TO(err, cudaEventSynchronize(cd.stage_host[q & 1]));
             auto dequant = [&](size_t r0, size_t r1) {
                 for (size_t r = r0; r < r1; ++r)
                     engram_row_f32(en.type, en.row_values, raw(cur, k) + (p0 + r) * en.row_bytes, rows_f + r * 256);
             };
             const auto dq0 = std::chrono::steady_clock::now();
-            {
-                std::vector<std::thread> th;
+            try {
+                // Join any helpers already running if launching another thread fails.
+                std::vector<std::jthread> th;
                 const size_t step = np / kEngramThreads + 1;
                 for (size_t r0 = step; r0 < np; r0 += step) th.emplace_back(dequant, r0, std::min(np, r0 + step));
                 dequant(0, std::min(np, step));
-                for (std::thread& th0 : th) th0.join();
+            } catch (const std::system_error& e) {
+                err = e.what();
+                return false;
             }
             const auto dq1 = std::chrono::steady_clock::now();
             t.dequant += ms_since(dq0, dq1);
-            DS_CUDA(cudaMemcpyAsync(cd.rows_all + p0 * 256, rows_f, np * 256 * sizeof(float), cudaMemcpyHostToDevice,
-                                    cd.stage_st));
-            DS_CUDA(cudaEventRecord(cd.stage_host[q & 1], cd.stage_st));
+            DS_CUDA_TO(err, cudaMemcpyAsync(cd.rows_all + p0 * 256, rows_f, np * 256 * sizeof(float),
+                                            cudaMemcpyHostToDevice, cd.stage_st));
+            DS_CUDA_TO(err, cudaEventRecord(cd.stage_host[q & 1], cd.stage_st));
             t.host += ms_since(slot0, std::chrono::steady_clock::now()) - ms_since(dq0, dq1);
         }
-        DS_CUDA(cudaEventRecord(cd.stage_ready, cd.stage_st));
+        DS_CUDA_TO(err, cudaEventRecord(cd.stage_ready, cd.stage_st));
         return true;
     }
 
     std::vector<prefill_detail::Tick> ticks_;
+    prefill_detail::StageWorker stage_;   ///< the next Engram layer's staging host work, off the submission thread
+    size_t stage_k_ = 0;                  ///< the Engram layer index the posted staging job fills
+    int stage_card_ = 0;                  ///< the card that job stages on
     EngramReads ahead_;
+    bool ahead_seeded_ = false;   ///< ahead_ was handed over by adopt_ahead (the chunk-1 prefetch fired)
     PromptHost* host_ = nullptr;   ///< the tier's: embedding and Engram pieces, the two Engram read sets
     int64_t cut_ = 0;   ///< positions before this one stop at skip_layer()'s compressor
     bool left_rows_ = false;
@@ -403,6 +422,10 @@ private:
             EngramReads* r;
             ~Close() { s->finish_reads(*r); }
         } close_reads{this, &cur};
+        struct StageDrain {   // declared after close_reads: drains the staging job (which reads cur) before it is closed
+            PrefillImpl* s;
+            ~StageDrain() { s->stage_.drain(); }
+        } stage_drain{this};
         // Index into eng_order of the next layer not yet issued. Invariant: every eng_order[j] with j < cur_next_issue
         // is either open (SSD read queued) or already staged; issue_deferred_engram and stage_one advance it past both.
         size_t cur_next_issue = eng_order.size();
@@ -444,6 +467,7 @@ private:
         }
         hist.insert(hist.end(), tokens, tokens + T);
 
+
         {
             std::vector<int> layer_tokens((size_t) n_ffn);
             for (size_t il = 0; il < layer_tokens.size(); ++il) layer_tokens[il] = T - (yl > 0 && (int) il >= yl ? cut : 0);
@@ -460,10 +484,16 @@ private:
         // Picture rows (`embd != nullptr`) skip Engram completely, so none are staged or timed.
         std::vector<uint8_t> staged(en.layers.size(), 0);
         // ready() also drives a non-blocking I/O reap when no thread owns DirectFile, so polling it here helps
-        // drain in-flight Engram reads before queuing the next layer instead of competing with it.
+        // drain in-flight Engram reads before queuing the next layer instead of competing with it. A posted staging
+        // job owns its layer's ticket (stage_engram_work collects it and clears cur.open[stage_k_]): its read already
+        // landed, stage_ahead checked ready() before posting, and the collect is local work rather than SSD wait, so
+        // that layer cannot be SSD busy and its open flag is left to the worker.
         auto cur_ssd_busy = [&]() {
-            for (size_t i = 0; i < cur.open.size(); ++i)
+            const bool staging = stage_.outstanding();
+            for (size_t i = 0; i < cur.open.size(); ++i) {
+                if (staging && i == stage_k_) continue;   // the worker may be clearing open[i]
                 if (cur.open[i] && !m_.engram_reader().ready(cur.tickets[i])) return true;
+            }
             return false;
         };
         const auto issue_deferred_engram = [&]() {
@@ -479,28 +509,38 @@ private:
                 if (!staged[i]) return i;
             return en.layers.size();
         };
-        const auto stage_one = [&](size_t k) -> bool {
+        const auto stage_one = [&](size_t k) -> bool {   // synchronous: the reads landed late, nothing was posted
             if (k < cur.open.size() && !cur.open[k]) {
                 issue_layer_read(cur, k, tokens, T, pos0, hist);
                 while (cur_next_issue < eng_order.size() &&
                        (staged[eng_order[cur_next_issue]] || cur.open[eng_order[cur_next_issue]]))
                     ++cur_next_issue;
             }
-            if (!stage_engram(k, m_.card_of(en.layers[k]), T, en, n_cols, cur, timing)) return false;
+            std::string e;
+            if (!stage_engram_work(k, m_.card_of(en.layers[k]), T, en, n_cols, cur, timing, e)) return fail(e);
             staged[k] = 1;
             return true;
         };
         // rows_all (and the raw staging beside it) holds one layer's rows per card: the next layer is staged ahead only
-        // once the staged one has been used, or its copies would land under the layer still reading them.
+        // once the staged one has been used, or its copies would land under the layer still reading them. Its host
+        // work (collect, dequant, H2D issue) runs on the staging worker, beside this thread's layer submission.
         bool held[2] = {false, false};
         const auto stage_ahead = [&](int il) -> bool {
+            if (stage_.outstanding()) return true;   // one job at a time (rows_all is one buffer per card)
             const size_t nk = next_unstaged();
             if (nk >= en.layers.size() || en.layers[nk] == il) return true;
             const int c = m_.card_of(en.layers[nk]);
             if (held[c] || !cur.open[nk] || !m_.engram_reader().ready(cur.tickets[nk])) return true;
-            if (!stage_one(nk)) return false;
+            stage_k_ = nk;
+            stage_card_ = c;
             held[c] = true;
-            return true;
+            const EngramInfo* enp = &en;
+            const int ncols = n_cols, cj = c, Tj = T;
+            EngramReads* curp = &cur;
+            const size_t kj = nk;
+            return stage_.post([this, enp, ncols, curp, Tj, kj, cj](std::string& e, EngramTiming& t) {
+                return stage_engram_work(kj, cj, Tj, *enp, ncols, *curp, t, e);
+            });
         };
         float* pre_prev = nullptr;
         HcArgs hca;
@@ -536,7 +576,22 @@ private:
             if (!embd && !stage_ahead(il)) return false;
             for (size_t k = 0; k < en.layers.size(); ++k) {
                 if (en.layers[k] != il || embd) continue;   // picture rows get no Engram contribution
-                if (!staged[k] && !stage_one(k)) return false;   // the reads had not landed yet: wait here
+                if (!staged[k]) {
+                    if (stage_.outstanding()) {   // the worker is staging this layer's rows: take them over here
+                        if (stage_k_ != k) return fail("engram staging job does not match layer " + std::to_string(il));
+                        std::string se;
+                        EngramTiming st_t;
+                        const bool ok = stage_.wait(se, st_t);
+                        timing.io += st_t.io;
+                        timing.dequant += st_t.dequant;
+                        timing.host += st_t.host;
+                        timing.wait += st_t.wait;
+                        if (!ok) return fail(se);
+                        staged[k] = 1;
+                    } else if (!stage_one(k)) {
+                        return false;   // nothing was posted (reads landed late): the synchronous path
+                    }
+                }
                 cudaEventRecord(cd.wait_ev[2 * k], st);
                 DS_CUDA(cudaStreamWaitEvent(st, cd.stage_ready, 0));   // the rows are whole before this layer reads them
                 cudaEventRecord(cd.wait_ev[2 * k + 1], st);
@@ -716,6 +771,48 @@ private:
 #include "prefill_dual.hpp"
 
 }  // namespace
+
+namespace prefill_detail {
+
+// Issues the Engram row reads of tokens[0..T) at pos0 into read set `set` of the prompt host: engram_raw[set]
+// takes [layer][T * n_cols][row_bytes] rows; the same shape the chunk loop issues a chunk ahead.
+void issue_engram_reads(DsModel& m, int set, EngramReads& r, const int32_t* tokens, int T, int64_t pos0,
+                        const std::vector<int32_t>& hist) {
+    const EngramInfo& en = m.pack().engram;
+    const int n_cols = en.hash.n_cols();
+    drain_engram_reads(m, r);
+    r.pos0 = pos0;
+    r.T = T;
+    r.hash = engram_window_hash(en.hash.n_gram, tokens, T, pos0, hist);
+    r.set = set;
+    r.tickets.assign(en.layers.size(), {});
+    r.open.assign(en.layers.size(), 0);
+    int32_t prev[8] = {0};
+    const int np = en.hash.n_gram - 1;
+    for (int j = 0; j < np; ++j) {
+        const int64_t q = pos0 - np + j;
+        prev[j] = q >= 0 ? hist[(size_t) q] : 0;
+    }
+    uint8_t* const base = m.prompt_host().engram_raw[set].data();
+    const size_t layer = m.prompt_host().engram_layer;
+    for (size_t k = 0; k < en.layers.size(); ++k) {
+        std::vector<int32_t> ids((size_t) T * n_cols);
+        engram_hash(en.hash, (int) k, tokens, T, pos0, pos0 == 0 ? nullptr : prev, ids.data());
+        std::vector<uint32_t> rows(ids.begin(), ids.end());
+        r.tickets[k] = m.engram_reader().issue(rows.data(), rows.size(), base + k * layer);
+        r.open[k] = 1;
+    }
+}
+
+// Drains any open reads in `r` and resets it to empty.
+void drain_engram_reads(DsModel& m, EngramReads& r) {
+    std::string ignored;
+    for (size_t k = 0; k < r.open.size(); ++k)
+        if (r.open[k]) m.engram_reader().collect(r.tickets[k], ignored);
+    r = EngramReads{};
+}
+
+}  // namespace prefill_detail
 
 std::unique_ptr<Prefill> make_prefill(DsModel& model, LayerOps& ops, void* stream, int max_chunk,
                                       std::string& err, bool peer_windows) {

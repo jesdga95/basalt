@@ -11,6 +11,8 @@ namespace basalt::model { struct PrefillCallbacks; }
 
 namespace basalt::models::deepseek41 {
 
+namespace prefill_detail { struct EngramReads; }
+
 class DsModel;
 class LayerOps;
 
@@ -36,6 +38,9 @@ public:
                                 const model::PrefillCallbacks& callbacks) = 0;
     /// Drains and discards any prefetched next-chunk Engram reads (e.g. on prompt end, rewind or history restore).
     virtual void cancel_ahead() {}
+    /// Takes over Engram reads issued before run(); run() uses them for its first chunk when (pos0, T, hash)
+    /// match, else drains and re-reads. No-op for an empty pack Engram.
+    virtual void adopt_ahead(prefill_detail::EngramReads&& r) { (void) r; }
     /// Opens temporary split-mode PeerShare helpers borrowing the idle partner GPU when free VRAM permits. Safe to
     /// skip or fail softly: the run proceeds on a single card per half when VRAM is tight.
     virtual void open_split_shares(int total_tokens, bool allow_skip = true) {

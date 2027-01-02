@@ -36,6 +36,34 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             return {};
         }
         {
+            // chunk-1 Engram reads go out before the prompt path opens: their SSD wait overlaps the tier shrink, the
+            // workspace fit and the embedding upload instead of stalling the first Engram layer. A T the fit does
+            // not carry leaves chunk()'s hash mismatch to drain and re-issue them (only no gain is lost).
+            // Only a first chunk that opens a fresh workspace (pos 0, or a fresh prefill_ after close, or a retained
+            // shared short prefill_ which release_short_prompt() replaces with a fresh long workspace right after)
+            // prefetches: a gridded continuation slice keeps its live long prefill_, whose chunk() already issued the
+            // next slice's reads into ahead_ (cancel + re-issue would expose that SSD wait again and log an adopt at
+            // pos > 0).
+            // At pos 0 the hash's prev prefix is empty (q < 0 -> 0) and run_rows clears a stale hist_ from a previous
+            // read on this slot, so hist_.size() == pos is required only past pos 0.
+            const int engram_T = (int) std::min<int64_t>(prefillp::kMaxChunk, r.n_tokens);
+            const bool want_first_reads = !m_.pack().engram.layers.empty() && plan_tokens > prefillp::kShortPrompt &&
+                                          r.tokens != nullptr && engram_T > 0 &&
+                                          ((r.pos == 0) || (int64_t) hist_.size() == r.pos) &&
+                                          (r.pos == 0 || !prefill_ || short_prompt_);
+            bool first_reads_issued = false;
+            struct FirstReadsGuard {   // drains the chunk-1 reads on every early return that does not hand them over
+                DsModel& m;
+                prefill_detail::EngramReads& reads;
+                bool& issued;
+                ~FirstReadsGuard() { if (issued) prefill_detail::drain_engram_reads(m, reads); }
+            } guard{m_, first_reads_, first_reads_issued};
+            if (want_first_reads) {
+                if (prefill_) prefill_->cancel_ahead();
+                // Arm cleanup before the first submission. A later layer may throw with earlier reads in flight.
+                first_reads_issued = true;
+                prefill_detail::issue_engram_reads(m_, 0, first_reads_, r.tokens, engram_T, r.pos, hist_);
+            }
             if (plan_tokens > prefillp::kShortPrompt) release_short_prompt();
             const bool kept = open_prompt_path(plan_tokens);
             // the caches take their memory before lending the tier and allocating the prompt workspaces
@@ -68,6 +96,11 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                 }
             }
             if (split_) prefill_->open_split_shares(plan_tokens, /*allow_skip=*/r.rows_after >= 0);
+            if (first_reads_issued && prefill_) {
+                prefill_->adopt_ahead(std::move(first_reads_));
+                first_reads_ = prefill_detail::EngramReads{};
+                first_reads_issued = false;
+            }
             tap_features();
             kv_valid_ = std::min(kv_valid_, r.pos);
             if (!prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, r, r.next_tokens, r.next_n))
@@ -140,6 +173,7 @@ void Session::end_prompt() {
         prefill_->cancel_ahead();
         close_prompt_path();
     }
+    prefill_detail::drain_engram_reads(m_, first_reads_);
 }
 
 model::Result Session::set_logit_bias(const float* bias) {
@@ -481,6 +515,7 @@ bool Session::ensure_positions(int64_t positions, std::string& err) {
 // nothing for it; the request fails with `err` and the next one starts clean. `status` Refused: there was no room
 // for it now (the workspaces or the KV pool), and the engine serves on (a batch admission waits for a slot to end).
 model::Result Session::prompt_failed(const std::string& err, model::Status status) {
+    prefill_detail::drain_engram_reads(m_, first_reads_);   // never leave a chunk-1 read set open on the host
     in_prompt_ = false;
     reopen_plan_ = 0;
     for (int c = 0; c < nc_; ++c) {

@@ -8,12 +8,21 @@
 
 #include <cuda_runtime.h>
 
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <vector>
+
+namespace basalt::models::deepseek41 {
+class DsModel;
+}  // namespace basalt::models::deepseek41
 
 namespace basalt::models::deepseek41::prefill_detail {
 
@@ -104,10 +113,165 @@ inline uint64_t engram_window_hash(int n_gram, const int32_t* tokens, int T, int
     return h;
 }
 
+/// Issues the Engram row reads of tokens[0..T) at pos0 into read set `set` of the prompt host.
+void issue_engram_reads(DsModel& m, int set, EngramReads& r, const int32_t* tokens, int T, int64_t pos0,
+                        const std::vector<int32_t>& hist);
+/// Drains any open reads in `r` and resets it to empty.
+void drain_engram_reads(DsModel& m, EngramReads& r);
+
 /// Where a chunk's Engram staging went: the SSD wait, the CPU dequant, the CPU's copy and slot waits, and the GPU's
 /// wait at the layer that reads the rows.
 struct EngramTiming {
     double io = 0, dequant = 0, host = 0, wait = 0;
+};
+
+/// One worker thread for the Engram staging host work (ticket collect, host dequant, H2D issue) of the next Engram
+/// layer, so it runs beside the chunk's layer submission instead of on it. One job at a time: rows_all holds one
+/// layer's rows per card. The job must not touch anything the submitting thread owns; `wait` returns its ok/err/timing
+/// and `drain` discards an untaken job and waits out a running one, so no job still references a chunk's read set when
+/// that chunk exits. Start/stop are called from the owning thread only.
+class StageWorker {
+public:
+    using Job = std::function<bool(std::string& err, EngramTiming& t)>;
+
+    StageWorker() = default;
+    StageWorker(const StageWorker&) = delete;
+    StageWorker& operator=(const StageWorker&) = delete;
+    ~StageWorker() { stop(); }
+
+    /// Idempotent: spawns the thread if it is not running.
+    bool start(std::string& err) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (th_.joinable()) return true;
+        stop_ = false;
+        try {
+            th_ = std::thread([this] { run(); });
+        } catch (const std::system_error& e) {
+            err = e.what();
+            return false;
+        }
+        return true;
+    }
+
+    /// Idempotent: discards an untaken job, waits out a running one, joins. Resets the job state.
+    void stop() {
+        std::thread t;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            posted_ = false;
+            job_ = nullptr;
+            stop_ = true;
+            cv_.notify_all();
+            t = std::move(th_);
+        }
+        if (t.joinable()) t.join();
+        std::lock_guard<std::mutex> lk(mu_);
+        stop_ = false;
+        busy_ = false;
+        done_ = false;
+        ok_ = true;
+        err_.clear();
+        failure_ = nullptr;
+    }
+
+    /// A job posted, running, or finished and not yet collected.
+    bool outstanding() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return posted_ || busy_ || done_;
+    }
+
+    /// Posts `job` when the worker is running and idle; false when busy or not started.
+    bool post(Job job) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!th_.joinable() || posted_ || busy_ || done_) return false;
+        job_ = std::move(job);
+        posted_ = true;
+        cv_.notify_all();
+        return true;
+    }
+
+    /// Waits for the outstanding job (valid only when outstanding()), collects its result and clears it.
+    bool wait(std::string& err, EngramTiming& t) {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait(lk, [this] { return done_; });
+        err = std::move(err_);
+        err_.clear();
+        t = t_;
+        t_ = EngramTiming{};
+        done_ = false;
+        if (failure_) {
+            // Format the failure on the submitting thread, outside the worker's exception handler.
+            try {
+                std::rethrow_exception(failure_);
+            } catch (const std::exception& e) {
+                err = e.what();
+            } catch (...) {
+                err = "Engram staging failed";
+            }
+            failure_ = nullptr;
+        }
+        return ok_;
+    }
+
+    /// Discards an untaken job and waits out a running one, dropping its result.
+    void drain() {
+        std::unique_lock<std::mutex> lk(mu_);
+        if (posted_ && !busy_) {
+            posted_ = false;
+            job_ = nullptr;
+        }
+        cv_.wait(lk, [this] { return !busy_; });
+        done_ = false;
+        ok_ = true;
+        err_.clear();
+        failure_ = nullptr;
+        t_ = EngramTiming{};
+    }
+
+private:
+    void run() {
+        for (;;) {
+            Job job;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [this] { return stop_ || posted_; });
+                if (stop_) return;
+                job = std::move(job_);
+                job_ = nullptr;
+                posted_ = false;
+                busy_ = true;
+                done_ = false;
+            }
+            EngramTiming t;
+            std::string err;
+            bool ok = false;
+            std::exception_ptr failure;
+            try {
+                ok = !job || job(err, t);
+            } catch (...) {
+                failure = std::current_exception();
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                ok_ = ok;
+                failure_ = std::move(failure);
+                err_ = std::move(err);
+                t_ = t;
+                busy_ = false;
+                done_ = true;
+                cv_.notify_all();
+            }
+        }
+    }
+
+    std::thread th_;
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    Job job_;
+    bool stop_ = false, posted_ = false, busy_ = false, done_ = false, ok_ = true;
+    std::string err_;
+    std::exception_ptr failure_;
+    EngramTiming t_;
 };
 
 // dev rows [T][width] -> `<dir>/<name>.<layer>.<pos>.bin` per token, as the single-token loop writes them
