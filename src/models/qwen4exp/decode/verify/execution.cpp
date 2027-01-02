@@ -355,6 +355,12 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         if (tail) { release_gpu_waits(5000); (void) peer_released(); }
         return false;
     }
+    // a window must not launch before the previous window's CPU experts drained the expert rings.
+    ++window_seq_;
+    if (window_seq_ > 1 && cpu_drain_seq_ != window_seq_ - 1)
+        basalt::log::warn("basalt verify",
+                          "window %u launched before window %u's CPU experts drained the rings: ring-slot reuse races",
+                          window_seq_, window_seq_ - 1);
     progress_at("verify window: launching graph at position", pos0);
     const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[T] : exec_[T], cs_);
     if (le == cudaSuccess) progress_at("verify window: post-launch work at position", pos0);
@@ -457,7 +463,7 @@ bool Verifier::run_serve(PoolMultiFn pool, void* user, std::string& err) {
 
 int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
     using namespace basalt::kernels;
-    if (ar_on()) return 1;   // the graph plans every layer on the device
+    if (ar_on()) { cpu_drain_seq_ = window_seq_; return 1; }   // the graph plans every layer on the device
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
@@ -563,6 +569,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
         ++fl_.k;
     }
     if (tail_on() && T <= dm_rows_ && dm_->warm != nullptr) warm_pool_->idle_stop();
+    cpu_drain_seq_ = window_seq_;
     return 1;
 }
 
