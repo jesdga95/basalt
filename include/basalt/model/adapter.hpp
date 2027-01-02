@@ -510,6 +510,10 @@ public:
     /// session that makes its drafts in turn may stop before the first draft `need` rules out (when set): no window
     /// would verify it, so only its time is at stake.
     virtual Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need);
+    /// Whether the drafts returned by the last draft_end() were drawn from a proposal distribution
+    /// (so verification may keep row 0 by the p/q check instead of drawing directly from the target).
+    /// std::nullopt means unknown; callers keep the conservative lookup guard when sampling.
+    virtual std::optional<bool> last_drafts_drawn() const { return std::nullopt; }
     /// Rows row0..row0+n of the last decoded window: picks[t]'s log probability and the row's `top` likeliest tokens,
     /// kernels::kLogprobStride floats a row to the host `out` (basalt/kernels/logprobs.hpp).
     virtual Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out);

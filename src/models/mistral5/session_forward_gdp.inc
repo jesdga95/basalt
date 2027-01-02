@@ -40,6 +40,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
         auto* share = !embeds && rows >= 1 && rows <= 4 && !adapted_ && head == rows ? m_.stripe.get() : nullptr;
         if (!share && m_.stripe && rows >= 1 && rows <= 4) m_.stripe->restore(rows);
         if (embeds) {
+            window_cold_ = true;
             replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
             body(w_, rows, head, keys, true, -1, vhead);
         } else {
@@ -54,7 +55,8 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
             auto it = graphs_.find(key);
             if (it != graphs_.end()) {
                 ok = share ? share->replay(it->second, rows, stream_, err) : it->second.launch(stream_, err);
-            } else if (direct_.insert(key).second || nocapture_.count(key) != 0) {   // a shape's first window runs direct, as does one whose graph found no device memory
+            } else if (const bool first = direct_.insert(key).second; first || nocapture_.count(key) != 0) {
+                if (first) window_cold_ = true;
                 run();
             } else {
                 // Keep only the active keys bucket's captured graphs so dead past buckets never pin VRAM.
@@ -62,7 +64,9 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
                 for (const auto& kv : graphs_)
                     if (single_window_graph_keys(kv.first) != keys) { stale_bucket = true; break; }
                 if (stale_bucket && cudaStreamSynchronize(stream_) == cudaSuccess) evict_graphs(keys);
+                const auto cap0 = std::chrono::steady_clock::now();
                 core::CapturedGraph gr;
+                std::chrono::steady_clock::time_point cap1;
                 const auto recover = [&](std::string& e) {
                     if (!core::capture_dropped(main, e)) return false;
                     evict_graphs();
@@ -70,9 +74,15 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
                     nocapture_.insert(key);
                     return true;
                 };
-                const auto ran = core::capture_or_direct(gr, main, run, recover, err, core::CapturedGraph::Priority::Captured);
+                const auto ran = core::capture_or_direct(gr, main, run, recover, err, &cap1,
+                                                         core::CapturedGraph::Priority::Captured);
                 ok = ran != core::CaptureRun::Failed;
-                if (ran == core::CaptureRun::Captured) graphs_.emplace(key, std::move(gr));
+                if (ran == core::CaptureRun::Captured) {
+                    capture_ms_ += std::chrono::duration<double, std::milli>(cap1 - cap0).count();
+                    graphs_.emplace(key, std::move(gr));
+                } else if (ran == core::CaptureRun::Direct) {
+                    window_cold_ = true;
+                }
             }
         }
     } catch (const std::exception& e) {
