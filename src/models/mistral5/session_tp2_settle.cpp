@@ -30,6 +30,9 @@ namespace bk = basalt::kernels;
 
 bool Session::settle_tp2(int64_t pos, std::string& err) {
     if (pos == 0) {
+        batch_logits_ = nullptr;
+        win_inplace_ = false;
+        win_conv_inplace_ = false;
         win_rows_ = 0; mtp_next_ = 0; div_win_ = div_ready_ = false, mtp_exact_ = -1;
         rec_valid_ = false;   // new conversation: a stale chain record can never authenticate
         const size_t conv_b = (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4;
@@ -54,7 +57,7 @@ bool Session::settle_tp2(int64_t pos, std::string& err) {
     const int n = (int) kept;
     const bool full_win = (n == win_rows_);
     div_ready_ = false;
-    m_.tp_experts()->settle_rows(win_row0_, n);
+    m_.tp_experts()->settle_rows(win_row0_, n, win_seq_);
     const GdpShape& gs = g_.gdp;
     const int E = g_.n_embd;
     const int64_t cc = gs.conv_cols(), abw = (int64_t) gs.heads * (1 + gs.n);
@@ -105,12 +108,12 @@ bool Session::settle_tp2(int64_t pos, std::string& err) {
         float* rh_last = rank == 0 ? h_last_ : r1_.h_last;
         Work& rw = rank == 0 ? w_ : r1_.w;
         if (full_win) {
-            cudaMemcpyAsync(rgs, rgs_win, gs_floats_ * 4, cudaMemcpyDeviceToDevice, st);
+            if (!win_inplace_) cudaMemcpyAsync(rgs, rgs_win, gs_floats_ * 4, cudaMemcpyDeviceToDevice, st);   // a batch one-row segment already updated gs_ in place
         } else {
             gdp_scan_layers(rrec_conv, (int64_t) rw.R * cc, rrec_ab, (int64_t) rw.R * abw, abw, rgs, (int64_t) sf,
                             g_.gdp_layers(), n, gs, st);
         }
-        gdp_conv_commit(rrec_in, cc, (int64_t) rw.R * cc, rgconv, g_.gdp_layers(), n, gs, st);
+        if (!win_conv_inplace_) gdp_conv_commit(rrec_in, cc, (int64_t) rw.R * cc, rgconv, g_.gdp_layers(), n, gs, st);   // a batch one-row segment already advanced the histories
         if (m_.mtp(rank)) {
             if (m > 0) {
                 if (starts_hlast) {
@@ -129,7 +132,8 @@ bool Session::settle_tp2(int64_t pos, std::string& err) {
 
     // Capture settle graphs when m == 0 or starts_hlast (no dependence on keys, pos, or tokens).
     const bool can_cap = (m == 0 || starts_hlast);
-    const uint64_t skey = ((uint64_t) n << 8) | ((uint64_t) m << 1) | (uint64_t) (full_win ? 1 : 0);
+    const uint64_t skey = ((uint64_t) n << 8) | ((uint64_t) m << 1) | (uint64_t) (full_win ? 1 : 0) |
+                          ((uint64_t) (win_inplace_ ? 1 : 0) << 16) | ((uint64_t) (win_conv_inplace_ ? 1 : 0) << 17);
     enum class SMode { Replay, Direct, Capture };
     SMode smode = !can_cap                                                        ? SMode::Direct
                   : (settle_graphs_.count(skey) && r1_.settle_graphs.count(skey)) ? SMode::Replay
@@ -203,8 +207,11 @@ bool Session::settle_tp2(int64_t pos, std::string& err) {
     }
     if (m_.mtp(0)) mtp_next_ = to;
     if (div_ok && n - 1 == div_a_) div_ready_ = true, div_pos_ = pos, div_anchor_ = div_pick_[(size_t) n - 1];
+    batch_logits_ = nullptr;
     win_pos_ = pos;
     win_rows_ = 0;
+    win_inplace_ = false;
+    win_conv_inplace_ = false;
     return true;
 }
 

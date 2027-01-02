@@ -7,6 +7,7 @@
 #include "basalt/core/ram_load.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/mx_vhead.hpp"
+#include "basalt/kernels/window_segs.hpp"
 #include "basalt/platform/memory.hpp"
 
 #include <cstdio>
@@ -18,6 +19,7 @@ constexpr int layers = 28, experts = 512;
 constexpr uint64_t blob = 3342336;   // two MXFP4 matrices of 768 x 4096
 constexpr uint64_t unit = layers * blob;
 uint64_t available = 50 * GiB, container = ~uint64_t{0};
+bool allow_tensor = false;
 }  // namespace
 
 namespace basalt::platform {
@@ -40,21 +42,30 @@ uint64_t PeerExperts::device_overhead_bytes(int64_t, int64_t) { return 0; }
 namespace basalt::kernels {
 bool mx_screen_supported(int) noexcept { std::abort(); }
 size_t mx_screen_bytes(int, int64_t) { std::abort(); }
-size_t mx_vproxy_bytes(int, int64_t) { std::abort(); }
-size_t mx_vhead_scratch_bytes() { std::abort(); }
-bool mx_vhead_supported(int, int, int) { return false; }
+size_t mx_vproxy_bytes(int, int64_t) { return 16ull << 20; }
+size_t mx_vhead_scratch_bytes() { return 4ull << 20; }
+bool mx_vhead_supported(int, int, int) { return allow_tensor; }
 }  // namespace basalt::kernels
 
 namespace basalt::models::mistral5 {
-TpSlotSplit tp_split_slots(const int64_t[2], int, int, int, bool, int, const std::vector<float>&) { return {}; }
-std::vector<float> tp_layer_slot_weights(int) { return {}; }
-uint64_t tp_cache_side_bytes(uint64_t floor, uint64_t, int, int, int) { return floor; }
+TpSlotSplit tp_split_slots(const int64_t avail[2], int n_moe, int n_expert, int, bool, int, const std::vector<float>&) {
+    TpSlotSplit s;
+    for (int r = 0; r < 2; ++r) {
+        const int64_t per = std::min<int64_t>(n_expert, avail[r] / std::max(1, n_moe));
+        s.counts[r].assign((size_t) n_moe, per);
+    }
+    return s;
+}
+std::vector<float> tp_layer_slot_weights(int n) { return std::vector<float>((size_t) n, 1.0f); }
+uint64_t tp_cache_side_bytes(uint64_t floor, uint64_t, int, int, int) { return floor + (16ull << 20); }
 int verify_window_rows(const model::LoadRequest& req, int) {
     if (req.gpus.mode != program::GpuMode::Tensor) std::abort();
     return 1;
 }
-uint64_t tp_slot_bytes(const Geometry&, bool, int) { return 0; }
-uint64_t batch_bytes(const Geometry&, int, int, int64_t, bool, bool, bool) { return 0; }
+uint64_t tp_slot_bytes(const Geometry&, bool, int) { return 8ull << 20; }
+uint64_t batch_bytes(const Geometry&, int br, int vr, int64_t, bool, bool, bool) {
+    return ((uint64_t) std::max(br, vr) + 1) << 20;
+}
 
 bool open_pack(const std::string& path, Pack& p, std::string&) {
     if (path == "vision") {
@@ -64,6 +75,13 @@ bool open_pack(const std::string& path, Pack& p, std::string&) {
         p.geo.v_patch = 16;
         p.geo.v_layers = 4;
     }
+    p.geo.n_embd = 4096;
+    p.geo.n_vocab = 131072;
+    p.geo.n_head = 32;
+    p.geo.head_dim = 128;
+    p.geo.n_ff = 1024;
+    p.geo.n_latent = 768;
+    p.geo.gdp.heads = 24;
     p.geo.n_moe = layers;
     p.geo.n_expert = experts;
     p.geo.n_used = 10;
@@ -98,6 +116,10 @@ uint64_t scratch_bytes(const Geometry&, int, int, int64_t, bool) { return 0; }
 uint64_t ImageEncoder::staged_bytes(const Geometry&) { return 0; }
 uint64_t draft_head_bytes(const Geometry&, size_t) { return 0; }
 std::string read_draft_ids(int, std::vector<int32_t>&, std::string&, std::string&) { return {}; }
+std::string& tensor_link_mode() {
+    static std::string mode;
+    return mode;
+}
 }  // namespace basalt::models::mistral5
 
 int main() {
@@ -307,13 +329,14 @@ int main() {
         plan_memory(t, text);
         t.req.vision = true;
         plan_memory(t, image);
-        t.req.sessions = 2;
+        t.req.sessions = basalt::kernels::kWindowSegsMax + 1;
         plan_memory(t, multi);
         ask.req.gpus.mode = basalt::program::GpuMode::Tensor;
         ask.req.sessions = 1;
         ask.req.vision = true;
         plan_memory(ask, missing);
         available = t.host_available = 3 * GiB;
+        t.req.sessions = 1;
         plan_memory(t, tight);
         Pack pack;
         std::string err;
@@ -322,9 +345,104 @@ int main() {
             image.host.pinned != text.host.pinned + ImageEncoder::staged_bytes_full(pack.geo) ||
             tight.host.pinned != text.host.pinned + ImageEncoder::staged_bytes_ring(pack.geo) || tight.why.empty() ||
             missing.why.find("no image encoder") == std::string::npos ||
-            multi.why.find("--max-running 1") == std::string::npos) {
+            multi.why.find("exceeds maximum") == std::string::npos) {
             std::fprintf(stderr, "tensor vision: %s / %s / %s / %s\n", text.why.c_str(), image.why.c_str(),
                          missing.why.c_str(), multi.why.c_str());
+            ++failures;
+        }
+    }
+
+    // Tensor mode (--gpu-mode tensor) supports --max-running 1..kWindowSegsMax and refuses above that bound.
+    allow_tensor = true;
+    available = 60 * GiB;
+    basalt::model::MemoryAsk task;
+    task.req.paths = {"metadata"};
+    task.req.spec = 0;
+    task.req.vram_reserve_given = true;
+    task.req.vram_reserve_mib = 512;
+    task.req.gpus.mode = basalt::program::GpuMode::Tensor;
+    task.req.gpus.cards = {{0, {}, 0, "main", 14 * GiB}, {1, {}, 1, "tensor", 14 * GiB}};
+    task.cards = {{0, 0, 14 * GiB, 16 * GiB}, {1, 1, 14 * GiB, 16 * GiB}};
+    task.context = 32768;
+    task.kv = "fp8";
+    task.host_available = available;
+    uint64_t prev_kv = 0, prev_ws0 = 0, prev_pin = 0;
+    uint64_t base_pin = 0;
+    {
+        basalt::models::mistral5::tensor_link_mode() = "p2p";
+        task.req.sessions = 1;
+        basalt::model::MemoryPlan p2p1;
+        basalt::models::mistral5::plan_memory(task, p2p1);
+        base_pin = p2p1.host.pinned;
+        basalt::models::mistral5::tensor_link_mode().clear();
+    }
+    for (int s : {1, 2, 4, 8}) {
+        task.req.sessions = s;
+        basalt::model::MemoryPlan tp;
+        basalt::models::mistral5::plan_memory(task, tp);
+        const int br = s > 1 ? 16 : 0;
+        const uint64_t want_pin = base_pin + basalt::models::mistral5::tp_host_logits_bytes(s, 1, br, 131072 / 2);
+        if (!tp.reason.empty() || !tp.why.empty() || tp.cards.size() != 2u ||
+            tp.cards[0].kv <= prev_kv || tp.cards[0].workspace <= prev_ws0 ||
+            tp.cards[0].workspace <= tp.cards[1].workspace ||
+            tp.host.pinned <= prev_pin || tp.host.pinned != want_pin) {
+            std::fprintf(stderr, "tensor --max-running %d failed: %s %s (pin=%llu want=%llu)\n", s,
+                         tp.reason.c_str(), tp.why.c_str(), (unsigned long long) tp.host.pinned,
+                         (unsigned long long) want_pin);
+            ++failures;
+        }
+        prev_kv = tp.cards[0].kv;
+        prev_ws0 = tp.cards[0].workspace;
+        prev_pin = tp.host.pinned;
+    }
+    // Tight host RAM: 1 MiB above the 1-slot host-link minimum fits 1 slot, fails at 2/4/8 slots on host link
+    // (shared batch + per-session mapped logits staging), and still fits all slot counts over P2P.
+    {
+        uint64_t lo = 0, hi = 60 * GiB;
+        while (hi - lo > 1) {
+            const uint64_t mid = lo + (hi - lo) / 2;
+            std::string why;
+            const uint64_t pin1 = base_pin + basalt::models::mistral5::tp_host_logits_bytes(1, 1, 0, 131072 / 2);
+            (basalt::models::mistral5::tp_ram_fits(experts * unit, 0, mid, pin1, basalt::platform::ram_reserve(), why)
+                 ? hi
+                 : lo) = mid;
+        }
+        available = task.host_available = hi + (1ull << 20);
+        for (const char* link : {"", "host"}) {
+            basalt::models::mistral5::tensor_link_mode() = link;
+            for (int s : {1, 2, 4, 8}) {
+                task.req.sessions = s;
+                basalt::model::MemoryPlan tp;
+                basalt::models::mistral5::plan_memory(task, tp);
+                const bool should_fit = (s == 1);
+                if (tp.why.empty() != should_fit) {
+                    std::fprintf(stderr, "tensor tight-RAM link='%s' slots=%d: expected %s, got '%s'\n",
+                                 link, s, should_fit ? "fit" : "refusal", tp.why.c_str());
+                    ++failures;
+                }
+            }
+        }
+        basalt::models::mistral5::tensor_link_mode() = "p2p";
+        for (int s : {1, 2, 4, 8}) {
+            task.req.sessions = s;
+            basalt::model::MemoryPlan tp;
+            basalt::models::mistral5::plan_memory(task, tp);
+            if (!tp.why.empty() || tp.host.pinned != base_pin) {
+                std::fprintf(stderr, "tensor tight-RAM p2p slots=%d failed: pin=%llu base=%llu why='%s'\n",
+                             s, (unsigned long long) tp.host.pinned, (unsigned long long) base_pin, tp.why.c_str());
+                ++failures;
+            }
+        }
+        basalt::models::mistral5::tensor_link_mode().clear();
+        available = task.host_available = 60 * GiB;
+    }
+    task.req.sessions = basalt::kernels::kWindowSegsMax + 1;
+    {
+        basalt::model::MemoryPlan tp;
+        basalt::models::mistral5::plan_memory(task, tp);
+        if (tp.why.find("--max-running") == std::string::npos || tp.why.find("exceeds maximum") == std::string::npos) {
+            std::fprintf(stderr, "tensor --max-running %d should have been refused, got: %s\n",
+                         task.req.sessions, tp.why.c_str());
             ++failures;
         }
     }

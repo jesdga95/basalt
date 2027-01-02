@@ -232,9 +232,19 @@ void TpExpertStore::end_window_r0(int rows, cudaStream_t st0) {
     if (ce != cudaSuccess) p.fail(std::string("choice log read-back: ") + cudaGetErrorString(ce));
 }
 
-void TpExpertStore::settle_rows(int row0, int kept) {
+uint64_t TpExpertStore::last_window_seq() const {
+    const Impl& p = *impl_;
+    return p.log_last >= 0 ? p.log_seq[p.log_last] : 0;
+}
+
+void TpExpertStore::settle_rows(int row0, int kept, uint64_t win_seq) {
     Impl& p = *impl_;
-    const int b = p.log_last;
+    int b = p.log_last;
+    if (win_seq != 0) {
+        b = -1;
+        for (int i = 0; i < 2; ++i)
+            if (p.log_rows[i] > 0 && p.log_seq[i] == win_seq) { b = i; break; }
+    }
     if (b < 0 || p.log_rows[b] <= 0) return;
     for (int r = std::max(row0, 0); r < row0 + kept && r < p.log_rows[b]; ++r) p.kept[b][(size_t) r] = 1;
 }
