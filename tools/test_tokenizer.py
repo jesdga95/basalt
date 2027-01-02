@@ -141,6 +141,18 @@ class PieceMemo(unittest.TestCase):
             memo.encode(str(i) + conv, parse_special=True)
         self.assertEqual(len(memo._kept), memo.KEPT_TEXTS)
 
+    def test_the_longest_shared_start_wins(self):
+        memo, plain = make(*self.data), make(*self.data)
+        plain.KEPT_MIN = 1 << 30
+        mark = max(memo.special_tokens, key=len)
+        start = mark + "hello " * 480 + mark + "user " * 10 + mark
+        for tag in "ABC":
+            memo.encode(start + tag + mark + "result " * 40 + mark, parse_special=True)
+        for tag, n in (("A", 4), ("X", 2)):
+            text = start + tag + mark + "result " * 40 + mark + "more"
+            self.assertEqual(len(memo._resume(text, memo._special_re, [], [])[1]), n)
+            self.assertEqual(memo.encode(text, parse_special=True), plain.encode(text, parse_special=True))
+
     def test_marks_are_bounded_and_still_used(self):
         mark, memo, plain = "<|im_end|>", make(*self.data), make(*self.data)
         memo.KEPT_MARKS, plain.KEPT_MIN = 128, 1 << 30
