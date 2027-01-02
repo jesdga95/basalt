@@ -964,7 +964,19 @@ static void test_sysfs_direct_physical_block() {
     check(!is_direct_physical_block_in(9, 7, sroot.c_str()), "md with empty slaves must be rejected");
     check(!is_direct_physical_block_in(9, 8, sroot.c_str()), "cyclic md slave graph must be rejected");
     check(!is_direct_physical_block_in(999, 999, sroot.c_str()), "missing sysfs entry must be rejected");
-    std::cout << "direct_file_async: passed Linux sysfs direct-physical block classification (13 cases)\n";
+    constexpr auto direct = ReadScheduling::InlineOnPhysical;
+    check(is_direct_physical_block_in(259, 0, sroot.c_str(), direct), "inline policy must keep physical NVMe");
+    check(is_direct_physical_block_in(259, 2, sroot.c_str(), direct), "inline policy must keep physical partitions");
+    check(!is_direct_physical_block_in(9, 0, sroot.c_str(), direct), "inline policy must keep shards on md");
+    check(!is_direct_physical_block_in(259, 10, sroot.c_str(), direct), "inline policy must keep shards on md partitions");
+
+    // Every member must resolve, even when other drives in the array qualify.
+    const fs::path member = root / "devices/virtual/block/md0/slaves/extra";
+    fs::create_directories(member);
+    check(!is_direct_physical_block_in(9, 0, sroot.c_str()), "md with an incomplete slave entry must be rejected");
+    write_text(member / "dev", "253:0\n");
+    check(!is_direct_physical_block_in(9, 0, sroot.c_str()), "md with mixed physical and dm slaves must be rejected");
+    std::cout << "direct_file_async: passed Linux sysfs direct-physical block classification (19 cases)\n";
 }
 #endif
 
