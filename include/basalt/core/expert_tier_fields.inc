@@ -258,6 +258,11 @@ private:
     void count_live();
     /// Moves the most recently used experts of each layer into its first keep[layer] base slots and clears the rest.
     void keep_hottest(const std::vector<int64_t>& keep, const uint8_t* save_end, int staged_layers);
+    void move_base_slot(int layer, int32_t src, int32_t dst);
+    int32_t fit_base_slot(int layer, int64_t kept, uint64_t bytes, const uint8_t* hot);
+    std::vector<std::vector<int32_t>> homes_out_;   ///< per layer, displaced base homes with no RAM copy
+    bool reclaim_slots(std::string& err, bool restore_lent, bool* no_room, bool defer_peer);
+    bool take_back_homes(std::string& err);
     core::ExpertCache ext_;                 ///< extra slots; a direct prompt may keep a mapped prefix
     int64_t ext_per_layer_ = 0;             ///< logical slots per layer in `ext_` (their mean, with weighted ext_)
     // During a prompt: pair -> retained physical slot. During decode: logical extension slot -> physical slot.
@@ -294,6 +299,7 @@ private:
     std::vector<int32_t> owner_;            ///< [slot] expert it holds or is receiving, or -1
     std::vector<uint8_t> busy_;             ///< [slot] a promotion is copying into it
     struct BulkPending { int layer = 0, expert = 0; int32_t slot = -1; };
+    bool refill_homes(const std::vector<BulkPending>& homes, std::string& err);
     std::vector<BulkPending> bulk_pending_; ///< whole-expert bulk copies queued on copy_stream_ by restore/seed_copies
     struct D2dPending { int layer = 0, expert = 0; int32_t src_slot = -1, dst_slot = -1; };
     std::vector<D2dPending> d2d_pending_;   ///< D2D slot relocations queued on copy_stream_ for multi-class bin-packing
@@ -391,6 +397,7 @@ private:
     uint64_t token_ = 0;
     platform::MappedFile file_;             ///< the experts section
     core::FileReads reads_;                       ///< open when the file holds experts and the RAM tier caches them
+    core::FileReads home_reads_;   ///< lazy pack reader for prompt loans, independent of decode spill
     platform::FileCache prompt_cache_ = platform::FileCache::BypassOnLinux;   ///< see prompt_cache()
     std::vector<core::FileReads::Blob> blobs_;    ///< the reads of the last lookup or visit
     FileReads::ReadState read_states_[kMaxK] = {};
