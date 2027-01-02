@@ -26,7 +26,7 @@ namespace {
 template <class A>
 void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Shared::Role role, bool drafter, bool has_stq,
                 bool mx8, size_t kv_stage_bytes = 0, int kv_stage_slots = 0, bool text_split = false, bool split = false,
-                bool has_stq_drafter = false) {
+                bool has_stq_drafter = false, bool empty_cut = false) {
     const bool main = role == Shared::Role::Main;
     const bool blog = main && sessions > 1;
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, QG = 2 * qd + 2 * (int64_t) g.n_kv * g.hd;
@@ -62,7 +62,7 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
     }
     s.blog = blog ? f(R * g.n_vocab) : nullptr;
     s.io = (int32_t*) a((g.adapter_rank > 0 ? 3 : 2) * R * 4);
-    if (g.adapter_rank > 0) {
+    if (g.adapter_rank > 0 && !empty_cut) {   // an empty cut runs no layers, so it needs no adapter scratch
         s.gu = f(2 * R * g.n_ff);
         s.ad_z = f((int64_t) bk::adapter::scratch_floats(bk::adapter::kMaxDests, R, g.adapter_rank));
     }
@@ -196,7 +196,7 @@ uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool ha
                      PromptPath::bytes(g, drafter && g.draft.layers > 0, has_stq, stage_cells, mx8, 0, true, false, drafter_blas));
 }
 
-bool Shared::init(const MuseGlimmerModel& m, int rows, Role role, std::string& err) {
+bool Shared::init(const MuseGlimmerModel& m, int rows, Role role, std::string& err, int card) {
     R = rows;
     const bool main = role == Role::Main;
     const bool window = role != Role::Side;
@@ -216,7 +216,8 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, Role role, std::string& e
     const size_t cell_b = (size_t) kv_cell_bytes(m.kv_type(), m.geo().n_kv, m.geo().hd);
     const size_t kv_stage = alloc_slots > 0 ? (size_t) m.context() * cell_b : 0;
     lay_shared(*this, m.geo(), R, window ? m.sessions() : 1, a, role, m.has_drafter(), m.pack().stq_trunk(), m.pack().mx8, kv_stage,
-               alloc_slots, main && m.cut().split() && !m.encoder().staged() && !alias, m.cut().split(), m.pack().stq_drafter());
+               alloc_slots, main && m.cut().split() && !m.encoder().staged() && !alias, m.cut().split(), m.pack().stq_drafter(),
+               card >= 0 && m.cut().begin(card) == m.cut().end(card));
     if (alias && m.kv_host_vmm()) {
         kv_alias_prompt = true;
         kv_alias_stride = (((size_t) m.context() * cell_b) + 255) & ~(size_t) 255;

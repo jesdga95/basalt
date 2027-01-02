@@ -113,13 +113,12 @@ inline bool split_ahead(const Pack& pack, const CardCut& cut, bool draft) {
 
 /// The grid a model's prompt chunks end on. Two cards that overlap their chunks take the shorter one: at a read's two ends one
 /// card waits for the other, half as long with chunks half as long, and more of a chunk's taps fit on the second card.
-inline int prompt_grid(const Pack& pack, const CardCut& cut, int64_t interval) {
-    return split_ahead(pack, cut, false) ? kCheckpointGrid : prompt_grid(interval, pack.geo.chunk);
+inline int prompt_grid(const Pack& pack, const CardCut& cut, int64_t interval, bool adapted = false) {
+    return !adapted && split_ahead(pack, cut, false) ? kCheckpointGrid : prompt_grid(interval, pack.geo.chunk);
 }
 
 /// A text piece is a decode window only within the first kRows of one prompt chunk.
-inline bool prompt_fits_window(const Pack& pack, const CardCut& cut, int64_t interval, int64_t at, int64_t rows) {
-    const int grid = prompt_grid(pack, cut, interval);
+inline bool prompt_fits_window(int grid, int64_t at, int64_t rows) {
     return at >= 0 && rows > 0 && rows <= kRows - at % grid;
 }
 
@@ -136,7 +135,7 @@ struct LayerWeights {
     RopeTab rope;                         ///< the layer kind's rotary tables (a global layer's rotate nothing)
     /// the norms' factors: 1 + w of the release's centered BF16 weights, in fp32 (on a split attn_norm sits on the card
     /// of the layer before, whose ffn_end applies it)
-    const float *attn_norm = nullptr, *post_attn = nullptr, *ffn_norm = nullptr, *post_ffw = nullptr;
+    const float *attn_norm = nullptr, *attn_norm_local = nullptr, *post_attn = nullptr, *ffn_norm = nullptr, *post_ffw = nullptr;
     Mat qgkv, o, gate, up, down;          ///< qgkv: rows q [n_head hd], gate [n_head hd], k [n_kv hd], v [n_kv hd]
     Mat gate_up;                          ///< an 8-bit pack's MLP input matrices as one: gate's n_ff rows, then up's
     StqMat stq_qgkv, stq_o, stq_gate, stq_up, stq_down;   ///< non-null blob when that projection is STQ_PAIR1
@@ -389,6 +388,7 @@ private:
     model::Result split_pools();
     std::vector<uint64_t> split_free_;      ///< each card's free bytes before the load
     int split_rows_ = kRows;
+    mutable std::string split_adapter_err_;   // set when split_spec's adapter cut loop cannot converge
     int64_t split_want_ = 0;
     uint64_t split_vision_ = 0;
 

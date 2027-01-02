@@ -36,7 +36,7 @@ struct StqMat;
 class PromptPath {
 public:
     ~PromptPath();
-    bool init(const MuseGlimmerModel& m, std::string& err);
+    bool init(const MuseGlimmerModel& m, std::string& err, int card = -1);   // card: split index, -1 = main/single
     /// The device bytes init takes for a model of geometry `g` (with `drafter` when the drafter runs, plus STQ prompt scratch
     /// when `has_stq`; with `mx8` an 8-bit pack's MXFP8 planes in place of the FP4 ones; `split`: the model spans cards).
     static uint64_t bytes(const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false,
@@ -136,6 +136,8 @@ private:
     bool map_pieces(size_t bytes);
     void free_base();
     int32_t* io_h_ = nullptr;          // pinned: tokens [kChunk], positions [kChunk]
+    int device_ = 0;                   // the card this path runs on (init runs under OnDevice for it)
+    bool empty_cut_ = false;           // this card owns no layers, so it needs no adapter scratch
     cudaEvent_t staged_ = nullptr;     // the last chunk's staging read
     int32_t* io_ = nullptr;            // device: the same
     float *x_ = nullptr, *tmp_ = nullptr, *mlp_ = nullptr;     // [C][E]

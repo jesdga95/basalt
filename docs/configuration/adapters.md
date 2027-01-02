@@ -113,7 +113,7 @@ Without a config file, `--adapter FILE[,scale=S][,layers=A-B][,mode=add|project]
 
 ### Using a LoRA with another quantization
 
-For Muse Glimmer 1.5, a LoRA trained on a GGUF base can run on an STQ pack of the same checkpoint on one card.
+For Muse Glimmer 1.5, a LoRA trained on a GGUF base can run on an STQ pack of the same checkpoint on one card or split across cards.
 Keep the adapter separate when you export it. Pass the PEFT folder or a standalone GGUF LoRA to `--adapter`.
 A full GGUF with the changes merged into its weights has no separate factors for Basalt to apply.
 
@@ -166,8 +166,7 @@ all replicas, not just requests for that adapter.
 - **They take VRAM for as long as the server runs:** from about 1 MB for a small one to several hundred MB for a high rank over every
   layer. Single-step BF16 and F16 LoRA factors stay 16-bit in VRAM (widened as kernels read them), while FP32 files, Q8_0 files,
   mixed-type pairs and steps summed at the same projection stay FP32. The expert cache gets that much less, and the first requests with an adapter take a little more of it. On a card that does not
-  hold every expert, that can change a word of the plain model's answers too, as any other cache size does. With `gpu-mode` `split`, each
-  card holds a copy, except that the factors for routed experts are only on the card that has their layers.
+  hold every expert, that can change a word of the plain model's answers too, as any other cache size does. With `gpu-mode` `split`, Muse Glimmer 1.5 puts on each card only the factors for the places it runs (each layer's projections on the card that runs that layer, the token embedding on the first card, and a head on the last card), and `--gpu-plan` prices each card from its actual layer range plus its adapter scratch, re-cutting the layers until the plan is stable. Other models under `split` hold a copy of dense factors on each card, except that factors for routed experts live only on the card that has their layers.
 - **A request with an adapter is slower than one without.** The adapter adds work to each layer it changes, more with a higher rank. A
   small one usually costs 5 to 15 percent. Rank 64 on every projection can halve both the reading and the writing speed. With `gpu-mode` `peer`, a
   single request with an adapter also does not use the fastest path the plain model has when it runs alone, if any loaded adapter
@@ -181,8 +180,8 @@ all replicas, not just requests for that adapter.
 - **Not with** `gpu-mode` `tensor`, `kv` `k8v4` or `kv` `fp16` together with `kv-resident`.
 - **Speculative decoding stays on.** Drafts come from the plain model, so an adapter that changes the text a lot has fewer of them
   accepted. The output is the adapted model's either way.
-- **Muse Glimmer 1.5** takes adapters on one card with an NVFP4 or STQ pack. The gate, up and down projections
-  within a single MLP cannot mix STQ and NVFP4. An 8-bit pack or a split across cards cannot use adapters.
+- **Muse Glimmer 1.5** takes adapters on one card or with `gpu-mode` `split`, on an NVFP4 or STQ pack. The gate, up and down projections
+  within a single MLP cannot mix STQ and NVFP4. An 8-bit pack takes no adapter. There is no tensor mode for this model, so `gpu-mode` `tensor` is not a choice for it at all.
 - **Mistral 5 Nano** takes them on one card and with `gpu-mode` `peer`, not with `tensor`.
 - **Mistral 5 Nano** and **Hy4-flash / Hy4.1-flash** do not take factors for routed experts yet: a file that has them stops the start.
 - **Conversations are kept per adapter.** A chat that goes on under another name is read again from its start, except for `decode-only` control vectors, which share the base model's prompt caches and restore the neutral prompt state after each reply.

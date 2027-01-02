@@ -517,14 +517,25 @@ int main() {
     cut.first[1] = 1;
     check(!split_ahead(pack, cut, true) && split_ahead(pack, cut, false), "without projection room only plain reads overlap");
     check(prompt_grid(pack, cut, 0) == 2048 && prompt_grid(pack, cut, 8192) == 2048, "chunks that overlap on two cards are half as long");
-    check(prompt_fits_window(pack, cut, 0, 2048, 8) && prompt_fits_window(pack, cut, 8192, 2056, 8) &&
-              !prompt_fits_window(pack, cut, 0, 2056, 9) && !prompt_fits_window(pack, cut, 0, 2047, 2),
+    check(prompt_grid(pack, cut, 0, true) == 4096 && prompt_grid(pack, cut, 2048, true) == 2048,
+          "an adapted split does not overlap and keeps the full grid");
+    check(prompt_turn_cut(2057, prompt_grid(pack, cut, 0, true)) == 2057 &&
+              prompt_turn_cut(2057, prompt_grid(pack, cut, 0, false)) == 2048,
+          "a turn cut follows the active split grid at a half-chunk boundary");
+    check(!prompt_fits_window(prompt_grid(pack, cut, 0, true), 2048, 9) &&
+              prompt_fits_window(prompt_grid(pack, cut, 0, false), 2048, 9) &&
+              !prompt_fits_window(prompt_grid(pack, cut, 0, true), 2057, 1) &&
+              prompt_fits_window(prompt_grid(pack, cut, 0, false), 2057, 1) &&
+              prompt_fits_window(prompt_grid(pack, cut, 2048, true), 2057, 1),
+          "folding at 2057 needs overlap or a checkpoint at 2048");
+    check(prompt_fits_window(prompt_grid(pack, cut, 0), 2048, 8) && prompt_fits_window(prompt_grid(pack, cut, 8192), 2056, 8) &&
+              !prompt_fits_window(prompt_grid(pack, cut, 0), 2056, 9) && !prompt_fits_window(prompt_grid(pack, cut, 0), 2047, 2),
           "short text folds only in the split grid's first window");
-    check(!prompt_fits_window(pack, cut, 0, -1, 1) && !prompt_fits_window(pack, cut, 0, 0, 0) &&
-              !prompt_fits_window(pack, cut, 0, big_pos, 8),
+    check(!prompt_fits_window(prompt_grid(pack, cut, 0), -1, 1) && !prompt_fits_window(prompt_grid(pack, cut, 0), 0, 0) &&
+              !prompt_fits_window(prompt_grid(pack, cut, 0), big_pos, 8),
           "invalid and overflowing ranges do not fold");
-    check(!prompt_fits_window(pack, one, 0, 2048, 8) && prompt_fits_window(pack, one, 2048, 2048, 8) &&
-              prompt_fits_window(pack, one, 0, 4096, kRows),
+    check(!prompt_fits_window(prompt_grid(pack, one, 0), 2048, 8) && prompt_fits_window(prompt_grid(pack, one, 2048), 2048, 8) &&
+              prompt_fits_window(prompt_grid(pack, one, 0), 4096, kRows),
           "one card keeps full chunks unless checkpoints cut them");
     cut.first[1] = 26;
     check(split_ahead(pack, cut, true), "two later taps fit");
@@ -731,6 +742,70 @@ int main() {
             check(refusal(spills, one_conv + second - 1).find("--kv-pool full") != std::string::npos,
                   "a KV floor one byte short is refused by name");
         }
+    }
+
+    {   // reconcile_adapter_cuts: a two-card oscillation (boundary 1 -> costs (512, 2560) -> boundary 2 -> costs
+        // (1536, 1536) -> boundary 1) must be refused instead of returning a cut charged for a different split.
+        basalt::model::GpuCards cards;
+        cards.mode = basalt::program::GpuMode::Split;
+        cards.cards.resize(2);
+        cards.cards[0].device = 0;
+        cards.cards[0].label = "CUDA0";
+        cards.cards[0].free = 4 * kMiB;
+        cards.cards[1].device = 1;
+        cards.cards[1].label = "CUDA1";
+        cards.cards[1].free = 4 * kMiB;
+        cards.given = {0.5, 0.5};
+        basalt::model::SplitSpec base;
+        base.layer = {1 * kMiB, 1 * kMiB, 1 * kMiB};
+        base.fixed = {0, 0};
+        base.room = {4 * kMiB, 4 * kMiB};
+        const auto oscillating_cost = [&](const std::vector<int>& first, int, std::vector<uint64_t>& out, std::string&) {
+            out = first[1] == 1 ? std::vector<uint64_t>{512, 2560} : std::vector<uint64_t>{1536, 1536};
+            return true;
+        };
+        basalt::model::SplitSpec spec = base;
+        std::string err;
+        check(!reconcile_adapter_cuts(cards, base, spec, oscillating_cost, err) && err.find("oscillates") != std::string::npos,
+              "an oscillating adapter cut is refused instead of mixing a cut with another cut's cost");
+
+        // Tightened room on card 0 (2,098,176 B) still refuses the oscillating split rather than undercharging it.
+        basalt::model::SplitSpec tight = base;
+        tight.room = {2098176, 4 * kMiB};
+        basalt::model::SplitSpec tight_spec = tight;
+        err.clear();
+        check(!reconcile_adapter_cuts(cards, tight, tight_spec, oscillating_cost, err) && !err.empty(),
+              "an oscillating adapter cut is refused even when one card's room is tight");
+
+        // Pinning either cut converges in one pass and repricing the final cut matches the charges exactly.
+        for (const int pin : {1, 2}) {
+            basalt::model::GpuCards pinned = cards;
+            pinned.diag_cut = pin;
+            basalt::model::SplitSpec pspec = base;
+            err.clear();
+            const bool ok = reconcile_adapter_cuts(pinned, base, pspec, oscillating_cost, err);
+            const auto final_cut = basalt::model::split_cut(pinned, pspec);
+            std::vector<uint64_t> repriced;
+            oscillating_cost(final_cut.first, 3, repriced, err);
+            check(ok && final_cut.error.empty() && final_cut.first[1] == pin && pspec.fixed[0] == base.fixed[0] + repriced[0] &&
+                      pspec.fixed[1] == base.fixed[1] + repriced[1],
+                  "a pinned adapter cut converges and repricing reproduces its per-card charges");
+        }
+
+        // A converging shift (boundary 1 -> costs (1536, 512) -> boundary 1, or 2 -> 1 -> 1) settles with exact charges.
+        const auto settling_cost = [&](const std::vector<int>& first, int, std::vector<uint64_t>& out, std::string&) {
+            out = first[1] == 1 ? std::vector<uint64_t>{512, 512} : std::vector<uint64_t>{2048, 2048};
+            return true;
+        };
+        basalt::model::SplitSpec settled = base;
+        err.clear();
+        const bool ok = reconcile_adapter_cuts(cards, base, settled, settling_cost, err);
+        const auto final_cut = basalt::model::split_cut(cards, settled);
+        std::vector<uint64_t> repriced;
+        settling_cost(final_cut.first, 3, repriced, err);
+        check(ok && final_cut.error.empty() && settled.fixed[0] == base.fixed[0] + repriced[0] &&
+                  settled.fixed[1] == base.fixed[1] + repriced[1],
+              "a settling adapter cut keeps charges matching its final layer ranges");
     }
     return fail ? 1 : 0;
 }

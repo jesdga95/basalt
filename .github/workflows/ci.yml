@@ -87,6 +87,8 @@ jobs:
         run: tools/check_cu_includes.sh && python3 tools/check_heavy_headers.py
       - name: File length
         run: python3 tools/check_file_lines.py
+      - name: Adapter devices
+        run: python3 tools/check_adapter_devices.py
       # every release entry after the cutoff: its Summary line, the required sections, and an index row with the same summary
       - name: Changelog entries
         run: python3 tools/check_changelog.py

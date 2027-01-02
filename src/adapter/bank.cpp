@@ -53,7 +53,7 @@ bool Bank::upload(std::string& err) {
     Card& card = cards_[device];
     if (card.table != nullptr) return true;
     card.rows.assign(adapters_.size() * places_.list.size(), {});
-    return place(card, device, false, 0, 0, err);
+    return place(card, device, false, 0, std::numeric_limits<int64_t>::max(), 0, 1, err);
 }
 
 bool Bank::upload_experts(int64_t first, int64_t last, std::string& err) {
@@ -61,10 +61,36 @@ bool Bank::upload_experts(int64_t first, int64_t last, std::string& err) {
     if (!upload(err)) return false;
     int device = 0;
     if (cudaGetDevice(&device) != cudaSuccess) { err = "adapters: no current device"; return false; }
-    return place(cards_[device], device, true, first, last, err);
+    return place(cards_[device], device, true, first, last, 0, 1, err);
 }
 
-bool Bank::place(Card& card, int device, bool experts, int64_t first, int64_t last, std::string& err) {
+bool Bank::upload_for_cuts(const std::vector<CardRange>& cuts, int64_t n_layers, std::string& err) {
+    if (adapters_.empty()) return true;
+    if (!validate_cuts(cuts, n_layers, err)) return false;
+    const int cards = (int) cuts.size();
+    for (int c = 0; c < cards; ++c) {
+        const CardRange& cut = cuts[(size_t) c];
+        const core::OnDevice on(cut.device);
+        Card& card = cards_[cut.device];
+        if (card.rows.size() != adapters_.size() * places_.list.size())
+            card.rows.assign(adapters_.size() * places_.list.size(), {});
+        if (!place(card, cut.device, false, cut.first, cut.last, c, cards, err)) return false;
+        if (experts_ && !place(card, cut.device, true, cut.first, cut.last, c, cards, err)) return false;
+        if (!holds_on(cut.device, cut.first, cut.last, experts_, c, cards, err)) return false;
+    }
+    return true;
+}
+
+void Bank::clear_cards() {
+    for (auto& [device, card] : cards_) {
+        const core::OnDevice on(device);
+        for (void* p : card.owned) cudaFree(p);
+    }
+    cards_.clear();
+}
+
+bool Bank::place(Card& card, int device, bool experts, int64_t first, int64_t last, int card_index, int cards,
+                 std::string& err) {
     const size_t P = places_.list.size();
     const auto fail = [&](cudaError_t e) {
         (void) cudaGetLastError();
@@ -99,7 +125,9 @@ bool Bank::place(Card& card, int device, bool experts, int64_t first, int64_t la
             const Place& at = places_.list[(size_t) f.place];
             const size_t slot = a * P + (size_t) f.place;
             const kernels::adapter::Factors& row = card.rows[slot];
-            if ((at.experts > 0) != experts || (experts && (at.layer < first || at.layer >= last)) || row.rank != 0 || row.bias != nullptr)
+            const bool in_cut = experts ? (at.layer >= first && at.layer < last)
+                                        : place_on_card(at, card_index, cards, first, last);
+            if ((at.experts > 0) != experts || !in_cut || row.rank != 0 || row.bias != nullptr)
                 continue;
             Pending p{slot, &f, 0, 0, 0};
             if (f.rank > 0 && (!add_seg(f.a.data(), f.a.size(), p.off_a) || !add_seg(f.b.data(), f.b.size(), p.off_b))) {
@@ -221,11 +249,27 @@ int Bank::by_id(uint64_t id) const {
 bool Bank::holds(int64_t first, int64_t last, bool experts, std::string& err) const {
     int device = 0;
     if (cudaGetDevice(&device) != cudaSuccess) { err = "adapters: no current device"; return false; }
+    return holds_on(device, first, last, experts, 0, 1, err);
+}
+
+bool Bank::holds_for_cuts(const std::vector<CardRange>& cuts, int64_t n_layers, bool experts, std::string& err) const {
+    if (adapters_.empty()) return true;
+    if (!validate_cuts(cuts, n_layers, err)) return false;
+    const int cards = (int) cuts.size();
+    for (int c = 0; c < cards; ++c) {
+        const CardRange& cut = cuts[(size_t) c];
+        if (!holds_on(cut.device, cut.first, cut.last, experts, c, cards, err)) return false;
+    }
+    return true;
+}
+
+bool Bank::holds_on(int device, int64_t first, int64_t last, bool experts, int card_index, int cards,
+                    std::string& err) const {
     const auto it = cards_.find(device);
     for (size_t a = 0; a < adapters_.size(); ++a)
         for (const Factors& f : adapters_[a].at) {
             const Place& at = places_.list[(size_t) f.place];
-            if ((at.experts > 0 && !experts) || (at.layer >= 0 && (at.layer < first || at.layer >= last))) continue;
+            if ((at.experts > 0 && !experts) || !place_on_card(at, card_index, cards, first, last)) continue;
             const bool there = it != cards_.end() && it->second.table != nullptr;
             const kernels::adapter::Factors row = there ? it->second.rows[a * places_.list.size() + (size_t) f.place] : kernels::adapter::Factors{};
             if (row.rank == f.rank && (row.bias != nullptr) == !f.bias.empty()) continue;

@@ -143,7 +143,7 @@ struct Shared {
     std::vector<void*> bufs;
     enum class Role { Main, Side, Later };   // the main window, its side prefill or a split's later card
     ~Shared();
-    bool init(const MuseGlimmerModel& m, int rows, Role role, std::string& err);
+    bool init(const MuseGlimmerModel& m, int rows, Role role, std::string& err, int card = -1);   // card: split index, -1 = main/single
 };
 
 // The second KV head of each shared layer lives on the opposite card. The original cache
@@ -341,9 +341,10 @@ public:
     // a split reads its prompts between the windows (its prompt chunks cross the cards on their streams)
     int prefill_window_rows() const override { return m_.cut().split() ? 0 : prompt_grid(m_.flags().prompt_cache_every, g_.chunk); }
     int64_t prompt_checkpoint_rows() const override { return m_.cut().split() ? 0 : m_.flags().prompt_cache_every; }
-    int64_t text_turn_cut(int64_t pos) const override {
-        return prompt_turn_cut(pos, prompt_grid(m_.pack(), m_.cut(), m_.flags().prompt_cache_every));
+    int active_prompt_grid() const {
+        return prompt_grid(m_.pack(), m_.cut(), m_.flags().prompt_cache_every, adapter_ >= 0);
     }
+    int64_t text_turn_cut(int64_t pos) const override { return prompt_turn_cut(pos, active_prompt_grid()); }
     int prefill_beside_rows() const override { return 1; }
     // Fold short prompts staying inside a chunk's first kRows positions, matching prefill_chunk's decode-window cut.
     int prompt_fold_window() const override { return m_.sessions() > 1 ? kRows : 1; }
@@ -352,7 +353,7 @@ public:
     int64_t prompt_fold_read_limit() const override { return kRows; }
     bool prompt_fold_headless() const override { return true; }
     bool prompt_fold_at(int64_t at, int64_t rows) const override {
-        return prompt_fits_window(m_.pack(), m_.cut(), m_.flags().prompt_cache_every, at, rows);
+        return prompt_fits_window(active_prompt_grid(), at, rows);
     }
     bool prefill_pictures_as_text() const override { return !m_.cut().split(); }   // a split reads a picture as one block
     // an STQ chunk's layers compute long for their tokens while the windows wait on memory: small steps overlap the two
@@ -380,7 +381,8 @@ private:
     void* alloc(size_t bytes, bool& ok);
     void stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t* positions, const model::BatchView* v = nullptr);
     /// The steps of the window's adapters at layer l, behind what read `act` (bf16 rows).
-    void adapt(const Shared& x, int l, std::initializer_list<std::pair<At, float*>> to, int64_t ld, const void* act, int rows, cudaStream_t st);
+    void adapt(const Shared& x, int device, int l, std::initializer_list<std::pair<At, float*>> to, int64_t ld, const void* act,
+               int rows, cudaStream_t st);
     bool touched(int l, At at) const { return adapted_ && m_.adapters()->touches(place_of(l, at)); }
     /// `tree`: the rows' key tables staged in tree_h_ (a tree window's rows; positions then each row's own)
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err, const int32_t* positions = nullptr,
@@ -393,7 +395,8 @@ private:
     void body(int rows, int head, float* logits, bool tree = false, int64_t dma_prefix = 0);
     // layers l0 .. l1 - 1 on the rows in x (x.act holds layer l0's attention input; after the last layer x.xn holds the
     // final norm's output, else x.act the next layer's attention input), on stream st
-    void layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool tree = false, int64_t dma_prefix = 0,
+    // `device`: the card x lives on (its own stream, its own ad_z); every adapter step resolves its bank slots there.
+    void layers(Shared& x, int device, int l0, int l1, int rows, cudaStream_t st, bool tree = false, int64_t dma_prefix = 0,
                 SplitGraph* share = nullptr, const int32_t* pos_override = nullptr, float* dacc = nullptr,
                 float* const* tap_out = nullptr, bool do_taps = true);
     // session_decode.cpp: a solo window over the drafter's tree (the request's leading tree nodes); false when the window

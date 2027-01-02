@@ -112,6 +112,15 @@ uint64_t decode_only_id(uint64_t base_id);
 
 bool cost(const Places& places, const std::vector<Named>& named, Cost& out, std::string& err);
 
+struct CardRange;  ///< cuts.hpp: one card's [first, last) layers
+
+/// Per-card adapter factor bytes for a layer cut: `out[c]` is what the bank uploads on card `c` — its dense slab
+/// (places `place_on_card` puts there: its layers, the embedding on card 0, a head on the last card), its experts
+/// slab (places whose layer it runs), and the Factors table every card holds. The sum over cards is `cost()`'s
+/// dense + experts, plus one table per card past the first. Empty when `named` is empty.
+bool cost_for_cuts(const Places& places, const std::vector<Named>& named, const std::vector<CardRange>& cuts,
+                   std::vector<uint64_t>& out, std::string& err);
+
 /// y += what `f` adds to one expert's output for its down input h (FP32), on the CPU: `f` is the factors at `p`, `expert` its number.
 void add_expert(const Factors& f, const Place& p, int expert, const float* h, float* y);
 

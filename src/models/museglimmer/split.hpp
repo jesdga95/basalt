@@ -99,6 +99,34 @@ inline int64_t cap_kv_pool_positions(int64_t raw_positions, int64_t sessions, in
     return raw_positions < cap ? raw_positions : cap;
 }
 
+/// Re-cuts `spec` with adapter factor costs until the cut is a fixed point (at most `max_passes` passes).
+/// On a repeated cut or when no fixed point is reached, returns false with `err` set rather than leaving
+/// `spec.fixed` charged for a different cut than `model::split_cut(cards, spec)` produces.
+template <class CostFn>
+inline bool reconcile_adapter_cuts(const model::GpuCards& cards, const model::SplitSpec& base, model::SplitSpec& spec,
+                                   CostFn&& cost_fn, std::string& err, int max_passes = 3) {
+    const int n_layers = (int) base.layer.size();
+    std::vector<std::vector<int>> seen;
+    for (int pass = 0; pass < max_passes; ++pass) {
+        const model::SplitCut cut = model::split_cut(cards, spec);
+        if (!cut.error.empty()) return true;   // let split_cut / plan_split report the cut error
+        std::vector<uint64_t> per_card;
+        if (!cost_fn(cut.first, n_layers, per_card, err)) return false;
+        spec.fixed = base.fixed;
+        for (size_t i = 0; i < per_card.size() && i < spec.fixed.size(); ++i) spec.fixed[i] += per_card[i];
+        const model::SplitCut next = model::split_cut(cards, spec);
+        if (next.error.empty() && next.first == cut.first) return true;
+        if (!next.error.empty()) return true;   // let split_cut / plan_split report the cut error
+        seen.push_back(cut.first);
+        if (std::find(seen.begin(), seen.end(), next.first) != seen.end()) {
+            err = "adapter placement cut oscillates between splits; pin the cut with --diag-gpu-cut or adjust --gpu-share";
+            return false;
+        }
+    }
+    err = "adapter placement cut did not converge to a stable split; pin the cut with --diag-gpu-cut or adjust --gpu-share";
+    return false;
+}
+
 /// The dry run of a split start (memory_plan.hpp): the cut over the asked cards and each card's part.
 void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t want, KvType kv, model::MemoryPlan& p);
 
