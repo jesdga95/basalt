@@ -178,4 +178,15 @@ inline PromptBorrowable prompt_borrowable_bytes(bool frozen, bool copies_only, b
     return {copies_only && partial_lend ? 0 : ext_b, copies_only && partial_lend ? base_b : 0};
 }
 
+/// Total prompt rows covered by a PromptPath::begin() call: a grouped pass multiplies the chunk width across streams.
+inline int peer_prompt_total_rows(int rows, int chunk_rows, int pass_chunks) {
+    return pass_chunks > 1 ? pass_chunks * chunk_rows : rows;
+}
+
+/// Peer results travel through pinned host memory even on P2P links. Above 4096 rows it is
+/// cheaper to stage the weights once than to return the FP32 results in router order.
+inline bool peer_prompt_allows(int total_rows) {
+    return total_rows <= 4096;
+}
+
 }  // namespace basalt::models::mistral5

@@ -22,6 +22,7 @@
 #include "basalt/prefill/mx8_dense.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/pass_plan.hpp"
+#include "models/mistral5/peer_prompt.hpp"
 #include "models/mistral5/prompt_peer_ping.hpp"
 #include "models/mistral5/queued_copy.hpp"
 #include "models/mistral5/session_internal.hpp"
@@ -174,6 +175,8 @@ bool PromptPath::init(std::string& err) {
     }
     blas_ = h;
     cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
+    peer_ = std::make_unique<PeerPrompt>(m_);
+    if (!peer_->init(err)) return false;
     routed_measure();
     return open_bounce(err);
 }
@@ -311,6 +314,7 @@ void PromptPath::free_all() {
     hold_ = false;
     inp_alias_ = false;
     own_scan_bufs_ = false;
+    if (peer_) peer_->end(nullptr);
 }
 
 int PromptPath::pass_rows() const { return m_.experts()->all_on_card() ? kMaxChunk : room_rows_; }
@@ -340,11 +344,12 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
     if (!began_) fit_ = kMaxChunk;   // a fresh read tries the widest buffers again
     const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
-    const int total_rows = pass_chunks > 1 ? pass_chunks * want : rows;
+    const int total_rows = peer_prompt_total_rows(rows, want, pass_chunks);
     if (m_.context() > 0 && kv_end > m_.context()) kv_end = m_.context();
     const bool kv_fits = !kv_stage_loan_ || kv_end <= 0 ||
                          kv_stage_loan_fits((uint64_t) kv_end, kv_row_bytes(m_.kv_fmt()), kv_stage_cap_);
     if (began_ && !aged_ && kv_fits && rows_ >= want && (pass_chunks <= 1 || pass_cap() >= pass_chunks) &&
+        (!peer_ || !peer_->active() || peer_prompt_allows(total_rows)) &&
         tier_epoch_ == m_.tier()->backing_epoch() && take_open(st, total_rows)) return true;
     if (began_ && !end(st, err)) return false;
     rows_ = want;
@@ -396,11 +401,15 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         room_rows_ = kMaxChunk;
         return true;
     };
+    if (peer_ && peer_->eligible()) peer_->begin(rows_, total_rows, st);
     const auto most_off = [&] {
         int most = 0;
         for (int l = 0; l < NL; ++l) {
             int n = 0;
-            for (int e = 0; e < NE; ++e) n += tier->locate(l, e).dev == nullptr;
+            for (int e = 0; e < NE; ++e) {
+                const auto src = tier->locate(l, e);
+                n += (src.dev == nullptr && !(peer_ && peer_->owns(l, e)));
+            }
             most = std::max(most, n);
         }
         return most;
@@ -691,6 +700,11 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         const int occupied = l < banks_ ? 0 : (int) ram_[(size_t) l - banks_].size();
         for (int e = 0; e < NE; ++e) {
             const core::ExpertTier::Source src = tier->locate(l, e);
+            if (!src.dev && peer_ && peer_->owns(l, e)) {
+                up[(size_t) l * NE + e] = nullptr;
+                dn[(size_t) l * NE + e] = nullptr;
+                continue;
+            }
             const uint8_t* dev = src.dev;
             if (!dev) {
                 dev = tier->lent_copy(l, e, untouched);

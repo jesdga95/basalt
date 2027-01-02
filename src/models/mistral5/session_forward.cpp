@@ -364,7 +364,8 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
                 bk::pdl_state().plain = 1;
         } else if (!w.prompt_rows(rows) && m_.experts()->off_card() && m_.experts()->peer())
             m_.experts()->merge_peer(mw.layer, rows, w.ids, w.ex_rows, stream_);
-        latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
+        if (w.prompt_rows(rows)) prompt_->combine(mw.layer, w.ex_rows, w.rw, rows, mw.lat_norm, g_.rms_eps, w.latn, stream_);
+        else latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
     }
     bf16(w, mw.lat_up.w, E, LT, w.latn, rows, out, E);
     adapt(w, {{At::LatUp, out}}, E, w.latn, rows, w.ad_zr);
@@ -537,6 +538,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         // so mid()'s latent_combine(..., w.latn) would overwrite w.xf before adapted_mlp() reads it.
         const bool scan_beside = !fork && b.b.kind == Kind::Gdp && prompt_->own_scan_bufs() &&
                                  !touched(w, At::Up) && !touched(w, At::Down);
+        bool held = false;
         // A routed read's experts are still on their way while the mixer runs; their products come where scan_beside collects its rows.
         const bool experts_behind = !fork && b.moe.layer >= 0 && prompt_->mixer_first(b.moe.layer) && !touched(w, At::Up) && !touched(w, At::Down);
         if (b.moe.layer >= 0) {
@@ -573,7 +575,11 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             } else if (experts_behind) {
                 moe_start(w, b.moe, w.xr, rows, true, false, true);
             } else {
-                moe(w, b.moe, w.xr, rows, true, w.routed);   // release the expert rows for the mixer
+                // Hold the main rows while the peer copies its rows back alongside the mixer and shared MLP.
+                // Merge in router order once both cards have finished.
+                moe_start(w, b.moe, w.xr, rows, true);
+                held = !m_.adapters() && prompt_->hold(b.moe.layer, w.ex_rows, w.rw, rows, stream_);
+                if (!held) moe_finish(w, b.moe, rows, true, w.routed);
             }
         } else {
             step(attn, {}, 1);
@@ -589,6 +595,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         ffn(b, b.moe.sh_up, b.moe.sh_down, [&] {
             if (scan_beside || experts_behind) finish();
         });
+        if (held) prompt_->finish_held(b.moe.lat_up.w, rows, b.moe.lat_norm, eps, w.routed, stream_);
         if (fork) {
             cudaStreamWaitEvent(stream_, join_ev_, 0);
             if (overlap) bk::pdl_state().plain = 1;   // the next residual reads both streams

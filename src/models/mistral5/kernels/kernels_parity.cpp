@@ -48,6 +48,8 @@ void expect(bool ok, const char* what) {
     }
 }
 
+#include "peer_ops_parity.inc"
+
 // ---- 2. the DeltaProduct --------------------------------------------------------------------------------------------
 // Partial acceptance replays a prefix of each layer's window, with a full window between records.
 void test_gdp_commit() {
@@ -666,6 +668,7 @@ int main(int argc, char** argv) {
     }
     try {
         test_residual(expect);
+        test_peer_ops();
         expect(test_latent_combine(), "latent_combine: weighted rows, normalization and offset");
         expect(test_moe_ring(), "moe_ring host visibility, masks and abort");
         test_gdp();

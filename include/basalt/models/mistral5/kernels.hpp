@@ -76,6 +76,8 @@ void latent_peer_sum(const float* e, const float* w, const int32_t* ids_peer, in
 void split_peer_ids(const int32_t* ids, const uint8_t* on_peer, int32_t* ids_main, int32_t* ids_peer, int n, void* stream);
 /// y = a + b over n values.
 void add(const float* a, const float* b, float* y, int64_t n, void* stream);
+/// Copy peer-owned expert rows into their original router slots before latent_combine.
+void peer_scatter_active(const float* peer, const int32_t* ids_peer, int pairs, int width, float* ex_rows, void* stream);
 /// lo[i] = bf16(x[i] - hi[i]) in place over hi[i] = bf16(x[i]): x's BF16 split hi + lo (about 16 significant bits), for
 /// products of FP32 rows on the BF16 tensor cores at near-FP32 precision.
 void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream);

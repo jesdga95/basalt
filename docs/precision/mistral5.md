@@ -92,8 +92,18 @@ Over the whole suite: top-1 agreement **97.32%**, PPL ratio **1.0053**. The erro
 [suite](quality-suite.md#design). Most of the weights are the release's own bits, and what the pack rounds (MXFP8 under the release's block
 scales) is the format the model was trained in.
 
-`--kv int8` and a second card (`--gpu-mode peer`) are not in the table above; the peer's experts are the same bits and compute
-on the card in the same way as the main card's.
+`--kv int8` is absent from the main table above. In `--gpu-mode peer`, eligible peers can run their resident experts
+during prefill for passes of up to 4,096 rows across all streams. The results travel through host memory even on P2P
+links, so longer passes use the existing weight staging path. `PeerPrompt` returns each result to its router slot
+before the main card runs `latent_combine` in slot order, even when every slot belongs to the peer.
+
+The following measurements cover an earlier implementation that added a peer subtotal before RMSNorm. It was scored
+on the full 417-conversation suite (`--gpu 0,1 --gpu-mode peer --kv fp8 --spec 0`, 491,059 assistant rows,
+`--quality-max-context 34000`, 2× RTX 5060 Ti 16 GB, 4,760 peer experts, 27 active `PeerPrompt` launches covering 149,514
+prompt tokens up to 31,051 tokens): baseline scores mean KLD **0.006026 ± 0.000160**, top-1 agreement **97.29 ± 0.06%**,
+and PPL ratio **1.005363 ± 0.000204**; peer prompt prefill scores mean KLD **0.006028 ± 0.000159**
+(paired Δ **+0.000003 ± 0.000014**, 2,000 conversation bootstrap resamples), top-1 agreement **97.29 ± 0.06%**
+(paired Δ **−0.0031 ± 0.0103 pp**), and PPL ratio **1.005353 ± 0.000203** (Δ −0.000010).
 
 The prompt row path's 1,024-row cutoff was scored paired on the full suite against the build with the 320-row cutoff, both on
 unfrozen high-residency peer placement (the eligible window path; promotions active) with `--kv fp8` and the same reference:

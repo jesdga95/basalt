@@ -313,6 +313,23 @@ int main() {
         expect_mib(prompt_room_shortfall(1500, 3500, 32, 3800, 512, frozen_homes.ext_bytes, frozen_homes.arena_bytes), 1200,
                    "frozen tier reports shortfall without assuming ext/arena loans");
     }
+    // The same host transfer handles P2P and non-P2P cards. Count every stream in the pass.
+    {
+        using basalt::models::mistral5::peer_prompt_allows;
+        using basalt::models::mistral5::peer_prompt_total_rows;
+        const int single_ok = peer_prompt_total_rows(4096, 4096, 1);
+        const int single_over = peer_prompt_total_rows(4097, 4096, 1);
+        const int group2_ok = peer_prompt_total_rows(2048, 2048, 2);
+        const int group3_over = peer_prompt_total_rows(2048, 2048, 3);
+        expect(single_ok, 4096, "single-stream total rows at cutoff");
+        expect(single_over, 4097, "single-stream total rows past cutoff");
+        expect(group2_ok, 4096, "2-stream grouped image pass total rows at cutoff");
+        expect(group3_over, 6144, "3-stream grouped image pass total rows past cutoff");
+        expect_bool(peer_prompt_allows(single_ok), true, "peer prefill allows 4096 single-stream rows");
+        expect_bool(peer_prompt_allows(single_over), false, "stage weights above 4096 single-stream rows");
+        expect_bool(peer_prompt_allows(group2_ok), true, "peer prefill allows 2x2048 grouped image rows");
+        expect_bool(peer_prompt_allows(group3_over), false, "stage 3x2048 grouped image rows even on P2P links");
+    }
     if (failures == 0) std::printf("mistral5_pass_plan_test: all passed\n");
     return failures == 0 ? 0 : 1;
 }
