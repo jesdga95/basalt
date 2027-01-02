@@ -230,13 +230,7 @@ Flow Runtime::dispatch() {
         if (!got && !asleep) prefault_during_idle();
         std::string pe;
         while (!asleep && !got && (disk.enabled() || parking || park_wait_ms > 0)) {
-            int wait_ms = park_wait_ms > 0 ? park_wait_ms : 1000;
-            if (idle_reclaim_pending) {
-                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - idle_reclaim_since);
-                const auto remaining = std::chrono::milliseconds(kIdleReclaimDelayMs) - elapsed;
-                if (remaining.count() > wait_ms) wait_ms = static_cast<int>(remaining.count());
-            }
-            const int r = next_idle_line(wait_ms);
+            const int r = next_idle_line(park_wait_ms > 0 ? park_wait_ms : 1000);
             if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
             got = r == 1;
             while (!got && !(got = try_next_line(line)) && disk.enabled()) {
@@ -252,15 +246,6 @@ Flow Runtime::dispatch() {
             }
             if (!pe.empty()) { emit_err("%s", pe.c_str()); return Flow::error; }
             prefault_during_idle();
-            if (r == 0 && idle_reclaim_pending && !got &&
-                Clock::now() - idle_reclaim_since >= std::chrono::milliseconds(kIdleReclaimDelayMs)) {
-                if (try_next_line(line)) {
-                    got = true;
-                } else {
-                    idle_reclaim_pending = false;
-                    basalt::platform::ram_guard_reclaim_idle();
-                }
-            }
             // Nothing parked, but a conversation idle for less than the park's grace becomes parkable on its own:
             // the wait stays open until it ripens, sized to exactly that, instead of the engine blocking on the pipe
             // here - where a conversation that went quiet at the end of a turn, with no further command to wake the
@@ -270,9 +255,27 @@ Flow Runtime::dispatch() {
                 if ((park_wait_ms = park_wait_ms_for(next_park_due())) == 0) break;
             }
         }
+        // Keep the first spill and all parking deadlines unchanged. Only a registered WSL view
+        // replaces the blocking pipe read with a timed read for the rest of its idle grace.
+        int expire_wait_ms = kExpireCheckMs;
+        while (!asleep && !got && idle_reclaim_pending) {
+            if ((got = try_next_line(line))) break;
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - idle_reclaim_since);
+            if (elapsed.count() >= kIdleReclaimDelayMs) {
+                idle_reclaim_pending = false;
+                basalt::platform::ram_guard_reclaim_idle();
+                break;
+            }
+            const int wait_ms = kIdleReclaimDelayMs - static_cast<int>(elapsed.count());
+            const int r = next_idle_line(wait_ms);
+            if (r == 0) expire_wait_ms = std::max(0, expire_wait_ms - wait_ms);
+            if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
+            got = r == 1;
+        }
         // with --conversation-idle-seconds the wait wakes now and then, so an abandoned conversation expires on a quiet engine
         while (!asleep && !got && o.conversation_idle_seconds > 0) {
-            const int r = next_idle_line(kExpireCheckMs);
+            const int r = next_idle_line(expire_wait_ms);
+            expire_wait_ms = kExpireCheckMs;
             if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
             if ((got = r == 1 || try_next_line(line))) break;
             const BusyScope busy_scope("expire idle");

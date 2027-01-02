@@ -169,16 +169,31 @@ void test_idle_reclaim_schedule() {
     CHECK(rt.wait_args == std::vector<int>({1000, -1}));
     CHECK(!rt.idle_reclaim_pending);
 
-    // A pending reclaim extends only the existing wait and runs after parking once the idle threshold is reached.
+    // A pending reclaim must leave the one-second spill and parking deadline intact.
+    rt.idle_reclaim_pending = true;
+    rt.idle_reclaim_since = Clock::now();
+    CHECK(run_idle({0, 0, 1}) == Flow::quit);
+    const std::vector<std::string> expect_reclaim_sequence = {"idle_entry", "expire", "wait", "park:1", "wait", "wait"};
+    CHECK(rt.events == expect_reclaim_sequence);
+    CHECK(rt.wait_args.size() == 3 && rt.wait_args[0] == 1000 && rt.wait_args[1] > 3900 &&
+          rt.wait_args[1] <= 4000 && rt.wait_args[2] == -1);
+    CHECK(!rt.idle_reclaim_pending);
+
+    // The reclaim timer shares the expiration interval.
+    opts.conversation_idle_seconds = 120;
+    rt.idle_reclaim_pending = true;
+    rt.idle_reclaim_since = Clock::now();
+    CHECK(run_idle({0, 0, 1}) == Flow::quit);
+    CHECK(rt.wait_args.size() == 3 && rt.wait_args[1] + rt.wait_args[2] == Runtime::kExpireCheckMs);
+    opts.conversation_idle_seconds = 0;
+
+    // A request during the remaining reclaim grace interrupts the timer without a second park.
     rt.idle_reclaim_pending = true;
     rt.idle_reclaim_since = Clock::now();
     CHECK(run_idle({0, 1}) == Flow::quit);
-    const std::vector<std::string> expect_reclaim_sequence = {"idle_entry", "expire", "wait", "park:1", "wait"};
-    CHECK(rt.events == expect_reclaim_sequence);
-    CHECK(rt.wait_args.size() == 2);
-    CHECK(rt.wait_args[0] > 4900 && rt.wait_args[0] <= 5000);
-    CHECK(rt.wait_args[1] == -1);
-    CHECK(!rt.idle_reclaim_pending);
+    CHECK(rt.wait_args.size() == 2 && rt.wait_args[0] == 1000 && rt.wait_args[1] > 3900 &&
+          rt.wait_args[1] <= 4000);
+    CHECK(rt.idle_reclaim_pending);
 
     // Input arriving after the timeout is consumed before reclaim; pending stays for a later idle interval.
     rt.in_lines.clear();
@@ -192,7 +207,7 @@ void test_idle_reclaim_schedule() {
     CHECK(rt.dispatch() == Flow::quit);
     const std::vector<std::string> expect_late_input = {"idle_entry", "expire", "wait", "park:1"};
     CHECK(rt.events == expect_late_input);
-    CHECK(rt.wait_args.size() == 1 && rt.wait_args[0] > 4900 && rt.wait_args[0] <= 5000);
+    CHECK(rt.wait_args.size() == 1 && rt.wait_args[0] == 1000);
     CHECK(rt.idle_reclaim_pending);
 }
 
@@ -215,7 +230,7 @@ void test_idle_reclaim_input_edges() {
     CHECK(rt.wait_args.empty());
     CHECK(rt.idle_reclaim_pending);
 
-    // A command returned by the extended wait also skips parking and keeps the pending reclaim.
+    // A command returned by the first wait also skips parking and keeps the pending reclaim.
     rt.line.clear();
     rt.events.clear();
     rt.wait_args.clear();
@@ -224,20 +239,19 @@ void test_idle_reclaim_input_edges() {
     CHECK(rt.dispatch() == Flow::next);
     const std::vector<std::string> expect_waited = {"idle_entry", "expire", "wait"};
     CHECK(rt.events == expect_waited);
-    CHECK(rt.wait_args.size() == 1 && rt.wait_args[0] > 4900 && rt.wait_args[0] <= 5000);
+    CHECK(rt.wait_args.size() == 1 && rt.wait_args[0] == 1000);
     CHECK(rt.idle_reclaim_pending);
 
     // The retained request deadline still drives the next idle interval.
     rt.line.clear();
     rt.events.clear();
     rt.wait_args.clear();
-    rt.idle_results = {0, 1};
+    rt.idle_results = {0, 0, 1};
     rt.line_on_idle = "QUIT";
     rt.advance_on_wait = true;
     CHECK(rt.dispatch() == Flow::quit);
-    CHECK(rt.wait_args.size() == 2);
-    CHECK(rt.wait_args[0] > 4900 && rt.wait_args[0] <= 5000);
-    CHECK(rt.wait_args[1] == -1);
+    CHECK(rt.wait_args.size() == 3 && rt.wait_args[0] == 1000 && rt.wait_args[1] > 3900 &&
+          rt.wait_args[1] <= 4000 && rt.wait_args[2] == -1);
     CHECK(!rt.idle_reclaim_pending);
 }
 
