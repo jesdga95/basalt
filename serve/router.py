@@ -835,49 +835,81 @@ class Router(RouterQueue, RouterStatus):
             replica.load_kind, replica.loading = "wake" if replica in parked else "weights", True
             if hasattr(replica.engine, "load_status"):
                 replica.engine.load_status = {}
-        loaded = []
+        attempted = []
         try:
             old = ", ".join(v.model for v in victims)
             print(f"[server] {f'swap {old} ->' if old else 'loading'} {new.model} ({waiting} waiting)", flush=True)
             if victims:
-                for replica in (r for v in victims for r in self.replicas_for(v)):
-                    if self.cache is not None:
-                        if replica.loaded():
-                            self._park(replica)
-                    else:
-                        replica.swap_out()               # at QUIT the engine spills its conversations to disk
+                for victim in victims:
+                    self._leave(victim)
+                    with self.cv:
+                        self.active.pop(victim, None)
                 with self.cv:
-                    for v in victims:
-                        self.active.pop(v, None)
                     self.swap["phase"] = "loading"
             if not parked and parallel_loads_admitted(new, replicas):
-                load_replicas_parallel(replicas, loaded)
+                load_replicas_parallel(replicas, attempted)
             else:
                 for replica in replicas:
+                    attempted.append(replica)  # load can start the vision encoder before the engine fails
                     replica.load()
-                    loaded.append(replica)
                     replica.loading = False
         except Exception as e:  # noqa: BLE001 - fail the waiting batch and leave the other models servable
             if not getattr(e, "shown", False):          # the replica's load printed an engine's start error already
                 print(f"[server] error: {new.model} did not load: {e}", flush=True)
-            if parked:
-                with self.park_lock:
-                    for replica, mib in parked.items():
-                        if getattr(replica.engine, "asleep", False) is True:
-                            self.cache.add(replica, replica.held_mib() or mib)
-            for replica in loaded:
+            stuck = False
+            for replica in attempted:
+                if replica in parked and getattr(replica.engine, "asleep", False) is True:
+                    continue  # a blocked wake leaves the sleeper intact
                 try:
                     replica.swap_out()
                 except Exception as cleanup:
                     print(f"[server] warning: ending {new.model} replica failed ({cleanup})", flush=True)
-                    with self.cv:
-                        self.active[new] = None
+                    stuck = True
+            if stuck:
+                with self.cv:
+                    self.active[new] = None
+            if parked:
+                with self.park_lock:
+                    for replica, mib in parked.items():
+                        if getattr(replica.engine, "asleep", False) is True:
+                            held = replica.held_mib() or mib
+                            if stuck or not self._cache_parked(replica, held):
+                                self.cache.add(replica, held)
+                                self._evict(replica, "swap rollback")
             return e
         finally:
             for replica in replicas:
                 replica.loading = False
         print(f"[server] swap: {new.model} {'woke' if len(parked) == len(replicas) else 'ready'} in {time.time() - t:.1f} s", flush=True)
         return None
+
+    def _leave(self, victim) -> None:
+        """A pool stays active if one replica cannot leave. Its siblings must then leave the cache."""
+        replicas = self.replicas_for(victim)
+        if self.cache is None:
+            for replica in replicas:
+                replica.swap_out()
+            return
+        try:
+            for replica in replicas:
+                if replica.loaded():
+                    self._park(replica)
+        except Exception:
+            with self.park_lock:
+                for replica in replicas:
+                    if replica in self.cache:
+                        self._evict(replica, "pool still active")
+            raise
+
+    def _cache_parked(self, svc, held) -> bool:
+        """Admit a sleeper under park_lock, including when a failed swap returns it."""
+        over = self.cache.eviction_for(held)
+        if over is None:
+            return False
+        for other in over:
+            self._evict(other, f"the budget needs {gib(held)} for {svc.model}")
+        self.cache.add(svc, held)
+        return True
 
     def _park(self, svc) -> None:
         """Leave `svc` asleep in RAM if its state fits the cache and the RAM; else end it, saying why."""
@@ -904,22 +936,13 @@ class Router(RouterQueue, RouterStatus):
         with self.park_lock:
             held = svc.held_mib() if out == "asleep" else None
             if held is not None:
-                over = self.cache.eviction_for(held)
-                if over is None:
-                    why.append(f"it holds {gib(held)}, over the {gib(self.cache.budget_mib)} budget")
-                    held = None
-                else:
-                    for other in over:
-                        self._evict(other, f"the budget needs {gib(held)} for {svc.model}")
-            if held is None:
-                print(f"[server] not parked: {svc.model}: {why[0] if why else out}, ended", flush=True)
-                svc.swap_out()
-                return
-            self.cache.add(svc, held)
-            print(f"[server] parked {svc.model}: {gib(held)} in RAM, {gib(self.cache.total_mib())} of "
-                  f"{gib(self.cache.budget_mib)} parked", flush=True)
-            for other in self.cache.over_budget():
-                self._evict(other, "over the budget")
+                if self._cache_parked(svc, held):
+                    print(f"[server] parked {svc.model}: {gib(held)} in RAM, {gib(self.cache.total_mib())} of "
+                          f"{gib(self.cache.budget_mib)} parked", flush=True)
+                    return
+                why.append(f"it holds {gib(held)}, over the {gib(self.cache.budget_mib)} budget")
+            print(f"[server] not parked: {svc.model}: {why[0] if why else out}, ended", flush=True)
+            svc.swap_out()
 
     def _evict(self, svc, why: str) -> None:
         """End a parked model: the books first, then its engine. Caller holds `park_lock`."""

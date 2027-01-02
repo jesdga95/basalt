@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from serve import server
-from serve.engine.errors import EngineStuck
+from serve.engine.errors import EngineStuck, WakeBlocked
 from serve.frontend import ChatTemplate
 from serve.parking import ModelCache
 from serve.router import Router
@@ -260,6 +260,30 @@ class Parking(Base):
         self.assertIn(("wake", "A"), self.events)
         self.assertEqual(self.events.count(("start", "A")), 2)
         self.assertIs(self.router.current, self.svcs["A"])
+
+    def test_partial_pool_departure_does_not_cache_active_siblings(self):
+        a, b = self.svcs["A"], self.svcs["B"]
+        self.router.pools[a] = (a, b)
+        self.assertEqual(self.chat("A")[0], 200)
+        self.REFUSE = {"B": "RAM short"}
+        with mock.patch.object(b.engine, "unload", side_effect=EngineStuck("still releasing")):
+            self.assertEqual(self.chat("C")[0], 503)
+        self.assertIs(self.router.current, a)
+        self.assertEqual(self.parked(), [])
+        self.assertIn(("evict", "A"), self.events)
+        self.assertTrue(b.engine.alive())
+
+    def test_blocked_wake_restores_target_within_budget(self):
+        self.router.cache.budget_mib = 3000
+        for name in ("A", "B"):
+            self.assertEqual(self.chat(name)[0], 200)
+        with mock.patch.object(self.engines["A"], "wake", side_effect=WakeBlocked("card busy")):
+            self.assertEqual(self.chat("A")[0], 503)
+        self.assertEqual(self.parked(), ["A"])
+        self.assertEqual(self.router.cache.total_mib(), 3000)
+        self.assertIn(("evict", "B"), self.events)
+        self.assertEqual(self.chat("A")[0], 200)
+        self.assertIn(("wake", "A"), self.events)
 
     def test_swap_failure_before_wake_returns_target_to_cache(self):
         self.assertEqual(self.chat("A")[0], 200)
