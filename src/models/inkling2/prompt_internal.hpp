@@ -93,6 +93,7 @@ void carve(Carve& c, Bufs& b, const Geometry& g, int chunk, bool has_tap = false
 // One card's side of the prompt path: its chunk buffers, products and stream (the first card's: the reading session's).
 struct Lane {
     int device = 0;
+    int cc_major = 0;
     Bufs b;
     void* mem = nullptr;
     mmq::Context mmq;
@@ -224,6 +225,7 @@ private:
     int32_t* px_ids_ = nullptr, *px_cnt_ = nullptr, *row_ix_ = nullptr;   // and the rows sent: their count (page-locked), their rows
     bool peer_lane_open_ = false;      // the second lane (the gpu-mode peer's) is open: opened on the first non-zero take
     bool run_from_arena_ = false;       // the lane could not open: this read runs on the peer prefill arena
+    bool peer_sm120_ = true;            // whether the gpu-mode peer card supports sm_120 FP4/MXFP8 prefill kernels
     std::string lane_open_why_;         // the lane's real failure reason, for the read's error line
     std::string fail_why_;            // the layer's honest failure reason, for the read's error line
     int32_t* arena_ids_ = nullptr;    // page-locked: an arena-filled layer's pairs' real expert ids, read back for the take
