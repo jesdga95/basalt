@@ -278,6 +278,7 @@ class _Blocks:
 XML_OPENERS = ("<tool_call>", "<function_calls>", "<invoke name=", "<functions.", "{")
 _INVOKE = re.compile(r'<invoke\s+name=(["\'])([^"\'<>]*)\1\s*>')
 _PARAM = re.compile(r'<parameter\s+name=(["\'])([^"\'<>]*)\1(?:\s+string=(["\'])(true|false)\3)?\s*>')
+_PARAM_END = "</parameter>"
 _FUNCTION = re.compile(r'<functions\.([^"\'<>\s]+)>')   # <functions.edit_file>: the XML form with the tool in the tag
 MORE, NO = "more", "no"                 # parse_xml: the text may still become a call; it cannot
 
@@ -297,44 +298,60 @@ def _skip(s: str, pos: int) -> int:
     return len(s) - len(s[pos:].lstrip())
 
 
-def _json_whole(s: str):
+class _JsonScan:
+    """The strings and brackets of a JSON object's text, read as it grows, each character once."""
+
+    def __init__(self):
+        self.at, self.depth, self.quote, self.esc = 0, 0, False, False
+        self.closed = False             # the brackets have all closed once: only from then on can the object be whole
+
+    def read(self, s: str) -> None:
+        """Reads what `s`, which only grows between calls, has added."""
+        depth, quote, esc = self.depth, self.quote, self.esc
+        for ch in s[self.at:]:
+            if quote:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    quote = False
+            elif ch == '"':
+                quote = True
+            elif ch in "{[(":
+                depth += 1
+            elif ch in "}])":
+                depth -= 1
+                self.closed = self.closed or depth <= 0
+        self.at, self.depth, self.quote, self.esc = len(s), depth, quote, esc
+
+
+def _json_whole(s: str, scan: _JsonScan):
     """The JSON object at the start of `s`: (value, end) once it is whole, (None, MORE) while more text may complete
     it, (None, NO) when it is not JSON."""
-    try:
-        return json.JSONDecoder().raw_decode(s)
-    except ValueError:
-        if s[1:].strip() and not frontend._starts_json_object(s):    # a brace of prose, LaTeX or code
-            return None, NO
-        if "}" not in s and "]" not in s:
-            return None, MORE
-        return (None, MORE) if _json_may_grow(s) else (None, NO)
+    fresh = not scan.at
+    if not fresh:
+        scan.read(s)
+    # a first look is the decoder's, which stops where the object ends: what follows a whole one is not read
+    if fresh or scan.closed:
+        try:
+            return json.JSONDecoder().raw_decode(s)
+        except ValueError:
+            pass
+    if s[1:].strip() and not frontend._starts_json_object(s):    # a brace of prose, LaTeX or code
+        return None, NO
+    scan.read(s)
+    # a string or a bracket still open, or no closing bracket yet
+    if scan.quote or scan.depth > 0 or ("}" not in s and "]" not in s):
+        return None, MORE
+    return None, NO
 
 
-def _json_may_grow(s: str) -> bool:
-    """Whether `s` (JSON that does not parse yet) may still become JSON: a string or a bracket is still open."""
-    depth, quote, esc = 0, False, False
-    for ch in s:
-        if quote:
-            if esc:
-                esc = False
-            elif ch == "\\":
-                esc = True
-            elif ch == '"':
-                quote = False
-        elif ch == '"':
-            quote = True
-        elif ch in "{[(":
-            depth += 1
-        elif ch in "}])":
-            depth -= 1
-    return quote or depth > 0
-
-
-def _json_call(s: str, tools: dict, final: bool):
+def _json_call(s: str, tools: dict, final: bool, scan: _JsonScan):
     """The call written as a JSON object at the start of `s`: {"name": <tool>, "arguments"|"args": {...}}, the form the
     model writes in the answer text when it does not open a call block. ("call", [(name, args)], consumed) / (MORE,) /
     (NO,); an object that names no declared tool is text."""
-    value, end = _json_whole(s)
+    value, end = _json_whole(s, scan)
     if end == MORE:
         return (NO,) if final else (MORE,)
     if end == NO or not isinstance(value, dict):
@@ -354,8 +371,8 @@ def _function_wait(rest: str) -> str:
 
 
 def _params(s: str, pos: int, close: str, final: bool):
-    """The <parameter name=...> values up to `close` (which is consumed): (params, pos), or (MORE,)/(NO,) as parse_xml
-    returns. params: [(key, text, string flag or None)]."""
+    """The <parameter name=...> values up to `close` (which is consumed): (params, pos), or a wait or rejection
+    as in parse_xml. params: [(key, text, string flag or None)]."""
     params = []
     while True:
         pos = _skip(s, pos)
@@ -368,10 +385,10 @@ def _params(s: str, pos: int, close: str, final: bool):
             return (NO,) if final or wait == NO else (MORE,)
         start = at = pos + m.end()
         while True:         # a close counts when a parameter or the close of the call follows it
-            i = s.find("</parameter>", at)
+            i = s.find(_PARAM_END, at)
             if i < 0:
-                return (NO,) if final else (MORE, ">")
-            tail = s[_skip(s, i + len("</parameter>")):]
+                return (NO,) if final else (MORE, _PARAM_END)
+            tail = s[_skip(s, i + len(_PARAM_END)):]
             if tail.startswith(("<parameter ", close)):
                 break
             if not tail:
@@ -380,14 +397,15 @@ def _params(s: str, pos: int, close: str, final: bool):
                 return (NO,) if final else (MORE,)
             at = i + 1      # quoted inside the value
         params.append((m.group(2), s[start:i], m.group(4)))
-        pos = i + len("</parameter>")
+        pos = i + len(_PARAM_END)
 
 
-def parse_xml(s: str, tools: dict, final: bool):
+def parse_xml(s: str, tools: dict, final: bool, scans: dict):
     """The calls written at the start of `s` (which begins with an opener): ("call", [(name, params or args)], consumed),
-    (MORE,) when the text may still grow into one, or (NO,). params: [(key, text, string flag or None)]; args: the
-    object a JSON call carries. `final`: no more text follows, so calls that are whole are calls even where more could
-    have followed."""
+    (MORE,) while it may become one, (MORE, marker) when that takes a particular string, or (NO,).
+    params: [(key, text, string flag or None)]; args: the object a JSON call carries.
+    `final`: no more text follows, so calls that are whole are calls even where more could have followed.
+    `scans`: the JSON objects read so far by their position, kept while `s` only grows."""
     pos, wrap, calls = 0, [], []
     for tag in ("<tool_call>", "<function_calls>"):     # the wrappers, in this order
         if s.startswith(tag, pos):
@@ -397,7 +415,7 @@ def parse_xml(s: str, tools: dict, final: bool):
             return (NO,) if final else (MORE,)
     while True:
         if s.startswith("{", pos):                      # a call written as JSON
-            r = _json_call(s[pos:], tools, final)
+            r = _json_call(s[pos:], tools, final, scans.setdefault(pos, _JsonScan()))
             if r[0] == "call":
                 calls.append(r[1][0])
                 pos = _skip(s, pos + r[2])
@@ -458,8 +476,9 @@ class _XmlCalls(frontend.CodeTracker):
         self.stream_tools = stream_tools
         self.buf = ""
         self.pend = False               # buf starts (after whitespace) with an opener that begins a call's text
-        self.wait_gt = False            # inside a parameter value: nothing can change until a closing '>' arrives
+        self.wait_for = ""
         self.lead = False               # a call just ended: the whitespace after it is dropped
+        self.scans: dict = {}           # parse_xml's, for the text it holds
         self._reset_track()
 
     def _call(self, name: str, params) -> list:
@@ -485,10 +504,14 @@ class _XmlCalls(frontend.CodeTracker):
         return out + [Event("tool_call", call=call)]
 
     def push(self, text: str, final: bool = False) -> list:
-        if self.pend and self.wait_gt and not final and ">" not in text:     # inside a parameter value: wait for '>'
-            self.buf += text
-            return []
         self.buf += text
+        if self.wait_for and not final:
+            if self.wait_for[-1] not in text:
+                return []
+            # Only a marker ending in the new text can change the parse. It may straddle the join.
+            start = max(0, len(self.buf) - len(text) - len(self.wait_for) + 1)
+            if self.buf.find(self.wait_for, start) < 0:
+                return []
         out: list[Event] = []
 
         def content(t):
@@ -518,14 +541,15 @@ class _XmlCalls(frontend.CodeTracker):
                     continue
                 cut = len(self.buf[:i].rstrip())
                 content(self.buf[:cut])
-                self.buf, self.pend, self.wait_gt = self.buf[cut:], True, False
+                self.buf, self.pend, self.wait_for = self.buf[cut:], True, ""
+                self.scans = {}
             body = self.buf.lstrip()
             ws = len(self.buf) - len(body)
-            r = parse_xml(body, self.tools, final)
+            r = parse_xml(body, self.tools, final, self.scans)
             if r[0] == MORE:
-                self.wait_gt = len(r) > 1
+                self.wait_for = r[1] if len(r) > 1 else ""
                 break
-            self.pend = self.wait_gt = False
+            self.pend, self.wait_for = False, ""
             if r[0] == NO:              # text after all: the whitespace and the opener
                 op = next(o for o in XML_OPENERS if body.startswith(o))
                 content(self.buf[:ws + len(op)])
@@ -537,7 +561,7 @@ class _XmlCalls(frontend.CodeTracker):
             self._reset_track()
         if final and self.buf:
             content(self.buf)
-            self.buf, self.pend, self.wait_gt = "", False, False
+            self.buf, self.pend, self.wait_for = "", False, ""
         return out
 
 

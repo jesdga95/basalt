@@ -29,8 +29,6 @@ static bool draft_cost_on() {
     return on;
 }
 
-namespace {
-
 // One microbatch in flight across a 2-card split pipeline: card 0 has finished decode_batch_stage0, and the
 // background worker runs decode_batch_stage1 on card 1 concurrently with the other microbatch's card-0 work.
 struct SplitPipeJob {
@@ -39,6 +37,7 @@ struct SplitPipeJob {
     std::vector<basalt::model::ModelSession*> ss;
     std::vector<basalt::model::DecodeRequest> rq;
     Clock::time_point t0{};
+    int rows = 0;
     int spec_cap = 0;
     int per_slot_cap = 0;
     int n_act = 0;
@@ -47,7 +46,7 @@ struct SplitPipeJob {
     basalt::model::Result res{};
 };
 
-void rebind_win_ptrs(SlotWin& w) {
+static void rebind_win_ptrs(SlotWin& w) {
     w.d.tokens = w.win.data();
     if (w.reading) {
         w.d.row_tokens = nullptr;
@@ -61,8 +60,6 @@ void rebind_win_ptrs(SlotWin& w) {
     }
     w.d.history = w.history.empty() ? nullptr : w.history.data();
 }
-
-}  // namespace
 
 struct Runtime::SplitPipe {
     std::mutex mu;
@@ -262,9 +259,12 @@ bool Runtime::batch_round() {
             const basalt::model::ModelSession& sess0 = slot_session(slots_in[0]);
             const int most = std::max(1, sess0.max_window());
             std::vector<std::vector<double>> joint(slots_in.size());
+            bool any_sampled = false;
             for (int i = 0; i < n_local; ++i) {
                 const int b = slots_in[(size_t) i];
                 const BSlot& sl = bs[(size_t) b];
+                const auto& sp = slot_sampling[(size_t) b];
+                if (!(sp.greedy || sp.temperature <= 0.0f)) any_sampled = true;
                 const int own_lim = slot_session(b).window_limit(sl.p);
                 const int lim = (int) std::min<int64_t>(
                     {(int64_t) sl.n_dr, (int64_t) most - 1, std::max<int64_t>(0, slot_context(b) - sl.p - 1),
@@ -273,7 +273,7 @@ bool Runtime::batch_round() {
                 for (int k = 0; k < lim; ++k) joint[(size_t) i].push_back(all *= bpolicy->chance_rate(sl.dprob[k]));
             }
             const auto trim_rows = [&](int r) { return sess0.window_rows_class(r); };
-            const std::vector<int> share = dcost.shares(joint, most, cap, trim_rows);
+            const std::vector<int> share = dcost.shares(joint, most, cap, trim_rows, any_sampled);
             per_slot_cap = most;
             for (int i = 0; i < n_local; ++i) {
                 wins[(size_t) i].confident = true;
@@ -287,7 +287,7 @@ bool Runtime::batch_round() {
                 slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], per_slot_cap);
                 rows[(size_t) i] = wins[(size_t) i].T;
             }
-            const std::vector<int> share = batch_fair_shares(rows, std::max(n_local, cap * n_local / std::max(1, total_act)));
+            const std::vector<int> share = full_draft_window_shares(rows, cap);
             for (int i = 0; i < n_local; ++i)
                 if (share[(size_t) i] < rows[(size_t) i]) {
                     slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], share[(size_t) i]);
@@ -349,6 +349,7 @@ bool Runtime::batch_round() {
         for (size_t k = 0; k < job->wins.size(); ++k) {
             rebind_win_ptrs(job->wins[k]);
             job->rq.push_back(job->wins[k].d);
+            job->rows += job->wins[k].T;
         }
         return job;
     };
@@ -451,11 +452,16 @@ bool Runtime::batch_round() {
             int spec_cap = 0, per_slot_cap = 0;
             bool confident = false;
             const bool full = slot_session(avail[0]).full_draft_windows(total_act);
-            const int micro_cap = pipeline_job_cap(cap, (int) avail.size(), total_act, full);
-            const int share = pipeline_share_slots((int) avail.size(), total_act, full);
+            const int round_cap = std::max(cap, slot_session(avail[0]).round_rows(total_act));
+            const PipelineJobBudget budget = pipeline_continuation_budget(cap, round_cap, (int) avail.size(), total_act, full);
+            const int micro_cap = budget.micro_cap;
+            const int share = budget.share_slots;
             plan_windows(avail, total_act, micro_cap, wins, rows, spec_cap, per_slot_cap, confident, share, false);
+            int next_rows = 0;
+            for (int r : rows) next_rows += r;
+            const int combined_rows = split_pipe_->cur->rows + next_rows;
             const std::vector<std::vector<size_t>> groups = batch_groups(rows, cap);
-            if (groups.size() == 1) {
+            if (groups.size() == 1 && slot_session(avail[0]).split_pipeline_worthwhile(total_act, combined_rows)) {
                 auto next_job = make_job(avail, wins, groups[0], spec_cap, per_slot_cap, total_act, confident);
                 next_job->share = share;
                 // Run stage 0 of `avail` on card 0 concurrently with the in-flight stage 1 on card 1.
@@ -476,8 +482,9 @@ bool Runtime::batch_round() {
                 return draft_and_end_job(*prev, dp, /*card1_busy=*/true);
             }
         }
-        // Fallback / drain: finish the in-flight microbatch cleanly, then handle remaining slots normally below.
-        if (!drain_split_pipeline()) return false;
+        // Fallback / drain: finish the in-flight microbatch cleanly and end the round. The landed slots have moved past the
+        // positions backed for them: next_batch_window backs them before their next window.
+        return drain_split_pipeline();
     }
 
     std::vector<int> act;
@@ -595,10 +602,31 @@ bool Runtime::batch_round() {
     std::vector<int> rows;
     int spec_cap = 0, per_slot_cap = 0;
     bool confident = false;
-    plan_windows(act, n_act, cap, wins, rows, spec_cap, per_slot_cap, confident, n_act, dcost_on);
+    const bool pipe_ready = n_act >= 2 && !any_reading && all_act_pipe_ok();
+    const auto& first = slot_session(act[0]);
+    const int pack_limit = spec && !any_reading && !dcost_on ? first.packed_draft_rows(n_act) : 0;
+    const bool packed = pack_limit > 0 && pack_limit <= cap / n_act &&
+                        std::none_of(act.begin(), act.end(), [&](int b) { return bs[(size_t) b].gate != nullptr; });
+    if (packed) {
+        per_slot_cap = pack_limit;
+        spec_cap = per_slot_cap * n_act;
+        wins.resize(act.size());
+        rows.resize(act.size());
+        const bool full = first.full_draft_windows(n_act);
+        for (size_t i = 0; i < act.size(); ++i) {
+            const BSlot& sl = bs[(size_t) act[i]];
+            if (!full) wins[i].packed_rows = packed_neural_rows(sl.dprob, sl.n_dr, pack_limit);
+            slot_window_begin(act[i], wins[i], per_slot_cap);
+            rows[i] = wins[i].T;
+        }
+    } else {
+        plan_windows(act, n_act, cap, wins, rows, spec_cap, per_slot_cap, confident, n_act, dcost_on);
+    }
 
     // Prime the 2-card split pipeline when >= 2 decoding slots can split into two balanced microbatches.
-    if (n_act >= 2 && !any_reading && all_act_pipe_ok()) {
+    int total_rows = 0;
+    for (int r : rows) total_rows += r;
+    if (pipe_ready && slot_session(act[0]).split_pipeline_worthwhile(n_act, total_rows)) {
         const std::vector<std::vector<size_t>> pgroups = split_pipeline_groups(rows, batch_cap);
         if (pgroups.size() == 2) {
             if (!split_pipe_) split_pipe_.reset(new SplitPipe());
@@ -672,7 +700,7 @@ bool Runtime::batch_round() {
     if (dcost_on && n_act > 1 && ++dc_rounds_ % 256 == 0)
         basalt::log::info("basalt batch", "draft cost: %s", dcost.describe().c_str());
     int round_tokens = 0, round_fin = 0;
-    const bool full_windows = slot_session(act[0]).full_draft_windows(n_act);
+    const bool full_windows = packed || first.full_draft_windows(n_act);
     double round_win_ms = 0.0, round_draft_ms = 0.0;
     int round_win_rows = 0;
     const auto group_busy_reading = [&](const std::vector<size_t>& group) {
@@ -747,8 +775,10 @@ bool Runtime::batch_round() {
         // full draft windows: a slot that drafts asks for the drafts the next round's window can take, its share at the
         // slots that did not finish (a ceiling: admissions and the round's split can leave it less)
         const int n_next = std::max(1, n_act - round_fin);
-        const int next_most = std::min(full_window_rows(slot_session(act[0]).round_rows(n_next), n_next),
-                                       slot_session(act[0]).max_window()) - 1;
+        const int next_cap = packed && n_next == n_act ? spec_cap : first.round_rows(n_next);
+        const int next_most = std::min(full_window_rows(next_cap, n_next), first.max_window()) - 1;
+        const bool check_copies = packed && n_next == n_act && next_most > 0 &&
+                                  next_most <= basalt::spec::DraftPolicy::kMaxT;
         for (const size_t i : group) {
             // bound drafted tokens to what a slot's share of the batch window can verify next round; a confident round's
             // slots draft the most the rule may take, or, when every slot's least drafts pass the cap, the even share
@@ -760,6 +790,23 @@ bool Runtime::batch_round() {
             if (wins[i].want > 0 && full_windows && !dcost_on && next_most > 0) wins[i].want = next_most;
             if (wins[i].want > 0) {
                 const BSlot& sl = bs[(size_t) act[i]];
+                // Decide from committed history before drawing neural drafts. A partial copy or
+                // a rejected grammar preview keeps the normal launch and verification path.
+                if (check_copies && sl.sfx && !sl.script_guard.on && sl.max_new - sl.produced > next_most &&
+                    slot_context(act[i]) - sl.p > next_most) {
+                    int32_t proposal[basalt::spec::DraftPolicy::kMaxT];
+                    const int k = sl.sfx->propose(next_most, proposal);
+                    const int match = sl.sfx->last_match();
+                    if (k == next_most && match >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER &&
+                        (!sl.guard || !sl.guard->on() ||
+                         sl.guard->refine_drafts(proposal, k, k, false, false, false).kept == k)) {
+                        // Keep a zero ask in the batch: dropping the slot could send another
+                        // request down the solo tree path. All slots still commit kept rows.
+                        wins[i].want = 0;
+                        wins[i].sfx_skip = match;
+                        wins[i].sfx_skip_k = k;
+                    }
+                }
                 ds.push_back(&slot_session(act[i]));
                 anchors.push_back(sl.x);
                 dpos.push_back(sl.p);

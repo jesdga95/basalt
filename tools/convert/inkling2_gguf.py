@@ -21,7 +21,6 @@ Needs numpy.
 from __future__ import annotations
 
 import json
-import multiprocessing
 import pathlib
 import re
 import sys
@@ -402,6 +401,12 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
     for sh in shards:
         pstr = str(sh.path)
         for ti in sh.tensors:
+            # GGUF writers can pad every tensor to four axes. Keep the expert axis
+            # even for a single expert, before checking scales and packing matrices.
+            if len(ti.shape) == 4:
+                rank = 3 if EXPERT_RE.match(ti.name) else 2 if ti.name.endswith(".ffn_gate_inp.weight") else 1
+                while len(ti.shape) > rank and ti.shape[-1] == 1:
+                    ti.shape.pop()
             foff = sh.data_start + ti.offset
             sm = EXPERT_SCALE_RE.match(ti.name)
             if sm:
@@ -552,7 +557,7 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
                 return np.frombuffer(bytes(H.pread(path, off, n_expert * 4)), dtype="<f4")
 
             def expert_chunks():
-                with multiprocessing.Pool(workers) as pool:
+                with S.worker_pool(workers) as pool:
                     for l in range(n_layers):
                         src_gt, src_dt, _, _, gu_eb, dn_eb, mode = layer_types[l]
                         gu_p, _, gu_off = experts_gu[l]
@@ -588,7 +593,7 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
                                 e1 = min(e0 + EXPERTS_PER_JOB, n_expert)
                                 tasks.append((gu_p, gu_off, gu_eb, dn_p, dn_off, dn_eb, e0, e1))
                         sub = 0
-                        for chunk in pool.imap(fn, tasks):
+                        for chunk in pool.map(fn, tasks):
                             if isinstance(chunk, str):
                                 die(f"layer {l}: {chunk}")
                             if isinstance(chunk, tuple):

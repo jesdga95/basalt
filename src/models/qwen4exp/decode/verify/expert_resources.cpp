@@ -151,9 +151,6 @@ bool Verifier::dm_init(std::string& err) {
               mapped((size_t) d->rings * d->xq_stride, (void**) &d->h_xq, (void**) &d->m_xq) &&
               mapped(256, (void**) &d->h_w, (void**) &d->m_w) &&
               mapped((size_t) (T * K * N) * 4, (void**) &d->h_rows, (void**) &d->m_rows) &&
-              cudaMalloc(&d->vscr, dec_moe_vram_scratch_bytes((int) lay.fmt[0].n_ff)) == cudaSuccess &&
-              cudaMalloc((void**) &d->vsync, (kDmCap + 1) * 4) == cudaSuccess &&
-              cudaMemset(d->vsync, 0, (kDmCap + 1) * 4) == cudaSuccess &&
               cudaMalloc(&d->xq_pub, d->xq_stride) == cudaSuccess &&
               cudaMalloc((void**) &d->pub, (size_t) d->rings * 16) == cudaSuccess &&
               cudaMemset(d->pub, 0, (size_t) d->rings * 16) == cudaSuccess &&
@@ -164,7 +161,6 @@ bool Verifier::dm_init(std::string& err) {
         cudaGetLastError();
         d->landed_pin = nullptr;
     }
-    d->vram = -1;
     if (ok && hits_.slot_off != nullptr && hits_.n_slots > 0)
         ok = cudaMalloc((void**) &d->slot_off, (size_t) hits_.n_slots * 8) == cudaSuccess &&
              basalt::core::device_copy(d->slot_off, hits_.slot_off, (size_t) hits_.n_slots * 8, cudaMemcpyHostToDevice) == cudaSuccess;
@@ -177,6 +173,29 @@ bool Verifier::dm_init(std::string& err) {
              cudaMemset(d->wstat, 0, kDmStatWords * 8) == cudaSuccess;
     if (ok && (route_tail_skip_ > 0 || route_prior_ > 0.0f))
         ok = cudaMalloc((void**) &d->route_counts, 8 * 8) == cudaSuccess && cudaMemset(d->route_counts, 0, 8 * 8) == cudaSuccess;
+    route_file_frac_ = 0.0f;
+    if (ok && route_tail_skip_ > 0 && warm_src_ != nullptr && hits_.h_res != nullptr) {
+        auto peer_holds = [&](int64_t idx) {
+            if (peer_ != nullptr && peer_->valid() && idx < (int64_t) peer_->residency().size() &&
+                peer_->residency()[(size_t) idx] >= 0)
+                return true;
+            for (const PeerExperts* xpe : xpeers_)
+                if (xpe != nullptr && xpe->valid() && idx < (int64_t) xpe->residency().size() &&
+                    xpe->residency()[(size_t) idx] >= 0)
+                    return true;
+            return false;
+        };
+        int64_t n_file = 0, n_off = 0;
+        for (int64_t i = 0; i < LE; ++i) {
+            if (hits_.h_res[i] >= 0 || peer_holds(i)) continue;
+            ++n_off;
+            const int64_t l = i / g.n_expert, e = i % g.n_expert;
+            int fd = -1;
+            uint64_t off = 0;
+            if (warm_src_->resident_blob(l, e) == nullptr && warm_src_->file_extent(l, e, fd, off)) ++n_file;
+        }
+        if (n_file > 0 && n_off > 0) route_file_frac_ = (float) n_file / (float) n_off;
+    }
     if (!ok) { err = "verify: device-planned MoE buffers"; return false; }
     d->rows_words = (size_t) (T * K * N);
     d->tags = d->wstat == nullptr;
@@ -210,11 +229,10 @@ bool Verifier::dm_init(std::string& err) {
         for (int64_t l = 0; l < g.n_layers; ++l) {
             const auto& f = lay.fmt[(size_t) l];
             ls[(size_t) l] = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
-            d->pq2 |= f.gu_type == 42;
         }
         // the tensor-core experts: every layer NVFP4 2048 x 512 on the tiles (the main card's tile format), on every peer card
         // that holds their kernel; the rows are then f16 for all of them
-        bool tile_all = !d->pq2 && dec_moe_peer_tile_ok();
+        bool tile_all = dec_moe_peer_tile_ok();
         for (int64_t l = 0; tile_all && l < g.n_layers; ++l) tile_all = tile_format(l) == 40;
         for (PeerExperts* xpe : xpeers_) {
             if (!tile_all || xpe == nullptr || !xpe->valid()) continue;
@@ -222,7 +240,7 @@ bool Verifier::dm_init(std::string& err) {
             tile_all = dec_moe_peer_tile_ok();
         }
         d->ptile = tile_all;
-        d->pblocks = dec_moe_peer_blocks(d->pq2, d->ptile, false, d->pexl);
+        d->pblocks = dec_moe_peer_blocks(d->ptile, false, d->pexl);
         if (d->ptile && !mapped((size_t) d->rings * d->xh_stride, (void**) &d->h_xh, (void**) &d->m_xh)) {
             err = "verify: device-planned MoE f16 rows";
             return false;
@@ -269,7 +287,7 @@ bool Verifier::dm_init(std::string& err) {
             }
             {
                 const OnDevice onx(x.dev);
-                x.pblocks = std::max(1, dec_moe_peer_blocks(d->pq2, d->ptile, false, d->pexl) / sharing(x.dev));
+                x.pblocks = std::max(1, dec_moe_peer_blocks(d->ptile, false, d->pexl) / sharing(x.dev));
                 ok = ok && cudaStreamCreateWithFlags(&x.ps, cudaStreamNonBlocking) == cudaSuccess &&
                      basalt::kernels::dec_moe_table_load(x.ps) &&
                      cudaMalloc((void**) &x.ptab, (size_t) LE * 8) == cudaSuccess &&
@@ -339,8 +357,8 @@ void Verifier::dm_free() {
         for (void* h : {(void*) x.h_ring, (void*) x.h_w})
             if (h) cudaFreeHost(h);
     }
-    for (void* p : {(void*) d->res0, (void*) d->res1, (void*) d->plan, (void*) d->ctr, (void*) d->slot_off, d->vscr,
-                    (void*) d->vsync, d->xq_pub, (void*) d->wstat,
+    for (void* p : {(void*) d->res0, (void*) d->res1, (void*) d->plan, (void*) d->ctr, (void*) d->slot_off,
+                    d->xq_pub, (void*) d->wstat,
                     (void*) d->ptab0, (void*) d->pub, (void*) d->cseen, (void*) d->landed,
                     (void*) d->route_counts})
         if (p) cudaFree(p);

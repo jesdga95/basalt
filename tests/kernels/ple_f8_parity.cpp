@@ -1,8 +1,8 @@
 // Scaled E4M3 per-layer embeddings through the mapped and direct readers, without a model or GPU.
 #include "../core/gguf_fixture.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
+#include "basalt/platform/clock.hpp"
 
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>

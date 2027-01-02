@@ -11,8 +11,8 @@ from serve.engine.process_lines import request_err
 
 
 # A prompt that shares at least this many tokens with an idle slot's conversation (up to a checkpoint, as a common
-# system prompt) goes to that slot rather than an empty one, though it does not continue all the slot holds - unless the
-# shared start is short beside the prompt and that conversation (`pick_slot`).
+# system prompt) goes to that slot rather than an empty one, though it does not continue all the slot holds - unless
+# that conversation is more than twice as long as the shared start (`pick_slot`).
 SHARED_HEAD_MIN = 1024
 
 
@@ -283,6 +283,7 @@ class EngineSlots:
     BDONE_WAIT_S = 2.0   # a leaving consumer waits this long for its slot's BDONE (the request's draft counts)
 
     PASS_MIN = 2048   # a prompt read may give way until the reads that passed it, each at least this long, add up to its own
+    WAIT_MIN = 256    # what a request that passes a waiting one counts at least (_count_passed)
 
     def _ask_left(self, held: dict, size: int, adapter: str | None) -> None:
         """Ask the engine what it holds of a prompt (LEFT). It answers between two chunks of a read; until then the prompt
@@ -321,11 +322,15 @@ class EngineSlots:
     def _take_control(self, cancel, plen: int, after_epoch: int | None = None, asked=None):
         """Wait for the control lines, yielding None heartbeats; False when cancelled. `plen`: the tokens left to read, the
         whole prompt while the engine has not answered (`asked`, its key in held_tokens). `after_epoch`: this read gave way.
-        Requests under half its length pass it; longer ones wait for it, so long reads do not take turns."""
-        entry = [plen, int(after_epoch is not None), asked, plen]
+        Requests of at most half its length pass it until those that came after it add up to its own length (to PASS_MIN when its
+        read gave way); then it is next. Longer ones wait for it, so long reads do not take turns."""
+        entry = [max(1, plen), int(after_epoch is not None), asked, plen, 0]    # the last: the tokens that passed it (_count_passed)
 
-        def shorter() -> bool:      # a much shorter request waits (slot_cv held)
-            return any(e is not entry and e[0] * 2 <= entry[0] for e in self.wait_lens)
+        def due(e) -> bool:         # enough has passed it, and no read that gave way goes before it (slot_cv held)
+            return e[4] >= self.PASS_MIN if e[1] else e[4] >= e[0] and not self._behind_read(e[0])
+
+        def shorter() -> bool:      # a much shorter request waits, or one that is next (slot_cv held)
+            return any(e is not entry and (e[0] * 2 <= entry[0] or due(e)) for e in self.wait_lens)
 
         def gave_way() -> bool:     # a read this request may not pass waits (slot_cv held)
             return not entry[1] and self._behind_read(entry[0])
@@ -348,7 +353,7 @@ class EngineSlots:
                 if turn and self.ctl.acquire(timeout=0.5):
                     # a much shorter waiting request goes first: a decoder asking again is not held behind long reads
                     with self.slot_cv:
-                        behind = shorter() or gave_way()
+                        behind = not due(entry) and (shorter() or gave_way())
                     if self.alive() and not getattr(self, "starting", False) and not behind:
                         acquired = True
                         break
@@ -365,13 +370,24 @@ class EngineSlots:
         finally:
             with self.slot_cv:
                 self.waiting = max(0, self.waiting - 1)
-                if entry in self.wait_lens:
-                    self.wait_lens.remove(entry)
+                at = next((i for i, e in enumerate(self.wait_lens) if e is entry), len(self.wait_lens))
+                del self.wait_lens[at:at + 1]
                 if acquired:
+                    if not entry[1]:                    # (one that goes on was counted when it began)
+                        self._count_passed(entry[0], self.wait_lens[:at])
                     self.admitting = getattr(self, "admitting", 0) + 1
                     self.ctl_epoch += 1
                     self.slot_cv.notify_all()
         return True
+
+    def _count_passed(self, tokens: int, before: list) -> None:
+        """A request of `tokens` takes the control lines and passes those of `before` that are twice as long (slot_cv held). It
+        counts for the one that would go first of them, so for none that waits for a read that gave way: counted for all, a few
+        short ones would make every long one next."""
+        passed = [e for e in before if tokens * 2 <= e[0] and (e[1] or not self._behind_read(e[0]))]
+        if passed:
+            least = min(e[0] for e in passed)
+            next(e for e in passed if e[0] < least * 2)[4] += max(tokens, self.WAIT_MIN)
 
     def _release_control(self):
         with self.slot_cv:
@@ -445,8 +461,7 @@ class EngineSlots:
         """Hand the engine the prompt once: its text to tokenize, or its ids (a picture's request, a continued one).
         The engine answers at once, whatever it is doing. Returns (handle, tokens, owning generation)."""
         if isinstance(ids, PromptText):
-            body = ids.text
-            payload = f"PROMPT {len(body.encode('utf-8'))}{ids.header_words()}\n{body}"
+            payload = f"PROMPT {ids.nbytes}{ids.header_words()}\n{ids.text}"
         else:
             cached = getattr(ids, "geni_str", None)
             id_text = cached if isinstance(cached, str) else ",".join(str(int(t)) for t in ids)
@@ -526,11 +541,19 @@ class EngineSlots:
         conversation covers, as the engine matched them): one of this session's own slots whose conversation this
         prompt continues first (the longest held prefix - a conversation stays where its K/V sits), then an unowned
         slot (the longest held prefix, else an empty one, then the least recently used), then a free empty slot before
-        displacing an idle conversation of our own. Other sessions' occupied slots come last. None when none is free.
+        displacing an idle conversation of our own. A parallel agent can reclaim a shorter spare conversation
+        from an older, entirely idle session first. With all slots idle and owned, a new session can take an older
+        conversation of comparable size instead of replacing a newer one for a short shared start.
+        A sessionless request can reclaim an older, entirely idle session's slot holding under `SHARED_HEAD_MIN` tokens
+        rather than evicting a much larger unowned conversation.
+        None when none is free.
         With `pin_session` (per-request `x-session-conversations: 1`), the session stays on its own slot: waits if
         that slot is busy and reuses it on a new conversation rather than taking an unowned slot.
         A session may also continue its own latest turn checkpoint when the client omits the reply's thinking.
         A shared system prompt alone does not continue a conversation.
+        A shared start does not take the slot of a conversation more than twice as long while a slot the
+        prompt may take (the session's own included) is empty, or holds next to nothing else and costs far
+        less to take.
         `prefer` (see `slot_hint`): the slot this request's last pass ended in. Where no free slot holds a start of the
         prompt, it is taken instead of the least recently used one (that would wipe another conversation), when it covers
         some of the prompt and is this session's or unowned.
@@ -549,7 +572,8 @@ class EngineSlots:
 
         def held_prefix(b):
             m = meet[b]
-            own_turn = b in turns and session is not None and self.slot_owner.get(b) == session
+            # Rank an unowned turn for a sessionless chat before choosing the best slot.
+            own_turn = b in turns and self.slot_owner.get(b) == session
             return m if 0 < m < size and (m >= self.slot_held[b] or own_turn) else 0
 
         def shared_head(b):
@@ -569,18 +593,34 @@ class EngineSlots:
                 return prefer
             return min(pool, key=lambda b: (self.slot_held[b] > 0, self.slot_used[b]))
 
-        def place(pool: list[int]) -> int:
-            # a short shared start is not worth the longer conversation it would overwrite while a slot is empty
-            # (the slot this request's last pass ended in stays its choice, and so does an unowned slot whose latest turn
-            # the prompt continues: its checkpoint may only be restored there)
+        def place(pool: list[int], own=(), new_session: bool = False) -> int:
+            # a shared start is not worth a conversation more than twice as long, which would be read again when it goes on
+            # (a slot whose latest turn the prompt continues, or where this request's last pass ended, stays its choice
+            # unless another session owns it)
             top = best(pool)
-            if session is None and top not in self.slot_owner and top in turns:
+            own_turn = (top == prefer or top in turns) and self.slot_owner.get(top) in (None, session)
+            head = 0 if own_turn or held_prefix(top) > 0 or is_cancelled(top) else shared_head(top)
+            if not 0 < head * 2 < self.slot_held[top]:
                 return top
-            own_pass = top == prefer and self.slot_owner.get(top) in (None, session)
-            head = 0 if own_pass or held_prefix(top) > 0 or is_cancelled(top) else shared_head(top)
+            pool = [*pool, *own]
             empty = [b for b in pool if self.slot_held[b] == 0]
-            if empty and 0 < head * 2 < min(self.slot_held[top], size):
+            if empty:
                 return min(empty, key=lambda b: self.slot_used[b])
+
+            def cost(b):   # tokens to read again: the slot's own beyond the shared start, and the start this slot lacks
+                return self.slot_held[b] + head - 2 * shared_head(b)
+            # else one with next to nothing of its own: short chats may take turns in it, and part once they have grown
+            low = min((b for b in pool if b == top or self.slot_held[b] - shared_head(b) < SHARED_HEAD_MIN),
+                      key=lambda b: (cost(b), self.slot_used[b]))
+            if cost(low) * 8 < cost(top):
+                return low
+            if new_session and head * 2 < size and top not in turns and top != prefer:
+                # A short shared start can make successive new sessions replace one another while older
+                # sessions keep their slots. The shared start bounds how much more history may be displaced.
+                owner = self.slot_owner[top]
+                older = (b for b in pool if self.slot_owner[b] != owner and self.slot_used[b] < self.slot_used[top]
+                         and self.slot_held[b] <= self.slot_held[top] + head)
+                return min(older, key=lambda b: self.slot_used[b], default=top)
             return top
 
         mine = [b for b in free if session is not None and self.slot_owner.get(b) == session]
@@ -594,13 +634,41 @@ class EngineSlots:
                     or hinted:
                 return top
         if unowned:
-            return place(unowned)
+            top = place(unowned, mine)
+            if (session is None and self.slot_held[top] >= SHARED_HEAD_MIN
+                    and top != prefer and top not in turns and not is_cancelled(top)):
+                head = meet[top]
+                protected = {self.slot_owner.get(b) for b in self.slot_order
+                             if self.slot_busy[b] or self.slot_used[b] >= self.slot_used[top]}
+                tiny = (b for b in free if b in self.slot_owner and self.slot_owner[b] not in protected
+                        and self.slot_held[b] < SHARED_HEAD_MIN
+                        and (self.slot_held[b] + head) * 8 < self.slot_held[top] - head)
+                return min(tiny, key=lambda b: (self.slot_held[b], self.slot_used[b]), default=top)
+            return top
         if mine:
             # An idle slot holding no tokens has no conversation to protect.
             empty = [b for b in free if self.slot_held[b] == 0]
             if empty:
                 return min(empty, key=lambda b: (self.slot_owner.get(b) != session, self.slot_used[b]))
-        return place(mine or free)
+            # A subagent need not displace its parent for a short common prefix. Protect the last
+            # slot of every other session and all slots of sessions still running or more recent.
+            if any(self.slot_busy[b] and self.slot_owner.get(b) == session for b in self.slot_order):
+                top = place(mine)
+                head = shared_head(top)
+                if head * 2 < min(size, self.slot_held[top]):
+                    protected = {self.slot_owner.get(b) for b in self.slot_order
+                                 if self.slot_busy[b] or self.slot_used[b] >= self.slot_used[top]}
+                    spare = {}
+                    for b in free:
+                        owner = self.slot_owner[b]
+                        if owner not in protected:
+                            spare.setdefault(owner, []).append(b)
+                    candidates = [b for group in spare.values() if len(group) > 1 for b in group
+                                  if self.slot_held[b] + head < self.slot_held[top]]
+                    if candidates:
+                        return min(candidates, key=lambda b: self.slot_used[b])
+        new_session = session is not None and not mine and len(free) == len(self.slot_order)
+        return place(mine or free, new_session=new_session)
 
     def stamp_slot(self, stamps, slot: int) -> None:
         """A request's pass ended in `slot` (which `_hold` just updated): the next pass finds its conversation there.
@@ -653,6 +721,7 @@ class EngineSlots:
         keeps every slot it took: its agents' conversations may run in several at once."""
         self.slot_thread[slot] = threading.get_ident()
         if session is None:
+            self.slot_owner.pop(slot, None)
             return
         self.slot_owner[slot] = session
 

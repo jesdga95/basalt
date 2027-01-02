@@ -24,7 +24,7 @@ import base64
 import contextlib
 import hashlib
 import json
-import multiprocessing
+import math
 import os
 import pathlib
 import re
@@ -45,6 +45,7 @@ from model_file import TENSOR_ALIGN, Stream  # noqa: E402
 
 ARCH = "mistral5"
 MXFP4, MXFP8 = 39, 46
+ITEM_BYTES = {"BF16": 2, "F32": 4, "U8": 1}
 TYPE_ID = {"F32": 0, "BF16": 30, "MXFP4": 39, "MXFP8": 46}
 EXPERTS_PER_JOB = 16
 ROWS_PER_JOB = 2048
@@ -85,6 +86,9 @@ class Checkpoint:
                     continue
                 a, b = v["data_offsets"]
                 self.t[k] = (str(p), base + a, v["dtype"], list(v["shape"]), b - a)
+                size = ITEM_BYTES.get(v["dtype"])
+                if size and math.prod(v["shape"]) * size != b - a:   # a read by rows would run into the next tensor
+                    raise S.ConvertError(f"{k}: {b - a} bytes for {v['dtype']} {v['shape']}")
 
     def need(self, name: str, dtype, shape=None):
         if name not in self.t:
@@ -170,6 +174,11 @@ class Geometry:
         self.idx_dim = int(dsa["head_dim"])
         self.vocab = int(prm["vocab_size"])
         self.mtp = prm.get("mtp") or {}
+        layers = int(self.mtp.get("n_layers") or 0)
+        if layers > 1:   # one block is converted
+            raise S.ConvertError(f"params.json: mtp.n_layers is {layers}, expected at most 1")
+        if layers == 0:
+            self.mtp = {}
 
 
 def _f32(ck, name):
@@ -342,9 +351,8 @@ def drain_on_convert_error(pool):
         try:
             yield pool
         except S.ConvertError:
-            # A bad chunk can precede other results. Terminating a writer mid-send can lock the result queue.
-            pool.close()
-            pool.join()
+            # A bad chunk can precede other results. Let the pending jobs finish before the error propagates.
+            pool.shutdown(wait=True)
             raise
 
 
@@ -387,7 +395,7 @@ class Experts:
         self.layers = []
         off = 0
         for li, p in enumerate(self.prefixes):
-            for e in (0, g.n_expert - 1):
+            for e in range(g.n_expert):
                 for role, rows, cols in (("w1", g.ff_exp, g.latent), ("w2", g.latent, g.ff_exp)):
                     ck.need(f"{p}experts.{e}.{role}.weight", "U8", [rows, cols // 2])
                     ck.need(f"{p}experts.{e}.{role}.weight_scale", "U8", [rows, cols // 32])
@@ -571,7 +579,7 @@ def build(a, Job, fingerprint, die) -> None:
     job = Job(w)
     ok = False
     try:
-        with tempfile.TemporaryDirectory() as tmp, drain_on_convert_error(multiprocessing.Pool(a.workers)) as pool:
+        with tempfile.TemporaryDirectory() as tmp, drain_on_convert_error(S.worker_pool(a.workers)) as pool:
             tokenizer.extract_metadata(kv, pathlib.Path(tmp))
             print("writing sections:", flush=True)
             for p in sorted(q for q in (pathlib.Path(tmp) / "tokenizer").iterdir() if q.is_file()):

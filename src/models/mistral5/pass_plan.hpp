@@ -6,6 +6,28 @@
 
 namespace basalt::models::mistral5 {
 
+/// A read of more rows than this runs as chunks, a shorter one as decode windows: a chunk copies in every expert the card lacks,
+/// a window computes them where they are.
+inline constexpr int kPromptChunkFrom = 320;
+/// The same beside a peer whose card pair holds nearly all experts (prompt_peer_resident): the windows find them on a card.
+inline constexpr int kPromptChunkFromPeer = 1024;
+inline constexpr int kPromptPeerMinGpuPercent = 75;
+inline constexpr int kPromptPeerMinHomesPercent = 25;
+
+/// Whether a peer placement holds enough on the cards for the longer windows: at least kPromptPeerMinGpuPercent of all experts on
+/// the cards and at least kPromptPeerMinHomesPercent of a layer's experts homed on the peers.
+inline bool prompt_peer_resident(int64_t gpu_slots, int64_t experts, int peer_homes, int layer_experts) {
+    return experts > 0 && layer_experts > 0 &&
+           gpu_slots * 100 >= experts * kPromptPeerMinGpuPercent &&
+           (int64_t) peer_homes * 100 >= (int64_t) layer_experts * kPromptPeerMinHomesPercent;
+}
+
+/// `tensor_resident`: a tensor pair with every expert on its cards, which reads in chunks from six windows on.
+inline int prompt_chunk_from(bool tensor_resident, bool peer_windows, int window_rows) {
+    if (tensor_resident) return 6 * window_rows;
+    return peer_windows ? kPromptChunkFromPeer : kPromptChunkFrom;
+}
+
 /// The full-width chunks a pass's streams can hold: the first one's, and one more per `stream` bytes of the `free` bytes (with what
 /// the tier lent) above `held`, at most `chunks` (those the rows take) and `most`.
 inline int room_chunks(uint64_t free, uint64_t held, uint64_t stream, int chunks, int most) {
@@ -33,6 +55,12 @@ inline int grid_lead(int64_t pos, int rows, int grid) {
     return in == 0 ? 0 : (int) std::min<int64_t>(rows, grid - in);
 }
 
+/// Whether a read that has just taken `n` rows, `done` of its `total` in all, says so: after every chunk, at the end, and in windows (at
+/// most `window` rows) whenever they pass a multiple of `every`. They need not end on one: a lead before the grid can have any length.
+inline bool progress_due(int done, int n, int total, int window, int every) {
+    return n > window || done == total || done / every > (done - n) / every;
+}
+
 /// Whether open buffers of `chunk` rows serve `rows` more rows of a read without being opened anew: their pass holds the full chunks that
 /// come (`held` chunks, `asked` when it was opened: fewer held for want of room is no reason to ask again), and a short last piece of up
 /// to `ride` rows was asked for as well when one comes (`rode`).
@@ -42,6 +70,17 @@ inline bool pass_serves(int rows, int chunk, int held, int asked, int ride, bool
     if (rides && !rode) return false;
     return held < asked || (rows + chunk - 1) / chunk - (rides ? 1 : 0) <= asked;
 }
+
+/// The rows a read still brings in chunks with `done` of its `in_chunks` rows behind it, at most `most` (what a pass can take). The last rows
+/// of a call are judged by their own number, not by the call's: a short rest may go a way of its own.
+inline int rows_to_come(int64_t in_chunks, int64_t done, int most) {
+    return (int) std::min<int64_t>(std::max<int64_t>(in_chunks - done, 0), most);
+}
+
+/// Whether open buffers take the rows that come one chunk at a time, so that each chunk may go a way of its own (a routed read): one chunk is
+/// all that comes, or the buffers serve the read (`serves`, as pass_serves() has it) with room for one chunk only. Buffers that were opened for
+/// one chunk are opened anew for a longer read: a pass shares one sweep of the staging among its chunks.
+inline bool chunk_by_chunk(int rows, int chunk, int slots, bool serves) { return rows <= chunk || (slots == 1 && serves); }
 
 /// The rows worth handing over in the next call, after a pass that was asked for `asked` rows of full chunks and found room for
 /// `held`: what it found, in whole chunks, when that was less; else `most`, a whole pass, once it was asked for more than `room`. Narrow
@@ -118,6 +157,25 @@ inline uint64_t prompt_room_shortfall(uint64_t own_bytes, uint64_t staging_bytes
         shortfall = std::max(shortfall, std::min(need_free, need_arena));
     }
     return shortfall;
+}
+
+/// Whether prompt or vision staging may borrow or shrink slots from an expert tier.
+/// A frozen tier (--diag-tier-frozen) keeps its initial placement intact and never lends or shrinks.
+inline bool tier_can_lend_for_prompt(bool frozen) { return !frozen; }
+
+struct PromptBorrowable {
+    uint64_t ext_bytes = 0;
+    uint64_t arena_bytes = 0;
+};
+
+/// Bytes the prompt path may borrow from the expert tier for work buffers and staging.
+/// A frozen tier (--diag-tier-frozen) never lends or shrinks, so both buckets are zero.
+inline PromptBorrowable prompt_borrowable_bytes(bool frozen, bool copies_only, bool partial_lend,
+                                                int64_t mapped_ext, int64_t mapped_base) {
+    if (frozen) return {};
+    const uint64_t ext_b = (uint64_t) std::max<int64_t>(0, mapped_ext);
+    const uint64_t base_b = (uint64_t) std::max<int64_t>(0, mapped_base);
+    return {copies_only && partial_lend ? 0 : ext_b, copies_only && partial_lend ? base_b : 0};
 }
 
 }  // namespace basalt::models::mistral5

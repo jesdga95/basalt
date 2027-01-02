@@ -1,6 +1,8 @@
 #include "sampler_parity.hpp"
 #include "basalt/kernels/sampler_compact.hpp"
 
+#include <random>
+
 namespace sampler_parity_test {
 
 // One full verification window with tied scores, varying candidate counts and absolute draw counters.

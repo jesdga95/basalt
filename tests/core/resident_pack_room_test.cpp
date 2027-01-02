@@ -1,5 +1,6 @@
 // tests/core/resident_pack_room_test.cpp - how many experts of the complement a RAM copy may pack when the adaptive
 // swaps' free places have to live beside them (CPU only: the sizing arithmetic, no GPU, no file, no model).
+#include "basalt/core/expert_cache.hpp"
 #include "basalt/core/ram_load.hpp"
 
 #include <cstdio>
@@ -117,6 +118,27 @@ int run_resident_pack_room_test() {
         check(ram_tier_room(nocg, host_res, true, extra) == ram_tier_room(gib(100), host_res + extra, true) &&
                   ram_tier_room(nocg, host_res, false, extra) == ram_tier_room(gib(100), host_res + extra, false),
               "no-cgroup HostMemory overload matches scalar ram_tier_room");
+    }
+
+    // open_sized() reserves kReadPast past the last slot; sized_slots_within must exclude any slot whose end
+    // leaves fewer than kReadPast mapped bytes (including a segment-aligned slot end).
+    {
+        constexpr uint64_t kSlot = 262144;   // 256 KiB: 8 slots == exact 2 MiB segment
+        constexpr int64_t kSlots = 32;       // 8 MiB total
+        constexpr uint64_t kPad = ExpertCache::kReadPast;
+        std::vector<uint64_t> off((size_t) kSlots + 1, 0);
+        for (int64_t i = 0; i < kSlots; ++i) off[(size_t) i + 1] = off[(size_t) i] + kSlot;
+        check(ExpertCache::sized_slots_within(off, 0) == 0, "sized_slots_within(0) == 0");
+        check(ExpertCache::sized_slots_within(off, (int64_t) kPad) == 0, "sized_slots_within(kReadPast) == 0");
+        check(ExpertCache::sized_slots_within(off, (int64_t) kSlot) == 0, "exact first slot end without kReadPast is excluded");
+        check(ExpertCache::sized_slots_within(off, (int64_t) (kSlot + kPad - 1)) == 0, "one byte short of kReadPast is excluded");
+        check(ExpertCache::sized_slots_within(off, (int64_t) (kSlot + kPad)) == 1, "first slot with kReadPast fits");
+        check(ExpertCache::sized_slots_within(off, (int64_t) (8 * kSlot)) == 7, "segment-aligned 2 MiB boundary excludes slot 7");
+        check(ExpertCache::sized_slots_within(off, (int64_t) (24 * kSlot)) == 23, "segment-aligned 6 MiB boundary excludes slot 23");
+        check(ExpertCache::sized_slots_within(off, (int64_t) (32 * kSlot)) == 31, "exact full_bytes without kReadPast excludes last slot");
+        check(ExpertCache::sized_slots_within(off, (int64_t) (32 * kSlot + kPad - 1)) == 31, "full_bytes + kReadPast - 1 excludes last slot");
+        check(ExpertCache::sized_slots_within(off, (int64_t) (32 * kSlot + kPad)) == 32, "full_bytes + kReadPast keeps all slots");
+        check(ExpertCache::sized_slots_within(off, (int64_t) (40 * kSlot)) == 32, "full mapped range with trailing granule keeps all slots");
     }
 
     std::printf("resident_pack_room_test: %d checks\n", checks);

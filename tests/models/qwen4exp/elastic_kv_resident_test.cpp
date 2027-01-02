@@ -4,7 +4,9 @@
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "basalt/models/qwen4exp/kernels/rope.hpp"
+#include "models/qwen4exp/decode/layer_internal.hpp"
 #include "models/qwen4exp/load/elastic_plan.hpp"
 #include "models/qwen4exp/serve/slot_back.hpp"
 
@@ -15,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -753,7 +756,7 @@ void test_two_stage_split(int dev0, int dev1) {
     std::printf("  two-stage split (CUDA%d + CUDA%d%s) ok\n", dev0, dev1, dev0 != dev1 ? ", physical" : ", single-card");
 }
 
-}  // namespace
+#include "elastic_kv_resident_test_disk.inc"
 
 int main() {
     if (!vmm::supported() || vmm::granularity() == 0) {
@@ -767,6 +770,8 @@ int main() {
     test_format("nvfp4", false, true, false, dev);
     test_format("k8v5", false, false, true, dev);
     test_format("fp16", false, false, false, dev);
+    test_kv_disk_elastic("int8", true);
+    test_kv_disk_elastic("fp16", false);
     test_two_stage_split(dev, dev);
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) == cudaSuccess && ndev >= 2) {

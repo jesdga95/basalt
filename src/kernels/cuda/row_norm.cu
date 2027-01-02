@@ -5,10 +5,10 @@
 
 #include "basalt/kernels/mhc.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_runtime.h>
 
-#include <stdexcept>
 
 namespace basalt::kernels {
 namespace {
@@ -209,7 +209,7 @@ layernorm_rows_kernel(const float* __restrict__ x, const float* __restrict__ w, 
 }
 
 void check_geometry(int n) {
-    if (n % 4 || n > 4 * kMaxVec * kThreads) throw std::invalid_argument("row norm: unsupported width");
+    if (n % 4 || n > 4 * kMaxVec * kThreads) basalt::throw_invalid("row norm: unsupported width");
 }
 
 }  // namespace
@@ -255,7 +255,7 @@ void layernorm_rows(const float* x, const float* w, const float* b, int n_tokens
 
 void layernorm_affine_rows(const float* x, const float* w, const float* b, int n_tokens, int n, float eps, float* out,
                            void* stream) {
-    if (n <= 0 || n > 4096) throw std::invalid_argument("layernorm: unsupported width");
+    if (n <= 0 || n > 4096) basalt::throw_invalid("layernorm: unsupported width");
     const int threads = 128, blocks = (n_tokens + threads - 1) / threads;
     layernorm_affine_rows_kernel<<<blocks, threads, 0, (cudaStream_t) stream>>>(x, w, b, n_tokens, n, eps, out);
     if (!stream) cudaStreamSynchronize(nullptr);

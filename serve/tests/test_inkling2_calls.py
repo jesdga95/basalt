@@ -5,6 +5,7 @@ streamed, in every chunking, through the OpenAI and Anthropic routes; text that 
 import json
 import unittest
 import urllib.request
+from unittest import mock
 
 from serve.handler import serve
 from serve.models.inkling2 import END, HEADER, TEXT, THINK, TOOL_JSON, Inkling2Parser
@@ -146,6 +147,22 @@ class Xml(unittest.TestCase):
         for width in WIDTHS:
             self.assertEqual([g for g in merged(run(body, width)) if g[0] != "args"], [want], width)
 
+    def test_greater_than_in_code_does_not_rescan_the_parameter(self):
+        from serve.models import inkling2
+
+        parser = Inkling2Parser(tools=TOOLS)
+        start = HEADER + TEXT + '<invoke name="edit_file"><parameter name="new_string">'
+        events = parser.feed(start + "x")
+        with mock.patch.object(inkling2, "parse_xml", wraps=inkling2.parse_xml) as scan:
+            for _ in range(32):
+                events += parser.feed(" -> y >= z")
+            scan.assert_not_called()
+        for c in "</parameter></invoke>" + END:
+            events += parser.feed(c)
+        events += parser.finish()
+        args = {"new_string": "x" + " -> y >= z" * 32}
+        self.assertEqual([e.call.arguments for e in events if e.kind == "tool_call"], [args])
+
     def test_a_close_inside_a_value_is_the_value(self):
         args = {"path": "a.xml", "old_string": "<a>1</parameter>\nmore", "new_string": "x</invoke> y"}
         for width in WIDTHS:
@@ -271,6 +288,15 @@ class JsonText(unittest.TestCase):
         for body in (json.dumps({"name": "edit_file", "arguments": ARGS}, indent=2), "{ \r\n\t" + self.body()[1:]):
             for width in WIDTHS:
                 self.assertEqual([g for g in merged(run(body, width)) if g[0] != "args"], [CALL], (body, width))
+
+    def test_a_long_json_call_is_decoded_once(self):
+        args = {"path": "a", "new_string": 'd = {"k": [1]} \\ ")"\n' * 100}
+        body = json.dumps({"name": "edit_file", "arguments": args})
+        decode = json.JSONDecoder.raw_decode
+        with mock.patch.object(json.JSONDecoder, "raw_decode", autospec=True, side_effect=decode) as calls:
+            got = run(body, 3)
+        self.assertEqual([g for g in merged(got) if g[0] != "args"], [("call", "edit_file", args)])
+        self.assertLess(calls.call_count, 5)
 
     def test_a_json_call_cut_off_is_text(self):
         text = '{"name":"edit_file","arguments":{"path":"a'

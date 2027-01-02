@@ -32,8 +32,9 @@ constexpr bool park_asks_other_route(bool stored, bool refused_before) {
 
 /// Whether an idle slot's park asks the disk stream before the RAM tier: only when the mode prefers streaming
 /// and the disk tier can actually stream this conversation.
-constexpr bool idle_slot_prefers_stream(ParkModeRoute mode, bool disk_can_stream) {
-    return mode == ParkModeRoute::Stream && disk_can_stream;
+/// On an integrated card a RAM image consumes the same memory the idle slot needs to give back.
+constexpr bool idle_slot_prefers_stream(ParkModeRoute mode, bool disk_can_stream, bool integrated = false) {
+    return disk_can_stream && (mode == ParkModeRoute::Stream || (mode == ParkModeRoute::Auto && integrated));
 }
 
 /// Whether an idle slot whose stream attempt did not store the park asks the RAM tier next. True only when the

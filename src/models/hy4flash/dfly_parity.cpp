@@ -696,6 +696,16 @@ void test_block(bool lc) {
             CHECK(std::equal(ids, ids + n - 1, ids2) && std::memcmp(conf, conf2, sizeof(float) * (size_t) n) == 0);
         }
 
+        if (lc) {
+            CHECK(run->begin(anchor, pos, n, *tap, 0, caches.data(), st, err));
+            int32_t ids2[kDflyMaxDrafts];
+            float conf2[kDflyMaxDrafts];
+            int made2 = 0;
+            const auto all = [](const float*, int) { return true; };
+            CHECK(run->finish(ids2, conf2, made2, st, err, {}, all, true) && made2 == n);
+            CHECK(std::equal(ids, ids + n, ids2));
+            for (int j = 0; j < n; ++j) CHECK(conf2[j] > 0.f && conf2[j] < 1.f);
+        }
         // the reference: the same equations in double
         const int R = lc ? n : n + 1;
         std::vector<std::vector<double>> X((size_t) R, std::vector<double>((size_t) E));

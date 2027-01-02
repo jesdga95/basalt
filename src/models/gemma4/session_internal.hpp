@@ -107,6 +107,7 @@ struct Drafts {
     float* lp_h = nullptr;          // pinned: each draft's log probability row
     std::map<int, core::CapturedGraph> graphs;
     std::set<int> direct;
+    std::set<int> nocapture;        // draft counts whose graph found no device memory: they run direct
     int pending = 0;
 };
 
@@ -168,9 +169,10 @@ public:
     // session_state.cpp
     size_t running_bytes() const override;
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
+    int64_t checkpoint_lag_rows() const override { return kChunk; }
     model::Result running_restored(int64_t pos, const uint8_t*) override;
 
-    int cell_format() const { return m_.kv_type() == KvType::F8 ? 1 : 3; }   // 3: fp16, 1: E4M3
+    int cell_format() const { return m_.kv_type() == KvType::F4 ? 5 : m_.kv_type() == KvType::F8 ? 1 : 3; }   // 3: fp16, 1: E4M3, 5: NVFP4
     size_t cell_bytes(int l) const;
     size_t cells_bytes(int64_t positions) const override;
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
@@ -227,6 +229,12 @@ private:
     Shared* x_ = nullptr;                    // the scratch this session's forward runs on: sh_'s, or its side one
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: full layers' bound, head rows, rows
     std::set<uint64_t> direct_;                        // the shapes whose first window has run
+    std::set<uint64_t> nocapture_;                     // the shapes whose graph found no device memory: they run direct
+    bool no_graph_noted_ = false;                      // the warning below was given
+    void note_no_graph() {
+        if (!std::exchange(no_graph_noted_, true))
+            basalt::log::warn("basalt gemma4", "no device memory for a window's graph: such windows run without one, a little slower");
+    }
     const model::BatchView* view_ = nullptr;
     float* logits_ = nullptr;
     float* lp_ = nullptr;

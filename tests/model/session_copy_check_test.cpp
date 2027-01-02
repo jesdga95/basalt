@@ -52,6 +52,7 @@ public:
     Result failed(const char* where, Status status = Status::Error) const { return {status, where}; }
     Engine& engine() { return engine_; }
     int prefills = 0, ends = 0;
+    int32_t next_token = -1;
     int64_t position = 0;
     int32_t last_pick = -1;
 
@@ -72,6 +73,7 @@ public:
         pending_ = false;
         lazy_pending_ = false;
         engine_.head = nullptr;
+        next_token = r.tokens[r.n_tokens];   // MTP consumes the next token for the final prefill row.
         cells_.assign(r.tokens, r.tokens + r.n_tokens);
         history_ = cells_;
         position = r.n_tokens;
@@ -279,6 +281,8 @@ void successful_copy() {
           "six sessions compare two copies per destination with exact native outputs");
     check(f.engine.native_rows == 80 && f.engine.commits == 80, "every session's native outputs precede its commit");
     check(f.engine.copies.size() == 10, "every destination actually copies cells twice");
+    check(f.owners[0]->next_token == f.prompt.back() && f.owners[1]->next_token == (f.prompt[32] + 1) % kVocab,
+          "source and shortened destination reads both supply the next token");
     for (size_t i = 0; i < f.engine.copies.size(); ++i)
         check(f.engine.copies[i] == std::make_pair<int64_t, int64_t>(i % 2 == 0 ? 63 : 67, 63),
               "current and source-advanced checkpoints use the same earlier extent");

@@ -419,6 +419,99 @@ class OverHttp(unittest.TestCase):
                                                             "https://localhost:*", "https://127.0.0.1:*",
                                                             "https://host.example.com"]))
 
+    def _open_stream(self, path, headers=None, host=None):
+        """Open an SSE stream and return (status, content_type, first_event_or_json_body), closing cleanly."""
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            c.putrequest("GET", path, skip_host=host is not None)
+            if host is not None:
+                c.putheader("Host", host)
+            items = headers.items() if isinstance(headers, dict) else (headers or ())
+            for k, v in items:
+                c.putheader(k, v)
+            c.endheaders()
+            r = c.getresponse()
+            ctype = r.getheader("Content-Type", "")
+            if r.status == 200:
+                first = r.fp.readline()
+                return r.status, ctype, first
+            raw = r.read()
+            return r.status, ctype, json.loads(raw) if raw[:1] in (b"{", b"[") else raw
+        finally:
+            c.close()
+
+    def test_sse_streams_refuse_cross_site_and_foreign_origins_without_acquiring_slots(self):
+        self.start(cors_origins=["https://cors.example.com"], trusted_origins=["https://trusted.example.com"])
+        own = f"http://127.0.0.1:{self.port}"
+        cases = (
+            ("sec-fetch-site cross-site", [("Sec-Fetch-Site", "cross-site")]),
+            ("sec-fetch-site mixed case", [("Sec-Fetch-Site", " Cross-Site ")]),
+            ("sec-fetch-site cross-site with own origin", [("Origin", own), ("Sec-Fetch-Site", "cross-site")]),
+            ("sec-fetch-site cross-site with trusted origin",
+             [("Origin", "https://trusted.example.com"), ("Sec-Fetch-Site", "cross-site")]),
+            ("duplicate sec-fetch-site headers", [("Sec-Fetch-Site", "same-origin"), ("Sec-Fetch-Site", "cross-site")]),
+            ("comma-folded sec-fetch-site", [("Sec-Fetch-Site", "same-origin, cross-site")]),
+            ("foreign origin", [("Origin", "http://evil.example.com")]),
+            ("null origin", [("Origin", "null")]),
+            ("external ip origin", [("Origin", "http://1.2.3.4")]),
+            ("cors-only origin not trusted", [("Origin", "https://cors.example.com")]),
+            ("duplicate origin headers", [("Origin", own), ("Origin", "http://evil.example.com")]),
+            ("same-origin sfs with foreign origin",
+             [("Sec-Fetch-Site", "same-origin"), ("Origin", "http://evil.example.com")]),
+        )
+        for path in ("/api/logs/stream", "/api/state/stream"):
+            for label, hdrs in cases:
+                with self.subTest(path=path, case=label):
+                    code, _, body = self._open_stream(path, hdrs)
+                    self.assertEqual(code, 403, (path, label, body))
+                    self.assertEqual(body["error"]["type"], "forbidden")
+        # Refusals happen before entering stream_logs / stream_state: worker never started and all 8 slots remain free.
+        self.assertIsNone(self.httpd.ui_state.worker)
+        for sem in (self.svc.logs.clients, self.httpd.ui_state.clients):
+            for _ in range(8):
+                self.assertTrue(sem.acquire(blocking=False))
+            for _ in range(8):
+                sem.release()
+
+    def test_sse_streams_allow_local_same_origin_and_trusted_clients(self):
+        self.start(trusted_origins=["https://trusted.example.com"])
+        own = f"http://127.0.0.1:{self.port}"
+        cases = (
+            ("no origin or sfs (curl/sdk)", {}),
+            ("same-origin sfs without origin", {"Sec-Fetch-Site": "same-origin"}),
+            ("none sfs without origin", {"Sec-Fetch-Site": "none"}),
+            ("same-origin origin and sfs", {"Origin": own, "Sec-Fetch-Site": "same-origin"}),
+            ("local app origin with same-site", {"Origin": "http://127.0.0.1:3000", "Sec-Fetch-Site": "same-site"}),
+            ("trusted origin without cross-site", {"Origin": "https://trusted.example.com"}),
+            ("trusted origin with same-site",
+             {"Origin": "https://trusted.example.com", "Sec-Fetch-Site": "same-site"}),
+        )
+        for path, expected_event in (("/api/logs/stream", b"event: logs\n"), ("/api/state/stream", b"event: state\n")):
+            for label, hdrs in cases:
+                with self.subTest(path=path, case=label):
+                    code, ctype, first = self._open_stream(path, hdrs)
+                    self.assertEqual(code, 200, (path, label))
+                    self.assertEqual(ctype, "text/event-stream", (path, label))
+                    self.assertEqual(first, expected_event, (path, label))
+
+    def test_sse_streams_check_auth_before_origin_and_still_block_cross_site_with_key(self):
+        self.start(api_key="s3cret")
+        auth = {"Authorization": "Bearer s3cret"}
+        for path, expected_event in (("/api/logs/stream", b"event: logs\n"), ("/api/state/stream", b"event: state\n")):
+            with self.subTest(path=path):
+                # Missing key returns 401 before the stream origin check.
+                self.assertEqual(self._open_stream(path, {"Sec-Fetch-Site": "cross-site"})[0], 401)
+                self.assertEqual(self._open_stream(path, {"Origin": "http://evil.example.com"})[0], 401)
+                # Valid key still refuses cross-site and foreign-origin browser requests.
+                self.assertEqual(self._open_stream(path, {**auth, "Sec-Fetch-Site": "cross-site"})[0], 403)
+                self.assertEqual(self._open_stream(path, {**auth, "Origin": "http://evil.example.com"})[0], 403)
+                # Valid key from CLI or same-origin console succeeds.
+                code, ctype, first = self._open_stream(path, auth)
+                self.assertEqual((code, ctype, first), (200, "text/event-stream", expected_event))
+                code, ctype, first = self._open_stream(
+                    path, {**auth, "Sec-Fetch-Site": "same-origin", "Origin": f"http://127.0.0.1:{self.port}"})
+                self.assertEqual((code, ctype, first), (200, "text/event-stream", expected_event))
+
     def test_cors_rejects_control_chars_in_requested_headers(self):
         self.start(cors_origins=["https://chat.example.com"])
         for bad in (b"X-Foo\x00Bar", b"X-Foo\x0bBar", b"X-Foo\x7fBar", b"X-Foo\r\n X-Bar"):

@@ -3,6 +3,7 @@
 #include "conversation_store_format.hpp"
 
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
@@ -10,7 +11,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -61,6 +61,18 @@ size_t stored_end(const std::vector<int32_t>& ids, const Checks& checks) {
     return deepest >= 2 && deepest < ids.size() && ids.size() - deepest <= (size_t) kLiveSlack ? deepest : 0;
 }
 
+// Whether `prefix_imgs` matches the subset of `all` whose start position is below `tokens` (allocation-free).
+bool imgs_match_prefix(const std::vector<ConversationImageKey>& prefix_imgs,
+                       const std::vector<ConversationImageKey>& all, int64_t tokens) noexcept {
+    size_t i = 0;
+    for (const auto& k : all) {
+        if (k.start >= tokens) continue;
+        if (i >= prefix_imgs.size() || !(prefix_imgs[i] == k)) return false;
+        ++i;
+    }
+    return i == prefix_imgs.size();
+}
+
 }  // namespace
 
 // The entry of a conversation of `bytes`, not indexed yet: what its indexing allocates, allocated.
@@ -79,21 +91,33 @@ std::unique_ptr<ConversationStore::Entry> ConversationStore::entry_of(const Conv
     return e;
 }
 
-// Indexes `e`.  With room for one more entry reserved, nothing here allocates.
-ConversationStore::Entry& ConversationStore::place_locked(std::unique_ptr<Entry> e) {
+void ConversationStore::stamp_entry_locked(Entry& e) {
+    e.mtime = basalt::platform::file_time_now();
     ++revision_;
-    e->used = ++clock_;
-    e->mtime = basalt::platform::file_time_now();
-    e->id = ++next_id_;
-    entries_.push_back(std::move(e));
-    return *entries_.back();
+    e.used = ++clock_;
+    e.id = ++next_id_;
+}
+
+// Under value eviction, a growing conversation inherits reuse hits from any stored shorter (or equal) prefix so its
+// newest turn does not start at 0 hits and lose to its own older snapshot.
+void ConversationStore::inherit_prefix_hits_locked(Entry& fresh) const noexcept {
+    if (!value_eviction_) return;
+    for (const auto& old_ptr : entries_) {
+        const Entry& old = *old_ptr;
+        if (&old == &fresh || !old.mine || old.adapter != fresh.adapter || old.hits <= fresh.hits) continue;
+        if (old.ids.size() > fresh.ids.size() || !std::equal(old.ids.begin(), old.ids.end(), fresh.ids.begin())) continue;
+        if (!imgs_match_prefix(old.imgs, fresh.imgs, (int64_t) old.ids.size())) continue;
+        fresh.hits = old.hits;
+    }
 }
 
 // A rewrite replaces only the same snapshot. Other checkpoint sets still serve older branches.
-void ConversationStore::drop_previous_locked(const Entry& fresh, bool keep_file) {
+void ConversationStore::drop_previous_locked(Entry& fresh, bool keep_file) {
+    inherit_prefix_hits_locked(fresh);
     for (size_t i = 0; i < entries_.size(); ++i) {
         const Entry& old = *entries_[i];
         if (&old != &fresh && old.mine && old.name == fresh.name) {
+            if (old.hits > fresh.hits) fresh.hits = old.hits;
             drop_locked(i, keep_file);
             return;
         }
@@ -105,8 +129,9 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
     const Checks checks = refs_of(image.checkpoints);
     if (!storable(image.live.ids, image.live.imgs, checks)) return false;
     if (const size_t end = stored_end(image.live.ids, checks); end > 0) {
+        auto imgs = imgs_below(image.live.imgs, (int64_t) end);
         image.live.ids.resize(end);
-        image.live.imgs = imgs_below(image.live.imgs, (int64_t) end);
+        image.live.imgs = std::move(imgs);
         image.live.state_a = {};
         image.live.state_b = {};
         image.live.state_c = {};
@@ -126,35 +151,60 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
                           (unsigned long long) (queue_cap >> 20));
         return false;
     }
-    // Refuse without draining the LRU when even the reclaimable files cannot fund the incoming image.
-    // Otherwise trim the LRU before queuing; a write or read in progress cannot be evicted.
-    if (const uint64_t counted = counted_bytes_locked(); counted > budget_ - bytes) {
-        if (projected_budget_locked(bytes, counted)) evict_locked(bytes);
-        const uint64_t have = counted_bytes_locked();
-        if (have > budget_ - bytes) {
-            ++refused_budget_;
-            const bool say = !over_said_.exchange(true);
-            lk.unlock();
-            if (say)
-                basalt::log::warn("basalt serve", "conversation cache: a conversation of %llu MiB is not written to "
-                                  "disk: the folder holds %llu MiB of %llu MiB and no eviction can make room "
-                                  "(--conversation-cache-disk-mib)", (unsigned long long) (bytes >> 20),
-                                  (unsigned long long) (have >> 20), (unsigned long long) (budget_ >> 20));
-            return false;
+    const auto refuse_budget = [&](uint64_t have) {
+        ++refused_budget_;
+        const bool say = !over_said_.exchange(true);
+        lk.unlock();
+        if (say)
+            basalt::log::warn("basalt serve", "conversation cache: a conversation of %llu MiB is not written to "
+                              "disk: the folder holds %llu MiB of %llu MiB and no eviction can make room "
+                              "(--conversation-cache-disk-mib)", (unsigned long long) (bytes >> 20),
+                              (unsigned long long) (have >> 20), (unsigned long long) (budget_ >> 20));
+        return false;
+    };
+    const uint64_t counted = counted_bytes_locked();
+    if (!projected_budget_locked(bytes, counted)) return refuse_budget(counted);
+    auto job = std::make_shared<Job>();
+    auto fresh = entry_of(image_source(image), 0);
+    fresh->hits = image.hits;
+    inherit_prefix_hits_locked(*fresh);
+    job->key = fresh->key;
+    job->name = fresh->name;
+    job->bytes = bytes;
+    fresh->job = job;
+    // Allocate both slots before trimming. The unnamed, zero-byte entry stays out of the refresh and eviction decisions.
+    std::string name;
+    name.swap(fresh->name);
+    Entry* entry = fresh.get();
+    queue_.push_back(job);
+    try {
+        entries_.push_back(std::move(fresh));
+    } catch (...) {
+        queue_.pop_back();
+        throw;
+    }
+    if (counted > budget_ - bytes) {
+        const auto discard = [&] {
+            std::erase_if(entries_, [entry](const auto& e) { return e.get() == entry; });
+            queue_.pop_back();
+        };
+        try {
+            evict_locked(bytes);
+        } catch (...) {
+            discard();
+            throw;
+        }
+        if (const uint64_t have = counted_bytes_locked(); have > budget_ - bytes) {
+            discard();
+            return refuse_budget(have);
         }
     }
-    auto job = std::make_shared<Job>();
+    entry->name.swap(name);
+    entry->bytes = bytes;
+    stamp_entry_locked(*entry);
+    // The writer keeps the prior snapshot until the replacement is written and indexed.
+    static_assert(std::is_nothrow_move_assignable_v<SavedConversation>);
     job->image = std::move(image);
-    auto fresh = entry_of(image_source(job->image), bytes);
-    Entry& e = place_locked(std::move(fresh));
-    // The previous snapshot is dropped only after the replacement has been written and indexed (writer()):
-    // dropping it here, at queue time, loses both copies when the write then fails - a writer-lock timeout
-    // included.  The old entry and its file stay until the replacement lands.
-    job->key = e.key;
-    job->name = e.name;
-    job->bytes = bytes;
-    e.job = job;
-    queue_.push_back(job);
     queue_bytes_ += bytes;
     cv_.notify_all();
     return true;
@@ -334,7 +384,9 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
     }
     if (ok) {
         fresh->refs = std::move(job.held);
-        Entry& e = place_locked(std::move(fresh));
+        inherit_prefix_hits_locked(*fresh);
+        Entry& e = *entries_.emplace_back(std::move(fresh));
+        stamp_entry_locked(e);
         const uint64_t entry_id = e.id;
         end.published = true;
         active_write_ = nullptr;
@@ -344,7 +396,7 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
         stats_.whole_bytes += whole;
         try {   // indexed: an allocation that fails from here leaves the rest to a later write's eviction
             drop_previous_locked(e, true);
-            evict_locked();
+            evict_locked(0, entry_id);
         } catch (const std::bad_alloc&) {
         }
         ok = std::any_of(entries_.begin(), entries_.end(), [&](const auto& k) { return k->id == entry_id; });
@@ -398,6 +450,7 @@ void ConversationStore::writer() {
         writing_bytes_ = 0;
         active_write_ = nullptr;
         stats_.written_bytes += wrote;
+        uint64_t published_id = 0;
         Entry* mine = nullptr;
         for (auto& e : entries_) if (e->job == job) mine = e.get();
         if (mine == nullptr) {
@@ -435,7 +488,10 @@ void ConversationStore::writer() {
             } catch (const std::bad_alloc&) {
                 indexed = false;
             }
-            if (indexed) drop_previous_locked(*mine, true);   // the replacement landed: the previous copy goes now
+            if (indexed) {
+                published_id = mine->id;
+                drop_previous_locked(*mine, true);   // the replacement landed: the previous copy goes now
+            }
             if (!indexed) {
                 for (size_t i = 0; i < entries_.size(); ++i)
                     if (entries_[i].get() == mine) { entries_.erase(entries_.begin() + (std::ptrdiff_t) i); break; }
@@ -449,7 +505,7 @@ void ConversationStore::writer() {
         lk.lock();
         try {
             if (queue_.empty()) gc_locked(0);   // between bursts: the files the writes left behind
-            evict_locked();
+            evict_locked(0, published_id);
             unlink_unread_locked();
         } catch (const std::bad_alloc&) {}
         basalt::platform::unlock_file(writer_lock_);

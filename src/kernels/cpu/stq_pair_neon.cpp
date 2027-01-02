@@ -17,6 +17,7 @@
 #include "basalt/log.hpp"
 #include "basalt/platform/compiler.hpp"
 
+#include <arm_neon.h>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>

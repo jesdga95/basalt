@@ -4,6 +4,7 @@ import unittest
 
 from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, PARAM_END, PARAM_START, OutputParser,
                             hold_back, parse_tool_call)
+from serve.tool_calls import _param_end_info
 
 SCHEMA = {"name": "write", "parameters": {"properties": {"path": {"type": "string"}, "content": {"type": "string"}}}}
 UNTYPED = {"name": "write"}         # offered without a schema: its parameters are not declared
@@ -49,6 +50,16 @@ class QuotedCallValues(unittest.TestCase):
                         if stream:
                             self.assertEqual(json.loads("".join(e.text for e in events if e.kind == "tool_args")),
                                              expected)
+
+    def test_a_kept_scan_answers_as_a_fresh_one(self):
+        literal = f"a {PARAM_END} b\n" * 5
+        for value in (*VALUES.values(), literal, f"{FUNC_START}f>\n{PARAM_START}x>\n{literal}"):
+            text, scan = call_text(value).split(f"{PARAM_START}content>\n", 1)[1], [0, -1]
+            for i in range(len(text) + 1):
+                self.assertEqual(_param_end_info(text[:i], name="content", scan=scan),
+                                 _param_end_info(text[:i], name="content"), (value, i))
+            if value.startswith(("a ", FUNC_START)):
+                self.assertGreater(scan[0], 0, value)       # the literal tags are not read again
 
     def test_prose_between_two_calls_still_ends_the_first(self):
         first, second = call_text("one"), call_text("two")

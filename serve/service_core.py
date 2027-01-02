@@ -130,7 +130,11 @@ def done_line(slot: int | None, prompt_total: int, generated: int, finish: str, 
     drafts accepted, tokens per window), time to the first token, end, expert cache hit and PCIe share.
     `timings` is request_timings(); None when the engine gave no clock."""
     t = timings or {}
-    pp = f"pp={prompt_total}/{t.get('cache_n') or 0}c"
+    # Without a final engine report an error can leave the prompt only partly read.
+    if finish == "error" and timings is None:
+        pp = f"input={prompt_total}  pp=?/?c"
+    else:
+        pp = f"pp={prompt_total}/{t.get('cache_n') or 0}c"
     if t.get("prompt_ms") is not None:
         pp += f" {t['prompt_ms'] / 1000:.1f}s"
         if (t.get("prompt_n") or 0) >= MIN_PP_RATE_TOKENS and t.get("prompt_per_second"):
@@ -320,6 +324,7 @@ class ServiceCore:
         # Lazy and multi-model starts leave them for the first request.
         self._tok, self._template, self._literals, self._marks = tokenizer, template, None, None
         self.dialect = dialect or dialect_for(None)      # how this model's prompts and replies are written
+        self.max_output_tokens = 0                   # per-model ceiling, zero leaves the request in control
         self.fit_max_tokens = fit_max_tokens          # clamp the output cap instead of a 400
         self.video_max_tokens = video_max_tokens      # one video's merged tokens over all its groups
         self.grammar = grammar                        # the `grammar` option: every tool or JSON request gets one
@@ -327,6 +332,7 @@ class ServiceCore:
         self.more_samplers = more_samplers            # --more-samplers on: requests may set the MORE_SAMPLERS keys
         # a request's own grammar needs --gbnf-grammar on and an engine started with --grammar
         self.gbnf_grammar = bool(gbnf_grammar and grammar_engine)
+        self.adapter_routes = []
         self.sampling_defaults = dict(sampling_defaults or {})   # the model file's sampling defaults
         self.fifo = threading.Lock()
         self.vram_cv = threading.Condition()            # guards the queued resize; new requests wait while one is queued

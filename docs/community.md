@@ -23,7 +23,7 @@ The preset selects INT8 KV when the model supports it and does not mark it exper
 uses the model's registered community format: FP8 for DeepSeek and ERNIE-5.5-Flash, experimental
 INT8 for [Hy4.1-flash](models/hy41-flash.md). A model without one, such as Hy4-flash, runs its default.
 
-You need enough free RAM that no expert is read from the SSD; the bench checks this and refuses to print a row otherwise. The 27B has no experts: the bench instead refuses a row if any of its weights sit in host RAM; its token embedding, which the engine keeps in page-locked RAM by design, and the `--vision dynamic` encoder, which waits in RAM and loads per request, do not count.
+A run whose experts partly sit on the SSD prints a row, and the row marks its regime: `ssd_experts` (how many routed experts are held only on the file) and `ssd_experts_gib` (their size in GiB). The 27B has no experts: the bench instead refuses a row if any of its weights sit in host RAM; its token embedding, which the engine keeps in page-locked RAM by design, and the `--vision dynamic` encoder, which waits in RAM and loads per request, do not count.
 
 Optional fields, recorded by `--community` before the engine starts (`basalt-bench --hardware` prints them alone):
 
@@ -38,6 +38,7 @@ Optional fields, recorded by `--community` from the same three decode requests (
 
 - `decode_conv_tps`, `decode_struct_tps`, `decode_prose_tps`: that fixture's generated tokens over its decode time. `decode_tps` stays the sum of the three fixtures' tokens over the sum of their decode times (token-weighted, not the mean of these three).
 - `accept_conv_pct`, `accept_struct_pct`, `accept_prose_pct`: draft tokens the model accepted over draft tokens it offered, in percent, and `draft_len_conv`, `draft_len_struct`, `draft_len_prose`: the mean number of draft tokens offered per decode window. Both are left out for a fixture the model did not draft in.
+- `ple_io`: for models with a PLE/Engram n-gram table, the active `--ple-io` mode reported by the engine (`direct` or `ram`). Omitted on models without a table and on older rows.
 - `engine_args`: the arguments the preset passed the engine, without the model path (at most 300 characters).
 
 The bench writes the file in the house format. After a hand edit, run `python3 tools/check_benchmarks.py --fix docs/community`; it rewrites the files in the house format and validates the folder. CI runs the same checker without `--fix` and fails on any other format. A benchmark-only pull request skips the full build.

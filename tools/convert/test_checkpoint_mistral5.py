@@ -128,6 +128,44 @@ def verify(pack: pathlib.Path, root: pathlib.Path):
                           capture_output=True, text=True, check=False, timeout=60)
 
 
+class TestReleaseChecks(unittest.TestCase):
+    def test_a_record_shorter_than_its_shape_is_refused(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            (root / "params.json").write_text(json.dumps(params()))
+            (root / "tekken.json").write_text("{}")
+            file = root / "consolidated-00001-of-00001.safetensors"
+            write_safetensors(file, {"a": ("BF16", np.zeros((2, 4), "<u2")), "b": ("BF16", np.zeros((2, 4), "<u2"))})
+            M.Checkpoint(root)
+            raw = file.read_bytes()
+            n = struct.unpack("<Q", raw[:8])[0]
+            head = json.loads(raw[8:8 + n])
+            head["a"]["shape"] = [2, 5]   # its last values would come from b
+            hb = json.dumps(head).encode()
+            file.write_bytes(struct.pack("<Q", len(hb)) + hb + raw[8 + n:])
+            with self.assertRaisesRegex(S.ConvertError, "a: 16 bytes for BF16"):
+                M.Checkpoint(root)
+
+    def test_a_wrong_shape_in_a_middle_expert_is_refused(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td) / "ckpt"
+            make_release(root, np.random.default_rng(8))
+            ck = M.Checkpoint(root)
+            g = M.Geometry(ck.params)
+            M.Experts(ck, g)
+            name = "layers.1.experts.1.w1.weight"
+            path, off, dtype, (rows, cols), size = ck.t[name]
+            ck.t[name] = (path, off, dtype, [rows // 2, cols], size // 2)
+            with self.assertRaisesRegex(S.ConvertError, name):
+                M.Experts(ck, g)
+
+    def test_at_most_one_mtp_layer_is_converted(self):
+        with self.assertRaisesRegex(S.ConvertError, "mtp.n_layers"):
+            M.Geometry(params() | {"mtp": {"n_layers": 2, "depth": 3}})
+        for mtp in (None, {"n_layers": 0, "depth": 3}):
+            self.assertFalse(M.Geometry(params() | {"mtp": mtp}).mtp)
+
+
 @needs_regex
 class TestMistral5Pack(unittest.TestCase):
     @classmethod
@@ -242,10 +280,10 @@ class Mxfp8ScaledValidation(unittest.TestCase):
         # Avoid forking a multithreaded test runner.
         ctx = multiprocessing.get_context("spawn")
         with self.assertRaisesRegex(S.ConvertError, "bad tensor"):
-            with M.drain_on_convert_error(ctx.Pool(1)) as pool:
-                pending = pool.apply_async(bytes, (65536,))
+            with M.drain_on_convert_error(S.worker_pool(1, mp_context=ctx)) as pool:
+                pending = pool.submit(bytes, 65536)
                 raise S.ConvertError("bad tensor")
-        self.assertEqual(pending.get(timeout=0), bytes(65536))
+        self.assertEqual(pending.result(timeout=0), bytes(65536))
 
     def test_rejects_zero_inf_negative_and_nan_scales(self):
         x = np.ones((1, 128), dtype=np.float32)

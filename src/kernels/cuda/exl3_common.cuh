@@ -1,4 +1,4 @@
-// src/kernels/cuda/exl3_common.cuh - exl3_kernels.cu's shared code: the launch error check on exl3_codes.cuh's
+// src/kernels/cuda/exl3_common.cuh - the exl3_*.cu files' shared code: the launch error check on exl3_codes.cuh's
 // EXL3 and STQ-PAIR1 trellis primitives.
 // The trellis layout, the mul1 codebook and the tile order are ExLlamaV3's (exllamav3_ext/quant, commit
 // bd1f519172406a9560bd5c90e61000691bb69a07; MIT, Copyright (c) 2025 Turboderp, see THIRD_PARTY_LICENSES).  The

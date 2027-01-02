@@ -29,7 +29,8 @@ Flow Request::decode_loop(B& b) {
     draft_offered = 0;
     draft_accepted = 0;
     windows = 0;
-    const int64_t row_cap = ppl != nullptr ? b.max_verify_window() : b.max_lookup_window();
+    const int64_t row_cap =
+        ppl != nullptr ? b.max_verify_window() : std::max(b.max_lookup_window(), b.max_greedy_lookup_window());
     const size_t win_cap = (size_t) std::max<int64_t>(row_cap, n - fold_p0);
     window = std::vector<int32_t>(win_cap);
     outv = std::vector<int32_t>(win_cap);
@@ -88,7 +89,8 @@ Flow Request::decode_loop(B& b) {
                     const auto gr = gguard->refine_drafts(window.data() + 1, n_in, cap, b.can_grammar_draft(),
                                                           allow_extend, true, max_extend_kept);
                     if (gr.pruned || gr.added) {
-                        T = gr.n + 1;
+                        const bool sampled_neural = !(req_sp.greedy || req_temperature <= 0.0f) && !from_sfx;
+                        T = basalt::program::grammar::Guard::window_drafts(gr, most - 1, sampled_neural) + 1;
                         from_grammar = true;
                         if (!from_sfx) n_neural = gr.kept;
                         b.note_grammar_draft(gr.pruned, gr.added);

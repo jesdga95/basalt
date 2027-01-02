@@ -18,7 +18,7 @@ std::string version_text(unsigned v) {
 }
 
 // Looks up every function of `out` in its library; false with `why` naming the first one missing.
-bool bind(const DynLib& u, const DynLib& f, const DynLib& c, const DynLib& s, Ffmpeg& out, std::string& why) {
+bool bind_functions(const DynLib& u, const DynLib& f, const DynLib& c, const DynLib& s, Ffmpeg& out, std::string& why) {
     bool ok = true;
     auto get = [&](const DynLib& lib, const char* name, auto& fn) {
         if (!ok) return;
@@ -117,7 +117,7 @@ bool load_ffmpeg(const std::vector<ff::AbiRow>& rows, Ffmpeg& out, std::string& 
         }
         Ffmpeg got;
         std::string bind_err;
-        if (!bind(u, f, c, s, got, bind_err)) {
+        if (!bind_functions(u, f, c, s, got, bind_err)) {
             last_err = bind_err;
             continue;
         }

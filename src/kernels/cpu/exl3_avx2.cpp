@@ -20,16 +20,21 @@ namespace basalt::kernels::cpu::exl3_detail {
 namespace {
 
 // hadamard128's butterflies on one block of 128 floats in sixteen registers: the same additions and
-// subtractions in the same order, then the same scale
+// subtractions in the same order (flipping v's sign bit in the odd half turns b - v into (-v) + b, identical
+// for finite values, +-0 and +-inf), then the same scale
 inline void fwht128(__m256 r[16]) {
+    alignas(32) static constexpr float kS1[8] = {0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f};  // 0xAA
+    alignas(32) static constexpr float kS2[8] = {0.0f, 0.0f, -0.0f, -0.0f, 0.0f, 0.0f, -0.0f, -0.0f};  // 0xCC
+    alignas(32) static constexpr float kS4[8] = {0.0f, 0.0f, 0.0f, 0.0f, -0.0f, -0.0f, -0.0f, -0.0f};  // 0xF0
+    const __m256 s1 = _mm256_load_ps(kS1), s2 = _mm256_load_ps(kS2), s4 = _mm256_load_ps(kS4);
     for (int i = 0; i < 16; ++i) {
         __m256 v = r[i], b;
         b = _mm256_permute_ps(v, 0xB1);
-        v = _mm256_blend_ps(_mm256_add_ps(v, b), _mm256_sub_ps(b, v), 0xAA);
+        v = _mm256_add_ps(_mm256_xor_ps(v, s1), b);
         b = _mm256_permute_ps(v, 0x4E);
-        v = _mm256_blend_ps(_mm256_add_ps(v, b), _mm256_sub_ps(b, v), 0xCC);
+        v = _mm256_add_ps(_mm256_xor_ps(v, s2), b);
         b = _mm256_permute2f128_ps(v, v, 1);
-        r[i] = _mm256_blend_ps(_mm256_add_ps(v, b), _mm256_sub_ps(b, v), 0xF0);
+        r[i] = _mm256_add_ps(_mm256_xor_ps(v, s4), b);
     }
     for (int len = 1; len < 16; len <<= 1)
         for (int i = 0; i < 16; i += len << 1)
@@ -58,12 +63,15 @@ inline int32_t sum4(__m128i v) {
 }  // namespace
 
 void prep_avx2(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a) {
-    // A tile's 16 int16 after the pack below are the input pairs (2 p, 2 p + 1) in the order 0 1 4 5 2 3 6 7; a
-    // slot pair of qp holds one input pair, so each half of qp is a permutation of those eight 32-bit lanes.
-    constexpr int kPackedAt[8] = {0, 1, 4, 5, 2, 3, 6, 7};
-    alignas(32) int32_t idx[2][8];
-    for (int j = 0; j < 16; ++j) idx[j / 8][j % 8] = kPackedAt[kExl3Slot[2 * j] / 2];
-    const __m256i ix0 = _mm256_load_si256((const __m256i*) idx[0]), ix1 = _mm256_load_si256((const __m256i*) idx[1]);
+    // A tile's 16 int16 after packs_epi32 are the input pairs (2 p, 2 p + 1) in the order 0 1 4 5 2 3 6 7; a
+    // slot pair of qp holds one input pair (kExl3Slot[2 j] / 2 = {0,4,2,6,0,4,2,6,1,5,3,7,1,5,3,7}), so each
+    // half of qp is a permutation of those eight 32-bit lanes.
+    alignas(32) static constexpr int32_t kQpIdx[2][8] = {
+        {0, 2, 4, 6, 0, 2, 4, 6},
+        {1, 3, 5, 7, 1, 3, 5, 7},
+    };
+    const __m256i ix0 = _mm256_load_si256((const __m256i*) kQpIdx[0]);
+    const __m256i ix1 = _mm256_load_si256((const __m256i*) kQpIdx[1]);
     const __m256 sign = _mm256_set1_ps(-0.0f);
     float sum = 0.0f;
     for (int b = 0; b < n / kExl3Had; ++b) {
@@ -86,8 +94,6 @@ void prep_avx2(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a) {
             int16_t* qp = a.qp[8 * b + kt];
             _mm256_store_si256((__m256i*) qp, _mm256_permutevar8x32_epi32(q16, ix0));
             _mm256_store_si256((__m256i*) (qp + 16), _mm256_permutevar8x32_epi32(q16, ix1));
-            // the PAIR1 kernels read the tile's inputs in order: packs_epi32 leaves qwords [0..3, 8..11, 4..7, 12..15]
-            _mm256_storeu_si256((__m256i*) (a.qi + 16 * (8 * b + kt)), _mm256_permute4x64_epi64(q16, 0xD8));
         }
         const int32_t qsum = sum4(_mm_add_epi32(_mm256_castsi256_si128(qs), _mm256_extracti128_si256(qs, 1)));
         a.qs[b] = qsum;

@@ -14,7 +14,10 @@
 #include "basalt/core/shared_ram.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <string>
+
+namespace basalt::platform { class OpenedFile; }
 
 namespace basalt::core {
 
@@ -38,11 +41,12 @@ public:
     /// fallback) instead of blocking here until the owner publishes. Only for callers that await before
     /// reading (the Qwen4 PLE table); other callers keep the synchronous attach.
     bool open(const std::string& path, uint64_t offset, uint64_t bytes, const char* part, LoadPlan& plan, std::string& err,
-              bool defer_attach = false);
+              bool defer_attach = false, std::shared_ptr<const platform::OpenedFile> file = {});
 
     /// Same as open(), using `share_group` directly instead of reading BASALT_RAM_TABLE_SHARE (empty: private RAM).
     bool open_shared(const std::string& path, uint64_t offset, uint64_t bytes, const char* part, LoadPlan& plan,
-                     const std::string& share_group, std::string& err, bool defer_attach = false);
+                     const std::string& share_group, std::string& err, bool defer_attach = false,
+                     std::shared_ptr<const platform::OpenedFile> file = {});
 
     /// Attacher only: wait for the shared owner to publish its bytes, falling back to a private copy
     /// (read synchronously here) if the owner failed or timed out. Call before reading data() through
@@ -73,6 +77,7 @@ private:
     std::string pending_path_;
     std::string pending_part_;
     uint64_t pending_offset_ = 0;
+    std::shared_ptr<const platform::OpenedFile> pending_file_;
 };
 
 }  // namespace basalt::core

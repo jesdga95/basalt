@@ -245,7 +245,8 @@ struct GroupTables {
 };
 
 // The 16 bytes of tile `tp` that hold a group's codewords of ch0 (v0) and of ch1 (v1), in both 128-bit lanes.  WRAP:
-// group 0 of a rate whose first window starts before the tile (tail-biting), read with the tile's last 4 bytes in front.
+// group 0, whose first window starts before the tile at every rate (tail-biting: step 1 ends at bit n / 8 <= 8, a window
+// is 16 or 18 bits), read with the tile's last 4 bytes in front.
 template<int SH, bool WRAP>
 STQ_FORCEINLINE void load_chunks(const GroupTables& gt, const uint8_t* tp, size_t tile, __m256i& v0, __m256i& v1) {
     if constexpr (WRAP) {
@@ -350,7 +351,7 @@ STQ_FORCEINLINE void group_pairs(const GroupTables& gt, const uint8_t* blk_base,
     }
 }
 
-template<int NT, int SH, bool WRAP0>
+template<int NT, int SH>
 STQ_FORCEINLINE void accum_band_block(const OddTables& tb, const StqPair& p, const uint8_t* blk_base, size_t tile,
                                       size_t tile_stride, const __m256i (&qa)[8][NT], const __m256i (&qb)[8][NT],
                                       const Exl3Act* const* a, int b, __m256 (&facc)[NT][2]) {
@@ -365,7 +366,7 @@ STQ_FORCEINLINE void accum_band_block(const OddTables& tb, const StqPair& p, con
             const GroupTables gt0 = group_tables(tb, 0);
             __m256 bsum[NT];
             for (int t = 0; t < NT; ++t) bsum[t] = _mm256_setzero_ps();
-            group_pairs<NT, SH, WRAP0>(gt0, blk_base, tile, tile_stride, v_mult, v_m0, v_m1, qa, qb, bsum);
+            group_pairs<NT, SH, true>(gt0, blk_base, tile, tile_stride, v_mult, v_m0, v_m1, qa, qb, bsum);
             for (int t = 0; t < NT; ++t) blk0[t][0] = bsum[t];
         }
         for (int gi = 1; gi < 4; ++gi) {
@@ -397,7 +398,7 @@ STQ_FORCEINLINE void accum_band_block(const OddTables& tb, const StqPair& p, con
     }
 }
 
-template<int NT, int SH, bool WRAP0>
+template<int NT, int SH>
 STQ_FORCEINLINE void accum_band_block_split(const OddTables& tb, const StqPair& p, const uint8_t* blk_base, size_t tile,
                                             size_t tile_stride, const __m256i (&qa0)[8][NT], const __m256i (&qa1)[8][NT],
                                             const __m256i (&qb0)[8][NT], const __m256i (&qb1)[8][NT],
@@ -412,7 +413,7 @@ STQ_FORCEINLINE void accum_band_block_split(const OddTables& tb, const StqPair& 
             const GroupTables gt0 = group_tables(tb, 0);
             __m256 bsum[NT];
             for (int t = 0; t < NT; ++t) bsum[t] = _mm256_setzero_ps();
-            group_split<NT, SH, WRAP0>(gt0, blk_base, tile, tile_stride, v_mult, v_m0, v_m1, qa0, qa1, qb0, qb1, bsum);
+            group_split<NT, SH, true>(gt0, blk_base, tile, tile_stride, v_mult, v_m0, v_m1, qa0, qa1, qb0, qb1, bsum);
             for (int t = 0; t < NT; ++t) blk[t][0] = bsum[t];
         }
         for (int g = 1; g < 8; ++g) {
@@ -438,7 +439,7 @@ STQ_FORCEINLINE void accum_band_block_split(const OddTables& tb, const StqPair& 
             const GroupTables gt0 = group_tables(tb, 0);
             __m256 bsum[NT];
             for (int t = 0; t < NT; ++t) bsum[t] = _mm256_setzero_ps();
-            group_split<NT, SH, WRAP0>(gt0, blk_base, tile, tile_stride, v_mult, v_m0, v_m1, qa0, qa1, qb0, qb1, bsum);
+            group_split<NT, SH, true>(gt0, blk_base, tile, tile_stride, v_mult, v_m0, v_m1, qa0, qa1, qb0, qb1, bsum);
             for (int t = 0; t < NT; ++t) blk0[t][0] = bsum[t];
         }
         for (int gi = 1; gi < 4; ++gi) {
@@ -526,13 +527,13 @@ STQ_FORCEINLINE void group16(const GroupTables& gt, const Lane16& c, const uint8
     for (int t = 0; t < NT; ++t) blk[t][g] = bsum[t];
 }
 
-template<int NT, int SH, bool WRAP0>
+template<int NT, int SH>
 STQ_FORCEINLINE void accum_band_block16(const OddTables& tb, const StqPair& p, const uint8_t* blk_base, size_t tile,
                                         size_t tile_stride, const __m256i (&qe)[8][NT], const __m256i (&qo)[8][NT],
                                         const Exl3Act* const* a, int b, __m256 (&facc)[NT][2]) {
     const Lane16 c = lane16_of(p);
     __m256 blk[NT][8];
-    group16<NT, SH, WRAP0>(group_tables(tb, 0), c, blk_base, tile, tile_stride, qe, qo, blk, 0);
+    group16<NT, SH, true>(group_tables(tb, 0), c, blk_base, tile, tile_stride, qe, qo, blk, 0);
     for (int g = 1; g < 8; ++g)
         group16<NT, SH, false>(group_tables(tb, g), c, blk_base, tile, tile_stride, qe, qo, blk, g);
     for (int t = 0; t < NT; ++t) {
@@ -595,12 +596,34 @@ STQ_FORCEINLINE void prep_block_q_split(const Exl3Act* const* a, int b, __m256i 
     }
 }
 
+// Prefetch the next 8-tile pair-major block (512..2048 B) into L1D when entering a pair-major block
+// (even j, or n_bands == 1). Repeated reads of the current block across g = 0..7 hide the block-to-block
+// stride from hardware prefetchers. Pair-aligned bases avoid shifting by +tile when band is odd.
+STQ_FORCEINLINE void prefetch_next_pair_block(const uint8_t* w, const uint8_t* const* band_base, int j, int n_bands,
+                                              int b, int n_blk, int band, int band1, int it, size_t blk_off,
+                                              size_t tile_stride) {
+    if (n_bands != 1 && (j & 1)) return;
+    const uint8_t* pf = nullptr;
+    if (j + 2 < n_bands) {
+        pf = band_base[j + 2] + blk_off;
+    } else if (b + 1 < n_blk) {
+        pf = w + ((size_t) (band / 2) * (size_t) it + (size_t) (8 * (b + 1))) * tile_stride;
+    } else if (band + n_bands < band1) {
+        pf = w + (size_t) ((band + n_bands) / 2) * (size_t) it * tile_stride;
+    }
+    if (pf) {
+        const size_t blk_bytes = (size_t) 8 * tile_stride;
+        for (size_t off = 0; off < blk_bytes; off += 64) _mm_prefetch((const char*) (pf + off), _MM_HINT_T0);
+    }
+}
+
 // L16: sixteen codewords a register (accum_band_block16), else eight.
-template<int NT, int SH, bool WRAP0, bool L16>
-void stq_rows_nt_wrap(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, float* const* out, int r0, int r1,
-                      const OddTables& tb) {
+template<int NT, int SH, bool L16>
+void stq_rows_as(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, float* const* out, int r0, int r1,
+                const OddTables& tb) {
     const StqPair& p = stq_pair_row(n);
     const int it = n_in / 16;
+    const int n_blk = it / 8;
     const size_t tile = (size_t) 2 * n;
     const size_t tile_stride = (size_t) 4 * n;   // pair-major: 2 tiles per (pair, kt)
     const int band0 = r0 / 16, band1 = r1 / 16;
@@ -615,26 +638,32 @@ void stq_rows_nt_wrap(int n, const uint8_t* w, int n_in, const Exl3Act* const* a
             band_base[j] = w + (size_t) ((bd / 2) * it) * tile_stride + (size_t) (bd % 2) * tile;
             for (int t = 0; t < NT; ++t) facc[j][t][0] = facc[j][t][1] = _mm256_setzero_ps();
         }
-        for (int b = 0; b < it / 8; ++b) {
+        for (int b = 0; b < n_blk; ++b) {
             const size_t blk_off = (size_t) (8 * b) * tile_stride;
             if constexpr (L16) {
                 __m256i qe[8][NT], qo[8][NT];
                 prep_block_q16<NT>(a, b, qe, qo);
-                for (int j = 0; j < n_bands; ++j)
-                    accum_band_block16<NT, SH, WRAP0>(tb, p, band_base[j] + blk_off, tile, tile_stride,
+                for (int j = 0; j < n_bands; ++j) {
+                    prefetch_next_pair_block(w, band_base, j, n_bands, b, n_blk, band, band1, it, blk_off, tile_stride);
+                    accum_band_block16<NT, SH>(tb, p, band_base[j] + blk_off, tile, tile_stride,
                                                       qe, qo, a, b, facc[j]);
+                }
             } else if constexpr (NT <= 2) {
                 __m256i qa0[8][NT], qa1[8][NT], qb0[8][NT], qb1[8][NT];
                 prep_block_q_split<NT>(a, b, qa0, qa1, qb0, qb1);
-                for (int j = 0; j < n_bands; ++j)
-                    accum_band_block_split<NT, SH, WRAP0>(tb, p, band_base[j] + blk_off, tile, tile_stride,
+                for (int j = 0; j < n_bands; ++j) {
+                    prefetch_next_pair_block(w, band_base, j, n_bands, b, n_blk, band, band1, it, blk_off, tile_stride);
+                    accum_band_block_split<NT, SH>(tb, p, band_base[j] + blk_off, tile, tile_stride,
                                                           qa0, qa1, qb0, qb1, a, b, facc[j]);
+                }
             } else {
                 __m256i qa[8][NT], qb[8][NT];
                 prep_block_q<NT>(a, b, qa, qb);
-                for (int j = 0; j < n_bands; ++j)
-                    accum_band_block<NT, SH, WRAP0>(tb, p, band_base[j] + blk_off, tile, tile_stride,
+                for (int j = 0; j < n_bands; ++j) {
+                    prefetch_next_pair_block(w, band_base, j, n_bands, b, n_blk, band, band1, it, blk_off, tile_stride);
+                    accum_band_block<NT, SH>(tb, p, band_base[j] + blk_off, tile, tile_stride,
                                                     qa, qb, a, b, facc[j]);
+                }
             }
         }
         for (int j = 0; j < n_bands; ++j)
@@ -650,18 +679,15 @@ template<int NT, int SH>
 void stq_rows_nt(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, float* const* out, int r0, int r1,
                  int window) {
     const OddTables& tb = odd_tables(n, window);
-    const bool wrap0 = (tb.c[0].boff < 0 || (SH == 1 && tb.c[1].boff < 0));
     // Eight codewords a register for W18, whose 18 bits do not fit a 16-bit lane, and for one token, where group_split
     // needs no sum of the decoded halves.
     if constexpr (NT >= 2) {
         if (window == kStqPairWindow) {
-            if (wrap0) stq_rows_nt_wrap<NT, SH, true, true>(n, w, n_in, a, out, r0, r1, tb);
-            else stq_rows_nt_wrap<NT, SH, false, true>(n, w, n_in, a, out, r0, r1, tb);
+            stq_rows_as<NT, SH, true>(n, w, n_in, a, out, r0, r1, tb);
             return;
         }
     }
-    if (wrap0) stq_rows_nt_wrap<NT, SH, true, false>(n, w, n_in, a, out, r0, r1, tb);
-    else stq_rows_nt_wrap<NT, SH, false, false>(n, w, n_in, a, out, r0, r1, tb);
+    stq_rows_as<NT, SH, false>(n, w, n_in, a, out, r0, r1, tb);
 }
 
 template<int SH>

@@ -132,6 +132,61 @@ bool report(const char* what, bool same) {
     std::printf("%s: %s\n", what, same ? "bitwise" : "DIFFER");
     return same;
 }
+
+// One column in each of three value heads. Run the token recurrence in double, with the same BF16 conv inputs.
+bool gdn_reference(const std::vector<uint16_t>& qkv, const std::vector<float>& hist, const std::vector<float>& cw,
+                   const std::vector<float>& gate, const std::vector<float>& beta, const std::vector<float>& initial,
+                   const std::vector<uint8_t>& output, int HV) {
+    constexpr int S = 128, HK = 16;
+    const int V = HV * S, C = 2 * HK * S + V;
+    double abs_max = 0, rel_max = 0, err = 0, norm = 0;
+    for (int h : {0, HV / 2 - 1, HV - 1}) {
+        const int col = h * S + (h * 31) % S;
+        double state[S];
+        for (int j = 0; j < S; ++j) state[j] = initial[j * V + col];
+        for (int t = 0; t < (int) gate.size() / HV; ++t) {
+            auto conv = [&](int ch) {
+                double v = 0;
+                for (int i = 0; i < 4; ++i) {
+                    const int r = t - 3 + i;
+                    const double x = r < 0 ? hist[ch * 3 + r + 3] : from_bf(qkv[r * C + ch]);
+                    v += x * cw[ch * 4 + i];
+                }
+                return from_bf(to_bf((float) (v / (1.0 + std::exp(-v)))));
+            };
+            double q[S], key[S];
+            auto prepare = [&](int offset, double* row) {
+                double sum = 1e-6;
+                for (int j = 0; j < S; ++j) {
+                    row[j] = conv(offset + (h % HK) * S + j);
+                    sum += row[j] * row[j];
+                }
+                for (int j = 0; j < S; ++j) row[j] = from_bf(to_bf((float) (row[j] / std::sqrt(sum))));
+            };
+            prepare(0, q);
+            prepare(HK * S, key);
+            const double decay = std::exp((double) gate[t * HV + h]);
+            double pred = 0, y = 0;
+            for (int j = 0; j < S; ++j) pred += key[j] * state[j];
+            const double delta = beta[t * HV + h] * (conv(2 * HK * S + col) - decay * pred);
+            for (int j = 0; j < S; ++j) {
+                state[j] = decay * state[j] + key[j] * delta;
+                y += q[j] * state[j];
+            }
+            y /= std::sqrt((double) S);
+            uint16_t bits;
+            std::memcpy(&bits, &output[2 * (t * V + col)], 2);
+            const double diff = std::fabs(from_bf(bits) - y);
+            abs_max = std::max(abs_max, diff);
+            rel_max = std::max(rel_max, diff / std::max(std::fabs(y), 1e-30));
+            err += diff * diff;
+            norm += y * y;
+        }
+    }
+    const double rms = std::sqrt(err / norm);
+    std::printf("GDN (%d heads) vs double: max abs %.6g, max relative %.6g, relative RMS %.6g\n", HV, abs_max, rel_max, rms);
+    return rms < 1e-2;
+}
 }  // namespace
 
 int main() {
@@ -307,6 +362,32 @@ int main() {
             std::memcpy(&yn2w[4 * i], &f, 4);
         }
         ok &= close("gdn_recurrence_bf16 (BF16 out) rows", yn1h, yn2w, 3e-2f);
+
+        // Cross several ring wraps, then resume on a chunk boundary with fresh barrier phases.
+        constexpr int cut = 5 * 16;
+        float *ss = dev(st0), *hs = dev(hist);
+        // A norm output allows the recurrence to reuse its raw rows between slices. Request only raw rows here.
+        k::gdn_recurrence_bf16(ss, hs, q2, dcw, dg, db, z2, gm, 1e-6f, work, y, T, nullptr, k::GdnGate::Silu,
+                               nullptr, nullptr, nullptr, nullptr, HV);
+        const auto full = host(y, T * VD * 2);
+        const auto full_state = host(ss, st0.size() * 4), full_hist = host(hs, C * 12);
+        ok &= report("gdn_recurrence_bf16 raw against norm output, state and history",
+                     full_state == host(s4, st0.size() * 4) && full_hist == host(h4, C * 12));
+        ok &= gdn_reference(qb, hist, cw, gate, beta, st0, full, HV);
+        ck(cudaMemcpy(ss, st0.data(), st0.size() * sizeof(float), cudaMemcpyHostToDevice), "reset state");
+        ck(cudaMemcpy(hs, hist.data(), hist.size() * sizeof(float), cudaMemcpyHostToDevice), "reset history");
+        ck(cudaMemset(y, 0, T * VD * 2), "clear split output");
+        for (int start : {0, cut}) {
+            const int count = start ? (int) T - cut : cut;
+            k::gdn_recurrence_bf16(ss, hs, q2 + start * C, dcw, dg + start * HV, db + start * HV, z2 + start * VD,
+                                   gm, 1e-6f, work, (uint16_t*) y + start * VD, count, nullptr, k::GdnGate::Silu,
+                                   nullptr, nullptr, nullptr, nullptr, HV);
+        }
+        ok &= report("gdn_recurrence_bf16 split rows, state and history",
+                     host(y, T * VD * 2) == full && host(ss, st0.size() * 4) == full_state &&
+                         host(hs, C * 12) == full_hist);
+        cudaFree(ss);
+        cudaFree(hs);
     }
     {   // attention: q/k norm + rope into the int8 cache from BF16 q_full / k / v, and the gate to E4M3
         const int NH = 24, NKV = 4, HD = 256;

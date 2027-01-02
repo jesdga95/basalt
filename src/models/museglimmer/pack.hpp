@@ -21,6 +21,9 @@ struct DraftGeometry {
     std::vector<int> targets;   ///< the target layers whose outputs it reads, in its fc's order
 };
 
+/// Rows of a prompt chunk (prompt.hpp) at most, and of one where the larger chunk's buffers would push KV off the card.
+constexpr int kChunk = 4096, kSmallChunk = 2048, kMinChunk = 1024;
+
 struct Geometry {
     int n_layers = 0, n_embd = 0, n_vocab = 0, n_ff = 0;
     int n_head = 0, n_kv = 0, hd = 0, window = 0;
@@ -29,6 +32,7 @@ struct Geometry {
     int64_t context_length = 0;
     std::vector<bool> swa;                        ///< per layer: a sliding-window layer (else global, no rotary positions)
     DraftGeometry draft;                          ///< the pack's drafter (draft.layers 0: none)
+    int chunk = kChunk;                           ///< a start's prompt chunk (kMinChunk to kChunk): its rings hold the window and one
     int adapter_rank = 0;                         ///< the highest rank of a start's adapters (at least 1); 0: it has none
 
     /// Layer l's attention shape: a window layer rotates every pair, a global layer none.
@@ -74,7 +78,14 @@ struct Pack {
     Geometry geo;
     std::map<std::string, TensorRef> tensors;
     bool has_stq = false;            ///< at least one STQ_PAIR1 tensor in the `stq` section
+    bool has_stq_trunk = false;      ///< at least one STQ_PAIR1 tensor outside `dflash.*`
+    bool has_stq_drafter = false;    ///< at least one STQ_PAIR1 tensor under `dflash.*`
+    bool drafter_blas = true;        ///< whether any drafter prompt context projection (fc, k, v) needs NVFP4/cuBLAS
     bool mx8 = false;                ///< an 8-bit pack: the text matrices are MXFP8 (text_table, from the embedding's type)
+
+    /// Whether the text trunk holds STQ_PAIR1 tensors (also true when a synthetic pack sets `has_stq` directly).
+    bool stq_trunk() const { return has_stq_trunk || (has_stq && !has_stq_drafter); }
+    bool stq_drafter() const { return has_stq_drafter; }
 
     const TensorRef* find(const std::string& n) const {
         auto it = tensors.find(n);
@@ -100,7 +111,8 @@ inline uint64_t stq_pair_blob_bytes(int64_t rows, int64_t K, int n) {
     return (uint64_t) rows * (uint64_t) K * (uint64_t) n / 128 + 2 * ((uint64_t) K + (uint64_t) rows);
 }
 
-constexpr int kTypeMxfp8 = 46;
+/// The numbers of the tensor types a pack stores.
+constexpr int kTypeF32 = 0, kTypeBF16 = 30, kTypeNvfp4Planes = 45, kTypeMxfp8 = 46;
 /// Bytes of an MXFP8 matrix [rows][K] (K a multiple of 128): per 128 values 4 UE8M0 scales, then 128 E4M3 codes.
 inline uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
 
