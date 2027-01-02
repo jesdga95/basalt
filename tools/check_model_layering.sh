@@ -44,7 +44,7 @@ if [[ -n "${hits}" ]]; then
 fi
 
 # 4. CMake: shared libraries do not link a model library
-models=$(python3 tools/check_model_layering.py --print-models)
+models=$(cd tools && python3 -c 'from check_model_layering import MODELS; print("|".join(MODELS))')
 if [[ -z "${models}" ]]; then
   echo "model layering: could not read BASALT_BUILTIN_MODELS from cmake/models.cmake" >&2
   exit 1

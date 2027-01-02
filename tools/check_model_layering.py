@@ -177,7 +177,4 @@ def main():
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--print-models"]:
-        print("|".join(MODELS))
-        sys.exit(0)
     sys.exit(main())
