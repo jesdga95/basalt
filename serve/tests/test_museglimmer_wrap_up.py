@@ -102,6 +102,17 @@ class ThinkingWrapUp(unittest.TestCase):
     def _text(events, kind):
         return "".join(e.text for e in events if e.kind == kind)
 
+    def test_unclosed_user_header_in_thought_gets_a_second_pass(self):
+        body = "Think. to=user" + MESSAGE + "Done."
+        for tools in (None, WEATHER):
+            answer = (" to=user" + MESSAGE if tools else "") + "Final." + EOT
+            prompts, events, done = self._run([" to=self" + MESSAGE + body + EOT, answer], tools=tools,
+                                              reasoning_budget=0, max_new=300)
+            self.assertEqual(len(prompts), 2)
+            self.assertEqual(self._text(events, "reasoning"), body)
+            self.assertEqual(self._text(events, "content"), "Final.")
+            self.assertEqual(done["finish"], "stop")
+
     def test_budget_without_tools_opens_user_message_model_and_bare(self):
         # Header (" to=self<|message|>") is 9 tokens, so pass 1 consumes 9 header + 21 thought tokens and pass 2
         # finishes the remaining 9 tokens of the 30-token budget before wrapping.
@@ -116,6 +127,28 @@ class ThinkingWrapUp(unittest.TestCase):
                 self.assertEqual(done["finish"], "stop")
                 content = "".join(e.text for e in events if e.kind == "content")
                 self.assertEqual(content, "final answer")
+
+    def test_headerless_text_after_reasoning_still_gets_an_answer(self):
+        plan = " to=self" + MESSAGE + "Plan." + EOM
+        # Without tools the server opens the message to the user itself.
+        for tools, answer in ((None, "Done."), (WEATHER, " to=user" + MESSAGE + "Done.")):
+            for text in ("It is 4.", "More thought. " * 40):
+                with self.subTest(tools=bool(tools), length=len(text)):
+                    prompts, events, done = self._run([plan + text + EOT, answer + EOT],
+                                                      tools=tools, reasoning_budget=0, max_new=2000)
+                    self.assertEqual(len(prompts), 2)
+                    self.assertEqual(self._text(events, "reasoning").strip(), ("Plan." + text).strip())
+                    self.assertEqual(self._text(events, "content"), "Done.")
+                    self.assertEqual(done["finish"], "stop")
+
+    def test_answer_after_reasoning_needs_no_second_pass(self):
+        plan = " to=self" + MESSAGE + "Plan." + EOM
+        for header in (START + "assistant to=user" + MESSAGE, " to=user" + MESSAGE):
+            with self.subTest(header=header):
+                prompts, events, done = self._run([plan + header + "Done." + EOT], reasoning_budget=0)
+                self.assertEqual(len(prompts), 1)
+                self.assertEqual((self._text(events, "reasoning"), self._text(events, "content")), ("Plan.", "Done."))
+                self.assertEqual(done["finish"], "stop")
 
     def test_budget_with_tools_allows_tool_call(self):
         thought = " to=self" + MESSAGE + "thinking about calling weather " * 3

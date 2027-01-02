@@ -49,6 +49,7 @@ Flow Request::execute() {
             runtime_.live_imgs.clear();
             runtime_.live_ok = false;
             runtime_.adapter_cached = 0;
+            runtime_.limit_disk_prefix(std::max(own_slot, 0), 0);
         }
         if (flow == Flow::next) {
             runtime_.admit_slot = -1;

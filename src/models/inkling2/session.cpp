@@ -336,8 +336,13 @@ bool Session::init(std::string& err) {
     lane_[0].fl_st = fl_st_;
     lane_[0].fl_ev = fl_ev_;
     lane_[0].fl_join = fl_join_;
-    for (int c = 0; c < m_.cards(); ++c) lane_[c].fl_blocks = fill_blocks(m_.card_device(c));
-    if (first) basalt::log::info("basalt inkling2", "projection fill: %d blocks", lane_[0].fl_blocks);
+    for (int c = 0; c < m_.cards(); ++c) {
+        lane_[c].fl_blocks = 2 * fill_sms(m_.card_device(c), proj_bytes());
+        lane_[c].out_blocks = fill_sms(m_.card_device(c), out_bytes());
+    }
+    if (first)
+        basalt::log::info("basalt inkling2", "projection fill: %d blocks, output projection fill: %d blocks", lane_[0].fl_blocks,
+                          lane_[0].out_blocks);
     lane_[0].guess_pf = guess_prefetch_fits(lane_[0].device);
     lane_[1].x = &sh_->x1;
     // (the rings are a pooled region: its pages come zeroed when it is mapped)

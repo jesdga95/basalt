@@ -12,7 +12,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import multiprocessing
 import os
 import pathlib
 import struct
@@ -179,7 +178,7 @@ def build(a, Job, source_record) -> None:
                 continue
             job.file(name, str(src), *base.section(name))
 
-        with multiprocessing.Pool(workers) as pool:
+        with S.worker_pool(workers) as pool:
             def expert_chunks():
                 for res in bounded_imap(pool, _expert_job, expert_jobs(), workers * 2):
                     if isinstance(res, str):
@@ -334,7 +333,7 @@ def build_exl3(a, Job, source_record) -> None:
         if template is not None and not wrote_tpl:
             job.bytes("tokenizer/chat_template.jinja", template.encode("utf-8"))
 
-        with multiprocessing.Pool(workers) as pool:
+        with S.worker_pool(workers) as pool:
             def expert_chunks():
                 for res in bounded_imap(pool, E._expert_job, expert_jobs(), workers * 2):
                     if isinstance(res, str):

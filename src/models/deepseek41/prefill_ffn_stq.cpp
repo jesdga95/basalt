@@ -36,7 +36,7 @@ bool PrefillFfnImpl::prime_files(int il, int rows, std::string& err) {
         primed_[e] = file_request(il, e, reads.size(), reads);
     }
     if (reads.empty()) return true;
-    if (!stq_reads_.is_open() && !stq_reads_.open(m_.pack().experts_range.path, m_.experts_fd(), err)) return false;
+    if (!open_reads(stq_reads_, err)) return false;
     stq_reads_.start(reads);
     return true;
 }
@@ -45,6 +45,7 @@ bool PrefillFfnImpl::prime_files(int il, int rows, std::string& err) {
 // ring on `dq_st_` (overlapping H2D copy on `copy_` and cuBLAS FP16 GEMMs + clamped SwiGLU on `st`).
 bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged, const float* w, float* out,
                                cudaStream_t st, std::string& err) {
+    if (!nx_tried_ && T >= prefillp::kStqAheadFrom) take_ahead();
     const int K = g_.n_used, NE = g_.n_expert, n = g_.n_embd, ff = g_.n_ff_exp;
     struct DrainReads {
         core::FileReads& io;
@@ -90,6 +91,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         return !ed && stq_scr_ != nullptr && stq_cap_rows_ > 0 && (n % 128 == 0) && (ff % 128 == 0) &&
                kernels::cpu::stq_pair_supported(L.gu_type) && kernels::cpu::stq_pair_supported(L.d_type);
     };
+    bool any_nx = false;
     std::vector<ActiveExp> res_pair1, res_small, other, peer_list, ram_list;
     double main_bytes = 0;
     for (int e = 0; e < NE; ++e) {
@@ -105,6 +107,11 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             return false;
         }
         if (tier_) ae.src = tier_->locate(tl, e);
+        bool nx = false;   // copied ahead: read where it landed, as a staged expert is (a small one by a launch of its own)
+        if (nx_layer_ == il && !ae.src.dev && nx_slot_[(size_t) e] >= 0) {
+            ae.src.dev = nx_buf_ + slot_ * (size_t) nx_slot_[(size_t) e];
+            any_nx = nx = true;
+        }
         const bool p1 = is_pair1(ae.L);
         if (sp) {
             if (ae.src.peer) {   // the second card's own experts
@@ -138,12 +145,22 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             other.push_back(ae);
             continue;
         }
-        if (ae.src.dev && p1)
+        if (ae.src.dev && !nx && p1)
             res_pair1.push_back(ae);
-        else if (!ed && ae.src.dev && ae.ne <= kStqFusedRows && stq_v8_max_rows_ >= kStqFusedRows)
+        else if (!ed && ae.src.dev && !nx && ae.ne <= kStqFusedRows && stq_v8_max_rows_ >= kStqFusedRows)
             res_small.push_back(ae);
         else
             other.push_back(ae);
+    }
+    if (nx_buf_) {
+        for (int e = 0; e < NE; ++e) rows_seen_[(size_t) tl][(size_t) e] = (uint32_t) by[(size_t) e].size();
+        if (AheadTimes& t = nx_times_[(il + 1) & 1]; nx_layer_ == il && t.layer == il)   // here the layer needs its copies ahead
+            t.needed = cudaEventRecord(t.need, st) == cudaSuccess;
+        if (any_nx) {   // the copies ahead have landed before anything reads them
+            cudaStreamWaitEvent(st, nx_ready_, 0);
+            if (dq_st_) cudaStreamWaitEvent(dq_st_, nx_ready_, 0);
+        }
+        nx_layer_ = -1;
     }
     int32_t tok_n = 0;
     auto assign_rows = [&](std::vector<ActiveExp>& list) {
@@ -295,8 +312,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             other.swap(ordered);
         }
         for (auto& a : other) if (!a.src.dev && !a.src.pinned && !a.early) disk.push_back(&a);
-        if (!disk.empty() && !stq_reads_.is_open() && !stq_reads_.open(m_.pack().experts_range.path, m_.experts_fd(), err))
-            return false;
+        if (!disk.empty() && !open_reads(stq_reads_, err)) return false;
     }
     struct PromptFill {
         core::ExpertTier* tier;
@@ -657,12 +673,79 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         if (!ok) { err = "deepseek41: prompt expert transfer failed"; return false; }
     }
     cudaEventRecord(h_done_[buf], st);
+    if (nx_buf_ && T >= prefillp::kStqAheadFrom) stq_copy_ahead(il, st);
     if (m_.cards() > 1 && il == tier_lo_ + run_layers_ - 1) {
         cudaStreamSynchronize(copy_);
         if (dq_st_) cudaStreamSynchronize(dq_st_);
     }
     weighted_sum_tokens(rows_, map_, w, T, K, n, out, st, peer_acc_dev);
     return true;
+}
+
+// Queues, behind this layer's own copies, the experts of layer il + 1 that only RAM holds: those the last chunk routed
+// there, most rows first, then the tier's order of use, up to the buffer's slots. They cross the bus while the next
+// layer's attention runs, and that layer reads them where they landed.
+void PrefillFfnImpl::stq_copy_ahead(int il, cudaStream_t st) {
+    const int tl = il + 1 - tier_lo_;
+    if (!tier_ || tl >= run_layers_ || (size_t) il + 1 >= m_.pack().experts.size()) return;
+    const std::vector<uint32_t>& seen = rows_seen_[(size_t) tl];
+    const bool history = std::any_of(seen.begin(), seen.end(), [](uint32_t r) { return r != 0; });
+    const int rows = (size_t) tl < layer_tokens_.size() ? layer_tokens_[(size_t) tl] : 0;
+    AheadTimes& times = nx_times_[il & 1];
+    read_ahead_times(times);   // of two layers ago
+    const int most = prefillp::stq_ahead_count(rows, history);
+    const std::vector<int> want = prefillp::stq_ahead_pick(
+        seen, prefillp::stq_ahead_fit(most, rows, nx_window_row_ms_, nx_copy_ms_),
+        [&](int e) {
+            const core::ExpertTier::Source s = tier_->locate(tl, e);
+            return !s.dev && !s.peer && s.pinned;
+        },
+        [&](int r) { return tier_->ranked(tl, r); });
+    std::fill(nx_slot_.begin(), nx_slot_.end(), (int16_t) -1);
+    if (want.empty()) return;
+    // A call that fails leaves the layer without copies ahead: it stages its experts itself, as before.
+    // this layer's products have read the buffer
+    bool ok = cudaEventRecord(nx_free_, st) == cudaSuccess && cudaStreamWaitEvent(copy_, nx_free_, 0) == cudaSuccess;
+    // not where the next layer runs fewer rows than this one: the work between is then partly of the rows that end here
+    const bool timed = ok && rows == layer_tokens_[(size_t) tl - 1] && cudaEventRecord(times.start, copy_) == cudaSuccess;
+    const ExpertLayer& next = m_.pack().experts[(size_t) il + 1];
+    for (size_t i = 0; ok && i < want.size(); ++i) {
+        const int e = want[i];
+        ok = cudaMemcpyAsync(nx_buf_ + slot_ * i, tier_->locate(tl, e).pinned, (size_t) next.blob_size(e), cudaMemcpyHostToDevice,
+                             copy_) == cudaSuccess;
+        nx_slot_[(size_t) e] = (int16_t) i;
+    }
+    if (!ok || cudaEventRecord(nx_ready_, copy_) != cudaSuccess) {
+        cudaGetLastError();
+        std::fill(nx_slot_.begin(), nx_slot_.end(), (int16_t) -1);
+        return;
+    }
+    nx_layer_ = il + 1;
+    if (timed && cudaEventRecord(times.end, copy_) == cudaSuccess) {
+        times.layer = il + 1;
+        times.copies = (int) want.size();
+        times.rows = rows;
+    }
+}
+
+// Takes a set's times into the running means and frees the set. Times not in yet, or a failed call, leave the means.
+void PrefillFfnImpl::read_ahead_times(AheadTimes& t) {
+    float copies = 0, window = 0;
+    if (t.layer >= 0 && t.needed && t.rows > 0 && t.copies > 0) {
+        if (cudaEventQuery(t.end) == cudaSuccess && cudaEventQuery(t.need) == cudaSuccess &&
+            cudaEventElapsedTime(&copies, t.start, t.end) == cudaSuccess &&
+            cudaEventElapsedTime(&window, t.start, t.need) == cudaSuccess && copies > 0) {
+            const auto mean = [](double& m, double v) { m = m > 0 ? 0.5 * (m + v) : v; };
+            mean(nx_copy_ms_, copies / t.copies);
+            // a layer that waited for its Engram rows had more time than the next one will have
+            const double row_ms = std::max(0.0f, window) / t.rows;
+            mean(nx_window_row_ms_, nx_window_row_ms_ > 0 ? std::min(row_ms, 2 * nx_window_row_ms_) : row_ms);
+        } else {
+            cudaGetLastError();
+        }
+    }
+    t.layer = -1;
+    t.needed = false;
 }
 
 }  // namespace basalt::models::deepseek41

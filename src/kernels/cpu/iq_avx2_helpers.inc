@@ -1,5 +1,9 @@
 // src/kernels/cpu/iq_avx2_helpers.inc - AVX2 helper functions extracted from iq_avx2_rows.inc.
 
+#ifndef BASALT_IQ_VNNI_INT8
+#define BASALT_IQ_VNNI_INT8 0
+#endif
+
 inline float h2f(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h))); }
 inline uint32_t u32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return v; }
 inline uint16_t u16(const uint8_t* p) { uint16_t v; std::memcpy(&v, p, 2); return v; }
@@ -83,6 +87,15 @@ inline __m256i iq_acc(__m256i acc, __m256i prod16, __m256i scale16) {
     return _mm256_add_epi32(acc, _mm256_madd_epi16(prod16, scale16));
 #endif
 }
+
+#if BASALT_IQ_VNNI_INT8
+// Zero the high int16 of every int32 lane so vpdpwssd multiplies the low int16 (which holds exact signed int32
+// 4-byte sums in [-31744, +31744] for IQ2_* and IQ3_*) by the sub-block scale with zero overflow.
+BASALT_FORCEINLINE __m256i iq_scale_lo(__m256i sc) { return _mm256_and_si256(sc, _mm256_set1_epi32(0x0000FFFF)); }
+BASALT_FORCEINLINE __m256i iq_acc_i8(__m256i acc, __m256i w_s8, __m256i yv, __m256i sc_lo) {
+    return _mm256_dpwssd_avx_epi32(acc, _mm256_dpbssd_epi32(_mm256_setzero_si256(), w_s8, yv), sc_lo);
+}
+#endif
 
 // Four-wise sums of u8 x s8 products into int32 lanes (maddubs, then madd with ones; the pair sums cannot saturate for
 // the operands used here).
@@ -223,6 +236,17 @@ BASALT_FORCEINLINE void row_dot_half(const uint8_t* blk, int j, const block_q8_K
     __m256i g, sgn, sc;
     Fmt32<TY>::decode(blk, j, Half, g, sgn, sc);
     const int off = 64 * j + 32 * Half;
+#if BASALT_IQ_VNNI_INT8
+    if constexpr (TY != 23) {
+        const __m256i w_s8 = _mm256_sign_epi8(g, sgn);
+        const __m256i sc_lo = iq_scale_lo(sc);
+        for (int t = 0; t < NT; ++t) {
+            const __m256i yv = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + off));
+            acci[t][Half] = iq_acc_i8(acci[t][Half], w_s8, yv, sc_lo);
+        }
+        return;
+    }
+#endif
     for (int t = 0; t < NT; ++t) {
         const __m256i yv = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + off));
         const __m256i ys = _mm256_sign_epi8(yv, sgn);
@@ -254,6 +278,17 @@ inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y,
                     __m256i g, sgn, sc;
                     Fmt32<TY>::decode(blk, j, half, g, sgn, sc);
                     const int off = 64 * j + 32 * half;
+#if BASALT_IQ_VNNI_INT8
+                    if constexpr (TY != 23) {
+                        const __m256i w_s8 = _mm256_sign_epi8(g, sgn);
+                        const __m256i sc_lo = iq_scale_lo(sc);
+                        for (int t = 0; t < NT; ++t) {
+                            const __m256i yv = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + off));
+                            acci[t][0] = iq_acc_i8(acci[t][0], w_s8, yv, sc_lo);
+                        }
+                        continue;
+                    }
+#endif
                     for (int t = 0; t < NT; ++t) {
                         const __m256i yv = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + off));
                         const __m256i ys = _mm256_sign_epi8(yv, sgn);
@@ -303,21 +338,40 @@ struct SgnConsts {
 template <int NT>
 BASALT_FORCEINLINE void half_tokens(__m256i (&acc)[NT][1], const block_q8_K* const* y, int i, int off, __m256i g,
                                     __m256i s, __m256i c) {
+#if BASALT_IQ_VNNI_INT8
+    const __m256i w_s8 = _mm256_sign_epi8(g, s);
+    const __m256i sc_lo = iq_scale_lo(c);
+    for (int t = 0; t < NT; ++t) {
+        const int8_t* yq = y[t][i].qs + off;
+        acc[t][0] = iq_acc_i8(acc[t][0], w_s8, _mm256_loadu_si256((const __m256i*) yq), sc_lo);
+    }
+#else
     for (int t = 0; t < NT; ++t) {
         const int8_t* yq = y[t][i].qs + off;
         acc[t][0] = iq_acc(acc[t][0], _mm256_maddubs_epi16(g, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) yq), s)), c);
     }
+#endif
 }
 
 // one 64-value group's two halves for every token into dual int32 accumulators (NT <= 2)
 template <int NT>
 BASALT_FORCEINLINE void group_tokens(__m256i (&acc)[NT][2], const block_q8_K* const* y, int i, int off, __m256i g0,
                                      __m256i s0, __m256i c0, __m256i g1, __m256i s1, __m256i c1) {
+#if BASALT_IQ_VNNI_INT8
+    const __m256i w0 = _mm256_sign_epi8(g0, s0), sc0 = iq_scale_lo(c0);
+    const __m256i w1 = _mm256_sign_epi8(g1, s1), sc1 = iq_scale_lo(c1);
+    for (int t = 0; t < NT; ++t) {
+        const int8_t* yq = y[t][i].qs + off;
+        acc[t][0] = iq_acc_i8(acc[t][0], w0, _mm256_loadu_si256((const __m256i*) yq), sc0);
+        acc[t][1] = iq_acc_i8(acc[t][1], w1, _mm256_loadu_si256((const __m256i*) (yq + 32)), sc1);
+    }
+#else
     for (int t = 0; t < NT; ++t) {
         const int8_t* yq = y[t][i].qs + off;
         acc[t][0] = iq_acc(acc[t][0], _mm256_maddubs_epi16(g0, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) yq), s0)), c0);
         acc[t][1] = iq_acc(acc[t][1], _mm256_maddubs_epi16(g1, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) (yq + 32)), s1)), c1);
     }
+#endif
 }
 
 template <int NT, int kAcc>
@@ -557,11 +611,20 @@ inline void row_dot_iq2xs(const uint8_t* row, int nblocks, const block_q8_K* con
                     _mm_shuffle_epi8(scales, _mm_loadu_si128((const __m128i*) k_sc_shuffle + H)));
                 const int off = 128 * jj + 32 * h;
                 const int slot = kAcc == 2 ? (h & 1) : 0;
+#if BASALT_IQ_VNNI_INT8
+                const __m256i w_s8 = _mm256_sign_epi8(g, sgn);
+                const __m256i sc_lo = iq_scale_lo(sc);
+                for (int t = 0; t < NT; ++t) {
+                    const __m256i yv = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + off));
+                    acc[t][slot] = iq_acc_i8(acc[t][slot], w_s8, yv, sc_lo);
+                }
+#else
                 for (int t = 0; t < NT; ++t) {
                     const __m256i yv = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + off));
                     const __m256i ys = _mm256_sign_epi8(yv, sgn);
                     acc[t][slot] = iq_acc(acc[t][slot], _mm256_maddubs_epi16(g, ys), sc);
                 }
+#endif
             }
         }
         const float dx = Exact ? h2f(u16(blk)) : h2f(u16(blk)) * 0.125f;
