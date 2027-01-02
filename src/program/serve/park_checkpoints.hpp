@@ -16,9 +16,11 @@ inline bool park_strides_fit(const core::ConversationCache& cache, size_t image,
     if (held <= room && image <= room - held) return extra <= room - held - image;
     // A prefault reserve can go away before make_room. Do not count a release it might avoid.
     if (!ram_only || cache.prefault_bytes() || !cache.retained_bytes()) return false;
-    const size_t parked = cache.evictable_bytes();
-    if (extra > SIZE_MAX - image || parked > SIZE_MAX - held) return false;
-    return cache.holds(image + extra, held + parked);
+    const size_t dropped = cache.retained_dropped_for(image, held);
+    if (dropped == SIZE_MAX || extra > SIZE_MAX - image) return false;
+    // Only space freed by retained K/V that `image` alone already drops may fund optional strides.
+    const size_t avail = room + dropped;
+    return held <= avail && image + extra <= avail - held;
 }
 
 // What a chain adds to a park: its whole size in the cache's budget, but only the entries and token ids in fresh RAM,
