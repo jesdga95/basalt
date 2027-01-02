@@ -309,6 +309,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
                 if (!r.ok()) why = r.message;
                 return r.ok();
             });
+        if (wgs == WindowGuardStatus::no_scores) return failed(kNoScores);
         if (wgs != WindowGuardStatus::ok) {
             const char* fallback_err = wgs == WindowGuardStatus::script_failed ? "the script filter draw failed"
                                                                                : "the masked draw failed";

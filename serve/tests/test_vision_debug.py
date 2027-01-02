@@ -105,7 +105,7 @@ class VisionDebugTests(unittest.TestCase):
         svc._vision_down = lambda: False
         img = picture(64, 64)
         v.read_video = lambda *_: b"clip"
-        v._encode_video = lambda *_: Media("clip", "abcd", VideoRows(1, 1, [0.0]), b"video")
+        v._encode_video = lambda *_, **__: Media("clip", "abcd", VideoRows(1, 1, [0.0]), b"video")
 
         def encode(src, out):
             if src.read_bytes() != img:

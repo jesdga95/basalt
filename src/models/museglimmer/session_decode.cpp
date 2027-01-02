@@ -27,6 +27,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         cells_valid_ = r.pos + t0 + n;
         for (int i = 0; i < n; ++i) hist_.push_back(r.tokens[t0 + i]);
         head_rows_ = head;
+        batch_logits_ = nullptr;
         if (!want) continue;
         err.clear();
         const int32_t* p = draw(r, t0, head, err, stream_);
@@ -88,6 +89,7 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
         return true;
     }
     head_rows_ = N;
+    batch_logits_ = nullptr;
     err.clear();
     const int32_t* p = draw(r, 0, N, err, stream_, x_->tree + (size_t) kRows * kTreeSlots);
     if (!p) {
@@ -231,6 +233,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         return true;
     }
     stage(v.w.tokens.data(), v.w.rows, 0, v.w.positions.data(), &v);
+    if (!m_.cut().split()) ++sh_->blog_gen;
     if (adapted_) key.push_back(1);
     if (m_.kv_host_vmm()) {
         for (int i = 0; i < v.n; ++i) {
@@ -307,8 +310,19 @@ void Session::batch_take(const model::BatchView& v, int i) {
         else note_commit(*ds_, r.pos, r.n_tokens);   // batch_commit wrote them
     }
     head_rows_ = h;
-    if (h == 0) return;
-    cudaMemcpyAsync(logits_, blog + (size_t) (sg.row0 + sg.rows - h) * V, (size_t) h * V * 4, cudaMemcpyDeviceToDevice, v.stream);
+    if (h == 0) {
+        batch_logits_ = nullptr;
+        return;
+    }
+    const float* src = blog + (size_t) (sg.row0 + sg.rows - h) * V;
+    if (!m_.cut().split()) {
+        batch_logits_ = const_cast<float*>(src);
+        batch_logits_gen_ = sh_->blog_gen;
+        if (r.logits) cudaMemcpyAsync(r.logits, src + (size_t) (h - 1) * V, (size_t) V * 4, cudaMemcpyDeviceToHost, v.stream);
+        return;
+    }
+    batch_logits_ = nullptr;
+    cudaMemcpyAsync(logits_, src, (size_t) h * V * 4, cudaMemcpyDeviceToDevice, v.stream);
     if (r.logits) cudaMemcpyAsync(r.logits, logits_ + (size_t) (h - 1) * V, (size_t) V * 4, cudaMemcpyDeviceToHost, v.stream);
 }
 
@@ -377,7 +391,7 @@ model::Result Session::set_logit_bias(const float* bias) {
 
 model::Result Session::resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
     std::string e;
-    if (row < 0 || row >= head_rows_) return {model::Status::Error, "museglimmer: the row is not in the last window"};
+    if (!active_logits() || row < 0 || row >= head_rows_) return {model::Status::Error, "museglimmer: the row is not in the last window"};
     int32_t t = 0;
     if (!draws_.redraw(head_rows(), row, sampling_, allow_mask, bias, false, pick_, &t, e))
         return {model::Status::Error, "museglimmer: " + e};
@@ -386,7 +400,8 @@ model::Result Session::resample_row(int row, const uint32_t* allow_mask, const f
 }
 
 model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
-    if (row0 < 0 || n < 1 || row0 + n > head_rows_) return {model::Status::Error, "museglimmer: the session keeps the last window's logits only"};
+    if (!active_logits() || row0 < 0 || n < 1 || row0 + n > head_rows_)
+        return {model::Status::Error, "museglimmer: the session keeps the last window's logits only"};
     float* d_out = lp_ + bk::row_logprobs_scratch_floats(n, g_.n_vocab);
     if (draws_.logprobs(head_rows(), row0, n, picks, top, lp_, d_out, pick_, out) != core::HeadDraws::Logprobs::ok)
         return {model::Status::Error, "museglimmer: the log probabilities failed"};
@@ -418,8 +433,9 @@ model::Result Session::set_low_memory(bool, int64_t&) {
 }
 
 model::Result Session::copy_logits(int row, float* out) {
-    if (row < 0 || row >= head_rows_) return {model::Status::Error, "museglimmer: no logits for that row"};
-    if (core::device_copy(out, logits_ + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
+    const float* lg = active_logits();
+    if (!lg || row < 0 || row >= head_rows_) return {model::Status::Error, "museglimmer: no logits for that row"};
+    if (core::device_copy(out, lg + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
         return {model::Status::Error, "museglimmer: copying the logits failed"};
     return {};
 }

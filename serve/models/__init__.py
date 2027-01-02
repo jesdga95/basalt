@@ -126,6 +126,10 @@ class Dialect:
         """The text that opens a call to tool `name` (None: any tool), for a forced tool choice."""
         raise NotImplementedError
 
+    def required_opening(self, tools: list[dict], encode) -> str:
+        """The opening when the grammar requires a call and the model chooses among several tools."""
+        return self.forced_opening(None)
+
     def unguarded_opening(self, name: str, tools: list[dict]) -> str:
         """The opening for a named tool when no grammar constrains the continuation."""
         return self.forced_opening(name)

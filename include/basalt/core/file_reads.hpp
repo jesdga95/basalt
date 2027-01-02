@@ -39,7 +39,8 @@ public:
     /// `fd` identifies the open pack and supplies reads through the file cache. `path` names it in diagnostics.
     /// `Use` is for a file whose reads the cache has the room to keep: around it, every read goes to the disk.
     bool open(const std::string& path, int fd, std::string& err,
-              platform::FileCache cache = platform::FileCache::Bypass);
+              platform::FileCache cache = platform::FileCache::Bypass,
+              platform::ReadScheduling scheduling = platform::ReadScheduling::Automatic);
     bool is_open() const { return thread_.joinable(); }
     /// Whether the reads go around the file cache: as `open` asked (the reads are asynchronous either way);
     /// a file that refused the direct open reads through `fd`.

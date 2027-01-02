@@ -43,10 +43,11 @@ FileReads::~FileReads() {
     platform::free_aligned(stage_);
 }
 
-bool FileReads::open(const std::string& path, int fd, std::string& err, platform::FileCache cache) {
+bool FileReads::open(const std::string& path, int fd, std::string& err, platform::FileCache cache,
+                     platform::ReadScheduling scheduling) {
     fd_ = fd;
     std::string why;
-    if (direct_.open(path, why, kReaders, cache, fd)) {
+    if (direct_.open(path, why, kReaders, cache, fd, scheduling)) {
         large_ = direct_.prefers_large_reads();
         piece_ = large_ ? kLargePiece : kPiece;
         depth_ = large_ ? kLargeDepth : kDepth;
