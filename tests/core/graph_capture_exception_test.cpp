@@ -83,6 +83,37 @@ int main() {
           "record after a throwing body");
     check(reg.size() == 1, "the second record is cached");
 
+    // A CUDA error left by the body also abandons the capture exactly once.
+    check(!reg.record(LayerType::GDN, 3, [&] {
+        memset_body(stream, d_x);
+        cudaDeviceProp prop{};
+        (void) cudaGetDeviceProperties(&prop, n);
+    }, err), "record rejects the body's CUDA error");
+    check(cudaPeekAtLastError() == cudaSuccess, "cleanup left no CUDA error");
+    check(reg.record(LayerType::GDN, 3, [&] { memset_body(stream, d_x); }, err),
+          "retry after the body's CUDA error");
+
+    // Invalidating capture makes end itself fail. Consume that error before destruction
+    // so a second EndCapture in the destructor would be visible.
+    {
+        CapturedGraph invalid;
+        check(invalid.begin(stream, err), "begin before invalidation");
+        check(cudaStreamSynchronize(stream) != cudaSuccess, "invalidate capture");
+        (void) cudaGetLastError();
+        check(!invalid.end(stream, err), "end rejects invalidated capture");
+        (void) cudaGetLastError();
+    }
+    check(cudaPeekAtLastError() == cudaSuccess, "no second end after invalidation");
+    check(reg.record(LayerType::GDN, 4, [&] { memset_body(stream, d_x); }, err),
+          "record after invalidation");
+
+    // An invalidating call inside the body also makes the destructor's EndCapture fail.
+    check(!reg.record(LayerType::GDN, 5, [&] { (void) cudaStreamSynchronize(stream); }, err),
+          "record rejects an invalidating body");
+    check(cudaPeekAtLastError() == cudaSuccess, "abandoning invalid capture left no CUDA error");
+    check(reg.record(LayerType::GDN, 5, [&] { memset_body(stream, d_x); }, err),
+          "retry after an invalidating body");
+
     cudaFree(d_x);
     cudaStreamDestroy(stream);
     return fails ? 1 : 0;
