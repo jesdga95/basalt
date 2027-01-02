@@ -27,7 +27,7 @@ void check(bool ok, const std::string& what, const std::string& got = "") {
 // The stand-in: `--serve ok` logs a warning and an error line, then serves; `--serve die` logs an error line and exits;
 // `--serve lossy` starts as an engine with --route-tail-skip 7 does. `--serve continuous` serves requests in slot 0.
 int stand_in(const std::string& mode) {
-    if (mode == "continuous") {
+    if (mode == "continuous" || mode == "windows") {
         std::printf("INFO batch_slots=1 continuous=1\nREADY 4096 stop\n");
         std::fflush(stdout);
         int run = 0;
@@ -42,7 +42,10 @@ int stand_in(const std::string& mode) {
             // A missed CRLF terminator must fail the test instead of waiting for a BDONE that never comes.
             if (++run == 3) std::printf("BADM 0 0\r\nERR read past BADM\n");
             else if (line.rfind("BGEN 0 1 ", 0) == 0) std::printf("BADM 0 0\n");
-            else std::printf("BADM 0 1\nBT 0 8\nBT 0 9\nBDONE 0 3 stop 20.0 0 2 2%s\n", run == 1 ? " 27 30 4" : "");
+            else if (mode == "windows") {
+                // Nine logged windows, including the suffix. EOS cuts the final emission short.
+                std::printf("BADM 0 1\nBT 0 8 9 10 11 12 13 14 15\nBDONE 0 9 stop 20.0 1 170 9\n");
+            } else std::printf("BADM 0 1\nBT 0 8\nBT 0 9\nBDONE 0 3 stop 20.0 0 2 2%s\n", run == 1 ? " 27 30 4" : "");
             std::fflush(stdout);
         }
         return 0;
@@ -115,7 +118,7 @@ int main(int argc, char** argv) {
         if (argc >= 4 && std::strcmp(argv[2], "windows") == 0) {
             for (int i = 4; i + 1 < argc; ++i)
                 if (std::strcmp(argv[i], "--draft-log") == 0) std::filesystem::copy_file(argv[3], argv[i + 1]);
-            return stand_in("continuous");
+            return stand_in("windows");
         }
         return stand_in(argv[2]);
     }
