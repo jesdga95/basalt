@@ -266,8 +266,30 @@ class Parts(unittest.TestCase):
                 return b""
             return read(path, off, size, buf)
 
-        with mock.patch.object(M, "_chunk_read_back", mismatch), self.assertRaisesRegex(OSError, "read back"):
-            M.split_in_place(str(self.one), LIMIT, chunk=MIB)
+        with mock.patch.object(M, "_chunk_read_back", mismatch):
+            for _ in range(2):
+                with self.assertRaisesRegex(OSError, "read back"):
+                    M.split_in_place(str(self.one), LIMIT, chunk=MIB)
+                self.assertTrue(self.one.exists())
+                self.assertTrue(self.one.with_suffix(".split").exists())
+        self.check_sections(M.split_in_place(str(self.one), LIMIT, chunk=MIB)[0])
+
+    def test_resume_retries_first_header_sync_before_readback(self):
+        sync = M._sync
+        original = M._read_head(str(self.one))
+
+        def fail_header_sync(f):
+            if Path(f.name) == self.one and M._read_head(f.name) != original:
+                raise OSError("header sync failed")
+            sync(f)
+
+        with mock.patch.object(M, "_sync", fail_header_sync):
+            with self.assertRaisesRegex(OSError, "header sync failed"):
+                M.split_in_place(str(self.one), LIMIT, chunk=MIB)
+            with mock.patch.object(M, "_check_first_header") as check:
+                with self.assertRaisesRegex(OSError, "header sync failed"):
+                    M.split_in_place(str(self.one), LIMIT, chunk=MIB)
+                check.assert_not_called()
         self.assertTrue(self.one.exists())
         self.assertTrue(self.one.with_suffix(".split").exists())
         self.check_sections(M.split_in_place(str(self.one), LIMIT, chunk=MIB)[0])

@@ -765,6 +765,11 @@ def _split_in_place(path, limit, chunk, journal, state):
             with open(path, "r+b", buffering=0) as src:
                 _finish_header(src, expected)
         else:
+            # A complete header can still be cached if the writer stopped
+            # between writing it and syncing it. Rename follows a successful sync.
+            if not renamed:
+                with open(path, "r+b", buffering=0) as src:
+                    _sync(src)
             _check_first_header(actual[0], expected)
         if not renamed and path != first:
             linked = False
