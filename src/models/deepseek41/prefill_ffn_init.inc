@@ -230,6 +230,9 @@ void PrefillFfnImpl::detach() {
         stq_reads_.wait(ignored);
     }
     primed_.clear();
+    forget_rows();   // the next prompt bound to this workspace may be another slot's
+    nx_layer_ = -1;  // a read that ended between two layers left copies ahead and their times behind
+    for (AheadTimes& t : nx_times_) t.layer = -1;
     if (copy_) cudaStreamSynchronize(copy_);
     for (auto ev : file_free_)
         if (ev) cudaEventSynchronize(ev);

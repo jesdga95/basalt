@@ -184,8 +184,11 @@ def engine_echo(engine):
         if any(getattr(e, "known_ctx", 0) > 0 and not getattr(e, "loading", False)
                and not getattr(e, "unloaded", False) and end_pos > getattr(e, "log_ready_pos", 0) for e in engines):
             out = getattr(sys.stdout, "_stream", sys.stdout)
-            out.write(text.rstrip() + "\n")
-            out.flush()
+            try:
+                out.write(text.rstrip() + "\n")
+                out.flush()
+            except OSError:                             # the terminal is gone: the tail still has the rest to add
+                pass
 
     return echo_engine_line
 
