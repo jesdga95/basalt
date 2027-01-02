@@ -45,13 +45,22 @@ void check_split(const std::string& dir, const std::string& file, int total_laye
     std::vector<std::pair<int32_t, int32_t>> pairs;
     int64_t slots = 0;
     std::string rerr;
-    if (ec || !basalt::core::read_expert_profile(basalt::core::FileRange{path, 0, bytes}, total_layers, n_expert,
-                                                 pairs, slots, rerr)) {
+    const basalt::core::FileRange range{path, 0, bytes};
+    if (ec || !basalt::core::read_expert_profile(range, total_layers, n_expert, pairs, slots, rerr)) {
         ++fails;
         std::printf("FAIL %s reads via read_expert_profile (%dx%d): %s\n", file.c_str(), total_layers, n_expert,
                     rerr.c_str());
         return;
     }
+    // The loader consumes the pairs alone. Reordering them must also update the inverse table in the file.
+    std::vector<int32_t> expected((size_t) total_layers * n_expert, -1), stored(expected.size());
+    for (size_t i = 0; i < pairs.size(); ++i) {
+        const auto [layer, expert] = pairs[i];
+        expected[(size_t) layer * n_expert + expert] = (int32_t) i;
+    }
+    const uint64_t table = 5 * sizeof(uint32_t) + pairs.size() * 2 * sizeof(uint16_t);
+    check(basalt::core::read_range_at(range, table, stored.data(), stored.size() * sizeof(int32_t), rerr) &&
+              stored == expected, (file + ": the stored ranks match the order of the pairs").c_str());
     using basalt::core::build_expert_rank;
     std::vector<int32_t> full;
     std::string err;
@@ -127,6 +136,8 @@ int main(int argc, char** argv) {
         check_split(argv[1], "hy4flash-42x512.prof", 41, 512, 21);     // 41 MoE layers, no card runs none
         check_split(argv[1], "hy41flash-42x512.prof", 41, 512, 21);
         check_split(argv[1], "deepseek41-40x384.prof", 40, 384, 20);
+        check_split(argv[1], "qwen4exp-48x512.prof", 48, 512, 24);
+        check_split(argv[1], "qwen4exp-48x512-mixed.prof", 48, 512, 24);
     }
 
     std::printf(fails == 0 ? "shipped_profiles ok\n" : "shipped_profiles FAILED\n");

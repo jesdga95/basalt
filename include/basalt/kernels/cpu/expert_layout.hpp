@@ -36,6 +36,12 @@ struct ExpertLayout {
         const size_t i = (size_t) layer;
         return i < expert_bytes.size() && !expert_bytes[i].empty();
     }
+    /// Whether every expert of every layer has the same size, so a slot takes any layer's expert.
+    bool one_blob_size() const {
+        for (int64_t l = 0; l < n_layers; ++l)
+            if (has_per_expert(l) || blob_bytes(l) != blob_bytes(0)) return false;
+        return true;
+    }
     uint64_t blob_offset(int64_t layer, int64_t expert) const {
         if (has_per_expert(layer)) return layer_offset(layer) + expert_off[(size_t) layer][(size_t) expert];
         return layer_offset(layer) + (uint64_t) expert * blob_bytes(layer);

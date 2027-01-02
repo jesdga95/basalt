@@ -28,6 +28,7 @@
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "context.hpp"
+#include "models/qwen4exp/cli/default_profile.hpp"
 #include "basalt/models/qwen4exp/adapters.hpp"
 #include "elastic_plan.hpp"
 #include "late_bytes.hpp"
@@ -398,7 +399,8 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
     const core::Json& meta = k.mf.meta();
     if (o.expert_profile.empty()) {
         const std::string key = cli::profile_key(meta);
-        const std::string prof = platform::install_root() + "/data/profiles/" + key + ".prof";
+        const std::string prof = platform::install_root() + "/data/profiles/" +
+                                 cli::default_profile(key, o.gpus.mode == program::GpuMode::One, kernels::cpu::expert_layout());
         uint64_t prof_bytes = 0;
         if (!key.empty() && platform::file_size(prof, prof_bytes) && prof_bytes > 0) k.profile = prof;
     }

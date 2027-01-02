@@ -23,6 +23,7 @@
 #include "pipe_batch_gate.hpp"
 #include "../../../program/generate/run.hpp"
 #include "models/qwen4exp/adapter.hpp"
+#include "models/qwen4exp/cli/default_profile.hpp"
 #include "models/qwen4exp/cli/kv_batch.hpp"
 #include "models/qwen4exp/meta.hpp"
 
@@ -36,6 +37,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     basalt::core::ModelSources srcs;
     basalt::core::ModelFile model_file;
     bool dense_pack = false;   // no routed experts: none of the expert tiers, cache, pool or peers exist
+    std::string shipped_key;   // the pack's profile key when the start reads the engine's own expert profile
     bool a3b_pack = false;     // Qwen4-35B-A3B's shape: its own default VRAM reserve
     {
         std::string merr;
@@ -132,8 +134,10 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             const std::string miss = basalt::core::missing_shipped_profile(basalt::platform::install_root() + "/data/profiles", cli::shipped_profiles(key));
             if (!miss.empty()) return fatal_start_error(miss);
             const std::string prof = basalt::platform::install_root() + "/data/profiles/" + key + ".prof";
-            if (!key.empty() && basalt::platform::file_size(prof, prof_bytes) && prof_bytes > 0) o.expert_profile = prof;
-            else {
+            if (!key.empty() && basalt::platform::file_size(prof, prof_bytes) && prof_bytes > 0) {
+                o.expert_profile = prof;
+                shipped_key = key;
+            } else {
                 // serving runs every window through the verifier, which reads the VRAM expert tier the profile fills
                 if (o.serve)
                     return fatal_start_error("no expert profile for " + (key.empty() ? std::string("this model") : key + " (" + prof + ")") +
@@ -422,6 +426,10 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         if (!layout_ok) {
             return fatal_start_error(err);
         }
+        if (!shipped_key.empty())
+            o.expert_profile = basalt::platform::install_root() + "/data/profiles/" +
+                               cli::default_profile(shipped_key, o.gpus.mode == basalt::program::GpuMode::One,
+                                                    basalt::kernels::cpu::expert_layout());
         // Every layer's formats must have GPU expert kernels and a prompt-path dequantizer, checked here, before
         // anything is allocated: an unsupported type would otherwise fail from inside the first verify window or leave
         // the prompt path's fp16 buffer unwritten.
