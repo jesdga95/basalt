@@ -471,6 +471,7 @@ private:
     std::set<uint64_t> direct_;                        // the shapes whose first window has run
     std::set<uint64_t> nocapture_;                     // the shapes whose graph found no device memory: direct until the next request
     std::map<uint64_t, std::vector<SplitGraph>> split_graphs_;   // [split] by window shape, including the optional head
+    std::map<uint64_t, std::vector<core::CapturedGraph>> tensor_graphs_;   // [tensor] by window shape, a graph a card
     const int32_t* staged_h_ = nullptr;                // the last stage's tokens and positions (pinned)
     const model::BatchView* view_ = nullptr;
     float* logits_ = nullptr;
