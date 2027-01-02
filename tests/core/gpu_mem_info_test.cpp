@@ -1,5 +1,4 @@
-// tests/core/gpu_mem_info_test.cpp - an integrated GPU's free memory as a plan may spend it (CPU only: the arithmetic of
-// integrated_free_bytes, carveout_integrated_memory, and unified_pool_available, no GPU, no file).
+// tests/core/gpu_mem_info_test.cpp - spendable memory on integrated and discrete GPUs (CPU-only arithmetic).
 #include "basalt/core/gpu_mem_info.hpp"
 
 #include <cstdint>
@@ -139,6 +138,22 @@ int main() {
     // nvml_free above total: clamped to total before subtracting reserve
     check(paged_free_after_reserve((size_t) gib(20), (size_t) gib(20), card_total, res_700) == card_total - res_700,
           "WDDM nvml_free above total is clamped to total");
+
+    // A process can still back fresh pages when its budget is below the card's reserve.
+    constexpr size_t mib = 1u << 20;
+    constexpr size_t reserve = 728 * mib;
+    check(paged_free_after_reserve(415 * mib, 1180 * mib, card_total, reserve) == 159 * mib,
+          "415 MiB runtime permits 100 MiB of fresh pages and at most 159 MiB");
+    check(paged_free_after_reserve(321 * mib, 1073 * mib, card_total, reserve) == 65 * mib,
+          "321 MiB runtime leaves exactly 65 MiB for fresh pages");
+    check(paged_free_after_reserve(255 * mib, 1180 * mib, card_total, reserve) == 0,
+          "runtime below the stall floor refuses growth");
+    check(paged_free_after_reserve(256 * mib, 1180 * mib, card_total, reserve) == 0,
+          "runtime at the stall floor refuses growth");
+    check(paged_free_after_reserve(415 * mib, reserve, card_total, reserve) == 0,
+          "physical free at the reserve refuses growth");
+    check(paged_free_after_reserve(415 * mib, reserve + 1, card_total, reserve) == 1,
+          "only the byte above the physical reserve is spendable");
 
     std::printf("gpu_mem_info_test: %d checks passed\n", checks);
     return 0;

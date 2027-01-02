@@ -137,8 +137,12 @@ struct BatchScratch {
         std::vector<Item> items;
     } hist;
     cudaEvent_t stage_ev[kStage] = {};
-    uint8_t** row_kv = nullptr;           // device [KV then index per sparse layer, then MTP KV][kBatchCap]
-    uint8_t** row_kv_h = nullptr;         // pinned [kStage][...]: its staging
+    uint8_t** row_kv = nullptr;                  // device [KV then index per sparse layer, then MTP KV][kBatchCap]
+    uint8_t** row_kv_h = nullptr;                // pinned [kStage][...]: its staging
+    const uint8_t** row_tail_data = nullptr;     // device [sparse attention layers + the MTP block][kBatchCap]: per-row VRAM cache data
+    const uint8_t** row_tail_data_h = nullptr;   // pinned [kStage][...]: its staging
+    int32_t** row_tail_tags = nullptr;           // device [sparse attention layers + the MTP block][kBatchCap]: per-row VRAM cache tags
+    int32_t** row_tail_tags_h = nullptr;         // pinned [kStage][...]: its staging
     GdpSeg* gseg = nullptr;               // device [kWindowSegsMax]: the segments' DeltaProduct buffers
     GdpSeg* gseg_h = nullptr;             // pinned [kStage][kWindowSegsMax]
     uint8_t* seg_of = nullptr;            // device [kBatchCap]: each row's segment index
@@ -271,6 +275,9 @@ public:
     bool idle_kept() const { return idle_kept_; }
     void clear_idle_kept() { idle_kept_ = false; }
     uint64_t idle_kept_pool_bytes() const { return idle_kept_ ? pk_.pool_held() : 0; }
+    uint64_t shared_kv_bytes() const { return pk_.shared_bytes(); }
+    uint64_t kv_backing_bytes() const { return pk_.backing(); }
+    uint64_t unique_kv_backing(std::unordered_set<unsigned long long>& seen) const { return pk_.unique_backing(seen); }
     uint64_t release_idle_kv_locked();
     void kv_room_take() override;
     std::string kv_pool_line() const override;
@@ -305,6 +312,7 @@ public:
     // session_mtp.cpp
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override;
+    std::optional<bool> last_drafts_drawn() const override { return m_.tp2() ? (rec_valid_ && rec_drawn_) : false; }
     /// The slots' drafts in one chain, a row a slot (the window kernels: each row's picks are its own chain's).
     model::Result draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
                               int count) override;
@@ -370,6 +378,7 @@ private:
     }
     // session_state.cpp
     bool evict_graphs(int64_t keep_keys = -1);
+    bool clear_tail_tags();
     // session.cpp
     void* alloc(size_t bytes, bool& ok);
     bool settle(int64_t pos, std::string& err);
@@ -378,6 +387,12 @@ private:
     /// pool or the card is short (nothing changed).
     bool ensure(int64_t positions, bool& refused, std::string& err, bool* host_pressure = nullptr);
     model::Result ensured(int64_t positions);
+    /// Privatize the write range before discarding any stale read-only suffix. Replacement bypasses MTP settlement.
+    bool privatize(int64_t pos, int64_t end, bool& refused, std::string& err, bool trim_tail = true, bool replacing = false);
+    model::Result privatized(int64_t pos, int64_t end, bool trim_tail = true);
+    bool run_kv_vram(const std::function<uint64_t()>& need_fn,
+                     const std::function<bool(uint64_t, bool&, std::string&)>& op, const std::string& label,
+                     bool& refused, std::string& err, bool* host_pressure = nullptr);
     int64_t keys_of(int64_t last) const;
     // session_forward.cpp
     void stage(Work& w, const int32_t* tokens, int rows, int64_t pos0);
@@ -412,7 +427,7 @@ private:
                    bool keys_only, bool xq = false, int state = -1);
     void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out);
     void experts_beside(Work& w, int rows);
-    void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool beside = false);
+    void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool beside = false, bool behind = false);
     void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const BlockWeights* next = nullptr,
                     bool overlap = false);
     const int32_t* moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);

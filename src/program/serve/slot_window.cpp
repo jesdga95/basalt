@@ -114,8 +114,10 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
             const int k = sl.sfx->propose(lookup - 1, sl.sbuf.data());
             w.match = sl.sfx->last_match();
             const bool allow_override = lone_round && w.match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || sl.n_dr == 0 || sl.dprob[0] < 0.85f);
+            const bool guard_lookup = basalt::spec::SuffixDrafter::lookup_needs_guard(
+                !greedy, sp.draw_drafts, sl.dr_drawn.has_value(), sl.dr_drawn.value_or(true));
             if (k > 0 && basalt::spec::SuffixDrafter::lookup_adopt_allowed(
-                             sl.n_dr, sl.sbuf[0], sl.n_dr > 0 ? sl.dr[0] : -1, allow_override, !greedy)) {
+                             sl.n_dr, sl.sbuf[0], sl.n_dr > 0 ? sl.dr[0] : -1, allow_override, guard_lookup)) {
                 const bool parts = greedy && is_tree && !std::equal(sl.sbuf.begin(), sl.sbuf.begin() + std::min(k, sl.n_dr), sl.dr);
                 const int neural_n = std::min(sampled_req ? std::min(sl.n_dr_neural, sl.n_dr) : sl.n_dr, most - 1);
                 const basalt::spec::DraftPolicy::Pick pk = own > 0 || is_tree
@@ -201,7 +203,11 @@ bool Runtime::slot_window_finish(int b, SlotWin& w) {
         }
         w.drafting = r.ok();
     }
-    return slot_window_end(b, w);
+    // Count through the draft read unless this window finishes the slot: BDONE needs its lookups before it prints.
+    if (w.fin != nullptr) stats_lookups_end();
+    if (!slot_window_end(b, w)) return false;
+    if (w.fin == nullptr) stats_lookups_end();
+    return true;
 }
 
 // The window's accepted drafts, grammar, logprobs and tokens; the rows it keeps (w.kept); whether drafts follow (w.want).
@@ -309,6 +315,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
                 if (!r.ok()) why = r.message;
                 return r.ok();
             });
+        if (wgs == WindowGuardStatus::no_scores) return failed(kNoScores);
         if (wgs != WindowGuardStatus::ok) {
             const char* fallback_err = wgs == WindowGuardStatus::script_failed ? "the script filter draw failed"
                                                                                : "the masked draw failed";
@@ -354,6 +361,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     stats_window(b, T - 1, std::max(0, emit_a), emitted);
     sl.n_dr = 0;
     sl.n_dr_neural = 0;
+    sl.dr_drawn = std::nullopt;
     w.a = a;
     w.line = line;
     w.fin = fin;
@@ -484,6 +492,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
             emit_err("%s", r.message.c_str());
             return false;
         }
+        sl.dr_drawn = s.last_drafts_drawn();
         sl.n_dr_neural = sl.n_dr;
         gap_work_ms += std::chrono::duration<double, std::milli>(Clock::now() - draft0).count();
         // a lone slot as the solo loop: confident drafts that re-enter text the conversation holds go on from it (prompt lookup)
@@ -508,6 +517,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
     } else {
         sl.n_dr = 0;   // drafts are the next window's only: a round that drafted nothing leaves none behind
         sl.n_dr_neural = 0;
+        sl.dr_drawn = std::nullopt;
     }
     // The policy's lesson for this window, as the solo loop's observe_policy takes it. A window whose launch the lookup
     // skipped is a lookup window too and must reach the rate, or the rate freezes at the value that started the skipping
@@ -558,12 +568,12 @@ void Runtime::end_slot(int b, const char* fin) {
     if (sl.gate) sl.gate.reset();   // a gate stream that did not finish whole (cancelled): its scored rows are already written
     for (const std::string& l : gaps.take_lines()) basalt::log::raw_text(l);   // the last gap warning lines first
     if (const std::string sum = gaps.take_request_summary(b); !sum.empty()) basalt::log::raw_text(sum);
-    // the request's expert lookups (hits, lookups, offloaded): the windows it ran in, shared ones counted for each slot
+    // The tally includes any decode window at admission. Shared rounds count their lookups for each slot.
     const SlotTally* tl = stats.slot(b);
     const LookupCounts lc = tl != nullptr ? tl->look : LookupCounts{};
     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
     std::printf("BDONE %d %lld %s %.1f %lld %lld %lld %lld %lld %lld %lld\n", b, (long long) sl.produced, fin, ms,
-                (long long) sl.drafts_accepted, (long long) sl.drafts_offered, (long long) sl.windows,
+                (long long) sl.drafts_accepted, (long long) sl.drafts_offered, (long long) (sl.admission_windows + sl.windows),
                 (long long) lc.hits, (long long) lc.lookups, (long long) lc.offloaded, (long long) lc.files);
     if (sl.decode_timing && sl.windows > 0) {
         const auto& timing = *sl.decode_timing;
@@ -590,7 +600,7 @@ void Runtime::end_slot(int b, const char* fin) {
                           sl.sum_prompt.c_str(), (long long) sl.produced, all_ms, all_ms > 0 ? 1000.0 * sl.produced / all_ms : 0.0,
                           (long long) (sl.sum_drafts_accepted + sl.drafts_accepted), (long long) (sl.sum_drafts_offered + sl.drafts_offered),
                           sl.checks.size(), std::strcmp(fin, "cancel") == 0 ? " (cancelled)" : "");
-        log_expert_counts(sl.sum_hits + lc.hits, sl.sum_lookups + lc.lookups, sl.sum_offloaded + lc.offloaded);
+        log_expert_counts(lc.hits, lc.lookups, lc.offloaded);
     }
     const bool was_swapped = sl.swapped;
     // A swapped slot's cells are in RAM already: keep its conversation in the RAM tier so a request ended with `room`
@@ -669,6 +679,8 @@ void Runtime::drop_slot(int b) {
     sl.decode_only = false;
     sl.neutral_snap.reset();
     slot_session(b).set_adapter(0);
+    if (conversations) conversations->limit_reuse(0, &slot_session(b));
+    limit_disk_prefix(b, 0);
     slot_session(b).kv_trim(0);
     if (b == 0 && slot0_solo()) clear_solo_book();
 }

@@ -600,6 +600,11 @@ int main(int argc, char** argv) {
 
                 if (grouped) {
                     tail_pool.warm_clear();
+                    tail_pool.warm_start();
+                    if (tail_pool.idle_finish(&tail_pool)) {
+                        std::printf("FAIL: empty warm_start launched idle work\n");
+                        ++bad;
+                    }
                     for (int rep = 0; rep < 64; ++rep) tail_pool.warm_expert(tf, tblob.data());
                     tail_pool.warm_start();
                     std::this_thread::sleep_for(std::chrono::milliseconds(10));

@@ -9,6 +9,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 
@@ -403,6 +404,86 @@ class TrunkBf16ConvertTest(unittest.TestCase):
 
     def test_the_metadata_names_the_trunk(self):
         self.assertIn("BF16", self.meta["checkpoint"]["bf16_projections"])
+
+
+@needs_regex
+class TrunkBf16RestoreTest(unittest.TestCase):
+    """Repeated in-process calls switching between BF16 and Q8_0 trunks must not leak global LAYER state."""
+
+    PROJECTIONS = ("blk.0.attn_q.weight", "blk.1.attn_k_conv_proj.weight", "blk.2.attn_output.weight")
+    LAYER_Q8_KEYS = tuple(k for k, (_, form, _) in I._BASE_LAYER.items() if form == "Q8")
+
+    def tearDown(self):
+        I.set_trunk_bf16(False)
+
+    def test_set_trunk_bf16_true_then_false_restores_layer(self):
+        base_before = dict(I._BASE_LAYER)
+        with self.assertRaises(TypeError):
+            I._BASE_LAYER["attn.wq_du.weight"] = ("attn_q.weight", "BF16", "id")
+        self.assertEqual(I.LAYER, base_before)
+
+        I.set_trunk_bf16(True)
+        for key in self.LAYER_Q8_KEYS:
+            self.assertEqual(I.LAYER[key][1], "BF16", key)
+        self.assertEqual(I.LAYER["attn.k_sconv.weight"][1], "F32")
+        self.assertEqual(I.LAYER["controllers.attn.down_weight"][1], "BF16")
+        self.assertEqual(dict(I._BASE_LAYER), base_before)
+
+        I.set_trunk_bf16(False)
+        self.assertEqual(I.LAYER, base_before)
+        for key in self.LAYER_Q8_KEYS:
+            self.assertEqual(I.LAYER[key][1], "Q8", key)
+        self.assertEqual(dict(I._BASE_LAYER), base_before)
+
+    def test_build_true_then_false_in_process_writes_q8_0(self):
+        import checkpoint as C
+        import convert as conv
+
+        def args(ckpt: Path, out: Path, trunk_bf16: bool):
+            return types.SimpleNamespace(checkpoint=str(ckpt), out=str(out), name=None, workers=1, force=True,
+                                         dflash2=None, trunk_bf16=trunk_bf16)
+
+        def read_pack(path: Path):
+            mf = ModelFile(str(path))
+            return json.loads(mf.read("meta"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "ckpt"
+            ckpt.mkdir()
+            Fixture(ckpt)
+            base_before = dict(I._BASE_LAYER)
+
+            out_bf16 = Path(tmp) / "bf16.basalt"
+            out_q8 = Path(tmp) / "q8.basalt"
+            out_q8_after_global = Path(tmp) / "q8-after-global.basalt"
+
+            I.build(args(ckpt, out_bf16, True), conv.Job, conv.fingerprint, conv.die)
+            self.assertEqual(I.LAYER, base_before)
+            meta_bf16 = read_pack(out_bf16)
+            for name in self.PROJECTIONS:
+                self.assertEqual(meta_bf16["tensors"][name]["type"], "BF16", name)
+            self.assertIn("BF16", meta_bf16["checkpoint"]["bf16_projections"])
+
+            I.build(args(ckpt, out_q8, False), conv.Job, conv.fingerprint, conv.die)
+            self.assertEqual(I.LAYER, base_before)
+            meta_q8 = read_pack(out_q8)
+            for name in self.PROJECTIONS:
+                self.assertEqual(meta_q8["tensors"][name]["type"], "Q8_0", name)
+            self.assertIn("Q8_0", meta_q8["checkpoint"]["bf16_projections"])
+
+            ck = C.Checkpoint(ckpt, side={"mtp.safetensors": "mtp."})
+            I.set_trunk_bf16(True)
+            for name in self.PROJECTIONS:
+                self.assertEqual(I.Plan(ck).tensors[name].type_name, "BF16", name)
+            I.build(args(ckpt, out_q8_after_global, False), conv.Job, conv.fingerprint, conv.die)
+            meta_q8_after = read_pack(out_q8_after_global)
+            for name in self.PROJECTIONS:
+                self.assertEqual(meta_q8_after["tensors"][name]["type"], "Q8_0", name)
+            self.assertIn("Q8_0", meta_q8_after["checkpoint"]["bf16_projections"])
+            I.set_trunk_bf16(False)
+            for name in self.PROJECTIONS:
+                self.assertEqual(I.Plan(ck).tensors[name].type_name, "Q8_0", name)
+            self.assertEqual(dict(I._BASE_LAYER), base_before)
 
 
 @needs_regex

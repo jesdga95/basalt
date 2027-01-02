@@ -133,11 +133,11 @@ _BACKTICK_RUN = re.compile(r"`+")
 
 
 class CodeTracker:
-    """What the answer text that has gone out leaves open: a code fence, the current line, the backtick runs of the
-    current paragraph, whether the current line is inside an indented code block, and the double quotes of the finished
-    lines. A tag opening inside code is a quoted example, text."""
+    """What the answer text that has gone out leaves open: a code fence, the current line, the open backtick run length
+    of the current paragraph, whether the current line is inside an indented code block, and the double quotes of the
+    finished lines. A tag opening inside code is a quoted example, text."""
 
-    fence, par_runs, par_open = "", 0, False
+    fence, par_open_len, par_open = "", 0, False
     _line_parts: list[str] | None = None
     _prev_blank, _indented = False, False
     fence_inherited = False       # the fence is the thinking's, still open where the answer began
@@ -170,22 +170,22 @@ class CodeTracker:
         self.fence = self.fence if keep_fence else ""
         self.fence_inherited = bool(self.fence)
         self._line_parts = []
-        self.par_runs, self.par_open = 0, False
+        self.par_open_len, self.par_open = 0, False
         self._prev_blank, self._indented = False, False
         self.block_cont = False
         self.dquotes = 0
 
     def _snap(self) -> tuple:
-        return (self.fence, self.line, self.par_runs, self.par_open, self._prev_blank, self._indented,
+        return (self.fence, self.line, self.par_open_len, self.par_open, self._prev_blank, self._indented,
                 self.fence_inherited, self.block_cont, self.dquotes)
 
     def _restore(self, snap: tuple) -> None:
-        self.fence, self.line, self.par_runs, self.par_open, self._prev_blank, self._indented, \
+        self.fence, self.line, self.par_open_len, self.par_open, self._prev_blank, self._indented, \
             self.fence_inherited, self.block_cont, self.dquotes = snap
 
     def _track(self, text: str) -> str:
-        """Follow the answer text that has gone out: the open code fence (``` or ~~~), the current line, the runs of
-        backticks the current paragraph holds, whether the run that opened the last one ended its line, and the
+        """Follow the answer text that has gone out: the open code fence (``` or ~~~), the current line, any open
+        inline backtick span length (`par_open_len`) and whether its opening run ended its line (`par_open`), and the
         unescaped double quotes of the finished lines. Returns the text."""
         if "\n" not in text:
             if text:
@@ -228,20 +228,25 @@ class CodeTracker:
                     opener = len(s) - len(s.lstrip(s[0]))
                     if (s[0] * 3) not in s[opener:]:
                         self.fence, self.fence_inherited = s[0] * opener, False
-            elif s[:3] in ("```", "~~~"):
+                        self.par_open_len, self.par_open = 0, False
+            elif s[:3] in ("```", "~~~") and (s[0] * 3) not in s[len(s) - len(s.lstrip(s[0])):]:
                 run = len(s) - len(s.lstrip(s[0]))
-                if (s[0] * 3) not in s[run:]:
-                    self.fence, self.fence_inherited = s[0] * run, False
+                self.fence, self.fence_inherited = s[0] * run, False
+                self.par_open_len, self.par_open = 0, False
             elif not s:
-                self.par_runs, self.par_open = 0, False   # a paragraph ends here
+                self.par_open_len, self.par_open = 0, False   # a paragraph ends here
             elif "`" in line:
-                # The runs of backticks pair up across the paragraph, and a span stays open only while the run that
-                # opened it ENDED its line ("wrapped `example"). A run with text after it is a stray character:
-                # counting every backtick of the paragraph read each later line as inline code and hid a real call.
-                runs = self._backtick_runs(line)
-                self.par_runs += runs
-                if runs:                                  # a line without backticks does not move the last run
-                    self.par_open = line.endswith("`")
+                # CommonMark inline code spans match closing backtick runs strictly by length (e.g. ``a ` b``). A span
+                # stays open across lines only while the run that opened it ENDED its line ("wrapped `example"); a
+                # stray backtick with text after it does not hide a later call.
+                start_len = self.par_open_len
+                if start_len and not self.par_open:
+                    # A possible stray can pair with the next run on a later line, but must not
+                    # absorb the opener of a different-length span on that line.
+                    first = _BACKTICK_RUN.search(line)
+                    if first.end() - first.start() != start_len:
+                        start_len = 0
+                self.par_open_len, self.par_open = self._scan_backticks(line, start_len, self.par_open)
             if self.fence_inherited and s:
                 # a line of the block the answer picked up, or a line of the answer's own prose: only the first
                 # lets a bare marker behind it close the thinking's block
@@ -262,10 +267,22 @@ class CodeTracker:
             buf_parts.append(tail)
         return text
 
-    @staticmethod
-    def _backtick_runs(line: str) -> int:
-        """How many runs of backticks the line holds: "a `b` c" has two, "``x``" has two, "``x" has one."""
-        return len(_BACKTICK_RUN.findall(line)) if "`" in line else 0
+    @classmethod
+    def _scan_backticks(cls, line: str, open_len: int = 0, opened_at_eol: bool = False) -> tuple[int, bool]:
+        """Scan `line` in O(N) for CommonMark inline backtick runs starting from `(open_len, opened_at_eol)`.
+        Closing runs match strictly by length (`length == open_len`)."""
+        if "`" not in line:
+            return open_len, opened_at_eol
+        n = len(line)
+        for m in _BACKTICK_RUN.finditer(line):
+            length = m.end() - m.start()
+            if open_len == 0:
+                open_len = length
+                opened_at_eol = (m.end() == n)
+            elif length == open_len:
+                open_len = 0
+                opened_at_eol = False
+        return open_len, opened_at_eol
 
     def _in_indented_block(self) -> bool:
         """The current line is part of an indented code block: four spaces or a tab, after a blank line or another such line."""
@@ -277,10 +294,9 @@ class CodeTracker:
         it is the model's own."""
         if (fences and self.fence and not self.fence_inherited) or self._in_indented_block():
             return True
-        line_runs = self._backtick_runs(self.line)
-        if self.par_runs % 2 == 1 and self.par_open:
-            return line_runs % 2 == 0
-        return line_runs % 2 == 1
+        start_len = self.par_open_len if self.par_open else 0
+        open_len, _ = self._scan_backticks(self.line, start_len, self.par_open)
+        return open_len > 0
 
 def ends_in_a_quote(parser) -> bool:
     """The answer so far ends just inside a quote the model opened: one quote character whose count on its line is
@@ -297,8 +313,13 @@ def ends_in_a_quote(parser) -> bool:
     quote = line[-1]
     if len(line) - len(line.rstrip(quote)) != 1:
         return False                                          # ``` or "" is no opening quote
+    if quote == "`":
+        par_open = getattr(parser, "par_open", False)
+        start_len = getattr(parser, "par_open_len", 0) if par_open else 0
+        open_len, opened_at_eol = CodeTracker._scan_backticks(line, start_len, par_open)
+        return open_len == 1 and opened_at_eol
     before = line[-2:-1]
-    if quote != "`" and (before in (".", "!", "?") or before.isdigit()):
+    if before in (".", "!", "?") or before.isdigit():
         return False                                          # it closes the sentence's quote, or marks a measure
     if (quote == '"' and before not in (*_QUOTE_OPENERS, "=", ",")
             and (getattr(parser, "dquotes", 0) + len(_DQUOTE.findall(line))) % 2 == 0):
