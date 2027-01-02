@@ -178,19 +178,29 @@ bool SessionRuntime::next_batch_window() {
     for (int b = 0; b < (int) bs.size(); ++b)
         if (bs[(size_t) b].active) order.push_back(b);
     std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return bs[(size_t) a].t0 < bs[(size_t) b].t0; });
+    bool landed = false;   // a pipelined job landed in this pass: its slots are not backed for a next window
+    // Any card-1 mutation (KV growth / expert-tier shrink or lend, idle park + kv_room_take reclaim/grow, swap_in
+    // restore, or slot drop) must wait for an in-flight split-pipeline stage 1 on card 1 to finish first.
+    const auto drain_for_card1 = [&]() -> bool {
+        if (!pipeline_inflight()) return true;
+        if (!drain_split_pipeline()) return false;
+        landed = true;
+        return true;
+    };
     for (const int b : order) {   // preempted slots resume oldest first; a younger one waits behind an older one
         BSlot& sl = bs[(size_t) b];
         if (!sl.swapped) continue;
         if (sl.stop) {   // a stopped request ends without coming back (end_slot drops its swapped state and cache)
+            if (!drain_for_card1()) return false;
             end_slot(b, "cancel");
             continue;
         }
+        if (!drain_for_card1()) return false;
         if (!swap_in(b)) continue;   // a younger (smaller) one may still fit: do not wait behind it
     }
     std::vector<uint8_t> was = std::move(pool_ready_);
     pool_ready_.assign(bs.size(), 1);
     int ready = 0, newest = -1, newest_swapped = -1;
-    bool landed = false;   // a pipelined job landed in this pass: its slots are not backed for a next window
     for (const int b : order) {
         if (pipeline_slot_inflight(b)) {   // already backed before stage 0 and currently running on card 1
             ++ready;
@@ -205,16 +215,26 @@ bool SessionRuntime::next_batch_window() {
             continue;
         }
         const int64_t want = std::min<int64_t>(sl.p + sessions_[(size_t) b]->max_window(), o.max_context);
-        basalt::model::Result r = pool_back(b, want, true, false, 0, /*decode_window=*/true);
+        if (pipeline_inflight() &&
+            (!sessions_[(size_t) b]->kv_backed(want) ||
+             pool_yield_will_park(b, want, true, 0, /*decode_window=*/true))) {
+            if (!drain_for_card1()) return false;
+        }
+        // The idle deadline or free bytes can change after the probe. While stage 1 is live, only
+        // advance the already-backed window. Defer parking and any pressure recovery until a drain.
+        basalt::model::Result r;
+        if (pipeline_inflight()) {
+            r = sessions_[(size_t) b]->kv_back(want);
+            if (r.status == basalt::model::Status::Refused && !drain_for_card1()) return false;
+        }
+        if (!pipeline_inflight()) r = pool_back(b, want, true, false, 0, /*decode_window=*/true);
         // swap preemption: the newest running slot (younger than this one) gives its pages back, until this one fits
         for (auto it = order.rbegin(); r.status == basalt::model::Status::Refused && !r.host_pressure && it != order.rend() && *it != b; ++it) {
             const BSlot& y = bs[(size_t) *it];
             if (!y.active || y.swapped) continue;
             // a job in flight on the split pipeline lands before a running slot gives its pages up: the job may hold that slot
-            bool job_in_flight = false;
-            for (int s = 0; s < (int) bs.size() && !job_in_flight; ++s) job_in_flight = pipeline_slot_inflight(s);
-            if (!drain_split_pipeline()) return false;
-            landed = landed || job_in_flight;
+            const bool job_in_flight = pipeline_inflight();
+            if (!drain_for_card1()) return false;
             if (job_in_flight) {   // the landed job may have freed the room: ask again before a running slot is swapped out
                 r = pool_back(b, want, true, false, 0, /*decode_window=*/true);
                 if (r.status != basalt::model::Status::Refused || r.host_pressure) continue;

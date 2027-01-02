@@ -346,6 +346,15 @@ model::Result Session::kv_back(int64_t positions) {
     return {};
 }
 
+bool Session::kv_backed(int64_t positions) const {
+    const int64_t p = std::min<int64_t>(positions, m_.context());
+    for (int c = 0; c < m_.cut().cards(); ++c) {
+        const core::PooledKv& pk = pooled_[(size_t) c];
+        if (!pk.usable() || pk.growth(p) > 0 || pk.host_growth(p) > 0) return false;
+    }
+    return true;
+}
+
 // a slot that holds nothing gives back its rings, logits and window graphs (their memory is counted in the pool's)
 void Session::clear_graphs() {
     graphs_.clear();

@@ -190,8 +190,11 @@ Flow Runtime::dispatch() {
             }
             if (!next_batch_window()) return Flow::error;
             if (park_pool_active()) shed_if_low();
-            // a slot that ended its request has its last figures out with its BDONE
-            stats_tick(active != (size_t) std::count_if(bs.begin(), bs.end(), [](const BSlot& b) { return b.active; }));
+            // a slot that ended its request has its last figures out with its BDONE; while stage 1 is in flight on
+            // card 1, batch_round() ticks stats in the idle window between wait_stage1() and launch() instead
+            const bool ended = active != (size_t) std::count_if(bs.begin(), bs.end(), [](const BSlot& b) { return b.active; });
+            if (!pipeline_inflight()) stats_tick(ended);
+            else gaps_flush();
             if (!batch_on()) {
                 stats_peer_slots();
                 slot_session(0).between_requests();

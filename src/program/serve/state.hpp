@@ -637,6 +637,8 @@ public:
     /// One window of every ready active slot: the windows share batch_rows() rows, each group runs as one batch
     /// (decode_batch) or a lone window (decode_window), then every slot takes its tokens and drafts its next window.
     bool batch_round();
+    /// True while a card-1 stage-1 microbatch is currently executing in the split-pipeline worker thread.
+    bool pipeline_inflight() const;
     /// True while active slot `b` is currently executing card-1 stage 1 in the split-pipeline worker thread.
     bool pipeline_slot_inflight(int b) const;
     /// Completes any in-flight card-1 stage-1 microbatch (accept, kept, draft, emit) before control boundaries.

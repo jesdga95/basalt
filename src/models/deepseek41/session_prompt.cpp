@@ -281,6 +281,13 @@ model::Result Session::kv_back(int64_t positions) {
     return {model::Status::Error, e};
 }
 
+bool Session::kv_backed(int64_t positions) const {
+    if (positions > m_.context()) return false;
+    for (int c = 0; c < nc_; ++c)
+        if (!op_[(size_t) c] || !op_[(size_t) c]->kv_backed(positions)) return false;
+    return true;
+}
+
 // The prompt path's workspaces and the expert tier share the card. The tier opens first; the workspaces size to
 // the free memory beside it. Once a prompt has run they are released and the tier takes the memory as extra slots,
 // which it gives back before the next prompt allocates them again.

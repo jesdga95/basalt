@@ -776,6 +776,7 @@ private:
     bool slot_restore_begin(int b, std::string& e);
     int fold_selftest(const std::vector<Session*>& ss);   ///< slot check build (fold_selftest.cpp)
     basalt::model::Result slot_kv_back(int b, int64_t positions, bool allow_reloan = false);
+    bool slot_kv_backed(int b, int64_t positions);
     void slot_kv_trim(int b, int64_t positions);
     bool trims_due() const;
     void trims_due_apply();

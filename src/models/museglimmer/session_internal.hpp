@@ -335,6 +335,7 @@ public:
     int64_t idle_copy_limit() const override { return m_.sessions() > 1 ? kRows : 0; }   // (and prompt_fold_at)
     model::Result copy_idle_end(ModelSession& from, int64_t positions) override;
     model::Result kv_back(int64_t positions) override;
+    bool kv_backed(int64_t positions) const override;
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
     int kv_fits_after(int64_t positions, const ModelSession& freed) override;

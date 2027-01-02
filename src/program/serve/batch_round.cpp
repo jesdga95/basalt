@@ -138,6 +138,10 @@ struct Runtime::SplitPipe {
 
 void Runtime::SplitPipeDeleter::operator()(SplitPipe* p) const { delete p; }
 
+bool Runtime::pipeline_inflight() const {
+    return split_pipe_ && split_pipe_->has_inflight();
+}
+
 bool Runtime::pipeline_slot_inflight(int b) const {
     return split_pipe_ && split_pipe_->slot_inflight(b);
 }
@@ -395,6 +399,25 @@ bool Runtime::batch_round() {
             if (!slot_window_end(job.slots[k], job.wins[k])) return false;
         return true;
     };
+    // Hands off `next` to card 1 after `done` has finished stage 1 and accept_job. Card 1 is idle here, so periodic
+    // stats_tick (which reads card 1's ExpertTier / ExpertMap) and any slot completion (end_slot -> drop_slot /
+    // kv_trim(0) / restore_slot_checkpoint) run safely before `next` launches on card 1.
+    const auto hand_off_next = [&](SplitPipeJob& done, DraftPlan& dp, std::unique_ptr<SplitPipeJob> next) -> bool {
+        bool any_fin = false;
+        for (size_t k = 0; k < done.wins.size(); ++k)
+            if (done.wins[k].fin != nullptr) { any_fin = true; break; }
+        if (done.ss[0]->split_pipeline_draft_on_stage1() || any_fin) {
+            if (!draft_and_end_job(done, dp, /*card1_busy=*/false)) return false;
+            stats_tick(any_fin);
+            stats_lookups_begin();
+            split_pipe_->launch(std::move(next));
+            return true;
+        }
+        stats_tick(false);
+        stats_lookups_begin();
+        split_pipe_->launch(std::move(next));
+        return draft_and_end_job(done, dp, /*card1_busy=*/true);
+    };
 
     // Steady-state split-pipeline continuation: an earlier microbatch is already running stage 1 on card 1.
     if (split_pipe_ && split_pipe_->has_inflight()) {
@@ -403,9 +426,8 @@ bool Runtime::batch_round() {
         for (int b = 0; b < (int) bs.size(); ++b) {
             if (split_pipe_->slot_inflight(b)) continue;
             if (bs[(size_t) b].active && bs[(size_t) b].stop) {
-                end_slot(b, "cancel");
-                std::fflush(stdout);
-                continue;
+                // Drain card 1 before end_slot -> drop_slot / kv_trim(0) / restore_slot_checkpoint can touch it.
+                return drain_split_pipeline();
             }
             if (bs[(size_t) b].active && slot_ready(b)) {
                 avail.push_back(b);
@@ -436,15 +458,7 @@ bool Runtime::batch_round() {
                 if (!r0.ok()) return failed(r0.message);
                 DraftPlan dp;
                 if (!accept_job(*prev, dp)) return false;
-                if (prev->ss[0]->split_pipeline_draft_on_stage1()) {
-                    if (!draft_and_end_job(*prev, dp, /*card1_busy=*/false)) return false;
-                    stats_lookups_begin();
-                    split_pipe_->launch(std::move(next_job));
-                    return true;
-                }
-                stats_lookups_begin();
-                split_pipe_->launch(std::move(next_job));
-                return draft_and_end_job(*prev, dp, /*card1_busy=*/true);
+                return hand_off_next(*prev, dp, std::move(next_job));
             }
             const int total_act = (int) avail.size() + (int) split_pipe_->cur->slots.size();
             std::vector<SlotWin> wins;
@@ -471,15 +485,7 @@ bool Runtime::batch_round() {
                 if (!r0.ok()) return failed(r0.message);
                 DraftPlan dp;
                 if (!accept_job(*prev, dp)) return false;
-                if (prev->ss[0]->split_pipeline_draft_on_stage1()) {
-                    if (!draft_and_end_job(*prev, dp, /*card1_busy=*/false)) return false;
-                    stats_lookups_begin();
-                    split_pipe_->launch(std::move(next_job));
-                    return true;
-                }
-                stats_lookups_begin();
-                split_pipe_->launch(std::move(next_job));
-                return draft_and_end_job(*prev, dp, /*card1_busy=*/true);
+                return hand_off_next(*prev, dp, std::move(next_job));
             }
         }
         // Fallback / drain: finish the in-flight microbatch cleanly and end the round. The landed slots have moved past the
@@ -533,15 +539,7 @@ bool Runtime::batch_round() {
             if (!r0b.ok()) return failed(r0b.message);
             DraftPlan dp;
             if (!accept_job(*done_a, dp)) return false;
-            if (done_a->ss[0]->split_pipeline_draft_on_stage1()) {
-                if (!draft_and_end_job(*done_a, dp, /*card1_busy=*/false)) return false;
-                stats_lookups_begin();
-                split_pipe_->launch(std::move(job_b));
-                return true;
-            }
-            stats_lookups_begin();
-            split_pipe_->launch(std::move(job_b));
-            return draft_and_end_job(*done_a, dp, /*card1_busy=*/true);
+            return hand_off_next(*done_a, dp, std::move(job_b));
         }
         // the model's work between rounds (an adaptive tier follows what the slots route), as before a batch round's windows
         if (const basalt::model::Result r = slot_session(act[0]).round_begin((int) act.size()); !r.ok()) {
@@ -643,15 +641,7 @@ bool Runtime::batch_round() {
             if (!r0b.ok()) return failed(r0b.message);
             DraftPlan dp;
             if (!accept_job(*done_a, dp)) return false;
-            if (done_a->ss[0]->split_pipeline_draft_on_stage1()) {
-                if (!draft_and_end_job(*done_a, dp, /*card1_busy=*/false)) return false;
-                stats_lookups_begin();
-                split_pipe_->launch(std::move(job_b));
-                return true;
-            }
-            stats_lookups_begin();
-            split_pipe_->launch(std::move(job_b));
-            return draft_and_end_job(*done_a, dp, /*card1_busy=*/true);
+            return hand_off_next(*done_a, dp, std::move(job_b));
         }
     }
 
