@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -142,6 +143,30 @@ class DSparkValidationTest(unittest.TestCase):
         with patch.object(deepseek41, "check_dspark_tensors", side_effect=change_drafter):
             with self.assertRaisesRegex(ConvertError, "DSpark input changed during preflight"):
                 convert_splice.dspark_source(self.draft, {}, dry=True)
+
+    def preflight_with_path_stat(self, stat):
+        self.write_header()
+        with patch.object(deepseek41, "check_dspark_tensors"), patch.object(convert_splice.Path, "stat", stat):
+            convert_splice.dspark_source(self.draft, {}, dry=True)
+
+    def test_preflight_rejects_replaced_drafter(self):
+        """The path names another file by the end: shown by its stat, as Windows does not replace an open file."""
+        other = self.draft.with_name("other.gguf")
+        other.write_bytes(b"other")
+        info = other.stat()
+        with self.assertRaisesRegex(ConvertError, "DSpark input changed during preflight"):
+            self.preflight_with_path_stat(lambda path, **kwargs: info)
+
+    def test_preflight_accepts_another_ctime_for_the_path(self):
+        """As on Windows, where a path's st_ctime is its creation and a descriptor's the last change."""
+        real = convert_splice.Path.stat
+
+        def stat(path, **kwargs):
+            info = real(path, **kwargs)
+            fields = {k: getattr(info, k) for k in dir(info) if k.startswith("st_")}
+            return SimpleNamespace(**{**fields, "st_ctime_ns": info.st_ctime_ns - 10**9})
+
+        self.preflight_with_path_stat(stat)
 
     def test_accepts_mxfp4_iq2_and_per_stage_mixed_formats(self):
         for types in (("MXFP4",) * 3, ("IQ2_XXS",) * 3, ("MXFP4", "IQ2_XXS", "MXFP4")):
