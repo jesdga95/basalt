@@ -208,6 +208,36 @@ bool uniform(Pack& pack, float* rows, bool spill) {
     return true;
 }
 
+bool mixed_spill(float* rows) {
+    Pack pack;
+    CHECK(pack.write(true));
+    pack.spec.diag_tier_vram = 24;
+    pack.spec.diag_tier_ram = 12;
+    auto tier = std::make_unique<core::ExpertTier>(pack.spec);
+    CHECK(open(*tier, {}, rows) && tier->reads_open() && tier->main_card_homes() == 24);
+    std::string err;
+    core::ExpertTier::Lookup lk;
+    // Fill the retained large slots with small hot experts. The displaced large homes still need those slots.
+    for (int l = 0; l < kLayers; ++l)
+        for (int32_t e = 1; e < 24; e += 2) CHECK(tier->lookup(l, &e, 1, lk, err));
+    CHECK(tier->lend_bytes(tier->mapped_base() * 2 / 3, false, 0, 0, true));
+    CHECK(!tier->homes_whole() && tier->slots() > 0);
+    // The planner allows one spare large slot. Two large promotions would exceed that slack.
+    const int32_t large[] = {24, 26};
+    CHECK(tier->ram_blob(0, large[0]) && tier->ram_blob(0, large[1]));
+    for (int t = 0; t < 32; ++t) {
+        tier->begin_token(1);
+        tier->pump(0, 0);
+        CHECK(tier->lookup(0, large, 2, lk, err) && tier->await_reads(err));
+        tier->promote(0, lk);
+        tier->mark_gap(nullptr);
+        tier->pump(-1, 3);
+    }
+    tier->settle();
+    CHECK(tier->reclaim(err, true) && tier->homes_whole());
+    return pack.verify(*tier);
+}
+
 bool mixed(float* rows) {
     Pack pack;
     CHECK(pack.write(true));
@@ -247,7 +277,7 @@ int main() {
     float* rows = nullptr;
     if (cudaMallocHost((void**) &rows, 2 * kDim * sizeof(float)) != cudaSuccess) return 1;
     Pack pack;
-    const bool ok = pack.write(false) && uniform(pack, rows, false) && uniform(pack, rows, true) && mixed(rows);
+    const bool ok = pack.write(false) && uniform(pack, rows, false) && uniform(pack, rows, true) && mixed(rows) && mixed_spill(rows);
     cudaFreeHost(rows);
     return ok ? 0 : 1;
 }

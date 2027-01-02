@@ -13,7 +13,7 @@ namespace basalt::models::qwen4exp::serve {
 /// The encoder's arena grows with merged tokens, including its weights and aligned work buffers.
 /// Zero means even the smallest image is over budget.
 template<class ArenaBytes>
-int tensor_image_tokens(uint64_t free_bytes, int min_tokens, int max_tokens, ArenaBytes arena_bytes) {
+int image_tokens_for_bytes(uint64_t free_bytes, int min_tokens, int max_tokens, ArenaBytes arena_bytes) {
     int lo = min_tokens, hi = max_tokens;
     if (arena_bytes(lo) > free_bytes) return 0;
     while (lo < hi) {
@@ -49,6 +49,16 @@ inline bool pair_worth_staging(int a, int b, int64_t attached, int64_t auxiliary
 inline basalt::vision::Geometry image_geometry(basalt::vision::Geometry geo, int limit) {
     if (limit > 0) geo.max_tokens = std::min(geo.max_tokens, limit);
     return geo;
+}
+
+/// Fit to the processor first. Rounding to whole patches can already have brought its canvas within
+/// the cache limit. If it is still too large, fit from the source dimensions to avoid rounding twice.
+inline basalt::vision::Size cache_image_size(int w, int h, const basalt::vision::Geometry& geo, int limit) {
+    const auto normal = basalt::vision::fit_size(w, h, geo);
+    const int stride = geo.patch * geo.merge;
+    if (limit > 0 && stride > 0 && (normal.w / stride) * (normal.h / stride) > limit)
+        return basalt::vision::fit_size(w, h, image_geometry(geo, limit));
+    return normal;
 }
 
 /// Why an image of `need` encoder bytes, `k` slots by `cache_slots_for`, does not fit the `room` slots that can be

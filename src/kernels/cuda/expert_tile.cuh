@@ -61,12 +61,12 @@ struct Cfg {
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return ptx::smem_u32(p); }
 
 __device__ __forceinline__ uint64_t evict_first_policy() { return ptx::evict_first_policy(); }
-// (the 8-byte copy takes no L2 cache hint: the hinted form traps on sm_120)
+// (the 8-byte copy takes no eviction policy: its L2::cache_hint form traps on sm_120)
 __device__ __forceinline__ void cp_async8(void* dst, const void* src, uint64_t pol) {
     (void) pol;
-    ptx::cp_async_ca_8(dst, src);
+    ptx::cp_async_ca_8_l2_128(dst, src);
 }
-__device__ __forceinline__ void cp_async16(void* dst, const void* src) { ptx::cp_async_cg_16(dst, src); }
+__device__ __forceinline__ void cp_async16(void* dst, const void* src) { ptx::cp_async_cg_16_l2_128(dst, src); }
 __device__ __forceinline__ void cp_async16_ef(void* dst, const void* src, uint64_t pol) {
     asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;"
                  ::"r"(smem_u32(dst)), "l"(src), "l"(pol) : "memory");
@@ -176,6 +176,7 @@ struct Plan {
     const int32_t* n_groups = nullptr;
     const int32_t* dst = nullptr;
     const int32_t* tok = nullptr;
+    bool one_tile = false;   ///< every non-empty group has at most TT entries (tile index == group index)
 };
 
 /// Work item `item` of a grid of tiles x nblk: its group, first entry and entries (group -1: past the call's tiles).
@@ -205,7 +206,27 @@ __device__ __forceinline__ void find_tile(const Plan& P, int tile, int* s_t) {
             s_t[2] = min(TT, cnt - u * TT);
         }
         before += __shfl_sync(0xffffffffu, inc, 31);
+        if (before > tile) break;
     }
+}
+
+template<int TT>
+__device__ __forceinline__ void resolve_tile(const Plan& P, int tile, int* s_t) {
+    if (P.one_tile) {
+        if ((threadIdx.x & 31) == 0) {
+            const int ng = *P.n_groups;
+            if (tile < ng) {
+                const int e0 = P.start[tile];
+                s_t[0] = tile;
+                s_t[1] = e0;
+                s_t[2] = P.start[tile + 1] - e0;
+            } else {
+                s_t[0] = -1;
+            }
+        }
+        return;
+    }
+    find_tile<TT>(P, tile, s_t);
 }
 
 /// The work of one item: the staged chunks' products, kept in acc. GU: smem rows [0, ROWS / 2) are gate rows i0.., the
@@ -326,7 +347,7 @@ __device__ __forceinline__ void gate_up_item(const Plan& P, const NativeExpertLa
         pdl_wait();   // the plan
         pdl_launch_dependents();
     }
-    if (threadIdx.x < 32) find_tile<C::TT>(P, tile, s_t);
+    if (threadIdx.x < 32) resolve_tile<C::TT>(P, tile, s_t);
     __syncthreads();
     const int gi = s_t[0];
     if (gi < 0) return;
@@ -413,7 +434,7 @@ __device__ __forceinline__ void down_item(const Plan& P, const NativeExpertLayou
     __shared__ int s_nfin;
     const int ncb = (int) L.n_embd / kTicketCh;
     const int tid = threadIdx.x;
-    if (tid < 32) find_tile<C::TT>(P, tile, s_t);   // the plan came before gate/up
+    if (tid < 32) resolve_tile<C::TT>(P, tile, s_t);   // the plan came before gate/up
     __syncthreads();
     const int gi = s_t[0];
     if (gi < 0) return;
@@ -510,6 +531,9 @@ __global__ void __launch_bounds__(C::NT, 2) down_kernel(Plan P, NativeExpertLayo
 }
 
 /// Tiles a call of `pairs` entries over at most `groups` groups can have.
-constexpr int max_tiles(int pairs, int groups, int tt) { return (pairs + tt - 1) / tt + (pairs < groups ? pairs : groups); }
+constexpr int max_tiles(int pairs, int groups, int tt, int max_group = 0) {
+    const int g = pairs < groups ? pairs : groups;
+    return (max_group > 0 && max_group <= tt) ? g : (pairs + tt - 1) / tt + g;
+}
 
 }  // namespace basalt::kernels::xt

@@ -92,6 +92,7 @@ For a separate reasoning channel, try `"low"` and validate the answer before par
 
 Images need `--vision dynamic` (`basalt serve` starts with vision off). Each image takes 64 to 16,384 merged tokens
 (the processor's `longest_edge` is 16,777,216 pixels). The encoder releases its workspace between requests.
+The following limits apply to still images only.
 
 - In [tensor mode](../configuration/gpus.md#tensor-mode) both cards keep their expert weights. The encoder allocates
   free VRAM on the second card for each image. It keeps the vision weights on the card when they fit alongside the
@@ -99,10 +100,12 @@ Images need `--vision dynamic` (`basalt serve` starts with vision off). Each ima
   copying the next layer while the current one runs. This leaves more room for pixels. A larger canvas can take longer
   to encode and add more prompt tokens. If the largest image would not fit at startup, larger images are scaled
   down to what does, and a warning gives that limit in merged tokens and square pixels. Lower `--max-running` or
-  `--max-context` to read them at full size. The limit is set once per start and does not apply to video.
-- Otherwise the encoder borrows expert-cache slots on the main card. It can reclaim spare KV backing while preserving
-  resident tokens and active decode windows. On a layer split it returns the slots before a window reads, and the
-  picture's rows go across both cards.
+  `--max-context` to read them at full size. The limit is set once per start.
+- Otherwise the encoder borrows expert-cache slots on the main card. If the full cache holds only a smaller canvas,
+  a startup warning gives the limit in merged tokens. Only images that exceed it are scaled down. This limit stays
+  fixed across turns. The encoder can reclaim spare KV backing while preserving resident tokens and active decode
+  windows. If the live slots still cannot hold the image, the request fails. On a layer split the encoder returns
+  the slots before a window reads, and the picture's rows go across both cards.
 
 A video takes up to 12,288 merged tokens over all its frames by default (the video processor's own budget), sampled at 2
 frames a second; `--video-max-tokens` sets another budget, up to 262,144. Qwen's long-video setting (`longest_edge`
@@ -135,8 +138,8 @@ bin/basalt serve Qwen4-35B-A3B-NVFP4.basalt --kv int8 --max-context 262144 --ple
   run. The shipped profile (`data/profiles/qwen4exp-40x256.prof`) was learned on that card.
 - **Context:** `--max-context`, default 8,192, up to 1,048,576. `--kv` default `fp16`; `int8` (recommended) or `nvfp4`. At 1,048,576 cells every expert stays in VRAM with `--kv nvfp4` (RTX 5090, NVFP4 pack).
   `--kv-resident N` keeps N cells in VRAM and the rest in pinned RAM ([KV cache formats](#kv-cache-formats)).
-  With `--kv int8` or unquantized `--kv fp16`, `--kv-disk DIR` streams the remaining K/V blocks from disk instead
-  (FP16 blocks are 8192 B, twice the INT8 block). Set `--kv-resident N` explicitly
+  With `--kv int8`, `--kv nvfp4` or unquantized `--kv fp16`, `--kv-disk DIR` streams the remaining K/V blocks from disk
+  instead (INT8 and NVFP4 use one 4096 B sector; FP16 blocks are 8192 B, twice the INT8 block). Set `--kv-resident N` explicitly
   (see the [resident minimum](../configuration/index.md#context-and-kv-cache)) and run one active conversation with
   conversation parking disabled. Split mode is unsupported. With multiple cards in peer mode, use `--no-prompt-split`.
 - **Slots:** one request runs at a time unless `--max-running N` asks for up to 64, each slot's cells and recurrent state
@@ -230,6 +233,13 @@ out of pinned memory during startup, Basalt tries to move the full tables to the
 NVFP4 pack) and retries the failed allocation once. The table values stay the same. It is
 much faster than the MTP on structured output (nearly every draft kept, over 7 tokens a window) and a little slower on prose.
 
+On one card with all experts resident and an INT8 or NVFP4 cache, a short DFlash 2 window can use a spare row to
+verify a second choice. The selector ranks alternatives by joint probability along the proposed prefix,
+with a discount for each extra step. The target evaluates both continuations at the same logical position
+and samples with the usual counter.
+If the alternate wins, its state replaces the corresponding primary row before commit. This applies only while
+attention reads the full prefix. Sparse attention, penalty histories and rejection sampling keep the linear window.
+
 A DMTP drafter joins the same way, as the `dmtp` section (`convert.py --dmtp DIR --into PACK --undo-dir UNDO`), and is then
 the default on one card and beside a peer: the MTP drafts the first token and the DMTP block the rest behind it. `--drafter dflash2` or
 `--drafter mtp` picks another; `--drafter dmtp` is refused with a layer split or `gpu-mode tensor`.
@@ -286,3 +296,9 @@ Concurrent structured-output requests of 4096 tokens each (DFlash 2, `--max-cont
 The cells a little below int8 (prose, C=64 steady, 500K) differ in acceptance, not speed: the time per window is equal or lower.
 
 `--kv-resident N` streams the cache from pinned RAM. With `nvfp4` the streamed cache takes the fused decode prelude and its slots share batch windows (the resolve runs on parallel blocks, PDL-linked), and its output is bitwise the resident cache's. Streamed `nvfp4` on the same card at 32K: structured output 1,152 tok/s against 1,178 resident, and 16 concurrent requests 4,359 against 4,488. At 128K and 500K it is 7 to 9% below resident (the PCIe page copies) and frees 2.7 GiB at 500K. Streamed `fp16` and `k8v4` still take turns.
+
+To check long-context extraction on a running server, run
+`python3 tools/long_extraction.py --base http://127.0.0.1:PORT --tokens 4096 32768`.
+The synthetic bulletins ask for article numbers and approved amounts in English and Brazilian Portuguese.
+Leave room for chat formatting and 240 generated tokens above each target. To compare KV formats, keep the pack,
+expert placement and `--seed` fixed. Match prompt hashes and lengths, then check JSON format errors separately from wrong values.

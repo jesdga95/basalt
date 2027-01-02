@@ -29,7 +29,8 @@ Flow Request::decode_loop(B& b) {
     draft_offered = 0;
     draft_accepted = 0;
     windows = 0;
-    const int64_t row_cap = ppl != nullptr ? b.max_verify_window() : b.max_lookup_window();
+    const int64_t row_cap =
+        ppl != nullptr ? b.max_verify_window() : std::max(b.max_lookup_window(), b.max_greedy_lookup_window());
     const size_t win_cap = (size_t) std::max<int64_t>(row_cap, n - fold_p0);
     window = std::vector<int32_t>(win_cap);
     outv = std::vector<int32_t>(win_cap);
@@ -174,6 +175,10 @@ Flow Request::decode_loop(B& b) {
                     return b.resample_row(row, p, allow_mask, n_words, bias, t, runtime_.err);
                 },
                 [&](int row, std::vector<float>& lg) { return b.copy_logits(row, lg.data()); });
+            if (wgs == WindowGuardStatus::no_scores) {
+                emit_err("%s", kNoScores);
+                return Flow::error;
+            }
             if (wgs != WindowGuardStatus::ok) {
                 const char* fallback_err = wgs == WindowGuardStatus::script_failed ? "the script filter draw failed"
                                                                                    : "the masked draw failed";

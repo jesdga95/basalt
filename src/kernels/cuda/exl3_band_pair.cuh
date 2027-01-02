@@ -111,13 +111,12 @@ template<int N, int W = 16>
 struct FastPairLaneWin {
     static constexpr int TW = N >> 1;
     static constexpr int kind = LaneWin<0, N, W>::kind;
-    // W18 keeps the certified fast paths: N=64 reads two words (one LDS + a warp shuffle, second window is
-    // w[0]); N=48 (Sushi OPT1) keeps both windows in one adjacent word pair {hiB-1, hiB}, two loads and no third
-    // word or 64-bit shift, with window A a direct shift on lanes hiA == hiB - 1; other W18 rates read two or three
-    // words (hi1 - hi0 in {0, 1}) with pure 32-bit funnels. W16 keeps the original four-word path bit-identically.
-    static constexpr bool kOpt = W == 18;
+    // Certified fast paths for W18 and W16: N=64 uses one LDS and a warp shuffle; N=48 (and W16 N=44)
+    // keeps both windows in one adjacent word pair {hi1-1, hi1} (2 LDS instead of 4, bit-identical); all other
+    // KIND=2 rates read three words {hi0, hi0-1, hi1} (3 LDS instead of 4, bit-identical).
+    static constexpr bool kOpt = (W == 18 || W == 16);
     static constexpr bool kPair64 = kOpt && N == 64;
-    static constexpr bool kPair48 = kOpt && N == 48;
+    static constexpr bool kPair48 = (W == 18 && N == 48) || (W == 16 && (N == 44 || N == 48));
     static constexpr int NW = kind == 1 ? 2 : (kPair64 || kPair48) ? 2 : kOpt ? 3 : 4;
     static constexpr uint32_t kMask = (1u << W) - 1u;
     int idx[NW];
@@ -589,6 +588,7 @@ __device__ __forceinline__ void band_pair_cpasync_narrow_low(
         case 32: band_pair_cpasync_narrow_static<32, STAGE_W, 16>(pair_tiles, b0, b1, x, row0, nc, n_in, part0, part1, wsmem, lane, preloaded_stage0); break;
         case 34: band_pair_cpasync_narrow_static<34, STAGE_W, 16>(pair_tiles, b0, b1, x, row0, nc, n_in, part0, part1, wsmem, lane, preloaded_stage0); break;
         case 36: band_pair_cpasync_narrow_static<36, STAGE_W, 16>(pair_tiles, b0, b1, x, row0, nc, n_in, part0, part1, wsmem, lane, preloaded_stage0); break;
+        case 38: band_pair_cpasync_narrow_static<38, STAGE_W, 16>(pair_tiles, b0, b1, x, row0, nc, n_in, part0, part1, wsmem, lane, preloaded_stage0); break;
         case 40: band_pair_cpasync_narrow_static<40, STAGE_W, 16>(pair_tiles, b0, b1, x, row0, nc, n_in, part0, part1, wsmem, lane, preloaded_stage0); break;
         case 42: band_pair_cpasync_narrow_static<42, STAGE_W, 16>(pair_tiles, b0, b1, x, row0, nc, n_in, part0, part1, wsmem, lane, preloaded_stage0); break;
         default: {
@@ -658,6 +658,7 @@ __device__ __forceinline__ void band_pair_high(
                 case 44: band_pair_cpasync_narrow_static<44, STAGE_W, 16>(pair_tiles, b0, b1, x, row0, nc, n_in, part0, part1, wsmem, lane, preloaded_stage0); break;
                 case 46: band_pair_cpasync_narrow_static<46, STAGE_W, 16>(pair_tiles, b0, b1, x, row0, nc, n_in, part0, part1, wsmem, lane, preloaded_stage0); break;
                 case 48: band_pair_cpasync_narrow_static<48, STAGE_W, 16>(pair_tiles, b0, b1, x, row0, nc, n_in, part0, part1, wsmem, lane, preloaded_stage0); break;
+                case 50: band_pair_cpasync_narrow_static<50, STAGE_W, 16>(pair_tiles, b0, b1, x, row0, nc, n_in, part0, part1, wsmem, lane, preloaded_stage0); break;
                 case 52: band_pair_cpasync_narrow_static<52, STAGE_W, 16>(pair_tiles, b0, b1, x, row0, nc, n_in, part0, part1, wsmem, lane, preloaded_stage0); break;
                 case 54: band_pair_cpasync_narrow_static<54, STAGE_W, 16>(pair_tiles, b0, b1, x, row0, nc, n_in, part0, part1, wsmem, lane, preloaded_stage0); break;
                 case 56: band_pair_cpasync_narrow_static<56, STAGE_W, 16>(pair_tiles, b0, b1, x, row0, nc, n_in, part0, part1, wsmem, lane, preloaded_stage0); break;
@@ -772,10 +773,9 @@ __device__ __forceinline__ void exl3_pair_bands_v8_stage(const PairV8Args& a,
                 // The W16 specialization receives high-rate buckets only; low-rate buckets keep the LOW_RATE kernel.
                 band_pair_high<STAGE_W, 16, false>(tiles, n, get_masks, b0, b1, xm, e, nc,
                                                    a.n_in, part[0][warp], part[1][warp], wsmem[warp], lane, pre);
-            } else if (NWARP != 8 && bk.window == cpu::kStqPairW18Window) {
-                band_pair_high<STAGE_W, 18, false>(tiles, n, get_masks, b0, b1, xm, e, nc,
-                                                   a.n_in, part[0][warp], part[1][warp], wsmem[warp], lane, pre);
             } else {
+                // WSPEC == 0 handles mixed low+high W16 buckets (W18 is always split to WSPEC == 18 by the launcher
+                // so carrying both extractors never spills registers on SM120 / CUDA 13.5).
                 band_pair_high<STAGE_W, 16, true>(tiles, n, get_masks, b0, b1, xm, e, nc,
                                                   a.n_in, part[0][warp], part[1][warp], wsmem[warp], lane, pre);
             }
@@ -794,10 +794,9 @@ __device__ __forceinline__ void exl3_pair_bands_v8_stage(const PairV8Args& a,
 
 // Band-pair multi-rate kernel: LOW_RATE=true handles KIND=1 batches (N <= 42) with compact 168-word SMEM stages
 // and hoisted WIDE activation loads; LOW_RATE=false handles high-rate batches up to N=64: WSPEC=18 / 16 are
-// single-window specializations, WSPEC=0 is the mixed-window kernel selecting the block-uniform bucket window.
-// At eight warps the launcher separates W18, so WSPEC=0 only combines low and high W16 rates.
+// single-window specializations, and WSPEC=0 combines low and high W16 rates (W18 is always split to WSPEC=18).
 template<int NWARP, bool LOW_RATE, int WSPEC = 0>
-__global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 6 : (NWARP == 5 ? 4 : 3))
+__global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 6 : (NWARP == 5 || NWARP == 6 ? 4 : 3))
 exl3_pair_bands_v8_kernel(PairV8Args a) {
     __shared__ float part[2][NWARP][8][16];
     __shared__ float stash_r0[LOW_RATE ? NWARP * 256 : 1];
@@ -868,7 +867,7 @@ __device__ __forceinline__ void exl3_pair_bands_v8_dev_stage(const PairV8DevArgs
 }
 
 template<int NWARP>
-__global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 6 : (NWARP == 5 ? 4 : 3))
+__global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 6 : (NWARP == 5 || NWARP == 6 ? 4 : 3))
 exl3_pair_bands_v8_dev_kernel(PairV8DevArgs a) {
     __shared__ float part[2][NWARP][8][16];
     alignas(16) __shared__ uint32_t wsmem[NWARP][2][256];

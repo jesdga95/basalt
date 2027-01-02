@@ -6,6 +6,7 @@
 #include "logprobs.hpp"
 
 #include <algorithm>
+#include <cstring>
 
 namespace basalt::program::serve {
 
@@ -77,11 +78,12 @@ Flow Request::parse() {
         for (;;) {
             while (*endp == ' ') ++endp;
             const char* start = endp;
+            // The first word without '=' may be the whole comma-separated prompt.
+            const size_t eq = std::strcspn(start, " =");
+            if (start[eq] != '=') break;
+            endp += eq + 1;
             while (*endp != '\0' && *endp != ' ') ++endp;
-            if (endp == start) break;
             const std::string tok(start, (size_t) (endp - start));
-            const size_t eq = tok.find('=');
-            if (eq == std::string::npos) { endp = const_cast<char*>(start); break; }
             const std::string key = tok.substr(0, eq);
             const float fv = std::strtof(tok.c_str() + eq + 1, nullptr);
             if (key == "logit_bias") { req_bias_text = tok.substr(eq + 1); req_bias_present = true; }

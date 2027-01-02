@@ -101,10 +101,11 @@ class VisionDebugTests(unittest.TestCase):
         svc = service.Service.__new__(service.Service)
         svc.fifo, svc.images_lock, svc.images_waiting = contextlib.nullcontext(), threading.Lock(), 0
         svc.vision, svc.embeddings, svc.video_max_tokens = v, SimpleNamespace(), 100
+        svc.engine = SimpleNamespace(max_context=4096)
         svc._vision_down = lambda: False
         img = picture(64, 64)
         v.read_video = lambda *_: b"clip"
-        v._encode_video = lambda *_: Media("clip", "abcd", VideoRows(1, 1, [0.0]), b"video")
+        v._encode_video = lambda *_, **__: Media("clip", "abcd", VideoRows(1, 1, [0.0]), b"video")
 
         def encode(src, out):
             if src.read_bytes() != img:

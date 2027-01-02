@@ -64,6 +64,14 @@ With more slots than rows each may take the cap and the windows are packed first
 one for batch windows, whose rounds cost differently. A runtime may hold a slot out of a round (`slot_ready`, Flash-Next's
 elastic KV beside a prompt read); it keeps its place.
 
+With four active slots, single-card Muse Glimmer with NVFP4 weights and KV and a full DFlash block packs up to eight
+rows per slot. With three active slots on the same start, each can use up to ten rows. This keeps both rounds within
+32 rows. A reading slot keeps the ordinary planner.
+
+In a packed round, a slot can skip its next neural draft if a matching suffix of at least 16 committed tokens
+supplies its entire share. A tool grammar must accept every proposed token in a preview that leaves the parse
+state unchanged. The target still verifies each proposed token. Other slots can draft in the same round.
+
 A short text part before a prompt's last token (`Request::kWindowReadMax`, a model with `prompt_fold_window` above 1) is
 read as decode windows of forced rows. A batch admission leaves it to its slot (`BSlot::pend`), so many prompts share
 one pass over the weights. A solo request reads the same windows itself (`read_windows`). When another slot is running
@@ -76,8 +84,9 @@ its solo read's 16) and ask to fold only beside company (`prompt_fold_with_compa
 the server says another request waits (`BGEN ... more=1`) or another slot still reads its prompt, and a request that
 arrives alone reads in one go as before. Only a read that goes to a batch slot folds, and only a prompt that the model's
 own read cuts into windows too (`prompt_fold_read_limit`; Mistral 5 returns the rows its read runs as windows, so a
-longer prompt keeps reading as chunks). A model whose forced rows' picks are never used (`prompt_fold_headless`) asks
-for no head on them, so a window made only of such rows skips the head.
+longer prompt keeps reading as chunks). `prompt_fold_at` answers for the rows themselves (Muse Glimmer reads a chunk's
+first 16 rows as windows, so only a tail that ends among them folds). A model whose forced rows' picks are never used
+(`prompt_fold_headless`) asks for no head on them, so a window made only of such rows skips the head.
 A tail past the turn checkpoint that fits the model's `first_window_rows` (`tail_in_first_window`) is not read apart: the
 first decode window holds it whole, its rows before the last forced and the last one giving the first token.
 
@@ -121,18 +130,21 @@ The session runtime (`session_engine.cpp`) backs a request's prompt and first wi
 active slot's next window before each round (`next_batch_window`). A short pool parks idle conversations first, the longest
 idle first, into the RAM tier (`ConversationCache::put_slot`) or only on disk, else they are dropped; then a batch admission
 answers `BWAIT <slot>` and the server asks again after the next `BDONE`, no admission runs while a slot waits, and a slot
-that cannot grow sits out (`slot_ready`). A request the pool cannot back with nothing running that could give room back
+that cannot grow sits out (`slot_ready`). A parked conversation can extend beyond the KV that the
+admission backed: when its restore is refused and it covers more than half of the prompt, the runtime tries to park eligible
+idle conversations for it, and the admission can answer `BWAIT` too, before the prompt is read from its start. A request the pool cannot back with nothing running that could give room back
 ends with `ERR context_kv_room` and the pool's own reason (`protocol.hpp`), which the server answers as it answers a prompt
 over the context: a 400. When every running slot waits, the newest ends with finish `room` and keeps its
 conversation, which the next round parks. Cached KV also gives way to experts: before a session backs cells, while
 `kv_room_wanted` says experts that gave their room to caches (expert copies, an expert tier's slots) want it, or the grow
 would send some back, idle conversations park the same way and `kv_room_take` puts the experts back on the card; a request's
 start also gives the pool the cells past its prompt and first window. For the experts a conversation leaves only after
-`kParkAfterBusy` seconds of work beside it, or earlier ahead of a cold prompt when keeping it would degrade that prompt
-(`prompt_preempt_wanted`: narrower chunk, cache floor breach, >50% live-cache collapse, or decode-window fallback); one
-no tier keeps stays, and a copy's live source (`park_keep`, including solo slot 0) stays until the copy finishes. Nothing
-parks between backs: an idle conversation stays in VRAM until a back asks for its room, as vLLM's cached blocks go only
-when a new block needs them.
+`kParkAfterBusy` seconds of work beside it (measured against decode busy time during decode windows so a long prefill
+does not stall the following decode), or earlier ahead of a cold prompt when keeping it would degrade that prompt
+(`prompt_preempt_wanted`: narrower chunk, cache floor breach, >50% live-cache collapse, or decode-window fallback); one no
+tier keeps stays after its first refusal (dropped after `kDropRefusedAfterBusy` s of busy pressure while experts stay short),
+and a copy's live source (`park_keep`, including solo slot 0) stays until the copy finishes. Nothing parks between backs: an
+idle conversation stays in VRAM until a back asks for its room, as vLLM's cached blocks go only when a new block needs them.
 
 With `--kv-pool full|N` (the server's `kv-pool` entry key) a floor of the
 pool is held from start. One `core::KvReservoir` per card sits under `SharedKvPool`: `PooledKv::back` and `trim` pass it to
@@ -345,10 +357,11 @@ rows.
 
 - **Kernel parity:** each segment-aware kernel against the same segments run one call each, bitwise
   (`<model>_kernels_parity`).
-- **Batch check** (`--diag-batch-check`, `model/batch_check.hpp`): through the session interface only, windows of 1 to 3
-  rows of each session alone from a fresh start (the prompt read again from position 0, twice: a session that does not repeat
-  itself alone is reported, since its bits depend on its history), then the same windows with every session started fresh and
-  batched in order, in reverse order and in pairs; every row's pick and each window's logits bitwise the alone run's. A
+- **Batch check** (`--diag-batch-check`, `model/batch_check.hpp`): through the session interface only, each
+  session runs windows of one to three rows up to its own draft limit. With drafting off it runs one row per window.
+  Each session runs alone twice, reading the prompt from position 0 each time. The check reports any session whose
+  results differ between these two runs. It then repeats the same windows with all sessions starting fresh and batched
+  in order, in reverse order and in pairs. Every pick and each window's logits must match the solo run bit for bit. A
   window is compared only with one that followed the same windows: a session's state moves with each window it runs, so a
   solo window and a batch window run one after the other on the same state are not comparable.
   The control pass reruns the company pass from a fresh start and must match it bitwise: it shows a late commit.

@@ -450,6 +450,164 @@ int main() {
         CHECK(!own_buffers_fit(1000, 0, 1001));   // one byte over, with no reserve
         CHECK(!own_buffers_fit(0, 0, 1));         // nothing free and no reserve
     }
+    // landed prefix from recorded batches: whole batches only, and never overflows near SIZE_MAX
+    {
+        CHECK(loan_return_landed_entries(0, 0) == 0);
+        CHECK(loan_return_landed_entries(5, 0) == 0);
+        CHECK(loan_return_landed_entries(0, 1) == 0);
+        CHECK(loan_return_landed_entries(1, 1) == 1);
+        CHECK(loan_return_landed_entries(2, 1) == 1);
+        CHECK(loan_return_landed_entries(0, kLoanReturnBatch) == 0);
+        CHECK(loan_return_landed_entries(1, kLoanReturnBatch) == kLoanReturnBatch);
+        CHECK(loan_return_landed_entries(2, kLoanReturnBatch) == kLoanReturnBatch);
+        const size_t n = 3 * kLoanReturnBatch + 2;
+        CHECK(loan_return_landed_entries(0, n) == 0);
+        CHECK(loan_return_landed_entries(1, n) == kLoanReturnBatch);
+        CHECK(loan_return_landed_entries(2, n) == 2 * kLoanReturnBatch);
+        CHECK(loan_return_landed_entries(3, n) == 3 * kLoanReturnBatch);
+        CHECK(loan_return_landed_entries(4, n) == n);
+        CHECK(loan_return_landed_entries(SIZE_MAX, n) == n);
+        CHECK(loan_return_landed_entries(SIZE_MAX - 1, SIZE_MAX) == SIZE_MAX);
+        const size_t full = SIZE_MAX / kLoanReturnBatch;
+        CHECK(loan_return_landed_entries(full, SIZE_MAX) == full * kLoanReturnBatch);
+        CHECK(loan_return_landed_entries(full + 1, SIZE_MAX) == SIZE_MAX);
+    }
+    // retaining lent slots below a new live count drops unmapped tail slots and clears an empty loan's chunk
+    {
+        std::vector<LentEntry> lent = {{1, 5}, {2, 10}, {3, -1}, {4, 15}};
+        int64_t chunk = 4096;
+        retain_lent_slots_below(lent, chunk, 10);
+        const std::vector<LentEntry> want{{1, 5}};
+        CHECK(lent == want && chunk == 4096);
+        retain_lent_slots_below(lent, chunk, 6);
+        CHECK(lent == want && chunk == 4096);
+        retain_lent_slots_below(lent, chunk, 5);
+        CHECK(lent.empty() && chunk == 0);
+        lent = {{1, 0}};
+        chunk = 2048;
+        retain_lent_slots_below(lent, chunk, 1);
+        CHECK(lent.size() == 1 && chunk == 2048);
+        retain_lent_slots_below(lent, chunk, 0);
+        CHECK(lent.empty() && chunk == 0);
+        retain_lent_slots_below(lent, chunk, 10);
+        CHECK(lent.empty() && chunk == 0);
+    }
+    // finish_partial: only the unpublished prefix below `landed` is published, kept slots are never named by
+    // residency, unmapped or negative slots are left out, and the state clears for a fresh loan
+    {
+        const int count = (int) (2 * kLoanReturnBatch + 5);
+        std::vector<LentEntry> lent;
+        std::vector<uint8_t> weights(count);
+        std::vector<int32_t> bytes(count + 16, -1), residency(count + 1, -1);
+        for (int i = 0; i < count; ++i) {
+            const int32_t s = count - 1 - i;   // slot order reversed against expert order
+            lent.emplace_back(i, s);
+            weights[i] = (uint8_t) (i + 1);
+            bytes[s] = kBuffers;
+            residency[i] = -1;
+        }
+        residency.back() = count + 5;
+        LoanReturnState state;
+        state.begin(lent, residency.size());
+        for (const auto& [expert, slot] : lent) CHECK(state.reserves((size_t) expert));
+        std::vector<const uint8_t*> blobs(count);
+        for (int i = 0; i < count; ++i) blobs[i] = &weights[i];
+        auto fill = [&](int32_t expert, int32_t slot, const uint8_t* blob) {
+            CHECK(bytes[slot] == kBuffers || bytes[slot] == expert);
+            bytes[slot] = *blob;
+            return true;
+        };
+        CHECK(state.copy_batch(blobs, fill));   // batch 0 lands
+        FakeLoanEvents ev{{LoanEvent::Landed, LoanEvent::Pending, LoanEvent::Pending, LoanEvent::Pending}};
+        CHECK(!state.finish(false, ev, residency, [] { return true; }));
+        // Batch 1 is also copied on the stream, and stops before batch 2.
+        CHECK(state.copy_batch(blobs, fill));
+        const size_t done = loan_return_landed_entries(2, state.entries.size());
+        CHECK(done == 2 * kLoanReturnBatch);
+        std::vector<LentEntry> keep = state.finish_partial(done, residency, count);
+        CHECK(!state.active() && state.protected_experts.empty());
+        CHECK(state.landed == 0 && state.published == 0);
+        for (int i = 0; i < count; ++i) {
+            const auto [expert, slot] = lent[i];
+            if (i < (int) done) {
+                CHECK(residency[expert] == slot && bytes[slot] == weights[expert]);
+            } else {
+                CHECK(residency[expert] == -1);
+            }
+        }
+        CHECK(keep.size() == (size_t) count - done);
+        for (size_t k = 0; k < keep.size(); ++k) {
+            CHECK(keep[k] == lent[done + k]);
+            CHECK(residency[keep[k].first] == -1);
+            CHECK(bytes[keep[k].second] == kBuffers);
+        }
+        CHECK(residency.back() == count + 5);
+
+        // A second stop on a fresh loan whose unlanded slots straddle a KV shrink's new live boundary: slots at or
+        // past `live2` are dropped from `lent` and their experts stay non-resident, so a refusal's refill touches
+        // only mapped slots and restores a consistent table.
+        state.begin(keep, residency.size());
+        const int64_t live2 = (int64_t) count - 20;
+        std::vector<LentEntry> kept2 = state.finish_partial(0, residency, count);
+        int64_t chunk = 8192;
+        retain_lent_slots_below(kept2, chunk, live2);
+        CHECK(chunk == 8192);
+        for (const auto& [expert, slot] : kept2) {
+            CHECK(slot >= 0 && slot < live2 && residency[expert] == -1);
+        }
+        for (size_t e = 0; e < residency.size(); ++e) {
+            if (residency[e] < 0) continue;
+            for (const auto& [expert, slot] : kept2) CHECK(residency[e] != slot || (int) e == expert);
+        }
+        // Synchronous return of the kept loan (refusal / cleanup): refills every kept slot from its RAM copy
+        // and restores its table row; dropped tail slots' experts simply stay non-resident.
+        for (size_t e = 0; e < (size_t) count; ++e)
+            if (residency[e] >= live2) residency[e] = -1;   // as kv_fit_side retires host_res rows >= live
+        std::vector<uint8_t> slot_used(bytes.size(), 0);
+        for (size_t e = 0; e < (size_t) count; ++e)
+            if (residency[e] >= 0) {
+                CHECK(residency[e] < live2 && !slot_used[(size_t) residency[e]]);
+                slot_used[(size_t) residency[e]] = 1;
+            }
+        for (const auto& entry : kept2) {
+            CHECK(!slot_used[(size_t) entry.second]);
+            slot_used[(size_t) entry.second] = 1;
+        }
+        for (const auto& [expert, slot] : kept2) {
+            bytes[slot] = weights[expert];
+            residency[expert] = slot;
+        }
+        kept2.clear();
+        chunk = 0;
+        CHECK(kept2.empty() && chunk == 0);
+        for (size_t e = 0; e < (size_t) count; ++e)
+            if (residency[e] >= 0) {
+                CHECK(residency[e] < live2);
+                CHECK(bytes[residency[e]] == weights[e]);
+            }
+
+        // `landed` below what is already published never republishes or hands back published slots; a full
+        // `landed` returns nothing and leaves the state reusable.
+        std::vector<int32_t> res2(count + 1, -1);
+        state.begin(lent, res2.size());
+        FakeLoanEvents ev0{{LoanEvent::Landed, LoanEvent::Pending, LoanEvent::Pending, LoanEvent::Pending}};
+        CHECK(!state.finish(false, ev0, res2, [] { return true; }));
+        CHECK(state.published == kLoanReturnBatch);
+        std::vector<LentEntry> rest = state.finish_partial(10, res2, count);
+        CHECK(rest.size() == (size_t) count - kLoanReturnBatch);
+        for (int i = 0; i < (int) rest.size(); ++i)
+            CHECK(rest[i] == lent[kLoanReturnBatch + i]);
+        for (int i = 0; i < count; ++i)
+            CHECK(res2[i] == (i < (int) kLoanReturnBatch ? lent[i].second : -1));
+
+        state.begin(lent, res2.size());
+        std::vector<LentEntry> none = state.finish_partial(SIZE_MAX, res2, 0);
+        CHECK(none.empty() && !state.active());
+        for (int i = 0; i < count; ++i) CHECK(res2[i] == lent[i].second);
+        state.begin(lent, res2.size());
+        FakeLoanEvents all{{LoanEvent::Landed, LoanEvent::Landed, LoanEvent::Landed}};
+        CHECK(state.finish(true, all, res2, [] { return true; }) == (size_t) count);
+    }
     if (g_fail == 0) std::printf("loan_moves_test: all passed\n");
     return g_fail == 0 ? 0 : 1;
 }

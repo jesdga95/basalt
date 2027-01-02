@@ -67,6 +67,8 @@ def resume(pid: int) -> str | None:
     if cu is None:
         return "the driver cannot resume a process here"
     rc = cu.cuCheckpointProcessRestore(int(pid), None)
+    if rc == 100:  # CUDA_ERROR_NO_DEVICE
+        return "the driver sees no CUDA device during restore (CUresult 100)"
     if rc != 0:
         return f"the driver could not restore the engine's GPU state (CUresult {rc})"
     rc = cu.cuCheckpointProcessUnlock(int(pid), None)

@@ -22,6 +22,8 @@
 #include <psapi.h>   // K32GetProcessMemoryInfo
 #else
 #include <fcntl.h>
+#include <link.h>   // dl_iterate_phdr
+#include <pthread.h>
 #include <spawn.h>
 #include <linux/ioprio.h>
 #include <sys/syscall.h>
@@ -187,6 +189,8 @@ std::string python_interpreter(const std::string& root) {
 
 void prefer_oom_victim() {}
 
+void ensure_thread_stack_covers_tls() {}   // Windows does not put TLS inside the thread stack
+
 bool keep_full_speed() {
     PROCESS_POWER_THROTTLING_STATE s{};
     s.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
@@ -205,6 +209,26 @@ bool leave_background_priority() {
     if (GetProcessInformation(self, ProcessMemoryPriority, &mp, sizeof mp) && mp.MemoryPriority < MEMORY_PRIORITY_NORMAL) {
         mp.MemoryPriority = MEMORY_PRIORITY_NORMAL;
         if (SetProcessInformation(self, ProcessMemoryPriority, &mp, sizeof mp)) raised = true;
+    }
+    // a scheduled task's reads and writes also start at low priority, which neither raise above clears
+    using NtQueryInfoFn = LONG(WINAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+    using NtSetInfoFn = LONG(WINAPI*)(HANDLE, ULONG, PVOID, ULONG);
+    constexpr ULONG kProcessIoPriority = 33;
+    constexpr ULONG kIoPriorityNormal = 2;
+    if (HMODULE ntdll = GetModuleHandleW(L"ntdll.dll")) {
+        auto query = reinterpret_cast<NtQueryInfoFn>(GetProcAddress(ntdll, "NtQueryInformationProcess"));
+        auto set = reinterpret_cast<NtSetInfoFn>(GetProcAddress(ntdll, "NtSetInformationProcess"));
+        if (query != nullptr && set != nullptr) {
+            ULONG io = 0;
+            if (query(self, kProcessIoPriority, &io, sizeof io, nullptr) == 0 && io < kIoPriorityNormal) {
+                ULONG want = kIoPriorityNormal;
+                if (set(self, kProcessIoPriority, &want, sizeof want) == 0 &&
+                    query(self, kProcessIoPriority, &io, sizeof io, nullptr) == 0 &&
+                    io == kIoPriorityNormal) {
+                    raised = true;
+                }
+            }
+        }
     }
     return raised;
 }
@@ -237,6 +261,8 @@ void show_in_battery_usage() {
 }
 
 bool gpu_memory_pages() { return true; }
+
+bool iommu_in_use(const std::string&) { return false; }   // not read on this OS
 
 bool StayAwake::supported() noexcept { return true; }
 
@@ -339,10 +365,54 @@ void prefer_oom_victim() {
 bool keep_full_speed() { return true; }   // the scheduler does not slow a process for its window's state
 bool leave_background_priority() { return false; }   // a nice value is the user's to choose here
 
+#if defined(__GLIBC__) && !defined(__ANDROID__)
+namespace {
+// glibc keeps a thread's static TLS block inside the thread's stack mapping, below the thread pointer, so the stack a
+// new thread can actually use is its stack size minus the program's static TLS. The CPU expert kernels keep their
+// scratch in `thread_local` arrays, and with an unlimited stack limit glibc's default stack size is 2 MiB, which the
+// TLS block can nearly fill: a thread then faults on the first frame of any depth. The program's own TLS segment is
+// what the layout subtracts, so its size is read from the program headers.
+size_t static_tls_bytes() {
+    struct Ctx { size_t bytes = 0; } ctx;
+    dl_iterate_phdr([](dl_phdr_info* info, size_t, void* data) -> int {
+        for (int i = 0; i < info->dlpi_phnum; ++i) {
+            if (info->dlpi_phdr[i].p_type == PT_TLS) {
+                static_cast<Ctx*>(data)->bytes = info->dlpi_phdr[i].p_memsz;   // the first entry is the program itself
+                return 1;
+            }
+        }
+        return 0;
+    }, &ctx);
+    return ctx.bytes;
+}
+}   // namespace
+#endif
+
+void ensure_thread_stack_covers_tls() {
+#if defined(__GLIBC__) && !defined(__ANDROID__)
+    pthread_attr_t a;
+    if (pthread_getattr_default_np(&a) != 0) return;
+    size_t stack = 0;
+    (void) pthread_attr_getstacksize(&a, &stack);
+    // the TLS block, the TCB and glibc's surplus, then the 2 MiB a thread is meant to have
+    const size_t wanted = static_tls_bytes() + (64u << 10) + (2u << 20);
+    if (stack < wanted) {
+        (void) pthread_attr_setstacksize(&a, wanted);
+        (void) pthread_setattr_default_np(&a);
+    }
+    pthread_attr_destroy(&a);
+#endif
+}
+
 void show_in_battery_usage() {}   // nothing to show on this OS
 
 // WSL2 reaches the GPU through the Windows driver, which pages
 bool gpu_memory_pages() { return host_os_name() == "WSL2"; }
+
+bool iommu_in_use(const std::string& groups_dir) {
+    std::error_code ec;
+    return std::filesystem::directory_iterator(groups_dir, ec) != std::filesystem::directory_iterator{};
+}
 
 bool StayAwake::supported() noexcept { return false; }
 

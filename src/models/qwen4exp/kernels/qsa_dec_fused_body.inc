@@ -321,7 +321,8 @@ __device__ __forceinline__ void fwht_row(float (&value)[N], float* scratch, int 
 
 // Pack one NVFP4 group into the shared 144-byte row layout.
 __device__ __forceinline__ void append_fp4_row(float x, int d, long long pos, int h, int n_kv_heads, int page_size,
-                                               const int32_t* table, uint8_t* pool, uint8_t* host_pool) {
+                                               const int32_t* table, uint8_t* pool, uint8_t* host_pool,
+                                               int64_t ring_blocks) {
     const int lane = d & 31, b = d >> 5;
     uint8_t byte;
     uint16_t sbits;
@@ -342,16 +343,18 @@ __device__ __forceinline__ void append_fp4_row(float x, int d, long long pos, in
         if (lane == 0) blk->d = sbits;
         if (lane < 16) blk->qs[lane] = byte;
     }
-    if (host_pool != nullptr) {
-        const long long row = ((pos / page_size) * n_kv_heads + h) * page_size + (pos % page_size);
-        block_q4_0* blk = reinterpret_cast<block_q4_0*>(host_pool + row * bytes) + b;
-        if (lane == 0) blk->d = sbits;
-        if (lane < 16) blk->qs[lane] = byte;
+    // disk-backed KV: the host copy is a circular ring of `ring_blocks` blocks
+    const long long blk = ring_blocks > 0 ? ((pos / page_size) % ring_blocks) : (pos / page_size);
+    if (host_pool != nullptr && blk >= 0) {
+        const long long row = (blk * n_kv_heads + h) * page_size + (pos % page_size);
+        block_q4_0* blk_q4 = reinterpret_cast<block_q4_0*>(host_pool + row * bytes) + b;
+        if (lane == 0) blk_q4->d = sbits;
+        if (lane < 16) blk_q4->qs[lane] = byte;
     }
 }
 
 // One block per token and KV head, followed by a block for the indexer snapshot and appends.
-template <bool TAB, bool KV8>
+template <bool TAB, bool KV8, bool PACKED = true>
 __device__ __forceinline__ void kv_post_dev(const QsaDecKvPost& a, int n, int n_kv, int page_size, const RopeArgs& ra,
                                             int b) {
     __shared__ float row[2 * HD];
@@ -368,7 +371,7 @@ __device__ __forceinline__ void kv_post_dev(const QsaDecKvPost& a, int n, int n_
         rope_row<TAB>(row, a.pos_k[t * (a.pos_stride > 0 ? a.pos_stride : n_kv) + h], d, ra);
         const float y = row[d];
         const float v = a.vcur[((size_t) t * n_kv + h) * HD + d];
-        if (a.k_q80 != nullptr) {
+        if (PACKED && a.k_q80 != nullptr) {
             float kv[] = {y, v};
             fwht_row(kv, row, d);
             kp[d] = kv[0];
@@ -386,12 +389,12 @@ __device__ __forceinline__ void kv_post_dev(const QsaDecKvPost& a, int n, int n_
             const uint8_t vbyte = kv8_q5_lane(kv[1], vd, vm, vqh);
             if (page >= 0) kv8_store_q5(reinterpret_cast<block_q5_1_kv*>(a.v_q51 + (uint64_t) rowp * kv8_value_bytes(HD)) + b32, lane, vd, vm, vqh, vbyte);
             if (a.host.v_q51 != nullptr) kv8_store_q5(reinterpret_cast<block_q5_1_kv*>(a.host.v_q51 + (uint64_t) hrow * kv8_value_bytes(HD)) + b32, lane, vd, vm, vqh, vbyte);
-        } else if (a.k_q4 != nullptr) {
+        } else if (PACKED && a.k_q4 != nullptr) {
             float kv[] = {y, v};
             fwht_row(kv, row, d);
             kp[d] = kv[0];
-            append_fp4_row(kv[0], d, pos, h, n_kv, page_size, a.page_table, a.k_q4, a.host.k_q4);
-            append_fp4_row(kv[1], d, pos, h, n_kv, page_size, a.page_table, a.v_q4, a.host.v_q4);
+            append_fp4_row(kv[0], d, pos, h, n_kv, page_size, a.page_table, a.k_q4, a.host.k_q4, a.host.ring_blocks);
+            append_fp4_row(kv[1], d, pos, h, n_kv, page_size, a.page_table, a.v_q4, a.host.v_q4, a.host.ring_blocks);
         } else if (KV8) {
             kp[d] = y;
             append_q8_row(y, d, pos, h, n_kv, page_size, a.page_table, a.k_q, a.k_scale, a.host.k_q,
@@ -460,7 +463,8 @@ __device__ __forceinline__ void q_post_dev(const QsaDecQPost& a, int n, int n_he
 
 template <bool TAB, bool KV8>
 __global__ void __launch_bounds__(THREADS) kv_post_kernel(QsaDecKvPost a, int n, int n_kv, int page_size, RopeArgs ra) {
-    kv_post_dev<TAB, KV8>(a, n, n_kv, page_size, ra, blockIdx.x + (a.part == 2 ? n * n_kv : 0));
+    // Only the solo FP16 launch can rule out packed pools. A segmented launch takes them from each slot.
+    kv_post_dev<TAB, KV8, KV8>(a, n, n_kv, page_size, ra, blockIdx.x + (a.part == 2 ? n * n_kv : 0));
 }
 // the per-sequence fields of a post call, from a slot
 __device__ __forceinline__ void take_slot(QsaDecKvPost& a, const QsaSegSlot& sl) {
@@ -510,8 +514,21 @@ __global__ void __launch_bounds__(THREADS) idx_post_kernel(QsaDecKvPost k, QsaDe
                                                            int idx_heads, int q_blocks, RopeArgs ra) {
     pdl_wait();
     if ((int) blockIdx.x < q_blocks) {
+        if (q.skip_identity) {
+            const int32_t* last = k.steps + (n - 1) * kStepCount;
+            if (last[kStepNKv] <= last[kStepWidth]) return;
+        }
         q_post_dev<TAB>(q, n, n_head, idx_heads, ra, (int) blockIdx.x + n * n_head);
         return;
+    }
+    if (q.replay_index && q.skip_identity && k.tail_snap && n > 1) {
+        const int32_t* last = k.steps + (n - 1) * kStepCount;
+        if (last[kStepNKv] <= last[kStepWidth]) {
+            // A multi-row commit restores the tail and appends only the kept rows.
+            // No indexer query reads the temporary appends in this full-prefix window.
+            for (int j = threadIdx.x; j < (R - 1) * ID; j += THREADS) k.tail_snap[j] = k.tail[j];
+            return;
+        }
     }
     __shared__ float values[ID];
     __shared__ float partials[32];
@@ -554,7 +571,12 @@ void qsa_dec_kv_post(const QsaDecKvPost& a, int n, const QsaShapes& s, const Rop
     const unsigned kv_blocks = a.part == 2 ? 0u : (unsigned) (n * s.n_head_kv);
     const unsigned blocks = kv_blocks + (a.idx_raw != nullptr && a.part != 1 ? 1 : 0);
     if (blocks == 0) return;
-    if (ra.rt.cos != nullptr)
+    if (a.k_pool != nullptr) {
+        if (ra.rt.cos != nullptr)
+            kv_post_kernel<true, false><<<blocks, THREADS, 0, (cudaStream_t) stream>>>(a, n, (int) s.n_head_kv, (int) s.page_size, ra);
+        else
+            kv_post_kernel<false, false><<<blocks, THREADS, 0, (cudaStream_t) stream>>>(a, n, (int) s.n_head_kv, (int) s.page_size, ra);
+    } else if (ra.rt.cos != nullptr)
         kv_post_kernel<true, true><<<blocks, THREADS, 0, (cudaStream_t) stream>>>(a, n, (int) s.n_head_kv, (int) s.page_size, ra);
     else
         kv_post_kernel<false, true><<<blocks, THREADS, 0, (cudaStream_t) stream>>>(a, n, (int) s.n_head_kv, (int) s.page_size, ra);

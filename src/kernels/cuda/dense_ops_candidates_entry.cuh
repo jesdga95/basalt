@@ -1,5 +1,5 @@
-// src/kernels/cuda/dense_ops_candidates_entry.cuh - the candidate path, the candidate tree, the compact tree and the
-// tree verify sampling, with their entry points.
+// src/kernels/cuda/dense_ops_candidates_entry.cuh - the candidate path, the candidate tree and the compact tree,
+// with their entry points.
 #pragma once
 
 #include "dense_ops_candidates.cuh"
@@ -7,7 +7,6 @@
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
-#include "philox.cuh"
 
 #include <cuda_runtime.h>
 
@@ -49,14 +48,14 @@ size_t candidate_path_pair_floats(int n, int top) { return (size_t) n * top * to
 void candidate_path_slots(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred,
                           const uint16_t* succ, int rank, const int32_t* anchor, int n, int32_t* ids, float* conf, int nslots,
                           int64_t lp_slot, int64_t h_slot, int64_t anchor_slot, int64_t out_slot, void* stream,
-                          const SelectorRows& sel, const CandidateDraw* draws) {
+                          const SelectorRows& sel, const CandidateDraw* draws, const float* c_scale) {
     if (n <= 0 || nslots <= 0) return;
     if (top <= 0 || top > 64 || rank <= 0 || rank % 32 || rank > 1024) {
         basalt::log::error("basalt", "candidate_path_slots: %d candidates of rank %d", top, rank);
         std::exit(1);
     }
     candidate_path_kernel<<<nslots, rank, 0, (cudaStream_t) stream>>>(
-        lp_rows, stride, top, h, pred, succ, rank, anchor, n, ids, conf, CandidateDraw{}, nullptr, nullptr, lp_slot, h_slot,
+        lp_rows, stride, top, h, pred, succ, rank, anchor, n, ids, conf, CandidateDraw{}, nullptr, c_scale, lp_slot, h_slot,
         anchor_slot, out_slot, sel, draws);
     check("candidate_path_slots");
 }
@@ -409,168 +408,6 @@ void compact_tree_kv(const KvCompactPlan& plan, int64_t pos0, TreePath path, voi
     if (path.len <= 1 || plan.n_planes <= 0) return;
     compact_tree_kv_kernel<<<(unsigned) plan.n_planes, 256, 0, (cudaStream_t) stream>>>(plan, pos0, path);
     check("compact_tree_kv");
-}
-
-__global__ void tree_verify_sample_kernel(const float* __restrict__ logits, int n_vocab, int T,
-                                          const DraftTree* __restrict__ tree, const int32_t* __restrict__ fallback_picks,
-                                          float temperature, uint64_t seed, uint64_t counter,
-                                          TreeVerifyOut* __restrict__ out) {
-    __shared__ float s_red[8];
-    __shared__ int32_t s_children[32];
-    __shared__ int32_t s_child_tok[32];
-    __shared__ float s_child_q[32];
-    __shared__ int32_t s_n_children;
-    __shared__ int32_t s_cur;
-    __shared__ int32_t s_acc_child;
-    __shared__ int32_t s_done;
-    __shared__ float s_max_l;
-    __shared__ float s_inv_z;
-    __shared__ float s_res_mass;
-    __shared__ float s_thr;
-    __shared__ int32_t s_bonus;
-    __shared__ float s_thread_sum[256];
-
-    const int tid = (int) threadIdx.x;
-    const int lane = tid & 31, warp = tid >> 5;
-    const float inv_t = 1.0f / temperature;
-    if (tid == 0) {
-        s_cur = 0;
-        s_done = 0;
-        out->len = 0;
-    }
-    __syncthreads();
-
-    for (int step = 0; step < T; ++step) {
-        if (s_done) break;
-        const int cur = s_cur;
-        if (tid == 0) {
-            out->path[step] = cur;
-            int nc = 0;
-            for (int c = cur + 1; c < T; ++c) {
-                if (tree->parent[c] == cur) {
-                    s_children[nc] = c;
-                    s_child_tok[nc] = tree->tokens[c];
-                    s_child_q[nc] = tree->edge_p[c];
-                    ++nc;
-                }
-            }
-            s_n_children = nc;
-            if (nc == 0) {
-                out->tokens[step] = fallback_picks[cur];
-                out->len = step + 1;
-                s_done = 1;
-            }
-        }
-        __syncthreads();
-        if (s_done) break;
-
-        const float* row = logits + (size_t) cur * (size_t) n_vocab;
-        float mx = -INFINITY;
-        for (int i = tid; i < n_vocab; i += 256) mx = fmaxf(mx, row[i]);
-        for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
-        if (lane == 0) s_red[warp] = mx;
-        __syncthreads();
-        if (tid == 0) {
-            float m = -INFINITY;
-            for (int w = 0; w < 8; ++w) m = fmaxf(m, s_red[w]);
-            s_max_l = m;
-        }
-        __syncthreads();
-
-        const float max_l = s_max_l;
-        float z = 0.0f;
-        for (int i = tid; i < n_vocab; i += 256) z += expf((row[i] - max_l) * inv_t);
-        for (int o = 16; o > 0; o >>= 1) z += __shfl_xor_sync(0xffffffffu, z, o);
-        if (lane == 0) s_red[warp] = z;
-        __syncthreads();
-        if (tid == 0) {
-            float tot = 0.0f;
-            for (int w = 0; w < 8; ++w) tot += s_red[w];
-            s_inv_z = tot > 0.0f ? 1.0f / tot : 0.0f;
-            const int nc = s_n_children;
-            const uint64_t ctr = counter + (uint64_t) tree->depth[cur];
-            int acc = -1;
-            for (int j = 0; j < nc; ++j) {
-                const int32_t tok = s_child_tok[j];
-                const float p_c = expf((row[tok] - max_l) * inv_t) * s_inv_z;
-                const float q_c = s_child_q[j];
-                const float u = philox_uniform(seed, ctr, kPhiloxKeep + (uint32_t) j);
-                if (q_c > 0.0f && (p_c >= q_c || u * q_c < p_c)) {
-                    acc = s_children[j];
-                    break;
-                }
-            }
-            s_acc_child = acc;
-            if (acc >= 0) {
-                out->tokens[step] = tree->tokens[acc];
-                out->len = step + 1;
-                s_cur = acc;
-            }
-        }
-        __syncthreads();
-        if (s_acc_child >= 0) continue;
-
-        // No child accepted: draw bonus token from residual max(p(i) - q_children(i), 0)
-        const int nc = s_n_children;
-        const float inv_z = s_inv_z;
-        auto q_of = [&](int i) {
-            float q = 0.0f;
-            for (int j = 0; j < nc; ++j)
-                if (s_child_tok[j] == i) q += s_child_q[j];
-            return q;
-        };
-        float my_mass = 0.0f;
-        for (int i = tid; i < n_vocab; i += 256) {
-            const float p = expf((row[i] - max_l) * inv_t) * inv_z;
-            my_mass += fmaxf(p - q_of(i), 0.0f);
-        }
-        s_thread_sum[tid] = my_mass;
-        __syncthreads();
-        if (tid == 0) {
-            float tot = 0.0f;
-            for (int t = 0; t < 256; ++t) tot += s_thread_sum[t];
-            s_res_mass = tot;
-            const uint64_t ctr = counter + (uint64_t) tree->depth[cur];
-            s_thr = philox_uniform(seed, ctr) * tot;
-            s_bonus = fallback_picks[cur];
-        }
-        __syncthreads();
-        if (s_res_mass > 0.0f) {
-            if (tid == 0) {
-                float prefix = 0.0f;
-                int chosen_t = 255;
-                for (int t = 0; t < 256; ++t) {
-                    if (prefix + s_thread_sum[t] >= s_thr) { chosen_t = t; break; }
-                    prefix += s_thread_sum[t];
-                }
-                float rem = s_thr - prefix;
-                for (int i = chosen_t; i < n_vocab; i += 256) {
-                    const float p = expf((row[i] - max_l) * inv_t) * inv_z;
-                    const float r = fmaxf(p - q_of(i), 0.0f);
-                    if (r > 0.0f) {
-                        s_bonus = i;
-                        if (rem <= r) break;
-                        rem -= r;
-                    }
-                }
-            }
-        }
-        __syncthreads();
-        if (tid == 0) {
-            out->tokens[step] = s_bonus;
-            out->len = step + 1;
-            s_done = 1;
-        }
-        __syncthreads();
-    }
-}
-
-void tree_verify_sample(const float* logits, int n_vocab, int T, const DraftTree* tree, const int32_t* fallback_picks,
-                        float temperature, uint64_t seed, uint64_t counter, TreeVerifyOut* out, void* stream) {
-    if (T <= 0 || T > 32) return;
-    tree_verify_sample_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(
-        logits, n_vocab, T, tree, fallback_picks, temperature, seed, counter, out);
-    check("tree_verify_sample");
 }
 
 }  // namespace basalt::kernels

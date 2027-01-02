@@ -64,6 +64,21 @@ __device__ int candidate_pick(const float* row, const float* score, int top, int
         if (first_valid < 0) first_valid = k;
         if (!isnan(score[k]) && (best < 0 || score[k] > best_s)) { best = k; best_s = score[k]; }
     }
+    if (draw.alternate) {
+        CandidateDraw::Alternate alt{-1, 0.f};
+        if (isfinite(best_s)) {
+            float second = -INFINITY;
+            for (int k = 0; k < top; ++k) {
+                const int32_t token = __float_as_int(row[2 + 2 * k]);
+                if (k != best && token >= 0 && score[k] > second) {
+                    alt.id = token;
+                    second = score[k];
+                }
+            }
+            if (alt.id >= 0) alt.ratio = expf(second - best_s);
+        }
+        draw.alternate[p] = alt;
+    }
     if (draw.q_ids)
         for (int k = 0; k < top; ++k) draw.q_ids[(size_t) p * top + k] = __float_as_int(row[2 + 2 * k]);
     if (first_valid < 0) {
@@ -246,6 +261,7 @@ __device__ __forceinline__ void candidate_walk(const float* __restrict__ lp_rows
     CandidateDraw quiet = draw;
     quiet.q_ids = nullptr;
     quiet.q_p = nullptr;
+    quiet.alternate = nullptr;
     if (tid == 0) state0 = *anchor >= 0 ? 0 : top;
     for (int p0 = 0; p0 < n; p0 += chunk) {
         const int np = min(chunk, n - p0);
@@ -282,7 +298,7 @@ __global__ void __launch_bounds__(kWalkThreads) candidate_walk_kernel(const floa
 }
 
 // The same walk with its draw read from device memory as it runs: a captured graph's, which cannot take it as an argument.
-__global__ void __launch_bounds__(kWalkThreads) candidate_walk_dev_kernel(const float* __restrict__ lp_rows, int stride, int top,
+__global__ void __launch_bounds__(kWalkThreads, 1) candidate_walk_dev_kernel(const float* __restrict__ lp_rows, int stride, int top,
                                                                           const int32_t* __restrict__ anchor, int n,
                                                                           const float* __restrict__ pairs, int32_t* __restrict__ ids,
                                                                           float* __restrict__ conf, const CandidateDraw* draw,

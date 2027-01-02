@@ -160,27 +160,44 @@ void ConversationStore::drop_read(const std::string& name, uint64_t entry_id, co
 }
 
 bool ConversationStore::load(const Match& m, SavedConversation& out, std::string& error,
-                             std::unique_ptr<ConversationKvRead>* kv_read) {
+                             std::unique_ptr<ConversationKvRead>* kv_read, DiskBlocks* blocks_out) {
+    if (blocks_out) *blocks_out = {};
     try {
-        return load_checked(m, out, error, kv_read);
+        return load_checked(m, out, error, kv_read, blocks_out);
     } catch (const std::bad_alloc&) {
         // Windows refuses an allocation once the commit limit is reached, whatever RAM is free: the image is not
         // read, its files stay, and the request reads its prompt.
         out = SavedConversation{};
         if (kv_read) kv_read->reset();
+        if (blocks_out) *blocks_out = {};
         error = "conversation store: allocation failed";
         return false;
     }
 }
 
 bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std::string& error,
-                                     std::unique_ptr<ConversationKvRead>* kv_read) {
+                                     std::unique_ptr<ConversationKvRead>* kv_read, DiskBlocks* blocks_out) {
     std::shared_lock<std::shared_mutex> publication(publish_mu_);   // the files are the indexed ones while they open
     std::shared_ptr<Job> job;
     std::string name;
     uint64_t entry_id = 0;
     Header head{};
     std::vector<Section> table;
+    // The entry stays while its files are read: an eviction meanwhile passes over it, and a removal waits.
+    struct Hold {
+        ConversationStore& store;
+        std::string name;
+        ~Hold() {
+            if (name.empty()) return;
+            std::lock_guard<std::mutex> lk(store.mu_);
+            auto it = store.reading_.find(name);
+            if (it != store.reading_.end() && --it->second <= 0) store.reading_.erase(it);
+            try {
+                if (store.unlinked_.count(name)) store.unlink_unread_locked();
+            } catch (const std::bad_alloc&) {   // the file stays to a later pass
+            }
+        }
+    } hold{*this, {}};
     std::vector<int32_t> all_ids, ids;
     std::vector<ConversationImageKey> all_imgs, imgs;
     std::vector<int64_t> checks;
@@ -203,6 +220,10 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
         check_keys = e.check_keys;
         kinds = e.sources;
         blocks = e.blocks;
+        if (!job) {
+            hold.name = name;   // first: a copy that throws leaves nothing counted
+            ++reading_[name];
+        }
     }
     ids.assign(all_ids.begin(), all_ids.begin() + std::min<size_t>(all_ids.size(), (size_t) m.tokens));
     imgs = imgs_below(all_imgs, m.tokens);
@@ -271,6 +292,11 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
         if (kv_read) *kv_read = std::make_unique<KvQueuedRead>(job, std::move(sizes));
         out = std::move(img);
         std::lock_guard<std::mutex> lk(mu_);
+        if (Entry* e = find_entry_locked(m)) {
+            ++e->hits;
+            e->used = ++clock_;
+            out.hits = e->hits;
+        }
         ++stats_.restored;
         return true;
     }
@@ -307,11 +333,21 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
     img.layer_hi = h.layer_hi;
     const uint64_t adapter = (uint64_t) h.position;
     img.adapter = adapter;
+    const bool has_valid_blocks =
+        h.n_blocks > 0 && h.block_cells > 0 && (int64_t) blocks.size() == h.n_blocks &&
+        h.n_blocks <= std::numeric_limits<int64_t>::max() / h.block_cells &&
+        h.n_blocks * h.block_cells <= h.n_ids && (size_t) h.n_ids == all_ids.size();
+    PrefixKeyCursor prefix_keys(all_ids, all_imgs, adapter, cut.root >= 0 ? checks[(size_t) cut.root] : -1,
+                                has_valid_blocks ? h.block_cells : 0, has_valid_blocks ? h.n_blocks : 0);
     // a block or state file checks out against the token prefix it belongs to as well as its bytes
     auto open_part = [&](char kind, uint64_t key, int64_t prefix_tokens, int64_t position) -> bool {
         if (!open_file(part_name(identity_, kind, key), kind == 'b' ? kBlockFile : kStateFile, key)) return false;
         const Opened& f = opened.back();
-        const uint64_t prefix = key_of(all_ids.data(), (size_t) prefix_tokens, all_imgs, adapter);
+        if (prefix_tokens < 0 || (size_t) prefix_tokens > all_ids.size()) {
+            error = "its tokens are out of range";
+            return false;
+        }
+        const uint64_t prefix = prefix_keys.at(prefix_tokens);
         if (f.h.prefix_key != prefix || f.h.position != position ||
             content_key(f.tab, f.hashes, prefix) != key) {
             error = "its bytes or its tokens do not match its key";
@@ -345,7 +381,7 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
             CheckpointBytes& d = state_field(c, s.kind);
             d.resize(s.bytes);
             parts.push_back({file, &s, s.bytes, [&d](uint64_t o, const uint8_t* p, uint64_t n) {
-                                 std::memcpy(d.data() + o, p, n);
+                                 std::memcpy(d.edit() + o, p, n);
                                  return true;
                              }});
         }
@@ -513,7 +549,8 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
     size_t bad = SIZE_MAX;
     std::vector<Source> sources;
     for (const auto& f : opened) sources.push_back({f.rf->fd, &f.hashes});
-    const Read end = read_parts(sources, parts, read, error, bad, read_bufs_);
+    publication.unlock();   // the files are open and held: a write() of another conversation need not wait for the read
+    const Read end = read_parts(sources, parts, read, error, bad, read_bufs_, &landed_);
     if (end == Read::kStopped) {   // no read buffer: the files are as good as they were and stay
         for (auto& f : opened) f.rf->close();
         error = "conversation store: " + name + ": " + error;
@@ -534,6 +571,11 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
         at.state_e = img.live.state_e;
         img.checkpoints.push_back(std::move(at));
     }
+    if (blocks_out && h.n_blocks > 0 && B == kBlockCells) {
+        const size_t n_whole = std::min<size_t>(blocks.size(), (size_t) (P / kBlockCells));
+        blocks_out->keys.assign(blocks.begin(), blocks.begin() + (std::ptrdiff_t) n_whole);
+        blocks_out->stored_tokens = P;
+    }
     out = std::move(img);
     if (kv_read) {
         *kv_read = std::make_unique<KvFileRead>(*this, name, entry_id, std::move(opened), std::move(kv_parts),
@@ -545,7 +587,12 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
         }
     }
     std::lock_guard<std::mutex> lk(mu_);
-    if (Entry* e = find_entry_locked(m)) e->mtime = basalt::platform::file_time_now();   // touched above
+    if (Entry* e = find_entry_locked(m)) {
+        ++e->hits;
+        e->used = ++clock_;
+        e->mtime = basalt::platform::file_time_now();   // touched above
+        out.hits = e->hits;
+    }
     ++stats_.restored;
     if (kv_read && *kv_read) ++stats_.kv_in_files;   // its K/V came to no image: a ConversationKvRead hands it over
     stats_.read_bytes += read;

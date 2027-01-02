@@ -21,6 +21,16 @@ if(BUILD_TESTING)
   target_link_libraries(adapter_read_test PRIVATE adapter_files)
   basalt_embed_manifest(adapter_read_test)
   basalt_cpu_test(NAME adapter_read_test COMMAND adapter_read_test)
+  # CPU expert LoRA application: bit-exact parity across F16/BF16/F32, odd dims, ranks, special values, and concurrency
+  add_executable(adapter_add_expert_test tests/adapter/add_expert_test.cpp)
+  target_link_libraries(adapter_add_expert_test PRIVATE adapter_files)
+  if(NOT MSVC)
+    target_compile_options(adapter_add_expert_test PRIVATE -ffp-contract=off)
+  elseif(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    target_compile_options(adapter_add_expert_test PRIVATE /clang:-ffp-contract=off)
+  endif()
+  basalt_embed_manifest(adapter_add_expert_test)
+  basalt_cpu_test(NAME adapter_add_expert_test COMMAND adapter_add_expert_test)
   # a split model's shards and their joint view: missing shard, split keys, duplicates, truncation (synthetic)
   add_executable(gguf_split_test tests/core/gguf_split_test.cpp)
   target_include_directories(gguf_split_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
@@ -125,20 +135,25 @@ if(BUILD_TESTING)
   if(NOT WIN32)
     add_test(NAME model_layering COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_model_layering.sh)
     set_property(TEST model_layering APPEND PROPERTY LABELS cpu)
+    if(BASALT_MODEL_QWEN4EXP OR BASALT_MODEL_MUSEGLIMMER)
+      find_program(_pdl_cuobjdump NAMES cuobjdump HINTS "${CUDAToolkit_BIN_DIR}" NO_CACHE)
+    endif()
     # no load before a programmatic dependent's grid dependency wait reads more than the audited data: the shared
     # and Qwen4 kernels' SASS against tools/pdl_order.allow (no GPU)
     if(BASALT_MODEL_QWEN4EXP)
+      # These targets mix host C++ and CUDA. cuobjdump fails on host-only objects.
+      set(_pdl_objects)
+      foreach(_target IN ITEMS kernels kernels_tile model_qwen4exp_kernels model_qwen4exp_peer model_qwen4exp_peer_tiles)
+        list(APPEND _pdl_objects "$<FILTER:$<TARGET_OBJECTS:${_target}>,INCLUDE,[.]cu[.]o$>")
+      endforeach()
       add_test(NAME pdl_order COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_pdl_order.py
-               --cuobjdump ${CUDAToolkit_BIN_DIR}/cuobjdump
-               $<TARGET_OBJECTS:kernels> $<TARGET_OBJECTS:kernels_tile> $<TARGET_OBJECTS:model_qwen4exp_kernels>
-               $<TARGET_OBJECTS:model_qwen4exp_peer> $<TARGET_OBJECTS:model_qwen4exp_peer_tiles>
+               --cuobjdump ${_pdl_cuobjdump} ${_pdl_objects}
                COMMAND_EXPAND_LISTS)
       set_property(TEST pdl_order APPEND PROPERTY LABELS cpu)
     endif()
     if(BASALT_MODEL_MUSEGLIMMER)   # Muse Glimmer's own kernels and the shared dense STQ kernels, against the same list
-      find_program(_museglimmer_cuobjdump NAMES cuobjdump HINTS "${CUDAToolkit_BIN_DIR}" NO_CACHE)
       add_test(NAME pdl_order_museglimmer COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_pdl_order.py
-               --cuobjdump ${_museglimmer_cuobjdump} $<TARGET_OBJECTS:museglimmer_kernels>
+               --cuobjdump ${_pdl_cuobjdump} $<TARGET_OBJECTS:museglimmer_kernels>
                $<TARGET_OBJECTS:stq_dense_kernels> COMMAND_EXPAND_LISTS)
       set_property(TEST pdl_order_museglimmer APPEND PROPERTY LABELS cpu)
     endif()

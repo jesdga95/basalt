@@ -79,17 +79,25 @@ void attn_qk_prepare(const float* q_full, const float* k, const float* v, const 
 
 void attn_qk_prepare_segs_dev(const float* q_full, const float* k, const float* v, const float* q_norm, const float* k_norm,
                               float eps, const RopeSpec& rope, const int32_t* pos, int rows, int n_head, int n_kv,
-                              float* q_out, const AttnBatchMeta* meta, const AttnSegKv* kv, int kv_stride, void* stream) {
-    if (rows <= 0 || !meta || !kv || kv_stride < 1 || rope.rot <= 0 || rope.rot > 256 || rope.rot % 2) {
+                              float* q_out, const AttnBatchMeta* meta, const AttnSegKv* kv, int kv_stride, void* stream,
+                              int hd, bool gated, int64_t cap) {
+    if (rows <= 0 || !meta || !kv || kv_stride < 1 || rope.rot <= 0 || rope.rot > hd || rope.rot % 2 ||
+        (hd != 128 && hd != 256)) {
         basalt::log::error("basalt", "attn_qk_prepare_segs_dev: invalid arguments");
         std::exit(1);
     }
     const dim3 grid((unsigned) rows, (unsigned) (n_head + n_kv));
     const RopeSpec r = rope_tables(rope);
+    const int qs = gated ? 2 * hd : hd;
     const DevPrepSegs segs{meta, kv, kv_stride};
-    launch_pdl(attn_qk_prepare_kernel<256, float, float, DevPrepSegs>, grid, dim3(256), 0, (cudaStream_t) stream, q_full, k, v,
-               q_norm, k_norm, eps, r, pos, n_head, n_kv, q_out, (__half*) nullptr, (__half*) nullptr, (int64_t) 0, 512,
-               (int64_t) 0, (const int32_t*) nullptr, KvInt8{}, KvFar{}, segs);
+    if (hd == 256)
+        launch_pdl(attn_qk_prepare_kernel<256, float, float, DevPrepSegs>, grid, dim3(256), 0, (cudaStream_t) stream, q_full, k, v,
+                   q_norm, k_norm, eps, r, pos, n_head, n_kv, q_out, (__half*) nullptr, (__half*) nullptr, (int64_t) 0, qs,
+                   cap, (const int32_t*) nullptr, KvInt8{}, KvFar{}, segs);
+    else
+        launch_pdl(attn_qk_prepare_kernel<128, float, float, DevPrepSegs>, grid, dim3(128), 0, (cudaStream_t) stream, q_full, k, v,
+                   q_norm, k_norm, eps, r, pos, n_head, n_kv, q_out, (__half*) nullptr, (__half*) nullptr, (int64_t) 0, qs,
+                   cap, (const int32_t*) nullptr, KvInt8{}, KvFar{}, segs);
     check("attn_qk_prepare_segs_dev");
 }
 
@@ -167,8 +175,10 @@ void dyn_conv2_add_norm_pack(const float* x, const float* dyn, int64_t ld_dyn, c
                              const float* norm_w, float eps, void* out16, float* xn, int64_t T, int64_t H, int group,
                              int norm_row0, void* stream, const WindowSegs* segs) {
     if (T <= 0) return;
-    launch_pdl(dyn_conv2_add_norm_pack_kernel, dim3((unsigned) T), dim3(kConvNormThreads), 0, (cudaStream_t) stream, x, dyn,
-               ld_dyn, base, res, norm_w, eps, (uint16_t*) out16, xn, H, group, norm_row0, segs ? *segs : WindowSegs{});
+    const auto kernel = H == 2048 && group == 16 ? dyn_conv2_add_norm_pack_kernel<2048, 16>
+                                                 : dyn_conv2_add_norm_pack_kernel<0, 0>;
+    launch_pdl(kernel, dim3((unsigned) T), dim3(kConvNormThreads), 0, (cudaStream_t) stream, x, dyn, ld_dyn, base, res,
+               norm_w, eps, (uint16_t*) out16, xn, H, group, norm_row0, segs ? *segs : WindowSegs{});
     check("dyn_conv2_add_norm_pack");
 }
 

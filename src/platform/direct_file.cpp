@@ -72,6 +72,7 @@ using direct_file_detail::Pending;
 using direct_file_detail::update_size;
 using direct_file_detail::valid_aligned_io;
 using direct_file_detail::valid_request;
+using direct_file_detail::valid_unaligned_request;
 using direct_file_detail::valid_workers;
 
 #if defined(_WIN32)
@@ -262,23 +263,32 @@ DirectFile::~DirectFile() {
     delete impl_;
 }
 
-bool DirectFile::open(const std::string& path, std::string& err, int workers, FileCache cache, int backing_fd) {
+bool DirectFile::open(const std::string& path, std::string& err, int workers, FileCache cache, int backing_fd,
+                      ReadScheduling /*scheduling*/) {
     close();
     if (!valid_workers(workers, err)) return false;
-    // NO_BUFFERING: the cache manager never holds these pages, so the table cannot grow into RAM. It is left out for
-    // a file mapped elsewhere: while a file has a mapped view or cached reads, NTFS completes its unbuffered reads one
-    // at a time, and its cached reads still run side by side.
+    // NO_BUFFERING: the cache manager never holds these pages, so the table cannot grow into RAM. While a file has a
+    // mapped view or cached reads, NTFS runs its unbuffered reads one at a time: small scattered reads of such a file
+    // leave the flag out (BypassOnLinux), as cached reads still run side by side, and others read much at a time
+    // (prefers_large_reads).
     // RANDOM_ACCESS: no read-ahead. OVERLAPPED: many reads in flight, completed through the port below.
-    const DWORD buffering = cache == FileCache::Bypass ? FILE_FLAG_NO_BUFFERING : 0;
-    const DWORD flags = buffering | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS;
-    impl_->no_buffering = buffering != 0;
-    impl_->writable = false;
-    if (backing_fd >= 0) {
+    const auto open_with = [&](DWORD buffering) {
+        const DWORD flags = buffering | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS;
+        if (backing_fd < 0)
+            return CreateFileW(to_wide_path(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, flags,
+                               nullptr);
         const HANDLE original = reinterpret_cast<HANDLE>(_get_osfhandle(backing_fd));
-        impl_->file = ReOpenFile(original, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, flags);
-    } else {
-        impl_->file = CreateFileW(to_wide_path(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                                  flags, nullptr);
+        return ReOpenFile(original, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, flags);
+    };
+    impl_->no_buffering = cache == FileCache::Bypass;
+    impl_->writable = false;
+    impl_->file = open_with(impl_->no_buffering ? FILE_FLAG_NO_BUFFERING : 0);
+    if (impl_->file == INVALID_HANDLE_VALUE && impl_->no_buffering) {
+        const DWORD e = GetLastError();
+        if (e == ERROR_INVALID_PARAMETER || e == ERROR_NOT_SUPPORTED) {   // a file system without unbuffered reads
+            impl_->no_buffering = false;
+            impl_->file = open_with(0);
+        }
     }
     if (impl_->file == INVALID_HANDLE_VALUE) {
         impl_->no_buffering = false;
@@ -415,6 +425,8 @@ void DirectFile::close() {
 
 bool DirectFile::is_open() const { return impl_->file != INVALID_HANDLE_VALUE; }
 bool DirectFile::bypasses_cache() const { return is_open() && impl_->no_buffering; }
+bool DirectFile::needs_alignment() const { return !impl_->sync_reads; }
+bool DirectFile::prefers_large_reads() const { return bypasses_cache(); }
 uint64_t DirectFile::size() const { return impl_->size.load(std::memory_order_acquire); }
 
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
@@ -426,9 +438,11 @@ size_t DirectFile::submit_batch(const ReadRequest* reqs, size_t count, std::stri
     if (count == 0) return 0;
     if (!is_open()) { err = "DirectFile: not open"; return 0; }
     if (reqs == nullptr) { err = "DirectFile: unaligned request"; return 0; }
+    const bool aligned = needs_alignment();
     size_t accepted = 0;
-    while (accepted < count && valid_request(reqs[accepted])) ++accepted;
-    if (accepted < count) err = "DirectFile: unaligned request";
+    while (accepted < count && (aligned ? valid_request(reqs[accepted]) : valid_unaligned_request(reqs[accepted])))
+        ++accepted;
+    if (accepted < count) err = aligned ? "DirectFile: unaligned request" : "DirectFile: invalid request";
     if (accepted == 0) return 0;
     {
         std::lock_guard<std::mutex> lk(impl_->mu);

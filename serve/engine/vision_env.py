@@ -4,6 +4,8 @@ from __future__ import annotations
 import os
 import subprocess
 
+from serve.engine import lifeline
+
 
 def gpu_text(value) -> str:
     """A gpu setting as the engine reads it: "" (unset) or the text; a config may give a number or a list of them."""
@@ -124,7 +126,7 @@ def gpu_card_name(index: int) -> str | None:
     """A card's name from one nvidia-smi query; None if unavailable."""
     try:
         out = subprocess.run(["nvidia-smi", "-i", str(index), "--query-gpu=name", "--format=csv,noheader"],
-                             capture_output=True, text=True, timeout=5)
+                             capture_output=True, text=True, timeout=5, creationflags=lifeline.console_flags())
         name = out.stdout.strip().splitlines()[0].strip() if out.returncode == 0 and out.stdout.strip() else ""
     except (OSError, subprocess.SubprocessError):
         return None
