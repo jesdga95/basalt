@@ -1,8 +1,8 @@
 {
   "submitter": "kidkal",
-  "date": "2026-12-09",
-  "commit": "36ce9ad1ca",
-  "engine_version": "0.7.2",
+  "date": "2026-12-30",
+  "commit": "09a63c2896",
+  "engine_version": "0.12.0",
   "preset": "community-1",
   "model": "Qwen4-35B-A3B",
   "gpus": [
@@ -11,7 +11,9 @@
       "vram_gib": 16,
       "power_w": 180,
       "pcie": "5.0 x8",
-      "h2d_gbps": 28.8
+      "h2d_gbps": 28.8,
+      "sm_mhz": 2812,
+      "mem_mhz": 13801
     }
   ],
   "ram_gib": 62,
@@ -20,17 +22,17 @@
   "os": "Linux",
   "quant": "NVFP4",
   "kv": "int8",
-  "prefill_16k_tps": 9464.2,
-  "prefill_64k_tps": 9995.0,
-  "decode_tps": 315.8,
-  "decode_conv_tps": 200.6,
-  "decode_struct_tps": 422.1,
-  "decode_prose_tps": 162.5,
-  "accept_conv_pct": 66.7,
-  "accept_struct_pct": 94.6,
-  "accept_prose_pct": 59.6,
-  "draft_len_conv": 2.5,
-  "draft_len_struct": 6.8,
-  "draft_len_prose": 1.7,
+  "prefill_16k_tps": 10088.3,
+  "prefill_64k_tps": 9743.6,
+  "decode_tps": 368.8,
+  "decode_conv_tps": 223.7,
+  "decode_struct_tps": 473.5,
+  "decode_prose_tps": 199.5,
+  "accept_conv_pct": 56.7,
+  "accept_struct_pct": 92.5,
+  "accept_prose_pct": 53.7,
+  "draft_len_conv": 3.0,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.3,
   "engine_args": "--gpu 0 --max-context 66661 --kv int8"
 }

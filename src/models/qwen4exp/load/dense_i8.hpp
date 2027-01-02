@@ -15,6 +15,7 @@
 namespace basalt::core {
 class LoadPlan;
 class WeightTable;
+struct ModelGeometry;
 }  // namespace basalt::core
 
 namespace basalt::models::qwen4exp {
@@ -117,9 +118,28 @@ public:
     bool place(const basalt::core::ModelFile& mf, basalt::core::WeightTable& wt, uint8_t* block, int64_t lb, int64_t le,
                bool outside, int dev, void* q8_1, basalt::core::LoadPlan& reads, std::string& err) const;
 
+    /// Per-rank byte size of the TP=2 sharded dense_i8 block (same on rank 0 and rank 1).
+    uint64_t bytes_tp2(const basalt::core::ModelGeometry& g_full) const;
+
+    /// Places TP=2 sharded dense_i8 tensors onto rank 0 (dev 0) and rank 1 (dev 1), updating wt0/wt1 shapes and
+    /// native int8-row bindings. Row-sliced and replicated tensors are queued on `reads`; column-sliced tensors are
+    /// split once on host and uploaded directly.
+    bool place_tp2_pair(const basalt::core::ModelFile& mf, basalt::core::WeightTable& wt0, uint8_t* block0, void* q8_1_0,
+                        basalt::core::WeightTable& wt1, uint8_t* block1, void* q8_1_1,
+                        const basalt::core::ModelGeometry& g_full, basalt::core::LoadPlan& reads,
+                        std::string& err) const;
+
 private:
     std::vector<Tensor> t_;
     std::string section_;
 };
+
+/// Sharded per-rank ModelGeometry for TP=2 (halves GDN/QSA heads and shared expert width; keeps routed n_ff and n_embd).
+basalt::core::ModelGeometry tp2_geometry(const basalt::core::ModelGeometry& g_full);
+
+/// D2D-slices the small GDN arena weights (ssm_conv1d, ssm_alpha, ssm_beta, ssm_a, ssm_dt.bias) for `rank` in {0,1} on `dev`
+/// into a freshly allocated device buffer `out_buf` (~6 MB), and updates `wt` pointers and shapes to match `tp2_geometry(g_full)`.
+bool tp2_shard_arena_weights(basalt::core::WeightTable& wt, const basalt::core::ModelGeometry& g_full, int rank, int dev,
+                             void*& out_buf, std::string& err);
 
 }  // namespace basalt::models::qwen4exp

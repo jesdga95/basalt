@@ -1,0 +1,38 @@
+{
+  "submitter": "BenchyMcBenchFace",
+  "date": "2026-12-20",
+  "commit": "88f646f573",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+      "vram_gib": 96,
+      "power_w": 325,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 57.8,
+      "sm_mhz": 2295,
+      "mem_mhz": 13365
+    }
+  ],
+  "ram_gib": 255,
+  "cpu": "AMD Ryzen Threadripper PRO 9985WX, 64 cores",
+  "ram_gbps": 257.7,
+  "os": "Windows",
+  "quant": "MXFP8",
+  "kv": "int8",
+  "prefill_16k_tps": 14025.2,
+  "prefill_64k_tps": 18009.5,
+  "decode_tps": 686.1,
+  "decode_conv_tps": 417.4,
+  "decode_struct_tps": 905.1,
+  "decode_prose_tps": 364.1,
+  "accept_conv_pct": 61.7,
+  "accept_struct_pct": 91.7,
+  "accept_prose_pct": 53.4,
+  "draft_len_conv": 2.7,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.2,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

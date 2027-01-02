@@ -1,12 +1,29 @@
 // src/dense/session_decode.cpp - a dense session's decode windows (its own and a batch's), their settle, and the sampling
 // calls on a window's rows.
 #include "session_internal.hpp"
+#include "basalt/core/diag_names.hpp"
 
 namespace basalt::dense {
 
+// The penalties' tokens for each node of a tree window: its parent's, moved on by the node's own.  Empty without any.
+static std::vector<int32_t> history_by_ancestor(const kernels::DraftTree& tree, const model::DecodeRequest& r, int T) {
+    std::vector<int32_t> out;
+    if (!r.history || r.history_len <= 0) return out;
+    const int h = r.history_len;
+    out.resize((size_t) T * h);
+    std::copy_n(r.history, h, out.data());
+    for (int t = 1; t < T; ++t) {
+        const int32_t* parent = out.data() + (size_t) tree.parent[t] * h;
+        int32_t* row = out.data() + (size_t) t * h;
+        std::copy_n(parent + 1, h - 1, row);
+        row[h - 1] = tree.tokens[t];
+    }
+    return out;
+}
+
 Result Session::decode_window(const model::DecodeRequest& r) {
     if (r.n_tokens < 1 || r.n_tokens > kWindow) return fail(m_.o.arch + ": a decode window of " + std::to_string(r.n_tokens) + " rows");
-    if (r.pos + r.n_tokens > m_.o.max_context) return fail(m_.o.arch + ": the window passes the context");
+    if (r.pos < 0 || r.pos > m_.o.max_context - r.n_tokens) return fail(m_.o.arch + ": the window passes the context");
     if (Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
     if (Result s = settle(r.pos); !s.ok()) return s;
     const int T = r.n_tokens;
@@ -14,7 +31,7 @@ Result Session::decode_window(const model::DecodeRequest& r) {
     bool branch_tree = false;
     if (use_tree)
         for (int t = 1; t < T; ++t) branch_tree = branch_tree || h_dtree_.parent[t] != t - 1;
-    if (use_tree && !core::diagnostics().draft_log.empty()) {
+    if (use_tree && !core::diagnostic_names().draft_log.empty()) {
         ++shape_windows_;
         shape_nodes_ += T;
         for (int t = 1; t < T; ++t) shape_branches_ += h_dtree_.parent[t] != t - 1;
@@ -30,18 +47,8 @@ Result Session::decode_window(const model::DecodeRequest& r) {
     std::vector<int32_t> tree_history;
     if (use_tree) {
         r_draw.drawn_drafts = false;
-        if (r.history && r.history_len > 0) {
-            const int h = r.history_len;
-            tree_history.resize((size_t) T * h);
-            std::copy_n(r.history, h, tree_history.data());
-            for (int t = 1; t < T; ++t) {
-                const int32_t* parent = tree_history.data() + (size_t) h_dtree_.parent[t] * h;
-                int32_t* row = tree_history.data() + (size_t) t * h;
-                std::copy_n(parent + 1, h - 1, row);
-                row[h - 1] = h_dtree_.tokens[t];
-            }
-            r_draw.history = tree_history.data();
-        }
+        tree_history = history_by_ancestor(h_dtree_, r, T);
+        if (!tree_history.empty()) r_draw.history = tree_history.data();
     }
     if (!prepare_draw(r_draw, err)) return fail(err);
     if (use_tree) sampling_.row_offsets = st_.dtree->depth;
@@ -62,14 +69,6 @@ Result Session::decode_window(const model::DecodeRequest& r) {
     // A tree whose every node extends its predecessor is the ordinary causal window.
     if (!forward_window(m_, st_, r.tokens, T, r.pos, pos3, err, branch_tree || check_tree ? st_.dtree : nullptr)) return fail(err);
     draw(T);
-    const bool spec_tree = use_tree && !sampling_.greedy && sampling_.temperature > 0.0f &&
-                           sampling_.draw_drafts && st_.dtree_out != nullptr;
-    kernels::TreeVerifyOut h_tv{};
-    if (spec_tree) {
-        kernels::tree_verify_sample(st_.logits, (int) g_.n_vocab, T, st_.dtree, st_.picks,
-                                    sampling_.temperature, sampling_.seed, sampling_.counter, st_.dtree_out, st_.stream);
-        cudaMemcpyAsync(&h_tv, st_.dtree_out, sizeof(h_tv), cudaMemcpyDeviceToHost, st_.stream);
-    }
     if (r.logits && !use_tree) cudaMemcpyAsync(r.logits, st_.logits + (size_t) (T - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4,
                                   cudaMemcpyDeviceToHost, st_.stream);
     cudaMemcpyAsync(h_picks_, st_.picks, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost, st_.stream);
@@ -77,30 +76,21 @@ Result Session::decode_window(const model::DecodeRequest& r) {
     if (use_tree) {
         int path[kWindow];
         int32_t out_tok[kWindow];
-        int L = 0;
-        if (spec_tree) {
-            L = std::clamp((int) h_tv.len, 1, T);
-            for (int k = 0; k < L; ++k) {
-                path[k] = h_tv.path[k];
-                out_tok[k] = h_tv.tokens[k];
-            }
-        } else {
-            int cur = 0;
-            while (L < T) {
-                path[L] = cur;
-                const int32_t tok = h_picks_[cur];
-                out_tok[L] = tok;
-                ++L;
-                int child = -1;
-                for (int c = cur + 1; c < T; ++c) {
-                    if (h_dtree_.parent[c] == cur && h_dtree_.tokens[c] == tok) {
-                        child = c;
-                        break;
-                    }
+        int L = 0, cur = 0;
+        while (L < T) {   // the sampler's own pick at each node, so its limits, bias and penalties hold here too
+            path[L] = cur;
+            const int32_t tok = h_picks_[cur];
+            out_tok[L] = tok;
+            ++L;
+            int child = -1;
+            for (int c = cur + 1; c < T; ++c) {
+                if (h_dtree_.parent[c] == cur && h_dtree_.tokens[c] == tok) {
+                    child = c;
+                    break;
                 }
-                if (child < 0) break;
-                cur = child;
             }
+            if (child < 0) break;
+            cur = child;
         }
         // Compact accepted tree path slots (path[k] -> k) for k = 1..L-1 so settle() commits cleanly.
         bool need_compact = false;
@@ -158,12 +148,14 @@ Result Session::decode_window(const model::DecodeRequest& r) {
         *r.tree_accepted = L - 1;
         if (r.row_tokens) std::copy(out_tok, out_tok + L, r.row_tokens);
         if (r.next_token) *r.next_token = out_tok[L - 1];
+        if (cells_valid_ == r.pos) cells_valid_ += L;
         return {};
     }
     pend_pos_ = r.pos;
     pend_T_ = T;
     if (r.row_tokens) std::copy(h_picks_, h_picks_ + T, r.row_tokens);
     if (r.next_token) *r.next_token = h_picks_[T - 1];
+    if (cells_valid_ == r.pos) cells_valid_ += T;
     return {};
 }
 
@@ -200,7 +192,12 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
                       r.n_tokens <= h_dtree_.n_nodes && r.tokens[0] == h_dtree_.tokens[0];
     has_tree_ = false;
     model::DecodeRequest r_draw = r;
-    if (batch_use_tree_) r_draw.drawn_drafts = false;
+    std::vector<int32_t> tree_history;
+    if (batch_use_tree_) {
+        r_draw.drawn_drafts = false;
+        tree_history = history_by_ancestor(h_dtree_, r, r.n_tokens);
+        if (!tree_history.empty()) r_draw.history = tree_history.data();
+    }
     if (!prepare_draw(r_draw, err)) return false;
     if (batch_use_tree_) sampling_.row_offsets = st_.dtree->depth;
     return true;
@@ -233,8 +230,10 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
               std::to_string(kernels::kWindowSegsMax) + ")";
         return false;
     }
+    batch_cells_.clear();
     for (int i = 0; i < v.n; ++i) {
         Session& se = *static_cast<Session*>(v.ss[i]);
+        batch_cells_.push_back(&se);
         if (se.drafter_)
             cudaMemcpyAsync(se.st_.win_tok, v.reqs[i].tokens, (size_t) v.reqs[i].n_tokens * sizeof(int32_t), cudaMemcpyHostToDevice, v.stream);
     }
@@ -355,6 +354,16 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
     return h_picks_ + (T - v.head[i]);   // the driver reads the window's last head[i] rows
 }
 
+bool Session::batch_end(std::optional<cudaError_t> synced) {
+    const bool ok = synced == cudaSuccess;
+    for (Session* s : batch_cells_) {
+        if (ok && s->cells_valid_ == s->pend_pos_) s->cells_valid_ += s->pend_T_;
+        if (!ok) s->pend_T_ = 0;
+    }
+    batch_cells_.clear();
+    return ok;
+}
+
 Result Session::resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
     if (row < 0 || row >= kWindow) return fail("resample_row: row out of range");
     std::string e;
@@ -426,10 +435,31 @@ bool Session::join_commit() {
     return true;
 }
 
+// The rows a window keeps go into its session's recurrent state as soon as they are known: they wait for it in the window
+// scratch, where the next window of any session writes its own.
+Result Session::decode_kept(model::ModelSession* const* sessions, const int* kept, int n) {
+    for (int i = 0; i < n; ++i) {
+        Session* s = dynamic_cast<Session*>(sessions[i]);
+        if (!s || &s->m_ != &m_) return fail(m_.o.arch + ": the rows of a session of another model");
+        if (s->pend_T_ == 0 || s->committed_ >= 0) continue;   // no window since the last commit
+        if (kept[i] < 0 || kept[i] > s->pend_T_) return fail(m_.o.arch + ": a window does not hold the rows it keeps");
+        if (Result r = s->commit_rows(kept[i], s->pend_T_); !r.ok()) return r;
+        s->committed_ = kept[i];
+    }
+    return {};
+}
+
 // `defer`: the commit's join is left to the caller (join_commit), which queues work beside it first
 Result Session::settle(int64_t pos, bool defer) {
+    cells_valid_ = std::min(cells_valid_, std::max<int64_t>(pos, 0));
+    const auto invalid = [&](const std::string& err) {
+        cells_valid_ = 0;
+        return fail(err);
+    };
     if (pos == 0) {   // a new conversation: the running state starts empty
+        if (!join_commit()) return fail(m_.o.arch + ": a layer split runs on at most 8 cards");   // after decode_kept's commit
         pend_T_ = 0;
+        committed_ = -1;
         st_.rope_delta = 0;
         st_.tail_cell = -1;
         st_.tail_pos3[0] = st_.tail_pos3[1] = st_.tail_pos3[2] = 0;
@@ -439,7 +469,7 @@ Result Session::settle(int64_t pos, bool defer) {
         st_.state_written = false;
         if (m_.n_gdn &&
             cudaMemsetAsync(st_.gdn, 0, (size_t) m_.n_gdn * st_.gdn_floats * 4, st_.stream) != cudaSuccess)
-            return fail("clearing the recurrent state failed");
+            return invalid("clearing the recurrent state failed");
         bool cleared = true;
         if (!each_later_card([&](Model& card, SessionState& ss, int dev) {
             const core::OnDevice on(dev);
@@ -448,22 +478,54 @@ Result Session::settle(int64_t pos, bool defer) {
             if (card.n_gdn &&
                 cudaMemsetAsync(ss.gdn, 0, (size_t) card.n_gdn * ss.gdn_floats * 4, ss.stream) != cudaSuccess)
                 cleared = false;
-        })) return fail(m_.o.arch + ": a layer split runs on at most 8 cards");
-        if (!cleared) return fail("clearing the recurrent state failed");
+        })) return invalid(m_.o.arch + ": a layer split runs on at most 8 cards");
+        if (!cleared) return invalid("clearing the recurrent state failed");
         return {};
     }
     if (pend_T_ == 0) {
         st_.alt_ready = false;
+        if (!defer && !join_commit()) return fail(m_.o.arch + ": a layer split runs on at most 8 cards");
         if (!each_later_card([&](Model&, SessionState& ss, int) { ss.alt_ready = false; }))
-            return fail(m_.o.arch + ": a layer split runs on at most 8 cards");
+            return invalid(m_.o.arch + ": a layer split runs on at most 8 cards");
         return {};
     }
     const int64_t n = pos - pend_pos_;
-    pend_T_ = std::max(pend_T_, 0);
-    const int T = pend_T_;
+    const int T = pend_T_, committed = committed_;
     pend_T_ = 0;
-    if (n < 0 || n > T) return fail(m_.o.arch + ": position " + std::to_string((long long) pos) + " is not reachable from the last window");
+    committed_ = -1;
+    if (committed >= 0 ? n != committed : n < 0 || n > T)
+        return invalid(m_.o.arch + ": position " + std::to_string((long long) pos) + " is not reachable from the last window");
+    if (committed < 0)
+        if (Result r = commit_rows((int) n, T); !r.ok()) { cells_valid_ = 0; return r; }
     wide_ = n >= std::max(2, m_.w.dflash.block - 2);
+    if (commit_pending_ && !defer && !join_commit()) return invalid(m_.o.arch + ": a layer split runs on at most 8 cards");
+    if (block_ && n > 0) {   // the kept rows become the block drafter's context
+        std::string err;
+        if (!block_ctx_window(m_, st_, (int) n, pend_pos_, err)) return invalid(err);
+    }
+    if (drafter_ && n > 0 && hist_out_ != nullptr) {   // the batched settle runs the history for several sessions at once
+        *hist_out_ = {&st_, (int) n, pend_pos_, st_.tail_cell == pend_pos_ - 1};
+        st_.tail_cell = pend_pos_ + n - 1;   // (the tail row moves once the batch has run)
+        st_.tail_pos3[0] = st_.tail_pos3[1] = st_.tail_pos3[2] = (int32_t) (st_.tail_cell + st_.rope_delta);
+        return {};
+    }
+    if (drafter_ && n > 0) {
+        // the drafter's history: the waiting row with the window's first token, then each kept row with the next
+        std::string err;
+        if (st_.tail_cell == pend_pos_ - 1 &&
+            !mtp_window(m_, st_, st_.tail, st_.win_tok, 1, pend_pos_ - 1, nullptr, nullptr, err, st_.tail_pos3))
+            return invalid(err);
+        if (n > 1 && !mtp_window(m_, st_, st_.hid, st_.win_tok + 1, (int) n - 1, pend_pos_, nullptr, nullptr, err)) return invalid(err);
+        cudaMemcpyAsync(st_.tail, st_.hid + (size_t) (n - 1) * g_.n_embd, (size_t) g_.n_embd * sizeof(float),
+                        cudaMemcpyDeviceToDevice, st_.stream);
+        st_.tail_cell = pend_pos_ + n - 1;
+        st_.tail_pos3[0] = st_.tail_pos3[1] = st_.tail_pos3[2] = (int32_t) (st_.tail_cell + st_.rope_delta);
+    }
+    return {};
+}
+
+// The first n of the last window's T rows into the recurrent state, on the side streams (join_commit joins them).
+Result Session::commit_rows(int n, int T) {
     // a one-row window wrote the state after the row into the other buffer; keeping the row swaps it in
     const bool keep_row = T == 1 && n == 1;
     const auto take_row = [&](SessionState& s) {
@@ -481,7 +543,7 @@ Result Session::settle(int64_t pos, bool defer) {
     if (n > 0 && !swapped && m_.n_gdn) {
         cudaEventRecord(st_.fork, st_.stream);
         cudaStreamWaitEvent(st_.side, st_.fork, 0);
-        commit_window(m_, st_, (int) n, st_.side, written);
+        commit_window(m_, st_, n, st_.side, written);
         cudaEventRecord(st_.join, st_.side);
         commit_pending_ = true;
     }
@@ -494,34 +556,11 @@ Result Session::settle(int64_t pos, bool defer) {
         if (n > 0 && !card_swapped && card.n_gdn) {
             cudaEventRecord(ss.fork, ss.stream);
             cudaStreamWaitEvent(ss.side, ss.fork, 0);
-            commit_window(card, ss, (int) n, ss.side, card_written);
+            commit_window(card, ss, n, ss.side, card_written);
             cudaEventRecord(ss.join, ss.side);
             commit_pending_ = true;
         }
     })) return fail(m_.o.arch + ": a layer split runs on at most 8 cards");
-    if (commit_pending_ && !defer && !join_commit()) return fail(m_.o.arch + ": a layer split runs on at most 8 cards");
-    if (block_ && n > 0) {   // the kept rows become the block drafter's context
-        std::string err;
-        if (!block_ctx_window(m_, st_, (int) n, pend_pos_, err)) return fail(err);
-    }
-    if (drafter_ && n > 0 && hist_out_ != nullptr) {   // the batched settle runs the history for several sessions at once
-        *hist_out_ = {&st_, (int) n, pend_pos_, st_.tail_cell == pend_pos_ - 1};
-        st_.tail_cell = pend_pos_ + n - 1;   // (the tail row moves once the batch has run)
-        st_.tail_pos3[0] = st_.tail_pos3[1] = st_.tail_pos3[2] = (int32_t) (st_.tail_cell + st_.rope_delta);
-        return {};
-    }
-    if (drafter_ && n > 0) {
-        // the drafter's history: the waiting row with the window's first token, then each kept row with the next
-        std::string err;
-        if (st_.tail_cell == pend_pos_ - 1 &&
-            !mtp_window(m_, st_, st_.tail, st_.win_tok, 1, pend_pos_ - 1, nullptr, nullptr, err, st_.tail_pos3))
-            return fail(err);
-        if (n > 1 && !mtp_window(m_, st_, st_.hid, st_.win_tok + 1, (int) n - 1, pend_pos_, nullptr, nullptr, err)) return fail(err);
-        cudaMemcpyAsync(st_.tail, st_.hid + (size_t) (n - 1) * g_.n_embd, (size_t) g_.n_embd * sizeof(float),
-                        cudaMemcpyDeviceToDevice, st_.stream);
-        st_.tail_cell = pend_pos_ + n - 1;
-        st_.tail_pos3[0] = st_.tail_pos3[1] = st_.tail_pos3[2] = (int32_t) (st_.tail_cell + st_.rope_delta);
-    }
     return {};
 }
 
@@ -554,8 +593,9 @@ bool Session::prepare_draw(const model::DecodeRequest& r, std::string& err) {
     // Speculative sampling: the block drafter draws its drafts from its own distribution and a window of them keeps
     // each by min(1, p / q), else draws the residual (sampler.hpp): the tokens are distributed as the model's, and a
     // drafter that spreads its guesses like the model keeps more of them than its best guesses would.  Greedy requests
-    // and a request with its own seed keep the drafter's best candidates and the plain draws.
-    st_.dtemp = block_ && sampled && sampling_.draw_drafts ? sampling_.temperature : 0.0f;
+    // and a request with its own seed keep the drafter's best candidates and the plain draws, and so does a UBTree
+    // drafter, whose tree holds its best nodes.
+    st_.dtemp = block_ && !st_.dgreedy ? sampling_.temperature : 0.0f;
     st_.dseed = sampling_.seed;
     if (r.drawn_drafts && st_.dtemp > 0.0f && r.n_tokens > 1) {
         sampling_.drafts = st_.dids;

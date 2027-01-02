@@ -2,13 +2,18 @@
 #include "basalt/program/community_row.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <sstream>
+#include <utility>
 
 #include "basalt/platform/file.hpp"
+#include "basalt/program/gpu_select.hpp"
 
 namespace basalt::program {
 
@@ -81,6 +86,19 @@ std::string cpu_label(const std::string& raw_name, int physical_cores) {
     return out;
 }
 
+void community_placement_fields(const std::map<std::string, std::string>& info, CommunityRow& row) {
+    const auto word = [&](const char* k) -> long long {
+        const auto it = info.find(k);
+        return it != info.end() ? std::atoll(it->second.c_str()) : -1;
+    };
+    const long long slots = word("expert_slots"), spill = word("spill_experts"), bytes = word("spill_bytes");
+    // the tier words place the experts even with nothing on the file; zeroed spill words without them place none
+    if (slots < 0 && spill <= 0) return;
+    row.ssd_reported = true;
+    row.ssd_experts = spill > 0 ? spill : 0;
+    if (row.ssd_experts > 0 && bytes > 0) row.ssd_experts_gib = (double) bytes / 1073741824.0;
+}
+
 std::string community_row_text(const CommunityRow& r) {
     std::string t = "{\n";
     t += "  \"submitter\": " + json_quote(r.submitter) + ",\n";
@@ -98,6 +116,8 @@ std::string community_row_text(const CommunityRow& r) {
         t += "      \"power_w\": " + num(g.power_w, 0);
         if (!g.pcie.empty()) t += ",\n      \"pcie\": " + json_quote(g.pcie);
         if (g.h2d_gbps > 0) t += ",\n      \"h2d_gbps\": " + num(g.h2d_gbps, 1);
+        if (g.sm_mhz > 0) t += ",\n      \"sm_mhz\": " + std::to_string(g.sm_mhz);
+        if (g.mem_mhz > 0) t += ",\n      \"mem_mhz\": " + std::to_string(g.mem_mhz);
         t += "\n";
         t += i + 1 < r.gpus.size() ? "    },\n" : "    }\n";
     }
@@ -108,6 +128,7 @@ std::string community_row_text(const CommunityRow& r) {
     t += "  \"os\": " + json_quote(r.os) + ",\n";
     t += "  \"quant\": " + json_quote(r.quant) + ",\n";
     t += "  \"kv\": " + json_quote(r.kv) + ",\n";
+    if (!r.ple_io.empty()) t += "  \"ple_io\": " + json_quote(r.ple_io) + ",\n";
     t += "  \"prefill_16k_tps\": " + num(r.prefill_16k_tps, 1) + ",\n";
     t += "  \"prefill_64k_tps\": " + num(r.prefill_64k_tps, 1) + ",\n";
     t += "  \"decode_tps\": " + num(r.decode_tps, 1);
@@ -117,6 +138,14 @@ std::string community_row_text(const CommunityRow& r) {
         if (r.tests[k].draft_len > 0) t += std::string(",\n  \"accept_") + kCommunityTestNames[k] + "_pct\": " + num(r.tests[k].accept_pct, 1);
     for (int k = 0; k < 3; ++k)
         if (r.tests[k].draft_len > 0) t += std::string(",\n  \"draft_len_") + kCommunityTestNames[k] + "\": " + num(r.tests[k].draft_len, 1);
+    // where the routed experts live: how many pairs only the file holds, and their GiB when any do. A spill under
+    // 1 GiB carries three decimals: one decimal would round a small positive spill to 0.0, and the checker requires
+    // a positive figure — the row must state a real spill, never round it into silence
+    if (r.ssd_reported) {
+        t += ",\n  \"ssd_experts\": " + std::to_string(r.ssd_experts);
+        if (r.ssd_experts_gib > 0)
+            t += ",\n  \"ssd_experts_gib\": " + num(r.ssd_experts_gib, r.ssd_experts_gib < 1.0 ? 3 : 1);
+    }
     if (!r.engine_args.empty()) t += ",\n  \"engine_args\": " + json_quote(r.engine_args);
     if (!r.notes.empty()) t += ",\n  \"notes\": " + json_quote(r.notes);
     t += "\n}";
@@ -128,6 +157,40 @@ std::string lower_ascii(std::string s) {
     for (char& c : s)
         if (c >= 'A' && c <= 'Z') c = (char) (c + 32);
     return s;
+}
+
+struct GpuLayout {
+    std::string mode, share;
+    bool operator==(const GpuLayout&) const = default;
+};
+
+// The checker caps the entire engine_args string at 300 characters.
+constexpr size_t kMaxEngineArgs = 300;
+
+// Only these two preset arguments distinguish runs on the same cards. An unspecified layout is its own setup.
+GpuLayout raw_gpu_layout(const CommunityRow& row) {
+    GpuLayout layout;
+    std::istringstream args(row.engine_args);
+    for (std::string flag, value; args >> flag >> value;) {
+        // A comma-separated list is one argument even when the user put spaces around the commas.
+        while (value.back() == ',' || (args >> std::ws).peek() == ',') {
+            std::string part;
+            if (!(args >> part)) break;
+            value += part;
+        }
+        if (flag == "--gpu-mode") layout.mode = value;
+        if (flag == "--gpu-share") layout.share = value;
+    }
+    return layout;
+}
+
+GpuLayout gpu_layout(const CommunityRow& row) {
+    GpuLayout layout = raw_gpu_layout(row);
+    if (!layout.share.empty() && layout.share.size() <= kMaxEngineArgs) {
+        auto shares = parse_gpu_shares(layout.share);
+        if (!shares.ratio.empty()) layout.share = std::move(shares.ratio);
+    }
+    return layout;
 }
 
 // A value the setup rule compares: empty or 0 is a field the row lacks, which matches anything.
@@ -247,12 +310,17 @@ bool community_parse_row(const std::string& text, CommunityRow& row, std::string
         } else if (ind == 2) {
             if (key == "submitter") row.submitter = s;
             else if (key == "engine_version") row.engine_version = s;
+            else if (key == "engine_args") row.engine_args = s;
             else if (key == "model") row.model = s;
             else if (key == "quant") row.quant = s;
+            else if (key == "ple_io") row.ple_io = s;
             else if (key == "os") row.os = s;
             else if (key == "cpu") row.cpu = s;
             else if (key == "notes") row.notes = s;
             else if (key == "ram_gib") row.ram_gib = number;
+            // the placement fields: a count marks the text as carrying placement
+            else if (key == "ssd_experts") { row.ssd_experts = (long long) number; row.ssd_reported = true; }
+            else if (key == "ssd_experts_gib") row.ssd_experts_gib = number;
         }
     }
     return closed ? true : bad("the row is not closed");
@@ -260,7 +328,7 @@ bool community_parse_row(const std::string& text, CommunityRow& row, std::string
 
 bool community_same_setup(const CommunityRow& a, const CommunityRow& b) {
     if (!same_text(lower_ascii(a.submitter), lower_ascii(b.submitter)) || !same_text(a.model, b.model) || !same_text(a.quant, b.quant) ||
-        !same_text(a.cpu, b.cpu) || !same_text(a.os, b.os) || !same_num(a.ram_gib, b.ram_gib))
+        !same_text(a.cpu, b.cpu) || !same_text(a.os, b.os) || !same_num(a.ram_gib, b.ram_gib) || gpu_layout(a) != gpu_layout(b))
         return false;
     if (a.gpus.empty() || b.gpus.empty()) return true;
     if (a.gpus.size() != b.gpus.size()) return false;
@@ -320,35 +388,100 @@ std::string sha256_hex(const std::string& data) {
 
 std::string community_model_slug(const std::string& model) { return lower_ascii(model); }
 
-std::string community_run_id(const CommunityRow& r) {
+static std::string run_id(const CommunityRow& r, const GpuLayout& layout) {
     std::string t = "[" + json_quote(lower_ascii(r.submitter)) + "," + json_quote(r.model) + "," + json_quote(r.quant) + "," + json_quote(r.cpu) +
                     "," + num(r.ram_gib, 0) + "," + json_quote(r.os) + ",[";
     for (size_t i = 0; i < r.gpus.size(); ++i)
         t += std::string(i ? "," : "") + "[" + json_quote(r.gpus[i].name) + "," + num(r.gpus[i].vram_gib, 0) + "," + num(r.gpus[i].power_w, 0) + "]";
-    return sha256_hex(t + "]]").substr(0, 12);
+    t += "]";
+    if (layout != GpuLayout{}) t += "," + json_quote(layout.mode) + "," + json_quote(layout.share);
+    return sha256_hex(t + "]").substr(0, 12);
+}
+
+std::string community_run_id(const CommunityRow& r) { return run_id(r, gpu_layout(r)); }
+
+// A missing file is the only failure that leaves err empty.
+static bool read_run(const std::string& path, CommunityRow& row, std::string& err) {
+    err.clear();
+    std::FILE* in = platform::open_file_utf8(path, "rb");
+    if (!in) {
+        if (errno != ENOENT) err = "cannot read " + path;
+        return false;
+    }
+    std::string text;
+    char buf[1 << 14];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof buf, in)) > 0) text.append(buf, n);
+    const bool bad = std::ferror(in) != 0;
+    std::fclose(in);
+    if (bad) { err = "cannot read " + path; return false; }
+    if (!community_parse_row(text, row, err)) { err += " in " + path; return false; }
+    return true;
 }
 
 bool community_write_run(const std::string& dir, const CommunityRow& row_in, std::string& err, CommunityEdit* edit) {
     CommunityRow row = row_in;
     const std::string folder = dir + "/runs/" + community_model_slug(row.model);
-    const std::string path = folder + "/" + community_run_id(row) + ".json";
-    if (std::FILE* f = platform::open_file_utf8(path, "rb")) {   // the earlier run of this setup: overwritten, its notes kept
-        std::string text;
-        char buf[1 << 14];
-        size_t n;
-        while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) text.append(buf, n);
-        const bool bad = std::ferror(f) != 0;
-        std::fclose(f);
-        if (bad) { err = "cannot read " + path; return false; }
-        CommunityRow old;
-        if (!community_parse_row(text, old, err)) { err += " in " + path; return false; }
+    const GpuLayout layout = gpu_layout(row);
+    const std::string id = run_id(row, layout);
+    std::string path = folder + "/" + id + ".json";
+    if (edit) *edit = CommunityEdit();
+    CommunityRow old;
+    // Compare ids because a live RAM or VRAM reading can have fractions the file rounds to whole GiB.
+    bool matched = read_run(path, old, err);
+    if (!err.empty()) return false;
+    if (matched && community_run_id(old) != id) { err = path + " holds a different setup"; return false; }
+    const auto match_previous = [&](const std::string& candidate, CommunityRow& other) {
+        if (matched) { err = "multiple files for the same GPU layout: " + path + " and " + candidate; return false; }
+        path = candidate;
+        old = std::move(other);
+        matched = true;
+        return true;
+    };
+    if (layout != GpuLayout{}) {
+        // A run named by hardware alone may already record this layout. Only that layout can update it.
+        const std::string previous = folder + "/" + run_id(row, {}) + ".json";
+        CommunityRow other;
+        if (read_run(previous, other, err)) {
+            if (community_run_id(other) == id && !match_previous(previous, other)) return false;
+        } else if (!err.empty()) return false;
+    }
+    if (!platform::make_dirs(folder)) { err = "cannot create " + folder; return false; }
+    // Even a direct hit can have a second file named with a different spelling of the same ratio.
+    // Verify the literal id before treating any other file in the model folder as a match.
+    if (!layout.share.empty()) {
+        std::vector<platform::DirFile> files;
+        if (!platform::list_files(folder, files)) { err = "cannot list " + folder; return false; }
+        std::string spelling;
+        for (const auto& file : files) {
+            if (file.name.size() != id.size() + 5 || !file.name.ends_with(".json") || file.bytes > 65536) continue;
+            const std::string candidate = folder + "/" + file.name;
+            if (candidate == path) continue;
+            CommunityRow other;
+            std::string ignored;
+            if (!read_run(candidate, other, ignored) || other.engine_args.find("--gpu-share") == std::string::npos) continue;
+            const GpuLayout raw = raw_gpu_layout(other);
+            if (raw == layout || community_run_id(other) != id || run_id(other, raw) + ".json" != file.name) continue;
+            if (!match_previous(candidate, other)) return false;
+            spelling = raw.share;
+        }
+        if (!spelling.empty()) {
+            // The original spelling is part of this filename. Keep it, taking all other flags from the new run.
+            const size_t at = row.engine_args.rfind("--gpu-share") + std::strlen("--gpu-share");
+            row.engine_args.replace(at, row.engine_args.find(" --", at) - at, " " + spelling);
+            if (row.engine_args.size() > kMaxEngineArgs || folder + "/" + run_id(row, raw_gpu_layout(row)) + ".json" != path) {
+                err = "cannot preserve the original GPU shares of " + path;
+                return false;
+            }
+        }
+    }
+    if (matched) {
         if (row.notes.empty()) row.notes = old.notes;
         if (edit) {
             edit->replaced = true;
             edit->notes = old.notes;
         }
     }
-    if (!platform::make_dirs(folder)) { err = "cannot create " + folder; return false; }
     const std::string text = community_row_text(row) + "\n";
     std::FILE* f = platform::open_file_utf8(path, "wb");
     if (!f) { err = "cannot write " + path; return false; }

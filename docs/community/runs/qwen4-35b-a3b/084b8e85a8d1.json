@@ -1,0 +1,35 @@
+{
+  "submitter": "RimJaynor",
+  "date": "2026-12-19",
+  "commit": "bb70ebecd4",
+  "engine_version": "0.8.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "5.0 x8"
+    }
+  ],
+  "ram_gib": 62,
+  "cpu": "AMD Ryzen 9 7950X, 16 cores",
+  "ram_gbps": 69.0,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 8818.6,
+  "prefill_64k_tps": 9449.2,
+  "decode_tps": 339.5,
+  "decode_conv_tps": 198.8,
+  "decode_struct_tps": 444.9,
+  "decode_prose_tps": 158.4,
+  "accept_conv_pct": 56.9,
+  "accept_struct_pct": 94.1,
+  "accept_prose_pct": 49.8,
+  "draft_len_conv": 3.0,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.0,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

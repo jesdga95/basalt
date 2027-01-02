@@ -1,0 +1,39 @@
+{
+  "submitter": "davidbellerive",
+  "date": "2026-12-19",
+  "commit": "a4cfc94f79",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5080",
+      "vram_gib": 16,
+      "power_w": 331,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 28.9,
+      "sm_mhz": 2805,
+      "mem_mhz": 14801
+    }
+  ],
+  "ram_gib": 64,
+  "cpu": "AMD Ryzen 7 9800X3D, 8 cores",
+  "ram_gbps": 60.3,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 14679.6,
+  "prefill_64k_tps": 18623.7,
+  "decode_tps": 606.3,
+  "decode_conv_tps": 391.4,
+  "decode_struct_tps": 820.7,
+  "decode_prose_tps": 297.3,
+  "accept_conv_pct": 61.5,
+  "accept_struct_pct": 91.7,
+  "accept_prose_pct": 51.0,
+  "draft_len_conv": 3.1,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 1.9,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "iQwen4-35B-A3B-Unbound, NVFP4-PLE-Q8_0 pack."
+}

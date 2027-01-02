@@ -36,9 +36,7 @@ namespace {
 
 class Adapter final : public model::ModelAdapter {
 public:
-    explicit Adapter(const char* name) : name_(name) {}
-
-    const char* arch() const override { return name_; }
+    const char* arch() const override { return kArch; }
 
     std::string validate(const GgufFile& g) const override { return validate_meta(g); }
 
@@ -70,42 +68,40 @@ public:
     // sm_89 (-DPEER_ADA=ON). There is no prompt stage and no layer split to deal.
     program::GpuModes gpu_modes() const override { return {2, 0, 0, true}; }
 
-    PreTokenizer pretokenizer() const override { return {"glm4", program::tokenizer::pretok_glm4}; }
+    PreTokenizer pretokenizer() const override { return {"glm4", program::tokenizer::pretok_glm4, true}; }
+
+    std::vector<PreTokenizer> pretokenizers() const override {
+        return {pretokenizer(), {"glm5", program::tokenizer::pretok_glm4, true}};
+    }
 
     model::TokenNames token_names() const override {
         return {{"<|endoftext|>", "<|user|>", "<|observation|>"}, "<|assistant|>", "<|image|>", "<|video|>", "", ""};
     }
 
-    // The name follows `<tool_call>` with nothing between them, so it is delimited by the `<arg_key>` that opens the
-    // first parameter; a parameter's name ends at the `<arg_value>` that opens its value, and both string and
-    // non-string values are written the same way. GLM writes one `<tool_call> .. </tool_call>` block per call.
+    // Each parameter opens with `<arg_key>`. A call without parameters closes right after the function name.
     program::grammar::ToolForm tool_form() const override {
         program::grammar::ToolForm f;
         f.call_open = "<tool_call>";
         f.call_close = "</tool_call>";
         f.fn_open = "";
-        f.fn_mid = "<arg_key>";
+        f.fn_mid = "";
         f.fn_close = "";
-        f.param_open = "";
+        f.param_open = "<arg_key>";
         f.param_mid_text = f.param_mid_value = "</arg_key><arg_value>";
         f.param_close = "</arg_value>";
         f.text_end = "</arg_value>";
         f.trigger = "<tool_call>";
         return f;
     }
-
-private:
-    const char* name_;
 };
 
 }  // namespace
 
 std::unique_ptr<model::ModelAdapter> make_adapter() {
     // A pack converted from the release's GGUF keeps that file's `general.architecture` (glm5-next) in its gguf_kv,
-    // which is what the registry looks an adapter up by; the same adapter answers to it. Packs this converter writes
-    // carry kArch and need no alias.
-    if (model::find_adapter(kGgufArch) == nullptr) model::register_adapter(std::make_unique<Adapter>(kGgufArch));
-    return std::make_unique<Adapter>(kArch);
+    // which is what the registry looks an adapter up by; the same adapter is found by it and still reports kArch.
+    if (model::find_adapter(kGgufArch) == nullptr) model::register_adapter(std::make_unique<Adapter>(), kGgufArch);
+    return std::make_unique<Adapter>();
 }
 
 }  // namespace basalt::models::glm5next

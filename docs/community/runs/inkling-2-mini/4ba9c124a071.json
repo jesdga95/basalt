@@ -1,0 +1,38 @@
+{
+  "submitter": "sha224",
+  "date": "2026-12-24",
+  "commit": "f3fa5f4550",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Inkling-2-Mini",
+  "gpus": [
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 300,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 28.9,
+      "sm_mhz": 2902,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 60,
+  "cpu": "AMD Ryzen 7 9700X, 8 cores",
+  "ram_gbps": 54.6,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 8682.0,
+  "prefill_64k_tps": 7250.6,
+  "decode_tps": 346.1,
+  "decode_conv_tps": 203.9,
+  "decode_struct_tps": 442.7,
+  "decode_prose_tps": 160.9,
+  "accept_conv_pct": 52.7,
+  "accept_struct_pct": 86.6,
+  "accept_prose_pct": 40.3,
+  "draft_len_conv": 2.8,
+  "draft_len_struct": 8.1,
+  "draft_len_prose": 1.7,
+  "engine_args": "--gpu 0 --max-context 63233 --kv int8"
+}

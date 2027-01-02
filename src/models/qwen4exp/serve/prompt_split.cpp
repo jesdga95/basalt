@@ -3,6 +3,9 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "prompt_read.hpp"
+#include "slot_read.hpp"
+
+#include <future>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -148,7 +151,7 @@ bool PromptRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
                                                       return st->state_in.copy_2d(d, dp, sr, sp, w, r, e);
                                                   });
         }
-        for (PromptStage* st : run) ok = ok && st->state_in.wait(e);
+        for (PromptStage* st : run) st->state_in.wait_and_update(ok, e);
         if (!ok) {
             if (e.empty()) e = "prompt split: a stage's state from the main session";
             give_back_all();
@@ -186,7 +189,9 @@ bool PromptRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
     // came in (the card before writes it again two chunks later, and not at all for the last); after its last
     // chunk, every stage's state to the main session and the slots' experts back, while the main card reads
     // its own last chunk
-    const int64_t first_cell = rt_.mtp_on ? std::max<int64_t>(0, rt_.mtp.first_needed()) : INT64_MAX;
+    const int owner = rt_.mtp_store_for_slot(slot_);
+    const int64_t first_needed = rt_.mtp.prompt_first_needed(this->last + 1);
+    const int64_t first_cell = rt_.mtp_on ? std::max<int64_t>(0, first_needed) : INT64_MAX;
     bool given = false;
     int64_t given_at = -1;   // the cell the stages' state came back up to
     double ms_copy = 0;
@@ -229,7 +234,7 @@ bool PromptRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
                                                         [&](void* d, size_t dp, const void* sr, size_t sp, size_t w, size_t r) {
                                                             return st->state_back.copy_2d(d, dp, sr, sp, w, r, ce);
                                                         });
-        for (PromptStage* st : run) ok = ok && st->state_back.wait(ce);
+        for (PromptStage* st : run) st->state_back.wait_and_update(ok, ce);
         if (!ok) {
             if (ce.empty()) ce = "prompt split: a stage's state back to the main session";
             return false;
@@ -244,6 +249,7 @@ bool PromptRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
         });
         return true;
     };
+    last.sp.on_chunk_needs_rows = rt_.mtp_on;
     last.sp.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& ce) -> bool {
         const int64_t HCN = rt_.g.hc * rt_.g.n_embd;
         const int64_t r0 = std::max<int64_t>(0, first_cell - p0);
@@ -321,6 +327,7 @@ bool PromptRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
     for (PromptStage* st : run) {
         st->sp.on_stage_chunk = nullptr;
         st->sp.on_chunk = nullptr;
+        st->sp.on_chunk_needs_rows = true;
         st->sp.set_stage(st->l0, -1, nullptr);   // alone again: its routed entries are taken on their own
     }
     const double ms_stages = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
@@ -331,9 +338,8 @@ bool PromptRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
         if (!ok || !rt_.mtp_on) break;
         std::vector<int32_t> nxt((size_t) rl.n);
         for (int64_t t = 0; t < rl.n; ++t) nxt[(size_t) t] = (int32_t) ids[(size_t) (rl.cell0 + t + 1)];
-        const bool batched = rt_.sp.draft_kv(rt_.mtp, rt_.mtp.main_store(), rt_.mtp.first_needed(),
-                                             rl.rows, nxt.data(), rl.n, rl.cell0, e);
-        ok = e.empty() && (batched || rt_.mtp.prefill(rl.rows, nxt.data(), rl.n, rl.cell0, e));
+        ok = prompt_draft_kv_write(rt_.sp, rt_.mtp, owner, first_needed, rl.rows, nxt.data(), rl.n, rl.cell0, e,
+                                   rt_.vis_sel_off_, [&](int32_t off) { rt_.vis_table_shift(off); });
     }
     relays.clear();
     const double ms_draft = std::chrono::duration<double, std::milli>(Clock::now() - td).count();

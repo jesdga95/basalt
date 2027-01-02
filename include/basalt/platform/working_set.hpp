@@ -14,6 +14,7 @@ class WorkingSetLedger {
 public:
     /// Room kept above the bytes held, for the rest of the process's own pages.
     static constexpr uint64_t kSlack = uint64_t(512) << 20;
+    static constexpr uint64_t kLockHeadroom = uint64_t(64) << 20;
 
     /// `base` is the minimum the process had before any region was held.
     explicit WorkingSetLedger(uint64_t base = 0) : base_(base), applied_(base) {}
@@ -24,7 +25,7 @@ public:
     /// and costs no change at all. Each member returns true when the minimum to set (`minimum()`) changed.
     bool hold(uint64_t bytes) {
         held_ += bytes;
-        if (base_ + held_ <= applied_) return false;
+        if (base_ + held_ + kLockHeadroom <= applied_) return false;
         applied_ = base_ + held_ + kSlack;
         return true;
     }
@@ -43,6 +44,13 @@ public:
     uint64_t minimum() const { return applied_; }
     uint64_t held() const { return held_; }
     uint64_t base() const { return base_; }
+
+    /// Setting even a soft maximum below the current working set can trim unrelated pages.
+    /// Leave room for growth without charging resident pages to the locked minimum.
+    uint64_t soft_maximum(uint64_t original, uint64_t resident) const {
+        const uint64_t floor = (std::max)(applied_, resident);
+        return (std::max)(original, floor + (std::min)(kSlack, UINT64_MAX - floor));
+    }
 
 private:
     uint64_t base_, applied_, held_ = 0;

@@ -39,7 +39,7 @@ class Checkpoint:
         self.config = json.loads(cfg.read_text(encoding="utf-8"))
         self.text = self.config.get("text_config", self.config)
         self.files = sorted(self.dir.glob("*.safetensors")) + sorted(self.dir.glob("tensors/*.safetensors"))
-        shard = r"model\.safetensors" if single else r"model-\d+-of-\d+\.safetensors"
+        shard = r"model\.safetensors" if single else r"model(?:-q-model)?-\d+-of-\d+\.safetensors"
         self.shards = [p for p in self.files if re.fullmatch(shard, p.name)]
         if not self.shards:
             raise S.ConvertError(f"{self.dir}: no model-NNNNN-of-NNNNN.safetensors shards")
@@ -54,11 +54,11 @@ class Checkpoint:
                     raise S.ConvertError(f"{p.name}: duplicate tensor {k}")
                 a, b = v["data_offsets"]
                 self.t[k] = (p, base + a, v["dtype"], list(v["shape"]), b - a)
-                if p in self.shards:
+                if p in self.shards or HCSIDE.match(k):
                     self.order.append(k)
                 elif not SKIP.match(k):
                     raise S.ConvertError(f"{p.name} is not a model-NNNNN-of-NNNNN shard and holds {k}, which would be "
-                                         "dropped; only the n-gram table, drafter and vision tensors may live there")
+                                         "dropped; only the n-gram table, drafter, vision and hyper-connection tensors may live there")
 
     def raw(self, name) -> np.ndarray:
         p, off, _, _, n = self.t[name]
@@ -89,7 +89,16 @@ bounded_imap = S.bounded_imap
 
 # read for the metadata or written elsewhere (experts, the n-gram table); the drafter and vision come from the base pack
 SKIP = re.compile(r"^(mtp\.|model\.visual\.|model\.language_model\.layers\.\d+\.(mlp\.experts\.|ple\.ple_embedding\.))")
+# some checkpoints shard a few hyper-connection tensors into a file beside the shards; they join the visit order so
+# Dense reads them by name like any other tensor (HcFp8 looks them up in Checkpoint.t regardless)
+HCSIDE = re.compile(r"^model\.language_model\.(?:layers\.\d+\.(?:attn|mlp)_hyper_connection|hyper_connection_mixer)\.")
 
 
 def f32(v) -> float:
     return float(np.float32(v))
+
+
+def _round_bf16(x: np.ndarray) -> np.ndarray:
+    """float32 -> BF16 bits, round to nearest even."""
+    u = np.ascontiguousarray(x, dtype=np.float32).view(np.uint32)
+    return ((u + np.uint32(0x7FFF) + ((u >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype("<u2")

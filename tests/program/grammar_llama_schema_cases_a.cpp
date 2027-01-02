@@ -128,7 +128,7 @@ void llama_schema_cases_a(const std::function<void(const TestCase &)> & test) {
             "maximum": -5
         })""",
         R"""(
-            root ::= ("-" ([0-4] [0-9]{1,15} | [5-9] [0-9]{0,15}))
+            root ::= ("-" ([1-4] [0-9]{1,15} | [5-9] [0-9]{0,15}))
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
         )"""
     });
@@ -258,7 +258,7 @@ void llama_schema_cases_a(const std::function<void(const TestCase &)> & test) {
             decimal-part ::= [0-9]{1,16}
             integral-part ::= [0] | [1-9] [0-9]{0,15}
             null ::= "null"
-            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? integral-part)?
+            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? [0-9]{1,16})?
             object ::= "{" space ( string ":" space value ("," space string ":" space value)* )? space "}"
             root ::= value
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
@@ -481,7 +481,7 @@ void llama_schema_cases_a(const std::function<void(const TestCase &)> & test) {
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
             decimal-part ::= [0-9]{1,16}
             integral-part ::= [0] | [1-9] [0-9]{0,15}
-            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? integral-part)?
+            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? [0-9]{1,16})?
             root ::= "[" space string "," space number space "]"
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
             string ::= "\"" char* "\""

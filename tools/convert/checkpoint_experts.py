@@ -8,6 +8,7 @@ import numpy as np
 import model_sections as S
 from checkpoint_file import (CSF_EXC, CSF_FIXED, FP8_BLOCK, NVFP4, Checkpoint, bounded_imap,
                              fp8_block_dequant)
+from fp8_fp4_codecs import _E4M3_CHUNK, _FP8_ROW_CHUNK, _e4m3_f32_into, _e4m3_f64_into
 
 
 # ------------------------------------------------------------------ routed experts
@@ -93,16 +94,74 @@ def mxfp8_matrix(x: np.ndarray) -> bytes:
     """[rows][K] values (K a multiple of 128) as MXFP8 (type 46): per 32 values the UE8M0 scale, the smallest power of
     two that brings the largest magnitude within E4M3's 448, then the codes to nearest (ties to even). E4M3's error is
     relative, so another power of two rounds a block no better short of its subnormal codes."""
-    import checkpoint_qwen35 as Q35      # it imports this module
     rows, K = x.shape
-    b = x.reshape(rows, K // 32, 32).astype(np.float64)
-    amax = np.abs(b).max(axis=2)
-    e = np.frexp(amax / 448.0)[1].astype(np.int64)   # within one of the answer: settled by exact comparisons
-    e = np.where(amax <= np.ldexp(448.0, e - 1), e - 1, e)
-    e = np.where(amax > np.ldexp(448.0, e), e + 1, e)
-    e = np.clip(np.where(amax > 0, e, -127), -127, 127)
-    codes = Q35.e4m3_round(np.ldexp(b, -e[:, :, None])).reshape(rows, K)
-    return mxfp8_rows(codes, (e + 127).astype(np.uint8)).tobytes()
+    nb = K // 128
+    if rows == 0 or K == 0:
+        return b""
+    out = np.empty((rows, nb, 132), dtype=np.uint8)
+    chunk_rows = max(1, min(rows, _FP8_ROW_CHUNK // K))
+    e4m3_step = min(_E4M3_CHUNK, chunk_rows * K)
+    if x.dtype == np.float32:
+        mag_buf = np.empty(e4m3_step, dtype=np.uint32)
+        tmp_buf = np.empty(e4m3_step, dtype=np.uint32)
+        lsb_buf = np.empty(e4m3_step, dtype=np.uint32)
+        sub_buf = np.empty(e4m3_step, dtype=np.bool_)
+        work_buf = np.empty((chunk_rows, K // 32, 32), dtype=np.float32)
+        codes_buf = np.empty(chunk_rows * K, dtype=np.uint8)
+        for r0 in range(0, rows, chunk_rows):
+            r1 = min(r0 + chunk_rows, rows)
+            nr = r1 - r0
+            xc = np.ascontiguousarray(x[r0:r1], dtype=np.float32)
+            b = xc.reshape(nr, K // 32, 32)
+            work = work_buf[:nr]
+            np.abs(b, out=work)
+            amax = work.max(axis=2)
+            au = amax.view(np.uint32)
+            exp = (au >> np.uint32(23)).astype(np.int32)
+            if (exp == 255).any():
+                raise S.ConvertError("mxfp8_matrix: non-finite input value")
+            mant = au & np.uint32(0x7FFFFF)
+            # Smallest e with amax <= 448 * 2^e = 1.75 * 2^(e + 8): 0.75 in 23-bit mantissa is 0x600000.
+            e = np.where(exp > 0, exp - 135 + (mant > np.uint32(0x600000)), -127)
+            e = np.clip(e, -127, 127)
+            if (e == 127).any():
+                np.ldexp(b, -e[:, :, None], out=work)
+            else:
+                inv = ((127 - e).astype(np.uint32) << np.uint32(23)).view(np.float32)
+                np.multiply(b, inv[:, :, None], out=work)
+            codes = codes_buf[:nr * K]
+            _e4m3_f32_into(work.reshape(-1), codes, mag_buf, tmp_buf, lsb_buf, sub_buf, keep_neg_zero=False)
+            out[r0:r1, :, :4] = (e + 127).astype(np.uint8).reshape(nr, nb, 4)
+            out[r0:r1, :, 4:] = codes.reshape(nr, nb, 128)
+        return out.tobytes()
+    mag_buf = np.empty(e4m3_step, dtype=np.uint64)
+    tmp_buf = np.empty(e4m3_step, dtype=np.uint64)
+    lsb_buf = np.empty(e4m3_step, dtype=np.uint64)
+    sub_buf = np.empty(e4m3_step, dtype=np.bool_)
+    work_buf = np.empty((chunk_rows, K // 32, 32), dtype=np.float64)
+    codes_buf = np.empty(chunk_rows * K, dtype=np.uint8)
+    for r0 in range(0, rows, chunk_rows):
+        r1 = min(r0 + chunk_rows, rows)
+        nr = r1 - r0
+        xc = np.ascontiguousarray(x[r0:r1], dtype=np.float64)
+        b = xc.reshape(nr, K // 32, 32)
+        work = work_buf[:nr]
+        np.abs(b, out=work)
+        amax = work.max(axis=2)
+        au = amax.view(np.uint64)
+        exp = (au >> np.uint64(52)).astype(np.int64)
+        if (exp == 2047).any():
+            raise S.ConvertError("mxfp8_matrix: non-finite input value")
+        mant = au & np.uint64(0xFFFFFFFFFFFFF)
+        e = np.where(exp > 0, exp - 1031 + (mant > np.uint64(0xC000000000000)), -127)
+        e = np.clip(e, -127, 127)
+        inv = ((1023 - e).astype(np.uint64) << np.uint64(52)).view(np.float64)
+        np.multiply(b, inv[:, :, None], out=work)
+        codes = codes_buf[:nr * K]
+        _e4m3_f64_into(work.reshape(-1), codes, mag_buf, tmp_buf, lsb_buf, sub_buf, keep_neg_zero=False)
+        out[r0:r1, :, :4] = (e + 127).astype(np.uint8).reshape(nr, nb, 4)
+        out[r0:r1, :, 4:] = codes.reshape(nr, nb, 128)
+    return out.tobytes()
 
 
 def csf_decode(fixed: np.ndarray, exceptions: np.ndarray) -> np.ndarray:

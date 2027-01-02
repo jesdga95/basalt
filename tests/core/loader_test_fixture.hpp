@@ -2,6 +2,7 @@
 #pragma once
 
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/system.hpp"
 
 #include <cuda_runtime.h>
 
@@ -22,10 +23,15 @@ inline void check(bool ok, const char* what) {
     }
 }
 
+inline std::string test_file_path() {
+    return (std::filesystem::current_path() /
+            ("loader_test-" + std::to_string(basalt::platform::process_id()) + ".bin")).string();
+}
+
 struct TestFile {
     std::string path;
     std::vector<uint8_t> bytes;
-    explicit TestFile(uint64_t n) : path((std::filesystem::current_path() / "loader_test.bin").string()), bytes(n) {
+    explicit TestFile(uint64_t n) : path(test_file_path()), bytes(n) {
         std::mt19937_64 rng(7);
         for (uint8_t& b : bytes) b = (uint8_t) rng();
         std::FILE* f = basalt::platform::open_file_utf8(path, "wb");
@@ -53,4 +59,5 @@ inline bool has_device() {
 void device(const TestFile& f);
 void cards_first(const TestFile& f);
 void pinned_fallback(const TestFile& f);
+void preallocated_staging(const TestFile& f);
 }  // namespace loader_test

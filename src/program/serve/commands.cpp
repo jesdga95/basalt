@@ -1,4 +1,8 @@
 // src/program/serve/commands.cpp - scheduling and protocol command dispatch.
+#include "busy_scope.hpp"
+#include "err_line.hpp"
+#include "basalt/log_text.hpp"
+#include "park_due.hpp"
 #include "state.hpp"
 #include "sleep_order.hpp"
 #include "trace_reply.hpp"
@@ -22,20 +26,6 @@ struct BusyClock {
     }
 };
 
-// arms the stall watchdog over a request, batch window, or heavy idle GPU/disk command
-struct BusyScope {
-    bool prev;
-    explicit BusyScope(const char* where = "request") : prev(basalt::core::progress().busy.load()) {
-        basalt::core::progress_beat();
-        basalt::core::progress_at(where);
-        basalt::core::progress().busy.store(true);
-    }
-    ~BusyScope() {
-        basalt::core::progress().busy.store(prev);
-        if (!prev) basalt::core::progress_at("idle");
-    }
-};
-
 // if a rejected SGEN/BGEN line carried a GENT `@<seq>` token handle, drop it so gent_ids never leaks
 void drop_gent_ref(Runtime& rt, const char* tail) {
     if (tail == nullptr) return;
@@ -47,7 +37,14 @@ void drop_gent_ref(Runtime& rt, const char* tail) {
     std::lock_guard<std::mutex> lk(rt.gent_mu);
     rt.gent_ids.erase((uint64_t) seq);
 }
+
 }  // namespace
+
+bool Runtime::is_request_line(const std::string& line) {
+    return line.rfind("GEN ", 0) == 0 || line.rfind("GENI ", 0) == 0 ||
+           line.rfind("SGEN ", 0) == 0 || line.rfind("SGENI ", 0) == 0 ||
+           line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0;
+}
 
 uint64_t fnv1a(const void* data, size_t n, uint64_t h) {
     const uint8_t* p = (const uint8_t*) data;
@@ -155,6 +152,16 @@ void Runtime::stats_tick(bool force) {
 }
 
 Flow Runtime::dispatch() {
+    struct EndRequest {
+        Runtime& rt;
+        ~EndRequest() {
+            if (!rt.request_active) return;   // only the command thread changes it
+            std::lock_guard<std::mutex> lk(rt.in_mu);
+            rt.request_active = false;
+            rt.stop_req.store(rt.stdin_lost.load());
+        }
+    } end_request{*this};
+    drain_partial_releases();
     if (batch_on()) {
         // another admission is on its way: its lines come before the next round (bounded, should the request go away)
         int hold_r = 0;
@@ -188,25 +195,34 @@ Flow Runtime::dispatch() {
             if (park_pool_active()) shed_if_low();
             // a slot that ended its request has its last figures out with its BDONE
             stats_tick(active != (size_t) std::count_if(bs.begin(), bs.end(), [](const BSlot& b) { return b.active; }));
-            if (!batch_on()) stats_peer_slots();
+            if (!batch_on()) {
+                stats_peer_slots();
+                slot_session(0).between_requests();
+            }
             return Flow::next;
         }
         if (!drain_split_pipeline()) return Flow::error;
+        if (!batch_on() && line != "QUIT" && !is_request_line(line)) slot_session(0).between_requests();
     } else {
         if (trace_state_.load() != 0) trace_reply(true);   // a TRACE taken while slots decoded, its dump not
                                                            // finished then: idle now, so wait for it here
         round_end_ = {};   // idle: the gap from here to a later first round is not command work
         // asleep, the GPU is not the engine's to call (sleep_order.hpp): the idle work below, all of which reads it,
         // waits for the WAKE
-        if (!asleep) kv_ceiling_note();   // between requests too: the free VRAM also moves without the KV
+        if (!asleep) {
+            const BusyScope busy_scope("idle KV ceiling");
+            kv_ceiling_note();   // between requests too: the free VRAM also moves without the KV
+        }
         // idle: once no line has come for a second (a client's next turn usually comes sooner), what a crash would
         // lose goes to disk, then the idle conversations whose time is up leave VRAM, one at a time while no line
         // waits
         bool got = try_next_line(line), parking = true;
+        int park_wait_ms = 0;   // >0: the wait is open only until a conversation ripens for parking, and for that long
+        if (!got && !asleep && expire_idle_conversations()) stats_tick(true);   // after the read: a turn already waiting keeps its KV
         if (!got && !asleep) prefault_during_idle();
         std::string pe;
-        while (!asleep && !got && (disk.enabled() || parking)) {
-            const int r = next_idle_line(1000);
+        while (!asleep && !got && (disk.enabled() || parking || park_wait_ms > 0)) {
+            const int r = next_idle_line(park_wait_ms > 0 ? park_wait_ms : 1000);
             if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
             got = r == 1;
             while (!got && !(got = try_next_line(line)) && disk.enabled()) {
@@ -214,14 +230,30 @@ Flow Runtime::dispatch() {
                 if (spill_to_disk(false, 1) == 0) break;
             }
             if (got) break;
-            if (parking) {
+            if (parking || park_wait_ms > 0) {
+                park_wait_ms = 0;
                 finish_park_prefault(true);
                 const BusyScope busy_scope("park idle");
                 parking = park_idle_engine(pe);
             }
-            if (!pe.empty()) { std::printf("ERR %s\n", pe.c_str()); return Flow::error; }
+            if (!pe.empty()) { emit_err("%s", pe.c_str()); return Flow::error; }
             prefault_during_idle();
-            if (!parking) break;
+            // Nothing parked, but a conversation idle for less than the park's grace becomes parkable on its own:
+            // the wait stays open until it ripens, sized to exactly that, instead of the engine blocking on the pipe
+            // here - where a conversation that went quiet at the end of a turn, with no further command to wake the
+            // check, kept its KV until something else arrived.  A candidate that is ripe and still not taken (both
+            // tiers refused it) gives no reason to stay awake: due is 0, and the wait ends.
+            if (!parking) {
+                if ((park_wait_ms = park_wait_ms_for(next_park_due())) == 0) break;
+            }
+        }
+        // with --conversation-idle-seconds the wait wakes now and then, so an abandoned conversation expires on a quiet engine
+        while (!asleep && !got && o.conversation_idle_seconds > 0) {
+            const int r = next_idle_line(kExpireCheckMs);
+            if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
+            if ((got = r == 1 || try_next_line(line))) break;
+            const BusyScope busy_scope("expire idle");
+            if (expire_idle_conversations()) stats_tick(true);
         }
         if (!got && next_idle_line(-1) < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
     }
@@ -233,10 +265,10 @@ Flow Runtime::dispatch() {
         if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
         return Flow::next;
     }
-    if (line.rfind("BYIELD", 0) == 0) return Flow::next;   // for a prompt read that has ended meanwhile
+    if (line.rfind("BYIELD", 0) == 0 || line == "EYIELD") return Flow::next;   // for a prompt read or an encode that has ended meanwhile
     if (line.rfind("ENC ", 0) == 0 || line.rfind("ENCM ", 0) == 0 || line.rfind("ENCV ", 0) == 0) {   // the in-engine encoder, between requests and windows
-        enc_command(line);
-        return Flow::next;
+        const BusyScope busy_scope("encode");
+        return enc_command(line) ? Flow::next : Flow::error;
     }
     if (line.rfind("VRAM", 0) == 0) {   // between requests, not a request
         std::string verr;
@@ -296,7 +328,7 @@ Flow Runtime::dispatch() {
                 std::fflush(stdout);
             }
         } steps{*this};
-        asleep = sleep_or_wake(steps, line == "SLEEP");
+        set_asleep(sleep_or_wake(steps, line == "SLEEP"));
         return Flow::next;
     }
     if (line == "STATS") {   // the server's console: XSLOT and XMAP lines from now on (console_stats.hpp)
@@ -305,7 +337,11 @@ Flow Runtime::dispatch() {
         if (!batch_on()) stats_peer_slots();
         return Flow::next;
     }
-    if (line.rfind("PMATCH ", 0) == 0 || line.rfind("PFREE ", 0) == 0) {   // a prompt held by handle, between requests and windows
+    if (line.rfind("LEFT ", 0) == 0) {
+        left_command(line);
+        return Flow::next;
+    }
+    if (line.rfind("PMATCH ", 0) == 0) {   // match a held prompt against slots between requests and windows
         prompt_command(line);
         return Flow::next;
     }
@@ -315,7 +351,7 @@ Flow Runtime::dispatch() {
         return Flow::next;
     }
     basalt::platform::ram_guard_pause(false);   // a request without a WAKE first: the guard judges again,
-    asleep = false;                             // and the idle work runs again
+    set_asleep(false);                          // and the idle work runs again
     park_prefault_idle_ = false;
     admit_slot = -1;
     solo_slot = -1;
@@ -346,18 +382,22 @@ Flow Runtime::dispatch() {
         }
         admit_slot = (int) b;
         admit_max_new = mn;
-        std::string rest(e2);
-        const size_t more = rest.find(" more=1");
+        // Rewrite the owned command in place. The tail ends at the first NUL.
+        const size_t body = size_t(e2 - line.c_str());
+        const size_t nul = line.find('\0', body);
+        if (nul != std::string::npos) line.resize(nul);
+        const size_t more = line.find(" more=1", body);
         admit_hold = more != std::string::npos;
-        if (admit_hold) rest.erase(more, 7);
-        line = std::string(bimg ? "GENI 1" : "GEN 1") + rest;
+        if (admit_hold) line.erase(more, 7);
+        line.replace(0, body, bimg ? "GENI 1" : "GEN 1");
     }
-    between_requests(line);
     if (line == "QUIT") return Flow::quit;
     // the watchdog watches a request from here until this iteration ends, whichever way it ends
     const BusyScope busy_scope("request");
     const BusyClock busy(busy_s, busy_on, busy_from);
-    return run_request();
+    const Flow flow = run_request();
+    if (flow == Flow::next && !batch_on()) slot_session(0).between_requests();
+    return flow;
 }
 
 }  // namespace basalt::program::serve

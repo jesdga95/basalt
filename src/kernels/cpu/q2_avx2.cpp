@@ -2,7 +2,7 @@
 // without AVX-512.
 //
 // Compiled with AVX2 only, so nothing here can fault on those CPUs.  The rows are q2_avx2_rows.inc, built here with
-// `maddubs` and `madd` and in q2_avx2_vnni.cpp with the AVX-VNNI instruction that does both; this file picks one at
+// `maddubs` and `madd` and with AVX-VNNI, optional GFNI unpacking and direct half broadcasts. This file picks one at
 // run time.  The quantizer is the scalar rule, bit for bit.
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -18,11 +18,34 @@
 
 namespace basalt::kernels::cpu {
 
+#ifdef BASALT_HAVE_Q2_GFNI
+decltype(q2_0_gguf_rows_multi_avx2) q2_0_gguf_rows_multi_avx2_gfni;
+#ifdef BASALT_HAVE_AVXNECONVERT
+decltype(q2_0_gguf_rows_multi_avx2) q2_0_gguf_rows_multi_avx2_gfni_ne;
+#endif
+#endif
+#ifdef BASALT_HAVE_AVXNECONVERT
+decltype(q2_0_gguf_rows_multi_avx2) q2_0_gguf_rows_multi_avx2_ne;
+#endif
+
 void q2_0_gguf_rows_multi_avx2(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt,
                                float* const* out, int r0, int r1) {
-    static const bool vnni = cpu_avxvnni_ok();
-    if (vnni) q2_0_gguf_rows_multi_avx2_vnni(w, row_bytes, nblocks, a, nt, out, r0, r1);
-    else q2_0_gguf_rows_multi_avx2_base(w, row_bytes, nblocks, a, nt, out, r0, r1);
+    static const auto run = [] {
+        if (!cpu_avxvnni_ok()) return q2_0_gguf_rows_multi_avx2_base;
+#ifdef BASALT_HAVE_Q2_GFNI
+        if (cpu_gfni_ok()) {
+#ifdef BASALT_HAVE_AVXNECONVERT
+            if (cpu_avxneconvert_ok()) return q2_0_gguf_rows_multi_avx2_gfni_ne;
+#endif
+            return q2_0_gguf_rows_multi_avx2_gfni;
+        }
+#endif
+#ifdef BASALT_HAVE_AVXNECONVERT
+        if (cpu_avxneconvert_ok()) return q2_0_gguf_rows_multi_avx2_ne;
+#endif
+        return q2_0_gguf_rows_multi_avx2_vnni;
+    }();
+    run(w, row_bytes, nblocks, a, nt, out, r0, r1);
 }
 
 void act_quant_q8_1_avx2(const float* x, int n, ActQ& a) {
@@ -30,6 +53,7 @@ void act_quant_q8_1_avx2(const float* x, int n, ActQ& a) {
     const __m256 absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
     const __m256 half = _mm256_set1_ps(0.5f), mhalf = _mm256_set1_ps(-0.5f), zero = _mm256_setzero_ps();
     const __m256i lo = _mm256_set1_epi32(-127), hi = _mm256_set1_epi32(127);
+    const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
     for (int k = 0; k < a.nchunks; ++k) {
         const float* xb = x + k * QKA;
         __m256 v[4];
@@ -44,17 +68,22 @@ void act_quant_q8_1_avx2(const float* x, int n, ActQ& a) {
         const float s = amax > 0.f ? amax / 127.f : 0.f;
         const float inv = s > 0.f ? 1.f / s : 0.f;
         const __m256 vinv = _mm256_set1_ps(inv);
-        __m256i sum = _mm256_setzero_si256();
-        alignas(32) int32_t qi[QKA];
-        for (int i = 0; i < 4; ++i) {
-            const __m256 t = _mm256_mul_ps(v[i], vinv);
+        auto quant8 = [&](__m256 vf) {
+            const __m256 t = _mm256_mul_ps(vf, vinv);
             const __m256 r = _mm256_add_ps(t, _mm256_blendv_ps(mhalf, half, _mm256_cmp_ps(t, zero, _CMP_GE_OQ)));
-            __m256i q = _mm256_cvttps_epi32(r);
-            q = _mm256_min_epi32(_mm256_max_epi32(q, lo), hi);
-            sum = _mm256_add_epi32(sum, q);
-            _mm256_store_si256((__m256i*) (qi + 8 * i), q);
-        }
-        for (int j = 0; j < QKA; ++j) a.q[k * QKA + j] = (int8_t) qi[j];
+            return _mm256_min_epi32(_mm256_max_epi32(_mm256_cvttps_epi32(r), lo), hi);
+        };
+        const __m256i q0 = quant8(v[0]);
+        const __m256i q1 = quant8(v[1]);
+        const __m256i p01 = _mm256_packs_epi32(q0, q1);
+        const __m256i sum01 = _mm256_add_epi32(q0, q1);
+        const __m256i q2 = quant8(v[2]);
+        const __m256i q3 = quant8(v[3]);
+        const __m256i p23 = _mm256_packs_epi32(q2, q3);
+        const __m256i sum = _mm256_add_epi32(sum01, _mm256_add_epi32(q2, q3));
+        // Each q lane is clamped to [-127, 127], so packs_epi32 and packs_epi16 never saturate.
+        const __m256i packed = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(p01, p23), perm);
+        _mm256_storeu_si256((__m256i*) (a.q + k * QKA), packed);
         __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(sum), _mm256_extracti128_si256(sum, 1));
         s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, 0x4E));
         s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, 0xB1));

@@ -1,0 +1,38 @@
+{
+  "submitter": "koldeside",
+  "date": "2026-12-21",
+  "commit": "a4cfc94f79",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "Inkling-2-Mini",
+  "gpus": [
+    {
+      "name": "RTX 5080",
+      "vram_gib": 16,
+      "power_w": 360,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 44.3,
+      "sm_mhz": 2857,
+      "mem_mhz": 14801
+    }
+  ],
+  "ram_gib": 128,
+  "cpu": "13th Gen Intel Core i9-13900F, 24 cores",
+  "ram_gbps": 67.7,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 9251.0,
+  "prefill_64k_tps": 8489.7,
+  "decode_tps": 317.4,
+  "decode_conv_tps": 171.5,
+  "decode_struct_tps": 409.0,
+  "decode_prose_tps": 164.3,
+  "accept_conv_pct": 47.6,
+  "accept_struct_pct": 84.2,
+  "accept_prose_pct": 42.5,
+  "draft_len_conv": 2.2,
+  "draft_len_struct": 7.3,
+  "draft_len_prose": 1.6,
+  "engine_args": "--gpu 0 --max-context 63233 --kv int8"
+}

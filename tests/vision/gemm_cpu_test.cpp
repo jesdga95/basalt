@@ -1,10 +1,10 @@
 // tests/vision/gemm_cpu_test.cpp - correctness, edge-case, invariance, and optional --bench tests for vision CPU GEMM.
 #include "cpu_pool.hpp"
 #include "gemm_cpu.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>

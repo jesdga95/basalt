@@ -3,6 +3,7 @@
 //
 // The product is a TMA-fed, warp-specialized GEMM tile of 128 weight rows x 256 tokens x K 128: one producer warpgroup
 // issues the tensor loads into a three-stage mbarrier pipeline, eight consumer warps run the block-scaled MMA.
+// On sm_121, chunks of at most 128 tokens use a 128-token block with the same packed scale layout.
 // Adapted from Infernix's nvfp4_a4_tma_kernel (see src/prefill/fp4_dense.cu).
 //
 // Activations: the codes [tokens][K / 2] (byte b of a row holds value 2b in its low nibble and 2b + 1 in its high one,
@@ -28,7 +29,25 @@ size_t act_bytes(int64_t rows, int64_t cols);
 /// Rounds `rows` rows of x (`ld` floats apart) into the activation planes `act` (act_bytes) and the token scales
 /// gs[rows].
 void quantize(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act, float* gs, void* stream);
-/// As quantize, of the RMSNorm'd rows x * rsqrt(mean(x^2) + eps) * w (rows `cols` apart); xn (optional) gets the normed rows.
+/// As quantize with one calibrated scale for every token, gs[t] = *input_scale (a device FP32: a checkpoint's static
+/// input_scale, as ModelOpt runtimes apply it) in place of amax / (6 * 448), a value past 6 * 448 * input_scale
+/// saturating.
+void quantize_static(const float* x, int64_t rows, int64_t cols, int64_t ld, const float* input_scale, void* act, float* gs,
+                     void* stream);
+/// Maximum row width supported by the fused add-norm + rms_norm_quantize kernels (one row held in shared memory).
+constexpr int64_t kAddNormMaxCols = 8192;
+/// Fused post-sublayer residual add-norm (x += rms_norm(y, w_post, eps_post), 256-thread FMA reduction order)
+/// followed by static-scale rms_norm_quantize_static(x, w_next, eps_next, input_scale) into `act` / `gs`.
+void add_norm_rms_quantize_static(float* x, const float* y, const float* w_post, float eps_post, const float* w_next,
+                                  float eps_next, int64_t rows, int64_t cols, const float* input_scale, void* act,
+                                  float* gs, void* stream);
+/// Fused post-sublayer residual add-norm (x += rms_norm(y, w_post, eps_post), 1024-thread reduction order)
+/// followed by optional dynamic-scale rms_norm_quantize(x, w_next, eps_next) into `act` / `gs` when `w_next` is non-null.
+void add_norm_rms_quantize(float* x, const float* y, const float* w_post, float eps_post, const float* w_next,
+                           float eps_next, int64_t rows, int64_t cols, void* act, float* gs, void* stream);
+/// rms_norm_quantize with the static scale of quantize_static (no normed rows out).
+void rms_norm_quantize_static(const float* x, const float* w, float eps, int64_t rows, int64_t cols, const float* input_scale,
+                              void* act, float* gs, void* stream);
 /// As quantize, of BF16 rows (swiglu's output), with each row's largest |value| given (rowmax[rows], swiglu's amax), so the
 /// rows are read once: quantize's codes and scales of the same values.
 void quantize_amax(const uint16_t* x, const float* rowmax, int64_t rows, int64_t cols, int64_t ld, void* act, float* gs,
@@ -58,5 +77,13 @@ void product_add_bf16(const void* w, const float* w_scale, int64_t rows, int64_t
 void swiglu(const void* w_gate, const void* w_up, const float* s_gate, const float* s_up, int64_t rows, int64_t K,
             const void* act, const float* gs, int64_t tokens, uint16_t* dst, int64_t ld, void* stream,
             float* amax = nullptr);
+/// swiglu's values in FP32 (dst floats, not rounded): silu(s_gate * g) * (s_up * u), for a static-scale quantize after it.
+void swiglu_f32(const void* w_gate, const void* w_up, const float* s_gate, const float* s_up, int64_t rows, int64_t K,
+                const void* act, const float* gs, int64_t tokens, float* dst, int64_t ld, void* stream);
+/// swiglu_f32's values quantized as quantize_static quantizes them (input_scale), without the FP32 rows: `out` an
+/// activation of `rows` columns for the next product, out_gs its token scales (neither over act or gs).
+void swiglu_quantize_static(const void* w_gate, const void* w_up, const float* s_gate, const float* s_up, int64_t rows,
+                            int64_t K, const void* act, const float* gs, int64_t tokens, const float* input_scale, void* out,
+                            float* out_gs, void* stream);
 
 }  // namespace basalt::prefill::fp4_dense

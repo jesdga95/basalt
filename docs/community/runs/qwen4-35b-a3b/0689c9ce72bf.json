@@ -1,0 +1,42 @@
+{
+  "submitter": "Ryan",
+  "date": "2026-12-17",
+  "commit": "bb70ebecd4",
+  "engine_version": "0.8.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "3.0 x4"
+    },
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "4.0 x4"
+    }
+  ],
+  "ram_gib": 47,
+  "cpu": "AMD Ryzen AI 9 HX 470 w/ Radeon 890M, 12 cores",
+  "ram_gbps": 36.5,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 3034.8,
+  "prefill_64k_tps": 3943.0,
+  "decode_tps": 272.2,
+  "decode_conv_tps": 156.4,
+  "decode_struct_tps": 361.4,
+  "decode_prose_tps": 137.4,
+  "accept_conv_pct": 60.1,
+  "accept_struct_pct": 93.6,
+  "accept_prose_pct": 50.4,
+  "draft_len_conv": 2.9,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.3,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 66661 --kv int8",
+  "notes": "GPU 0 on a Thunderbolt 4 dock (PCIe 3.0 x4); peer GPU 1 on an NVMe external dock (PCIe 4.0 x4)."
+}

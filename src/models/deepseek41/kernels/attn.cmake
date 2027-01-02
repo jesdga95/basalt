@@ -5,8 +5,9 @@ add_library(deepseek41_attn STATIC
   src/models/deepseek41/kernels/attn_out.cu
   src/models/deepseek41/kernels/attn_out_grouped.cu
   src/models/deepseek41/kernels/prefill_attn.cu)
-target_include_directories(deepseek41_attn PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(deepseek41_attn PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(deepseek41_attn PUBLIC kernels ${_gpu_runtime_target})
+set_target_properties(deepseek41_attn PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 
 if(BUILD_TESTING)
   add_executable(ds41_attn_mqa_parity src/models/deepseek41/kernels/attn_mqa_parity.cpp)

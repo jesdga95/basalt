@@ -10,10 +10,11 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/ngram/ple_reader.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/direct_file.hpp"
+#include "basalt/platform/file.hpp"
 
 #include <atomic>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -130,6 +131,15 @@ int selftest(const std::string& dir, uint32_t rb) {
             if (cache > 0) CHECK(rd.stats().cache_hits > 0, "the row cache never hit");
             CHECK(rd.cache_size() <= rd.cache_capacity(), "row cache exceeded its bound");
         }
+    }
+    {
+        const auto backing = basalt::platform::OpenedFile::open(path);
+        CHECK(backing != nullptr, "open the table descriptor");
+        ng::PleReader rd;
+        std::string err;
+        CHECK(backing && rd.open(path + ".missing", HEADER, N, 8, 0, err, rb, backing->fd()),
+              "read descriptor-backed PLE with a missing path: %s", err.c_str());
+        if (rd.is_open()) check_rows(rd, {0, 5, N - 1}, N, rb, "descriptor-backed data");
     }
     // uint64 wraparound bounds checks in open() and straddle-tail page deduplication
     {
@@ -576,6 +586,18 @@ int window_prefetch_check(const std::string& dir) {
             direct.prefetch_batch(rows.data(), T);
             CHECK(direct.gather_batch(rows.data(), T, got.data(), err), "gather_batch: %s", err.c_str());
             same(rows, T, got, "window");
+            // A block draft starts only the anchor. Verify can extend it or arrive with different history.
+            for (bool changed : {false, true}) {
+                rows = rows_of(T);
+                direct.prefetch_batch(rows.data(), 1);
+                if (changed) {
+                    auto& last = rows[k::PLE_N_HEADS - 1];
+                    last = (last + 1) % N;
+                }
+                direct.prefetch_batch(rows.data(), T);
+                CHECK(direct.gather_batch(rows.data(), T, got.data(), err), "anchor gather: %s", err.c_str());
+                same(rows, T, got, changed ? "changed anchor" : "window after anchor");
+            }
             // the first tokens already prefetched one by one
             rows = rows_of(T);
             const size_t pre = (T + 1) / 2;
@@ -637,6 +659,15 @@ int window_prefetch_check(const std::string& dir) {
             direct.prefetch_batch(rows.data(), T);
             CHECK(direct.gather_batch(rows.data(), T, got.data(), err), "gather_batch: %s", err.c_str());
             same(rows, T, got, "window longer than the ring");
+        }
+        {   // large direct gather_rows (>= 1024 rows, parallel decode path) with duplicate and out-of-range rows
+            const size_t T = 256;
+            std::vector<uint32_t> rows(T * k::PLE_N_HEADS);
+            for (size_t i = 0; i < rows.size(); ++i)
+                rows[i] = (i % 97 == 0) ? (N + (uint32_t) (i % 7)) : (uint32_t) ((i * 131u) % 512u);
+            std::vector<float> got(T * k::NG_N_EMBD);
+            CHECK(direct.gather_rows(rows.data(), T, got.data(), err), "large gather_rows: %s", err.c_str());
+            same(rows, T, got, "large direct gather_rows");
         }
         {   // a decode thread beside a prompt thread
             std::atomic<bool> stop{false};

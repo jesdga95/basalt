@@ -278,7 +278,7 @@ int main(int argc, char** argv) {
         cudaFree(scr_ref);
         cudaFree(scr_new);
     };
-    const int cap = (int) k::qsa_selection_width(k::kTopkMaxCells, s);
+    const int cap = (int) k::qsa_selection_capacity(s);
     for (int mode = 1; mode >= 0; --mode) {
         run_case(mode, cap, 1, {1}, false, true, false, "first cell");
         run_case(mode, cap, 3, {63, 64, 65}, false, true, false, "chunk edges");

@@ -136,6 +136,22 @@ int main() {
     // the pool's headroom for the batch windows' graphs: only beside slots that run batch kernels
     check(pool_graph_headroom(true, true) == kGraphHeadroom && pool_graph_headroom(false, true) == 0 && pool_graph_headroom(true, false) == 0,
           "the graph headroom stands beside batch slots alone");
+    // single-slot trim keeps the startup elastic floor on slot 0 while multi-slot pools release idle slots to 0
+    check(trim_keep_cells(0, 0, 0, 32768, 64, 16384) == 32768 &&
+              trim_keep_cells(1, 0, 0, 4096, 64, 4096) == 4096 &&
+              trim_keep_cells(1, 0, 200, 4096, 280, 4096) == 4096 &&
+              trim_keep_cells(1, 0, 40000, 4096, 40080, 4096) == 40080 &&
+              trim_keep_cells(2, 0, 0, 4096, 64, 4096) == 0 &&
+              trim_keep_cells(2, 1, 0, 4096, 64, 4096) == 0 &&
+              trim_keep_cells(2, 0, 200, 4096, 280, 4096) == 280,
+          "trim_keep_cells retains startup floor on lone slot 0 and releases multi-slot idle slots to 0");
+    // graph_room_side preserves split chain B whenever shrinking the cache stays at or above the floor,
+    // falls back to pipe_give_back only when shrinking would breach the floor, and never lets chain B release itself.
+    check(!graph_room_needs_pipe_give_back(4678, 1024, true), "cache shrink above floor keeps split chain B");
+    check(!graph_room_needs_pipe_give_back(1024, 1024, true), "cache shrink at exact floor keeps split chain B");
+    check(graph_room_needs_pipe_give_back(1023, 1024, true), "cache shrink below floor triggers last-resort chain B give-back");
+    check(!graph_room_needs_pipe_give_back(0, 1024, false), "chain B itself never calls pipe_give_back");
+
     if (fails == 0) std::printf("pool_floor_room_test: ok\n");
     return fails == 0 ? 0 : 1;
 }

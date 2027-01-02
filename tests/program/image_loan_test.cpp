@@ -45,6 +45,42 @@ int main() {
         // a range past the table is clamped, never read out of bounds
         CHECK(image_lend_floor_rows(slot_of, in_ram, 10, 0, 99) == 9);
     }
+    // lendable room: RAM floor or prompt loan first; file-backed refill opens the whole live cache when no prompt loan
+    // covers a tail without RAM copies (e.g. a split's main card keeping its own prompt buffers)
+    {
+        CHECK(image_lend_room(5000, 5000, -1, false) == 0);
+        CHECK(image_lend_room(5000, 5000, -1, true) == 5000);
+        CHECK(image_lend_room(5000, 5000, 879, false) == 4121);
+        CHECK(image_lend_room(5000, 3000, -1, false) == 2000);
+        CHECK(image_lend_room(5000, 3000, 4000, false) == 2000);
+        CHECK(image_lend_room(5000, 3000, 1000, false) == 4000);
+        CHECK(image_lend_room(0, 0, -1, true) == 0);
+        // oversized image (> live): usable capacity still reports all live slots under file_refill
+        CHECK(image_lend_room(445, 445, -1, true) == 445);
+    }
+    // spare KV giveback: skip trimming when the live cache already fits the image and regrowth cannot add RAM-backed
+    // tail slots; still trim when the cache is smaller than the image or unplaced RAM experts exist on this card
+    {
+        const std::vector<int32_t> all_resident = {0, 1, -1, -1};
+        const std::vector<uint8_t> no_ram = {0, 0, 0, 0};
+        const std::vector<uint8_t> other_card_ram = {0, 0, 1, 1};
+        const std::vector<uint8_t> main_card_ram = {0, 1, 0, 0};
+        const std::vector<int32_t> unplaced_main = {0, -1, 1, 2};
+        // already fits in RAM-backed room: never trim
+        CHECK(!image_kv_giveback_needed(100, 5000, 200, unplaced_main, main_card_ram, 0, 2, true));
+        // fits live cache, no RAM copies on this card, file_refill on: do not drain spare KV
+        CHECK(!image_kv_giveback_needed(665, 5000, 0, all_resident, no_ram, 0, 2, true));
+        // unplaced RAM experts only on another split stage: regrowth on main card cannot pull them in
+        CHECK(!image_kv_giveback_needed(665, 5000, 0, all_resident, other_card_ram, 0, 2, true));
+        // RAM experts on main card are already placed: regrowth cannot add RAM-backed tail slots
+        CHECK(!image_kv_giveback_needed(665, 5000, 0, all_resident, main_card_ram, 0, 2, true));
+        // unplaced RAM expert on main card: trimming spare KV can regrow RAM-backed tail slots
+        CHECK(image_kv_giveback_needed(665, 5000, 0, unplaced_main, main_card_ram, 0, 2, true));
+        // image larger than live cache: must trim spare KV to grow the cache even without RAM copies
+        CHECK(image_kv_giveback_needed(665, 500, 0, all_resident, no_ram, 0, 2, true));
+        // file_refill off and short of RAM room: must trim
+        CHECK(image_kv_giveback_needed(665, 5000, 0, all_resident, no_ram, 0, 2, false));
+    }
     // idle sessions first, largest spare first; never below keep or the floor; nothing spare is left out
     {
         std::vector<KvHold> h(4);
@@ -168,7 +204,102 @@ int main() {
         b = {-1, 4096};
         CHECK(is(kv_ceiling(b, m, 0, linear(b)), 32768 + 4096, 0));
         // the ceiling as the session's INFO facts say it at READY: the device, the bytes still to back, the cells
+        CHECK(basalt::core::elastic_kv_short(99999, 1, 100000));
+        CHECK(basalt::core::elastic_kv_short(99999, 4, 400000));
+        CHECK(!basalt::core::elastic_kv_short(100000, 4, 400000));
+        CHECK(!basalt::core::elastic_kv_short(-1, 1, 100000));
         CHECK(basalt::core::kv_room_word("cuda0", 99840ULL * 1000, 32768 + 99840) == "kv_room=cuda0:99840000:132608");
+        CHECK(basalt::core::kv_floor_word("cuda1", 4ULL << 30) == "kv_floor=cuda1:4294967296");
+    }
+    {   // an encode's slots: a refill that fails leaves everything as it was, however often, and a later one brings them home
+        using basalt::program::image_loan_owed;
+        using basalt::program::return_loan;
+        const std::vector<std::pair<int32_t, int32_t>> out = {{1, 6}, {3, 7}};
+        std::vector<std::pair<int32_t, int32_t>> lent = out;
+        std::vector<int32_t> slot_of = {0, -1, 2, -1};
+        const std::vector<int32_t> off = slot_of;
+        int asked = 0;
+        for (int k = 0; k < 3; ++k) {
+            CHECK(image_loan_owed(false, lent.size(), 0));
+            CHECK(!return_loan(lent, slot_of, [&] { ++asked; return false; }));
+            CHECK(lent == out && slot_of == off);   // no table entry names a slot whose expert is not back
+        }
+        // the slots named at the refill are the ones the encode took
+        CHECK(return_loan(lent, slot_of, [&] { ++asked; return lent == out && slot_of == off; }));
+        CHECK(lent.empty() && slot_of == std::vector<int32_t>({0, 6, 2, 7}));
+        CHECK(!image_loan_owed(false, lent.size(), 0));
+        CHECK(return_loan(lent, slot_of, [&] { ++asked; return false; }));   // nothing lent: nothing is copied
+        CHECK(asked == 4);
+        CHECK(!image_loan_owed(true, 2, 0));       // an encode is using them
+        CHECK(!image_loan_owed(false, 2, 1024));   // a prompt read took them over: its buffers lie there
+    }
+    {   // the cleanup after an image command, as vis_detach does it: only an encode's slots go back
+        using basalt::program::image_loan_owed;
+        using basalt::program::prompt_loan_out;
+        const std::vector<std::pair<int32_t, int32_t>> out = {{1, 6}, {3, 7}};
+        std::vector<std::pair<int32_t, int32_t>> lent;
+        std::vector<int32_t> slot_of;
+        int32_t first_now = 0;
+        int asked = 0;
+        const auto cleanup = [&](int64_t chunk, bool copies) {
+            if (prompt_loan_out(lent.size(), chunk)) return true;
+            first_now = -1;
+            return !image_loan_owed(false, lent.size(), chunk) ||
+                   basalt::program::return_loan(lent, slot_of, [&] { ++asked; return copies; });
+        };
+        const auto lend = [&] { lent = out; slot_of = {0, -1, 2, -1}; first_now = 6; asked = 0; };
+        for (const bool copies : {true, false}) {   // a refused attach: the loan is a prompt read's, and stays it
+            lend();
+            CHECK(cleanup(1024, copies) && cleanup(1024, copies));
+            CHECK(asked == 0 && lent == out && slot_of == std::vector<int32_t>({0, -1, 2, -1}) && first_now == 6);
+        }
+        lend();   // an encoder that could not be placed: nothing is attached, and its slots go back all the same
+        CHECK(!cleanup(0, false) && lent == out && first_now == -1);
+        CHECK(cleanup(0, true) && lent.empty() && slot_of == std::vector<int32_t>({0, 6, 2, 7}));
+        CHECK(asked == 2);
+        CHECK(cleanup(0, false) && cleanup(1024, false) && asked == 2);   // nothing lent: nothing is copied
+    }
+    {   // images alone after a prompt read whose own return failed: each one tries the return again before it borrows
+        using basalt::program::image_loan_owed;
+        using basalt::program::prompt_loan_out;
+        using basalt::program::prompt_loan_owed;
+        using basalt::program::return_loan;
+        const std::vector<std::pair<int32_t, int32_t>> out = {{1, 6}, {3, 7}};
+        const std::vector<int32_t> off = {0, -1, 2, -1}, home = {0, 6, 2, 7};
+        std::vector<std::pair<int32_t, int32_t>> lent = out;
+        std::vector<int32_t> slot_of = off;
+        int64_t chunk = 1024;
+        int queued = 0, synced = 0;
+        bool copies = true, sync = true;
+        const auto give_back = [&] {
+            return return_loan(lent, slot_of, [&] { ++queued; return copies && (++synced, sync); });
+        };
+        const auto attach = [&](bool read_open) {   // vis_attach's order
+            if (prompt_loan_owed(read_open, lent.size(), chunk)) {
+                if (!give_back()) return false;
+                chunk = 0;
+            }
+            if (!lent.empty()) return false;
+            chunk = 0;
+            lent = out;
+            slot_of = off;
+            return true;
+        };
+        const auto cleanup = [&] {   // vis_detach's
+            if (prompt_loan_out(lent.size(), chunk)) return true;
+            return !image_loan_owed(false, lent.size(), chunk) || give_back();
+        };
+        const auto kept = [&] { return lent == out && slot_of == off && chunk == 1024; };
+        CHECK(!attach(true) && cleanup() && kept() && queued == 0);   // the read is open: its buffers lie there
+        copies = false;
+        for (int k = 1; k <= 2; ++k) CHECK(!attach(false) && cleanup() && kept() && queued == k && synced == 0);
+        copies = true;
+        sync = false;
+        for (int k = 1; k <= 2; ++k) CHECK(!attach(false) && cleanup() && kept() && queued == 2 + k && synced == k);
+        sync = true;
+        CHECK(attach(false) && lent == out && chunk == 0 && queued == 5);   // home, and borrowed by the image
+        CHECK(cleanup() && lent.empty() && slot_of == home && queued == 6);
+        CHECK(attach(false) && queued == 6 && cleanup() && slot_of == home);   // the next image finds nothing owed
     }
     if (g_fail == 0) std::printf("image_loan_test: all passed\n");
     return g_fail == 0 ? 0 : 1;

@@ -1,0 +1,38 @@
+{
+  "submitter": "partofthething",
+  "date": "2026-12-18",
+  "commit": "e013a79b3a",
+  "engine_version": "0.9.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "RTX PRO 6000 Blackwell Workstation Edition",
+      "vram_gib": 96,
+      "power_w": 600,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 53.9,
+      "sm_mhz": 2842,
+      "mem_mhz": 13365
+    }
+  ],
+  "ram_gib": 59,
+  "cpu": "AMD Ryzen 9 9950X3D, 16 cores",
+  "ram_gbps": 56.5,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 17457.1,
+  "prefill_64k_tps": 16444.3,
+  "decode_tps": 418.2,
+  "decode_conv_tps": 297.6,
+  "decode_struct_tps": 476.3,
+  "decode_prose_tps": 301.6,
+  "accept_conv_pct": 42.8,
+  "accept_struct_pct": 83.5,
+  "accept_prose_pct": 45.2,
+  "draft_len_conv": 2.3,
+  "draft_len_struct": 2.8,
+  "draft_len_prose": 2.0,
+  "engine_args": "--gpu 0 --max-context 59375 --kv int8"
+}

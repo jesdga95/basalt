@@ -300,6 +300,36 @@ void run_new(const Inputs& in, Bufs& b, int64_t T) {
                                     b.y16, T, nullptr);
 }
 
+// A short last chunk must give the same causal prefix as the full call. Use the same random
+// input storage for the smaller head counts, with their own contiguous row and state strides.
+int check_prefix(uint64_t seed) {
+    constexpr int rows = 33;
+    Inputs in(rows, seed);
+    Bufs b(rows);
+    int fails = 0;
+    for (int heads : {16, 32, 48}) {
+        const int channels = (2 * (heads == 16 ? 8 : 16) + heads) * S;
+        auto run = [&](int n) {
+            ck(cudaMemcpy(b.state, in.state0, (size_t) S * heads * S * sizeof(float), cudaMemcpyDeviceToDevice), "state");
+            ck(cudaMemcpy(b.hist, in.hist0, (size_t) channels * 3 * sizeof(float), cudaMemcpyDeviceToDevice), "history");
+            basalt::kernels::gdn_recurrence(b.state, b.hist, in.qkv, in.conv_w, in.gate, in.beta, in.z, in.gamma, EPS,
+                                            b.work, b.yb, nullptr, n, nullptr, basalt::kernels::GdnGate::Sigmoid,
+                                            nullptr, nullptr, nullptr, heads);
+            return down(b.yb, (size_t) n * heads * S);
+        };
+        const auto full = run(rows);
+        for (int n : {1, 15, 16, 17, 31, 32}) {
+            const auto prefix = run(n);
+            if (!std::equal(prefix.begin(), prefix.end(), full.begin())) {
+                std::printf("FAIL: output prefix changed at %d rows, %d value heads\n", n, heads);
+                ++fails;
+            }
+        }
+    }
+    return fails;
+}
+
+
 struct Err {
     double rms, worst;   // relative RMS, worst absolute over the largest reference magnitude
 };
@@ -469,6 +499,52 @@ void bench(int64_t T) {
     cudaEventDestroy(e1);
 }
 
+// The closing norm of BF16 rows into an int8 plane and FP16 rows at once, over several slices: each as it is written alone.
+int check_two_outputs(uint64_t seed) {
+    constexpr int64_t T = 4099;
+    Inputs in(T, seed);
+    Bufs b(T);
+    const auto bf16 = [](const float* x, size_t count) {
+        const std::vector<float> f = down(x, count);
+        std::vector<uint16_t> h(count);
+        for (size_t i = 0; i < count; ++i) {
+            uint32_t bits;
+            std::memcpy(&bits, &f[i], 4);
+            h[i] = (uint16_t) (bits >> 16);
+        }
+        uint16_t* d = dalloc<uint16_t>(count);
+        ck(cudaMemcpy(d, h.data(), count * 2, cudaMemcpyHostToDevice), "BF16 rows");
+        return d;
+    };
+    uint16_t *qkv = bf16(in.qkv, (size_t) T * C), *z = bf16(in.z, (size_t) T * HV * S);
+    const size_t n = (size_t) T * HV * S;
+    int8_t* yq = dalloc<int8_t>(n);
+    float* scale = dalloc<float>((size_t) T);
+    const auto run = [&](uint16_t* y16, int8_t* q) {
+        ck(cudaMemcpy(b.state, in.state0, (size_t) S * HV * S * 4, cudaMemcpyDeviceToDevice), "state");
+        ck(cudaMemcpy(b.hist, in.hist0, (size_t) C * 3 * 4, cudaMemcpyDeviceToDevice), "history");
+        ck(cudaMemset(b.y16, 0, n * 2), "clear");
+        ck(cudaMemset(yq, 0, n), "clear");
+        basalt::kernels::gdn_recurrence_bf16(b.state, b.hist, qkv, in.conv_w, in.gate, in.beta, z, in.gamma, EPS, b.work, b.yb, T, nullptr,
+                                             basalt::kernels::GdnGate::Sigmoid, nullptr, nullptr, nullptr, nullptr, HV, q,
+                                             q ? scale : nullptr, y16);
+        ck(cudaDeviceSynchronize(), "two outputs");
+    };
+    run(b.y16, nullptr);
+    const auto rows = down(b.y16, n);
+    run(nullptr, yq);
+    const auto codes = down(yq, n);
+    const auto scales = down(scale, (size_t) T);
+    run(b.y16, yq);
+    const bool ok = down(b.y16, n) == rows && down(yq, n) == codes && down(scale, (size_t) T) == scales;
+    std::printf("the norm's int8 plane beside its FP16 rows: %s\n", ok ? "bitwise" : "FAIL");
+    cudaFree(yq);
+    cudaFree(scale);
+    cudaFree(qkv);
+    cudaFree(z);
+    return ok ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -485,6 +561,8 @@ int main(int argc, char** argv) {
     if (do_bench) {
         for (int64_t T : {4096, 16384, 32768}) bench(T);
     } else {
+        fails += check_prefix(seed);
+        fails += check_two_outputs(seed);
         for (int64_t T : {1, 5, 16, 17, 100, 1000, 4099}) fails += check(T, seed + (uint64_t) T);
         // the decay's extremes, and a whole production chunk in one call
         for (int64_t T : {100, 1000, 4099}) fails += check(T, seed + (uint64_t) T, 1);

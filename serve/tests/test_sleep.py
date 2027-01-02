@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -17,7 +18,56 @@ from serve.frontend import ChatTemplate
 from serve.handler import serve
 from serve.service_core import RamShort
 from serve.service import Service
+from serve.service_sleep import available_ram_mib
 from serve.util.text import ByteTokenizer
+
+
+class Restore(unittest.TestCase):
+    def test_missing_device_on_restore(self):
+        from serve.engine import suspend
+        with mock.patch.object(suspend, "_driver") as driver:
+            driver.return_value.cuCheckpointProcessRestore.return_value = 100
+            self.assertIn("no CUDA device", suspend.resume(42))
+            driver.return_value.cuCheckpointProcessUnlock.assert_not_called()
+
+
+class FreeRam(unittest.TestCase):
+    def read(self, files):
+        def fake_open(path, *_args, **_kw):
+            if path not in files:
+                raise FileNotFoundError(path)
+            return io.StringIO(files[path])
+        with mock.patch("builtins.open", fake_open):
+            return available_ram_mib()
+
+    def test_what_the_zfs_cache_gives_back_counts_as_free(self):
+        from serve import service_sleep
+
+        def arc(size, data, meta):
+            rows = {"size": size, "c_min": 4096, "mru_evictable_data": data, "mru_evictable_metadata": meta,
+                    "mfu_evictable_data": 0, "mfu_evictable_metadata": 0}
+            return "13 1 0x01 6 1632 1 2\nname type data\n" + "".join(f"{k} 4 {v << 20}\n" for k, v in rows.items())
+        mem = {"/proc/meminfo": "MemTotal: 134217728 kB\nMemAvailable: 20971520 kB\n"}
+        stats = "/proc/spl/kstat/zfs/arcstats"
+        self.assertEqual(self.read(mem), 20480)
+        self.assertEqual(self.read({**mem, stats: arc(26624, 12288, 2048)}), 20480 + 14336)
+        self.assertEqual(self.read({**mem, stats: arc(16384, 13312, 1024)}), 20480 + 12288)    # down to its minimum size
+        self.assertEqual(self.read({**mem, stats: "name type data\nsize 4 1\n"}), 20480)
+        with mock.patch.object(service_sleep, "_windows_available_ram_mib", return_value=None):
+            self.assertIsNone(self.read({stats: arc(26624, 12288, 2048)}))
+
+    def test_windows_fallback_reads_global_memory_status(self):
+        import ctypes
+        from serve import service_sleep
+
+        def fake_status(ptr):
+            ptr._obj.ullAvailPhys = 78 * (1 << 30)
+            return 1
+
+        fake_windll = SimpleNamespace(kernel32=SimpleNamespace(GlobalMemoryStatusEx=fake_status))
+        with mock.patch.object(service_sleep.os, "name", "nt"), \
+                mock.patch.object(ctypes, "windll", fake_windll, create=True):
+            self.assertEqual(self.read({}), 78 * 1024)
 
 
 class SleepyEngine(ProcessEngine):
@@ -63,6 +113,19 @@ class SleepyEngine(ProcessEngine):
 
 
 class IdleSleep(unittest.TestCase):
+    def test_idle_ram_refusal_leaves_the_unload_deadline_intact(self):
+        self.svc.idle_unload_s = 600
+        self.svc.last_request_at = time.time() - 330
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            result = self.svc.sleep(idle_for=300, fits=lambda: "not enough RAM")
+        self.assertEqual(result, "no ram")
+        self.assertIn("600 s of inactivity", said.getvalue())
+        self.assertEqual(self.svc.unload(idle_for=600), "busy")
+        self.svc.last_request_at -= 300
+        self.assertEqual(self.svc.unload(idle_for=600), "unloaded")
+        self.assertTrue(self.engine.unloaded)
+
     def setUp(self):
         tok = ByteTokenizer()
         self.engine = SleepyEngine(tok)
@@ -222,6 +285,40 @@ class FailedWake(unittest.TestCase):
             with self.assertRaises(EngineDied):
                 engine.wake()
         self.assertEqual(engine.death_note(), f"waking the model failed ({why})")
+
+
+class RefusingEngine(SleepyEngine):
+    """SleepyEngine whose engine.sleep always refuses, counting every ask."""
+
+    def sleep(self, ram_check=None, timeout=120.0):
+        self.sleeps += 1
+        raise ValueError("driver said no")
+
+
+class IdleSleepRefusal(unittest.TestCase):
+    """An idle sleep the engine refused stays refused (87e35086c): the idle rounds after it answer without
+    asking again, and only a request in between re-arms the retry. Before it every idle round sent the engine
+    a SLEEP it would refuse and printed its warning again."""
+
+    def test_a_refused_idle_sleep_is_not_retried_until_the_next_request(self):
+        tok = ByteTokenizer()
+        engine = RefusingEngine(tok)
+        svc = Service(engine, tok, ChatTemplate.from_file(Path(__file__).resolve().parents[1] / "chat_template.jinja"))
+        svc.started_at -= 1.0                                                 # stay distinct from a same-tick time.time()
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            self.assertEqual(svc.sleep(idle_for=0), "unsupported")            # asked the engine, refused
+            self.assertEqual(svc.sleep(idle_for=0), "unsupported")            # answered without asking again
+        self.assertEqual(engine.sleeps, 1, "the second idle round asked the engine again")
+        warnings = [line for line in said.getvalue().splitlines() if "stays awake" in line]
+        self.assertEqual(len(warnings), 1, warnings)                          # warned once, not per round
+        svc.last_request_at = time.time()                                     # a request happened: retry once
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            self.assertEqual(svc.sleep(idle_for=0), "unsupported")
+        self.assertEqual(engine.sleeps, 2, "the sleep was never retried after the next request")
+        warnings = [line for line in said.getvalue().splitlines() if "stays awake" in line]
+        self.assertEqual(len(warnings), 1, warnings)
 
 
 class ProcessSleepRefusal(unittest.TestCase):

@@ -15,3 +15,7 @@ __pycache__/
 /.ccache/
 /data/profiles/qwen4exp-dq6k.prof
 .DS_Store
+tools/convert/libfp4q_cuda.so
+tools/convert/fp4q_cuda.dll
+tools/convert/fp4q_cuda.exp
+tools/convert/fp4q_cuda.lib

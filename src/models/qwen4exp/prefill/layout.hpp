@@ -59,17 +59,19 @@ struct MmqPlan {
     // MXFP8 experts at N x FF (gate, up and down): the FP8 block-scaled tensor cores at every chunk size (expert_mx8.cpp)
     bool mx8_any = false;
     std::vector<char> mx8;                     // per layer
+    // STQ-PAIR1 experts at N x FF: fused on-the-fly FP16->FP16 block-MMA kernels at every chunk size (expert_stq.cpp)
+    bool stq_any = false;
+    std::vector<char> stq;                     // per layer
 };
 
 // A chunk shorter than this leaves most expert tiles nearly empty and the per-expert launches dominate: MMQ is faster.
 constexpr int64_t FP4_MIN_TOKENS = 1024;
-// The peer card takes the rows of routed-only chunks up to this size, no more: past it a slower peer's share binds the
-// chunk.
-constexpr int64_t kPeerSlowRows = 2559;
-// An NVFP4 pack on a peer without FP4 tensor cores (sm_89): the peer computes its experts with MMQ's integer
-// per-16-scale dot, and past this size its share binds the chunk.  On an RTX 5090 with an RTX 4080 peer the share is
-// x1.26 at 256 tokens, x1.13 at 512, x1.00 at 768 and x0.85 at 1,000 against the main card alone.
-constexpr int64_t kPeerNoFp4Rows = 767;
+// Launch row cap for PeerShare's intermediate buffers on the peer card: capping per-launch rows bounds peer scratch
+// VRAM even when T_max spans all routed-only chunk sizes up to kStreamAllMinPeer - 1.
+constexpr int64_t kPeerLaunchRowsMax = 1024;
+// Longest chunk size for which prompt-split defers to CUDA0 + PeerShare instead of splitting layers across cards
+// (kept below kSplitMinChunk so layer-split prompt pipelining is unchanged).
+constexpr int64_t kPeerSplitDeferMax = 2559;
 constexpr size_t al256(size_t v) { return (v + 255) & ~(size_t) 255; }
 
 struct Fp4Ptrs {
@@ -97,8 +99,22 @@ struct Mx8Ptrs {
 };
 Mx8Ptrs mx8_ptrs(void* xq, float* h, void* hq, void* gu, int64_t T);
 
+// The fused STQ-PAIR1 path's buffers (moe_bufs): bounded tile-major scratch in Xq, optional FP32 H for routed adapters
+// in H, and the GPU grouping tables in GU.
+struct StqPtrs {
+    void* scratch;
+    float* hf;
+    void* grp;
+    int64_t cap_rows;
+};
+StqPtrs stq_ptrs(void* xq, float* h, void* gu, int64_t T);
+
 const MmqPlan& mmq_plan();
 float* grp_scales(uint8_t* grp_d);
+/// The dense STQ-Trellis (meta.dense_stq) tensors of this card's weight table whose layer lies in [lb, le) - and,
+/// at lb == 0, the ones outside every layer (a tensor outside every layer goes with CUDA0) - as their bounds
+/// (StqBounds): the widest input, output rows and gate/up rows among them.  Host only, once at init.
+StqBounds stq_scan(const core::WeightTable& wt, int64_t lb, int64_t le);
 void take_stage(Alloc& o, const core::SessionState& ss, const basalt::kernels::QsaShapes& s,
                 basalt::kernels::KvHostPools& st, bool& ok);
 basalt::kernels::QsaAttnPools pools_of(const basalt::kernels::KvHostPools& h, const int32_t* table);

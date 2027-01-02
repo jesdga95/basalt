@@ -2,6 +2,7 @@
 #pragma once
 
 #include "models/qwen35/loaded.hpp"
+#include "basalt/models/qwen35/session_room.hpp"
 
 namespace basalt::models::qwen35 {
 

@@ -7,15 +7,16 @@
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/vmm.hpp"
 
+#include <memory>
+
 namespace basalt::models::qwen35 {
 
 // gpu-mode split (plan_cards, split_spec): the layers cut by the shares over each layer's weights and cells, every card
 // keeping its margin and the main card its reserve; no KV pool
 static void plan_split_memory(const model::MemoryAsk& ask, const GgufFile& gg, const dense::Geometry& g, dense::Options o,
                        const dense::BlockDrafter& bd, model::MemoryPlan& p) {
-    if (o.kv_fp4 || o.kv_k8v5) {
-        p.why = std::string("gpu-mode split: --kv ") + (o.kv_fp4 ? "nvfp4" : "k8v5") +
-                " keeps every cell on the main card, and the layer cut moves fp16 and int8 cells; use one card (gpu 0) or --kv int8";
+    if (o.kv_k8v5) {
+        p.why = "gpu-mode split: --kv k8v5 keeps every cell on the main card, and the layer cut moves fp16, int8 and nvfp4 cells; use one card (gpu 0) or --kv int8";
         return;
     }
     o.kv_pool = false;
@@ -32,7 +33,7 @@ static void plan_split_memory(const model::MemoryAsk& ask, const GgufFile& gg, c
         kv.layer_token.push_back((slots * dense::session_layer_bytes(g, il, o.max_context + 1024, o.kv_format(), o.kv_resident) - at) / 1024);
     }
     model::plan_split(ask.req.gpus, ask.cards, spec, kv, p);
-    const uint64_t scratch = dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident);
+    const uint64_t scratch = dense::shared_bytes(g, o, true);
     for (size_t i = 0; i < p.cards.size(); ++i) {
         model::CardMemory& m = p.cards[i];
         m.reserve = split_keep(i, reserve_mib);
@@ -60,7 +61,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         return;
     }
     std::string err;
-    const GgufFile gg(req.paths.front());
+    struct Read {
+        std::unique_ptr<const GgufFile> gg;
+    };
+    const GgufFile& gg = *ask.reads->get<Read>([&](Read& r) { r.gg = std::make_unique<const GgufFile>(req.paths.front()); }).gg;
     dense::Geometry g = geometry(gg, err);
     if (!err.empty()) {
         p.reason = err;
@@ -148,14 +152,12 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // plan_load's check: the sessions against what the weights leave, past the reserve and a margin
     const uint64_t loaded = c.weights, after_weights = c.free > loaded ? c.free - loaded : 0;
     c.weights += copies;
-    const uint64_t need_b = dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident) +
+    const uint64_t need_b = dense::shared_bytes(g, o) +
                             (o.kv_pool ? full_s : (uint64_t) o.sessions * full_s);
     if (loaded + reserve > c.free) {
         p.why = "qwen35: out of device memory for " + std::to_string((unsigned long long) (loaded >> 20)) + " MiB of weights";
-    } else if (need_b + reserve + (512ull << 20) > after_weights) {
-        p.why = "qwen35: 1 session(s) of " + std::to_string((long long) o.max_context) + " cells need " +
-                std::to_string((unsigned long long) (need_b >> 20)) + " MiB, " + std::to_string((unsigned long long) (after_weights >> 20)) +
-                " MiB are free; lower --max-context or --max-running";
+    } else if (const auto why = session_refusal(o.sessions, o.max_context, need_b, reserve, after_weights); !why.empty()) {
+        p.why = why;
     } else if (o.kv_pool) {
         // the pool's room once the workspaces are placed (dense::size_kv_pool): one conversation of the whole context beside
         // its graphs, then the floor the slots asked hold, the floor's pages alone, beside each one's graphs

@@ -152,8 +152,6 @@ private:
 
 
 
-/// The BF16 rows of `n` values as FP16 (exact where the value is in FP16's range), in place when in == out.
-void bf16_to_f16(const uint16_t* in, uint16_t* out, int64_t n, void* stream);
 /// fp16(silu(g) * u), saturated, of `rows` rows of `width` BF16 values (out may be g or u).
 void swiglu_pair_f16(const uint16_t* g, const uint16_t* u, uint16_t* out, int64_t rows, int64_t width, void* stream);
 

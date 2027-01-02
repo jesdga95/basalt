@@ -168,8 +168,12 @@ class DocsIndex:
             if lo == n_vocab or not vocab[lo].startswith(t):
                 continue
             hi = bisect.bisect_left(vocab, t[:-1] + chr(ord(t[-1]) + 1), lo)
-            if hi - lo == 1:
-                plist = postings[lo]
+            # a word that continues the term with "_" is another identifier (basalt_kv_refused_total), not an inflection
+            ks = [k for k in range(lo, hi) if vocab[k][len(t):len(t) + 1] != "_"]
+            if not ks:
+                continue
+            if len(ks) == 1:
+                plist = postings[ks[0]]
                 df = len(plist)
                 idf_t = math.log(1 + (n - df + 0.5) / (df + 0.5))
                 for idx, text_tf, fl in plist:
@@ -180,7 +184,7 @@ class DocsIndex:
                 term_flags: dict[int, int] = {}
                 tt_get = term_text.get
                 tf_get = term_flags.get
-                for k in range(lo, hi):
+                for k in ks:
                     for idx, text_tf, fl in postings[k]:
                         term_text[idx] = tt_get(idx, 0) + text_tf
                         if fl:

@@ -62,6 +62,22 @@ __device__ __forceinline__ int2 get_int_from_table_16(const int& q4, const int8_
     }
     return make_int2(__byte_perm(tmp[0], tmp[1], 0x6420), __byte_perm(tmp[0], tmp[1], 0x7531));
 }
+
+// E2M1 values doubled to signed bytes via register prmt.b32 (zero LUT/constant loads).
+__device__ __forceinline__ uint32_t mx4_four(uint32_t x) {
+    uint32_t a, b;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(a) : "r"(0x8281807fu), "r"(0x8b878583u), "r"(x));
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(b) : "r"(0x7d7e7f7fu), "r"(0x74787a7cu), "r"(x ^ 0x8888u));
+    return a + b - 0x7f7f7f7fu;
+}
+__device__ __forceinline__ int2 mx4_join(uint32_t lo, uint32_t hi) {
+    const uint32_t a = mx4_four(lo), b = mx4_four(hi);
+    return make_int2(__byte_perm(a, b, 0x6420), __byte_perm(a, b, 0x7531));
+}
+__device__ __forceinline__ int2 mx4_signed_pair(uint32_t word) {
+    return mx4_join(word, word >> 16);
+}
+
 #define ggml_cuda_dp4a(a, b, c) DP4A((a), (b), (c))
 
 // ---------------------------------------------------------------- the dot products (vecdotq.cuh)

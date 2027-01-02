@@ -15,6 +15,7 @@
 #pragma once
 
 #include "basalt/core/model_file.hpp"
+#include <algorithm>
 #include <cstddef>
 #include <atomic>
 #include <cstdint>
@@ -97,12 +98,16 @@ inline bool build_expert_rank(const std::vector<std::pair<int32_t, int32_t>>& pa
     return true;
 }
 
+/// Check both output names at load and again at each save, before opening the temporary file.
+bool check_profile_save_path(const std::string& path, const std::string& model, std::string& err);
+
 /// Writes `ranked` in the profile format: `1, n_layers, n_expert, n_ranked, n_ranked` (uint32), the pairs (uint16
 /// layer, uint16 expert), then the n_layers x n_expert int32 table of each pair's rank (-1: not ranked).  Atomically: a `<path>.tmp` beside it, renamed over `path` once complete, so a reader (the
 /// next start) never sees half a file.  False with `err` when it could not be written.
-bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_expert,
+bool write_expert_profile(const std::string& path, const std::string& model, int64_t n_layers, int64_t n_expert,
                           const std::vector<std::pair<int32_t, int32_t>>& ranked, std::string& err);
 
+class ExpertSource;
 class ExpertCache {
 public:
     static constexpr uint64_t kReadPast = 4096;   ///< bytes after the last slot of open_sized's arena (the kernels' last loads)
@@ -115,15 +120,20 @@ public:
     /// **CHECKS THE ALLOCATION AGAINST WHAT THE CARD ACTUALLY HAS** rather than assuming the planner was right.
     /// A cache that silently allocates less than it was asked for would report a hit rate for slots it does
     /// not have, which is the shape of error this project keeps paying for.
-    bool open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int64_t blob_bytes, std::string& err);
+    bool open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int64_t blob_bytes, std::string& err,
+              void* zero_stream = nullptr);
     /// slots of the given sizes, back to back (a native pack's blobs differ per layer, and a profile-filled tier never
     /// moves an expert to another layer's slot, so each slot keeps its first size).
-    bool open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_layers, int64_t n_expert, std::string& err);
+    bool open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_layers, int64_t n_expert, std::string& err,
+                    void* zero_stream = nullptr);
     /// Byte offset of each slot in the arena (null for uniform slots).
     const uint64_t* slot_offsets() const { return off_.empty() ? nullptr : off_.data(); }
     void close();
 
     bool valid() const { return base_ != nullptr; }
+    /// Fixed arenas only. The same addresses must be readable by the host and the device.
+    void request_shared(bool on) { shared_requested_ = on; }
+    bool shared() const { return shared_bytes_ != 0; }
     /// The slots usable now: all of them, unless `shrink` gave the tail's VRAM back - then the ones wholly inside the
     /// VRAM still backed, always a prefix.  The prompt path's loan (the last slots) and every report follow this;
     /// `full_slots()` is what `open` allocated.
@@ -143,7 +153,8 @@ public:
     /// take it again, while every slot keeps its address (the captured graphs, the verify plan's pointers and the
     /// prompt path's loan all hold addresses into it).  0 (the default): one cudaMalloc.  A shrink retires every
     /// residency entry in the tail, so a new admission never takes an unmapped slot and a lookup misses until a grow
-    /// maps the tail again; the caller still removes those experts from its own host table.
+    /// maps the tail again; the caller still removes those experts from its own host table, and after the grow's
+    /// refill names each refilled expert again (`restore`).
     void set_segment_bytes(int64_t seg_bytes) { seg_req_ = seg_bytes > 0 ? seg_bytes : 0; }
     /// **THE ELASTIC TAIL.**  With `tail_bytes` set before `open`/`open_sized` (and no segment size), the arena is
     /// segmented too: large segments up to the last `tail_bytes`, then segments of the driver's granularity, so the
@@ -169,6 +180,8 @@ public:
     int64_t segment_bytes() const { return seg_; }
     /// Bytes of the arena backed by VRAM now (a whole number of segments; the arena when not segmented).
     int64_t mapped_bytes() const;
+    /// `mapped_bytes()` with every segment mapped: past `full_bytes()` by open_sized's kReadPast and the last segment's rounding.
+    int64_t full_mapped_bytes() const { return segs_.empty() ? mapped_bytes() : (int64_t) reserved_; }
     /// Unmaps every segment past the first `keep_bytes` (rounded UP to a segment boundary): `slots()` becomes the
     /// slots wholly inside what stays.  Waits for the device first.  False with `err` when not segmented or a driver
     /// call failed.
@@ -183,8 +196,15 @@ public:
     /// segment only when `want_bytes` covers the arena).  Stops at the first segment the driver cannot back (false,
     /// `err`: what was mapped by then stays).  The new slots are empty until the caller fills them.
     bool grow(int64_t want_bytes, std::string& err);
-    /// The number of leading slots that fit wholly inside the first `bytes` bytes.
+    /// The number of leading slots that fit wholly inside the first `bytes` mapped bytes, a sized slot with kReadPast after it.
     int64_t slots_within(int64_t bytes) const;
+    /// Leading sized slots (cumulative ends `off[1..n]`) that retain `kReadPast` mapped bytes inside `bytes`.
+    static int64_t sized_slots_within(const std::vector<uint64_t>& off, int64_t bytes) {
+        if (bytes <= (int64_t) kReadPast || off.size() < 2) return 0;
+        const uint64_t limit = (uint64_t) bytes - kReadPast;
+        if (limit >= off.back()) return (int64_t) off.size() - 1;
+        return (int64_t) (std::upper_bound(off.begin() + 1, off.end(), limit) - (off.begin() + 1));
+    }
     /// The bytes the first `n` slots span.
     int64_t bytes_of(int64_t n) const { return slot_end(n < 0 ? 0 : n > slots_ ? slots_ : n); }
 
@@ -196,12 +216,9 @@ public:
     /// rate that everything downstream is then sized against.
     int32_t admit(int64_t layer, int64_t expert);
 
-    /// Publish a same-layer replacement after its slot copy has completed.
-    void replace(int64_t layer, int32_t old_expert, int32_t new_expert) {
-        auto& old = residency_[(size_t) layer * n_expert_ + old_expert];
-        residency_[(size_t) layer * n_expert_ + new_expert] = old;
-        old = kNotResident;
-    }
+    /// A grow's refill put `(layer, expert)` back into `slot` (a live slot, the copy completed): the table names it
+    /// again, as the shrink's retirement had cleared it.  False for a bad index or a slot past the live count.
+    bool restore(int64_t layer, int64_t expert, int32_t slot);
 
     /// **GIVE EACH LAYER ITS OWN SLOTS.**
     ///
@@ -242,7 +259,12 @@ public:
     /// `fill_slot_blocking`'s copy on the same (legacy) stream, but queued: many slots are refilled with one
     /// `sync_queued` at the end instead of a wait per slot. Same ordering against earlier work, same bytes.
     bool fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes = 0);
-    bool sync_queued(std::string& err);
+    /// `fill_slot_queued` for a list of (layer * n_expert + expert, slot): the blobs that left RAM are read side by side
+    /// first, so no copy waits for its pages one fault at a time.  `src` keeps its blobs in place during the call.
+    bool refill_queued(ExpertSource& src, const std::vector<std::pair<int32_t, int32_t>>& fills, std::string& err);
+    /// With `drain_on_failure`, confirm completion or retire before the caller can reuse the slots.
+    /// A failed stream wait still returns false after a successful device drain.
+    bool sync_queued(std::string& err, bool drain_on_failure = false);
 
     /// Reads `slot` back to the host and compares it to `host_blob`, byte for byte.  **THE ONLY THING THAT SAYS
     /// THE CACHE HOLDS THE EXPERT IT CLAIMS TO.**  A slot table that is right about indices and wrong about
@@ -258,7 +280,15 @@ private:
     int64_t slot_end(int64_t n) const { return off_.empty() ? n * blob_ : (int64_t) off_[(size_t) n]; }
     bool open_segmented(uint64_t want, std::string& err);
     void release_segmented();
+    /// On an integrated GPU a pageable `host_blob` is copied into a page-locked buffer and points there on return.
+    bool bounce(const uint8_t*& host_blob, size_t n, std::string& err);
+    static constexpr int kBounce = 8;   // blobs copied between two waits
+    uint8_t* bounce_ = nullptr;
+    int bounce_used_ = 0;
+    bool bounce_failed_ = false;
     uint8_t* base_ = nullptr;
+    bool shared_requested_ = false;
+    uint64_t shared_bytes_ = 0;
     int64_t live_slots_ = 0;   // slots() - all of them unless shrunk
     int64_t seg_req_ = 0;   // the segment size asked for (0: one cudaMalloc)
     int64_t seg_ = 0;   // the segment size used (a multiple of the driver's granularity)

@@ -97,40 +97,6 @@ __global__ void ident_hits_kernel(const int32_t* __restrict__ ids, int n, int32_
     if (i == 0) *count = n;
 }
 
-// E = the widest element the row size divides into (16, 4 or 1 bytes): a Q6_K head row of 2560 values is 2100 bytes
-template<typename E>
-__global__ void gather_rows_kernel(const E* __restrict__ src, long long row_e, const int32_t* __restrict__ ids,
-                                   long long n, E* __restrict__ dst) {
-    const long long total = n * row_e;
-    for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (long long) gridDim.x * blockDim.x) {
-        const long long r = i / row_e, o = i - r * row_e;
-        dst[i] = src[(long long) ids[r] * row_e + o];
-    }
-}
-
-__global__ void map_ids_kernel(int32_t* ids, const int32_t* __restrict__ table, int n) {
-    const int i = (int) (blockIdx.x * blockDim.x + threadIdx.x);
-    if (i < n) ids[i] = table[ids[i]];
-}
-
-__global__ void row_top_prob_kernel(const float* __restrict__ logits, int n_vocab, const int32_t* __restrict__ ids,
-                                    float* __restrict__ probs) {
-    __shared__ float part[32];
-    const int t = blockIdx.x;
-    const float* l = logits + (size_t) t * n_vocab;
-    const float m = l[ids[t]];
-    float s = 0.0f;
-    for (int i = threadIdx.x; i < n_vocab; i += blockDim.x) s += __expf(l[i] - m);
-    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
-    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = s;
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        float tot = 0.0f;
-        for (int w = 0; w < (int) (blockDim.x >> 5); ++w) tot += part[w];
-        probs[t] = 1.0f / tot;
-    }
-}
-
 __global__ void dense_steps_kernel(const int32_t* __restrict__ cells, int n, int32_t* __restrict__ steps) {
     const int i = (int) (blockIdx.x * blockDim.x + threadIdx.x);
     if (i >= n) return;

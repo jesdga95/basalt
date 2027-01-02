@@ -385,16 +385,19 @@ __global__ void __launch_bounds__(W * 32, 1) prompt_i8_kernel(const IO* __restri
 
         // mask (only tiles crossing the warp's diagonal) and online softmax, scores kept unscaled
         const bool full = k0 + I8BC - 1 <= warp_min_qabs;
-        float bm0 = -INFINITY, bm1 = -INFINITY;
+        if (!full) {
 #pragma unroll
-        for (int n = 0; n < NT; ++n) {
-            if (!full) {
+            for (int n = 0; n < NT; ++n) {
                 const int c0 = k0 + n * 8 + 2 * tq, c1 = c0 + 1;
                 s[n][0] = c0 <= qabs0 ? s[n][0] : -INFINITY;
                 s[n][1] = c1 <= qabs0 ? s[n][1] : -INFINITY;
                 s[n][2] = c0 <= qabs1 ? s[n][2] : -INFINITY;
                 s[n][3] = c1 <= qabs1 ? s[n][3] : -INFINITY;
             }
+        }
+        float bm0 = -INFINITY, bm1 = -INFINITY;
+#pragma unroll
+        for (int n = 0; n < NT; ++n) {
             bm0 = fmaxf(bm0, fmaxf(s[n][0], s[n][1]));
             bm1 = fmaxf(bm1, fmaxf(s[n][2], s[n][3]));
         }
@@ -442,8 +445,11 @@ __global__ void __launch_bounds__(W * 32, 1) prompt_i8_kernel(const IO* __restri
                 mx0 = __hmax2(mx0, __hmax2(prod[j][0], prod[j][2]));
                 mx1 = __hmax2(mx1, __hmax2(prod[j][1], prod[j][3]));
             }
-            const float rm0 = quad_max(fmaxf(__low2float(mx0), __high2float(mx0)));
-            const float rm1 = quad_max(fmaxf(__low2float(mx1), __high2float(mx1)));
+            // Both row maxima come from half products. Reduce the two rows in one quad shuffle per step.
+            __half2 rm = __hmax2(__lows2half2(mx0, mx1), __highs2half2(mx0, mx1));
+            rm = __hmax2(rm, __shfl_xor_sync(0xffffffffu, rm, 1));
+            rm = __hmax2(rm, __shfl_xor_sync(0xffffffffu, rm, 2));
+            const float rm0 = __low2float(rm), rm1 = __high2float(rm);
             // codes rint(product * inverse), the fp16 inverse rounded down so none passes 255; the step is its reciprocal
             const __half inv0 = __float2half_rd(rm0 > 0.0f ? 255.0f / rm0 : 0.0f);
             const __half inv1 = __float2half_rd(rm1 > 0.0f ? 255.0f / rm1 : 0.0f);

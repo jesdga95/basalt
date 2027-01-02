@@ -22,8 +22,8 @@ routed experts IQ2_XXS over IQ3_XXS down:
 python3 tools/convert/glm5next_tiny_pack.py
 ```
 
-A pack keeps the source GGUF's `general.architecture`, `glm5-next`, and that is the name `basalt-bench` looks a
-model's own fixtures up by: they live in `data/bench/glm5-next`, not under the build id.
+A pack keeps the source GGUF's `general.architecture`, `glm5-next`, in its `gguf_kv`. `basalt-bench` looks a model's
+own fixtures up by the engine's name, so they live in `data/bench/glm5next`.
 
 Geometry: hidden 4,096; vocab 154,880; 288 experts a layer, 8 routed plus one shared 2,048 wide; indexer 32
 cells of 128 over pools of 4, top-2,048; mHC 4 streams, 20 Sinkhorn steps; SwiGLU clamp 10; the first three
@@ -117,9 +117,9 @@ SUPER and a 5080, both ways), so every row a peer computes comes home over the h
 its own experts and, priced against its link, a share of the RAM ones, through the prompt share the other expert
 models use (`prefill::PeerShare`); its rows join the main card's before the weighted sum.
 
-An sm_89 (Ada) card is accepted as the peer of a `-DPEER_ADA=ON` build ([an older peer
-card](../configuration/gpus.md#an-older-peer-card)); the tier's kernels this path uses are among those it compiles for
-sm_89. The drafter's tier stays on the main card whatever the cards: a draft is one row, and its block would compete
+An sm_89 (Ada) card is accepted as the peer of a `-DPEER_ADA=ON` build, and an sm_86 or sm_80 (Ampere) card in a
+`-DPEER_AMPERE=ON` build ([an older peer card](../configuration/gpus.md#an-older-peer-card)); the tier's kernels this
+path uses are among those it compiles for the older peer. The drafter's tier stays on the main card whatever the cards: a draft is one row, and its block would compete
 with 45 model layers for the peer's slots.
 
 Peer speed, measured against the RTX 5080 alone with a GeForce RTX 4070 Ti SUPER as its peer - IQ1_S pack,
@@ -311,6 +311,4 @@ blocks.
 
 ## Not measured
 
-`gpu-mode split`; idle sleep and wake; `--kv` alternatives; pictures; prompt skip. `--logprobs` with
-`K` is refused: the session reads a window's rows for the perplexity gate (`copy_logits`) but does not
-implement `row_logprobs`, so a request asking for `K` gets "this model keeps no logits".
+The model has no `gpu-mode split`, idle sleep, `--kv`, pictures or prompt skip.

@@ -1,6 +1,7 @@
 # Vendored from Qwen/Qwen4-35B-A3B encoding_qwen4.py (Apache-2.0, Copyright Qwen; the license text is in THIRD_PARTY_LICENSES).
 # Pruned: the tokenizer protocol, the token, label and joined-string rendering and the token-id response parser are
-# removed; the segment encoder is unchanged.
+# removed; the segment encoder is unchanged except for the optional Qwen Sharp terse block (TERSE_* below, added by
+# this repository; see THIRD_PARTY_LICENSES).
 """Qwen4 chat protocol encoder.
 
 Input  : OpenAI-compatible messages (+ optional ``tools``).
@@ -69,6 +70,31 @@ class Qwen4ChatEncoder:
         effort_level: f"Reasoning effort is set to {effort_level}."
         for effort_level in SUPPORTED_REASONING_EFFORTS
     }
+    # Qwen Sharp v22.5.0 terse block, verbatim: https://huggingface.co/peculiar-ragdoll/Qwen-Sharp-Chat-Templates
+    # (qwen4/chat_template.jinja, Apache-2.0; see THIRD_PARTY_LICENSES). The block is the lead (thinking off or on) plus
+    # the shared instructions. As in the Sharp template it joins the LAST LEADING client system message: (trimmed
+    # content, two newlines, block); with no leading client system message it is its own system turn after the
+    # effort/tools turn. Opt in per request with chat_template_kwargs: {"terse": true}.
+    TERSE_LEAD_OFF: ClassVar[str] = (
+        "Answer directly and concisely. Give the answer with only what it needs to be correct and usable."
+    )
+    TERSE_LEAD: ClassVar[str] = (
+        "Answer directly, after thinking. Lead with the answer, then only what it needs to be correct and usable."
+    )
+    TERSE_INSTRUCTIONS: ClassVar[str] = (
+        "Never: open with preamble or pleasantries; restate the question; add filler transitions; hedge with "
+        "niceties; or repeat a point you've already made.\n"
+        "Always: keep essential steps, caveats, uncertainties, and specifics \u2014 never drop correctness or a "
+        "needed warning for brevity. Keep the final answer lean. Use the least structure that conveys it (plain "
+        "prose when short; lists or code only when they earn their place). If genuinely uncertain, say so and "
+        "explain why \u2014 never omit uncertainty for the sake of brevity.\n"
+        "If a user request is genuinely ambiguous, ask a sharp question, don't guess."
+    )
+
+    @classmethod
+    def terse_text(cls, reasoning_effort: ReasoningEffortType) -> str:
+        """The full Sharp terse block for an effort: the lead line, a newline, the shared instructions."""
+        return (cls.TERSE_LEAD_OFF if reasoning_effort == "off" else cls.TERSE_LEAD) + "\n" + cls.TERSE_INSTRUCTIONS
     # (enable_thinking, reasoning_effort) -> effective_reasoning_effort
     THINKING_MAPPING: ClassVar[
         dict[
@@ -186,6 +212,45 @@ class Qwen4ChatEncoder:
             msgs = self._reorder_tool_results(msgs)
         return msgs
 
+    @staticmethod
+    def _terse_system_content(content, terse_text: str):
+        """A leading system message's content as the Sharp template writes it with the terse block: the rendered
+        content trimmed (as Jinja's `trim`), two newlines, the block. A list keeps its parts; whitespace is trimmed
+        from the text at the two ends."""
+        def is_text(p):
+            return isinstance(p, str) or (isinstance(p, dict) and p.get("type") == "text")
+
+        def text_of(p):
+            return p if isinstance(p, str) else (p.get("text") or "")
+
+        def with_text(p, t):
+            return t if isinstance(p, str) else dict(p, text=t)
+
+        if content is None:
+            return terse_text
+        if isinstance(content, str):
+            return content.strip() + "\n\n" + terse_text
+        if isinstance(content, list):
+            parts = list(content)
+            for i, p in enumerate(parts):                    # the leading text run's whitespace
+                if not is_text(p):
+                    break
+                t = text_of(p).lstrip()
+                parts[i] = with_text(p, t)
+                if t:
+                    break
+            for i in range(len(parts) - 1, -1, -1):          # and the trailing text run's
+                p = parts[i]
+                if not is_text(p):
+                    break
+                t = text_of(p).rstrip()
+                parts[i] = with_text(p, t)
+                if t:
+                    break
+            parts.append({"type": "text", "text": "\n\n" + terse_text})
+            return parts
+        return str(content).strip() + "\n\n" + terse_text
+
     def encode(
         self,
         messages: list[dict],
@@ -195,6 +260,7 @@ class Qwen4ChatEncoder:
         enable_thinking: bool | None = None,
         reasoning_effort: ReasoningEffortType = None,
         preserve_thinking: bool | None = True,
+        terse: bool = False,
     ) -> list[EncodeSegment]:
         """Build the segment list for a whole conversation."""
 
@@ -206,10 +272,31 @@ class Qwen4ChatEncoder:
         segs: list[EncodeSegment] = []
         tools_norm = self._normalize_tools(tools)
 
+        # the Sharp terse block joins the last leading CLIENT system message (found before the effort turn is added);
+        # with no leading client system message it is its own system turn after the effort/tools turn.
+        last_sys = -1
+        if terse:
+            for i, m in enumerate(msgs):
+                if m.get("role") == "system":
+                    last_sys = i
+                else:
+                    break
+
         # reasoning effort instructions in system messages
         effort_instructions = self.REASONING_INSTRUCTIONS.get(reasoning_effort)
         if effort_instructions is not None:
             msgs.insert(0, {"role": "system", "content": effort_instructions})
+            if last_sys >= 0:
+                last_sys += 1
+
+        if terse:
+            terse_text = self.terse_text(reasoning_effort)
+            if last_sys < 0:
+                # its own system turn after the effort turn (tools join the first system turn), before the client turns
+                msgs.insert(1 if effort_instructions is not None else 0, {"role": "system", "content": terse_text})
+            else:
+                m = msgs[last_sys]
+                msgs[last_sys] = dict(m, content=self._terse_system_content(m.get("content"), terse_text))
 
         # decide where tools go, synthesising a leading system turn if needed.
         tools_target = None

@@ -1,15 +1,11 @@
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
+#include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "helpers.hpp"
 
 namespace basalt::models::qwen4exp::generate {
-
-// A byte count in GiB with one decimal, rounded down (a safe limit must not round up past itself).
-std::string gib_text(uint64_t bytes) {
-    char buf[32];
-    std::snprintf(buf, sizeof buf, "%.1f", std::floor((double) bytes / 1073741824.0 * 10.0) / 10.0);
-    return buf;
-}
 
 // A start-ending failure: one `basalt error:` line, which the server shows as the reason.  Returns the exit code.
 int fatal_start_error(const std::string& text) {
@@ -17,18 +13,16 @@ int fatal_start_error(const std::string& text) {
     return 1;
 }
 void checkpoint_parts(const basalt::core::ModelGeometry& g, const basalt::core::SessionState& ss,
-                      const std::vector<std::unique_ptr<GpuStage>>& stages, uint64_t& bytes, std::vector<uint64_t>& parts) {
+                      const std::vector<std::unique_ptr<GpuStage>>& stages, const basalt::core::SessionState* tp_ss,
+                      uint64_t& bytes, std::vector<uint64_t>& parts) {
     bytes = 0;
     parts.clear();
-    auto add = [&](const basalt::core::SessionState& u) {
-        bytes += basalt::core::conversation_checkpoint_bytes(u, g);
-        basalt::core::ConversationStateSizes z;
-        std::string ze;
-        const bool known = basalt::core::conversation_session_sizes(g, u, z, ze);
-        parts.push_back(known && z.gdn >= basalt::core::CheckpointBytes::allocator_type::kMinBytes ? (uint64_t) z.gdn : 0);
-    };
-    add(ss);
-    for (const auto& st : stages) add(st->ss);
+    uint64_t state_bytes = basalt::core::conversation_checkpoint_bytes(ss, g);
+    for (const auto& st : stages) state_bytes += basalt::core::conversation_checkpoint_bytes(st->ss, g);
+    if (tp_ss != nullptr) state_bytes += basalt::core::conversation_checkpoint_bytes(*tp_ss, g);
+    if (state_bytes == 0) return;
+    bytes = state_bytes + basalt::core::kRunningHeadBytes;
+    parts.push_back(bytes >= basalt::core::CheckpointBytes::allocator_type::kMinBytes ? bytes : 0);
 }
 
 bool arena_skip(const std::vector<std::string>& shards, const basalt::core::Json& meta, const basalt::core::PackFiles& pack,
@@ -38,6 +32,11 @@ bool arena_skip(const std::vector<std::string>& shards, const basalt::core::Json
     // blocks for them)
     if (const basalt::core::Json* di = meta.get("dense_i8"))
         if (const basalt::core::Json* t = di->get("tensors"))
+            for (const auto& kv : t->members)
+                if (basalt::core::NativeDense::projection_name(kv.first)) skip.insert(kv.first);
+    // the projections the pack holds as dense STQ-Trellis copies are served from those (meta.dense_stq)
+    if (const basalt::core::Json* ds = meta.get("dense_stq"))
+        if (const basalt::core::Json* t = ds->get("tensors"))
             for (const auto& kv : t->members)
                 if (basalt::core::NativeDense::projection_name(kv.first)) skip.insert(kv.first);
     skip.insert("output.weight");
@@ -118,11 +117,11 @@ int64_t stream_all_min_for_gbps(double gbps, int64_t base, int64_t cap) {
 // The current card's host-to-device rate the plans use: the startup probe's best burst, or under --reproducible the
 // link the driver reports (generation and width, never timed) times what a copy reaches of it, so every start plans the
 // same.  `how` (when given) says which, for the log; 0 when neither can say.
-double link_gbps(bool reproducible, std::string* how) {
+double link_gbps(bool reproducible, std::string* how, const std::function<void()>& quiet) {
     if (!reproducible) {
-        if (how == nullptr) return basalt::core::probe_h2d_gbps();
+        if (how == nullptr) return basalt::core::probe_h2d_gbps(nullptr, quiet);
         std::string bursts;
-        const double gbps = basalt::core::probe_h2d_gbps(&bursts);
+        const double gbps = basalt::core::probe_h2d_gbps(&bursts, quiet);
         *how = "best of " + bursts;
         return gbps;
     }
@@ -136,5 +135,14 @@ double link_gbps(bool reproducible, std::string* how) {
     return basalt::core::device_rates(dev).link_bytes * kCopyShare / 1e9;
 }
 
+bool peer_moe_tail_ok() {
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    for (size_t l = 0; l < lay.fmt.size(); ++l) {
+        const auto& f = lay.fmt[l];
+        if (!basalt::kernels::dec_moe_layer_ok(f, true)) return false;
+        if (f.gu_act == basalt::kernels::cpu::kNativeActF32 && lay.has_per_expert((int) l)) return false;   // mixed-rate layers stay host-planned
+    }
+    return true;
+}
 
 }  // namespace

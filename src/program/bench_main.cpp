@@ -6,6 +6,8 @@
 #include "bench_options.hpp"
 #include "bench_phases.hpp"
 
+#include <fstream>
+
 namespace {
 
 // The device the hardware measurements run through follows the same rule.
@@ -18,7 +20,10 @@ Hardware measure_hardware() {
     h.ram_gbps = basalt::program::measure_ram_read_gbps();
     const std::string dev = device_default();
     if (!dev.empty() && fs::exists(dev))
-        if (const auto out = basalt::platform::capture_output({dev, "--link-rates"}, false)) h.h2d = basalt::program::parse_link_rates(*out);
+        if (const auto out = basalt::platform::capture_output({dev, "--link-rates"}, false)) {
+            h.h2d = basalt::program::parse_link_rates(*out);
+            h.integrated = basalt::program::parse_integrated_devices(*out);
+        }
     return h;
 }
 
@@ -67,9 +72,9 @@ int main(int argc, char** argv) {
     const bool aux_only = (o.quality || o.kld) && !o.sel_decode && !o.sel_prefill;
     if (!o.sel_decode && !o.sel_prefill && !aux_only) {   // one of -t / -p runs only what it names
         o.decode = {"conv", "struct", "prose"};
-        o.depths = {kPrefillBase};
+        o.depths = {{kPrefillBase}};
     }
-    if (o.community) o.depths = {kCommunityPrefillShort, kCommunityPrefillLong};
+    if (o.community) o.depths = {{kCommunityPrefillShort}, {kCommunityPrefillLong}};
     auto wants = [&](const std::string& s) { return std::find(o.decode.begin(), o.decode.end(), s) != o.decode.end(); };
     const bool do_quality = o.quality;
     const bool do_kld = o.kld;
@@ -93,8 +98,24 @@ int main(int argc, char** argv) {
     }
     for (const auto& kv : o.sets) set_arg(args, kv.first, kv.second);
     if (!o.spec.empty()) set_arg(args, "--spec", o.spec);
-    if (o.model.empty()) for (const auto& a : o.passthrough) args.push_back(a);
+    if (o.model.empty() && o.config.empty()) for (const auto& a : o.passthrough) args.push_back(a);
     else merge_args(args, o.passthrough);
+    if (!o.config.empty() && !config_defaults(o, engine_bin, args, err)) {
+        basalt::log::error("basalt-bench", "--config %s: %s", o.config.c_str(), err.c_str());
+        return 2;
+    }
+    std::vector<std::string> batch_flags;
+    if (o.concurrency > 1) {
+        const std::string value = has_arg(args, "--max-running") ? arg_value(args, "--max-running")
+                                                                 : std::to_string(o.concurrency);
+        errno = 0;
+        const unsigned long long slots = std::strtoull(value.c_str(), nullptr, 10);
+        if (!all_digits(value.c_str()) || errno == ERANGE || slots < (unsigned long long) o.concurrency) {
+            basalt::log::error("basalt-bench", "--max-running must be at least --concurrency");
+            return 2;
+        }
+        batch_flags = {"--serve", "--max-running", value};
+    }
     const std::string model_path = o.model.empty() ? arg_value(args, "--model") : o.model;
     // the GPUs, chosen here once as the server chooses them: the engine sees only those cards and says nothing again
     std::string gpu_value;
@@ -150,21 +171,17 @@ int main(int argc, char** argv) {
         }
     }
     std::string community_model, community_arch, community_plan_err;
-    std::string community_kv;   // the cache format a community run passes; empty when the model takes neither
+    std::string community_kv;   // the cache format a community run passes; empty: the model's default
     if ((do_perf && o.fixtures.empty()) || o.community) {   // the model's own fixtures, when it has them; the community row's model name
         std::string answer;
         const std::string plan_log = basalt::platform::temp_dir() + "/basalt-bench-plan-" + std::to_string((long long) basalt::platform::process_id());
         const std::string abs_model = model_path.empty() ? std::string() : fs::absolute(model_path).string();
-        const int asked = abs_model.empty() ? 0 : engine_plan(engine_bin, probe_args(abs_model, {}), plan_log, answer);
+        const int asked = abs_model.empty() ? 0 : engine_plan(engine_bin, probe_args(abs_model, batch_flags), plan_log, answer);
         if (o.community) {
             community_model = asked == 0 ? basalt::program::plan_field(answer, "model") : std::string();
             community_arch = basalt::program::plan_field(answer, "arch");
-            const std::string adapter_kv = basalt::program::plan_field(answer, "community_kv");
             if (asked != 0) community_plan_err = plan_complaint(plan_log);   // read it before the log is removed
-            // the cache format users run: int8 when the model's list has it
-            if (basalt::program::plan_takes_kv(answer, "int8")) community_kv = "int8";
-            // else the format the model's registry entry names for community rows; a model that names none runs its default
-            else if (!adapter_kv.empty() && basalt::program::plan_takes_kv(answer, adapter_kv)) community_kv = adapter_kv;
+            community_kv = basalt::program::plan_community_kv(answer);
         }
         std::error_code rm_ec;
         fs::remove(plan_log, rm_ec);
@@ -198,10 +215,23 @@ int main(int argc, char** argv) {
             }
             for (auto& l : lines) decode_ids[i].insert(decode_ids[i].end(), l.begin(), l.end());
         }
-    if (do_prefill) {
+    long long need = basalt::program::kDefaultContext;
+    // Only varied decode prompts need the prefill body's nonce alphabet.
+    if (do_prefill || (do_decode && o.concurrency > 1 && fs::exists(fs::path(o.fixtures) / "decode-prefix.ids"))) {
         if (!read_id_lines((fs::path(o.fixtures) / "prefill.ids").string(), prefill_parts, err) || prefill_parts.size() != 3) {
             basalt::log::error("basalt-bench", "%s", err.empty() ? "prefill.ids needs three lines (before, body, after)" : err.c_str());
             return 2;
+        }
+        const auto& body = prefill_parts[1];
+        const size_t extra = prefill_parts[0].size() + prefill_parts[2].size() + kPrefillBaseDecode + 16;
+        for (auto& d : o.depths) {
+            const double scaled = (double) body.size() * (double) d.tokens / kPrefillBase;
+            if (extra >= body.max_size() || scaled >= (double) (body.max_size() - extra)) {
+                basalt::log::error("basalt-bench", "-p: bad depth %lld", d.tokens);
+                return 2;
+            }
+            d.body_tokens = std::max<size_t>(1, (size_t) std::llround(scaled));
+            need = std::max(need, (long long) scaled + (long long) extra);
         }
     }
 
@@ -210,15 +240,9 @@ int main(int argc, char** argv) {
     // the context the fixtures need, unless the command line gives one
     if (!user_max_context) {
         if (do_perf) {
-            long long need = basalt::program::kDefaultContext;
             for (size_t i = 0; i < kDecodeCount; ++i)
-                if (!decode_ids[i].empty()) need = std::max(need, (long long) decode_ids[i].size() + kDecode[i].max_new + 16);
-            if (do_prefill)
-                for (long long depth : o.depths) {
-                    const double scale = (double) depth / (double) kPrefillBase;
-                    need = std::max(need, (long long) ((double) prefill_parts[1].size() * scale) + (long long) prefill_parts[0].size() +
-                                              (long long) prefill_parts[2].size() + kPrefillBaseDecode + 16);
-                }
+                if (!decode_ids[i].empty()) need = std::max(need, (long long) decode_ids[i].size() + kDecode[i].max_new + 16 +
+                                                                  (o.concurrency > 1 ? 4 : 0));
             set_arg(args, "--max-context", std::to_string(need));
         } else if (do_quality) {
             set_arg(args, "--max-context", std::to_string(o.quality_max_context));
@@ -231,9 +255,11 @@ int main(int argc, char** argv) {
     if (wants("grammar") && !has_arg(args, "--grammar"))
         set_arg(args, "--grammar", "on");
     if (!community_kv.empty()) set_arg(args, "--kv", community_kv);
+    std::vector<std::string> perf_args = args;
+    if (o.concurrency > 1) set_arg(perf_args, "--max-running", batch_flags.back());
     if (o.print_command) {
         std::printf("%s --serve", engine_bin.c_str());
-        for (const auto& a : args) std::printf(" %s", a.c_str());
+        for (const auto& a : perf_args) std::printf(" %s", a.c_str());
         std::printf("\n");
         return 0;
     }
@@ -274,6 +300,10 @@ int main(int argc, char** argv) {
     Hardware hw;
     if (o.community) {
         hw = measure_hardware();
+        if (const auto why = community_power_preflight(hw, nvml, o.community_power_w); !why.empty()) {
+            basalt::log::error("basalt-bench", "cannot write the community row: %s", why.c_str());
+            return 1;
+        }
         if (hw.cpu.empty()) basalt::log::warn("basalt-bench", "the CPU could not be read; the row has no cpu");
         if (hw.ram_gbps <= 0) basalt::log::warn("basalt-bench", "the RAM read speed could not be measured (needs 3 GiB free); the row has no ram_gbps");
         if (hw.h2d.empty()) basalt::log::warn("basalt-bench", "the host-to-device copy speed could not be measured; the rows' gpus have no h2d_gbps");
@@ -290,7 +320,6 @@ int main(int argc, char** argv) {
     KldGate kld;
 
     // ---- performance session
-    std::vector<std::string> perf_args = args;
     if (const auto rc = bench_performance(o, work, engine_bin, perf_args, decode_ids, prefill_parts, cleanup, err, lossy, info,
                                           peer_line, results, engine_args_text, nvml, gpus_start, do_perf)) return *rc;
 

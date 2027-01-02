@@ -18,6 +18,10 @@ double measure_ram_read_gbps();
 /// speed, the bus id as printed. Other lines are ignored.
 std::vector<std::pair<std::string, double>> parse_link_rates(const std::string& text);
 
+/// The "integrated BUS_ID" lines from `basalt-device --link-rates` or `--integrated`, as normalized PCI bus ids
+/// (unique, in input order). Other lines are ignored.
+std::vector<std::string> parse_integrated_devices(const std::string& text);
+
 /// A PCI bus id lower-cased with its leading zeros dropped, so ids spelled with different domain widths compare equal.
 std::string normalize_bus_id(const std::string& id);
 

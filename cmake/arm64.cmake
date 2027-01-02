@@ -30,8 +30,8 @@ endfunction()
 # kernels_cpu: the x86 kernels and the two x86 builds of the ggml dot products out; the NEON kernels, the NEON build of
 # the dot products, and the x86 kernels' names (probes that say no) in.
 function(basalt_arm64_kernels_cpu)
-  # the AVX kernels carry a tier suffix past the ISA: `_vnni` (AVX-VNNI-INT8) and `_dpbusd` (the NVFP4 rows' AVX-VNNI rung)
-  basalt_drop_sources(kernels_cpu "(_avx[0-9]*(_vnni|_dpbusd)?\\.cpp$|/expert\\.cpp$|f16c_scalar_msvc\\.c$|TARGET_OBJECTS:ggml_dots_avx)")
+  # the AVX kernels carry a tier suffix past the ISA: `_vnni`, `_vnni_int8`, `_bmi2` and `_dpbusd`
+  basalt_drop_sources(kernels_cpu "(_avx[0-9]*(_vnni|_vnni_int8|_bmi2|_dpbusd)?\\.cpp$|/expert\\.cpp$|f16c_scalar_msvc\\.c$|TARGET_OBJECTS:ggml_dots_avx)")
   set_target_properties(ggml_dots_avx2 ggml_dots_avx512 PROPERTIES EXCLUDE_FROM_ALL ON)
   add_library(ggml_dots_neon OBJECT src/kernels/cpu/ggml/ggml_cpu_dots_neon.c)
   target_include_directories(ggml_dots_neon PRIVATE include src/kernels/cpu/ggml)
@@ -40,9 +40,11 @@ function(basalt_arm64_kernels_cpu)
                              ggml_vec_dot_mxfp8_q8_0_scalar=ggml_vec_dot_mxfp8_q8_0_scalar_neon
                              ggml_mxfp8_q8_0_prep=ggml_mxfp8_q8_0_prep_neon ggml_mxfp8_q8_0_rows=ggml_mxfp8_q8_0_rows_neon)
   set_target_properties(ggml_dots_neon PROPERTIES C_STANDARD 11 C_EXTENSIONS ON POSITION_INDEPENDENT_CODE ON)
-  target_sources(kernels_cpu PRIVATE src/kernels/cpu/q2_neon.cpp src/kernels/cpu/x86_absent.cpp
+  target_sources(kernels_cpu PRIVATE src/kernels/cpu/q2_neon.cpp src/kernels/cpu/mxfp4_neon.cpp
+                                     src/kernels/cpu/stq_pair_neon.cpp src/kernels/cpu/x86_absent.cpp
                                      $<TARGET_OBJECTS:ggml_dots_neon>)
-  set_source_files_properties(src/kernels/cpu/q2_neon.cpp PROPERTIES COMPILE_OPTIONS "${BASALT_NEON_FLAGS}")
+  set_source_files_properties(src/kernels/cpu/q2_neon.cpp src/kernels/cpu/mxfp4_neon.cpp PROPERTIES COMPILE_OPTIONS
+                              "${BASALT_NEON_FLAGS}")
 endfunction()
 
 # Tests and benches of the x86 kernels alone: not built, and their ctest entries disabled.

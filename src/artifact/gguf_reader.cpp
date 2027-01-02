@@ -5,6 +5,9 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/models/builtin.hpp"
 
+#include <exception>
+#include <limits>
+
 #ifndef GGUF_MAIN_DISABLED
 int main(int argc, char** argv) {
     basalt::models::register_builtin_models();
@@ -41,8 +44,10 @@ int main(int argc, char** argv) {
             for (size_t i = 0; i < ordered.size(); ++i) {
                 const auto* t = ordered[i];
                 int el = 0, by = 0;
-                if (!basalt::block_geometry(t->type, el, by)) {
-                    ++unknown;
+                if (!basalt::block_geometry(*t, el, by)) {
+                    // a known type whose tensor fails its own geometry (an EXL3 n-gram row width) is malformed
+                    if (basalt::block_geometry(t->type, el, by)) ++bad;
+                    else ++unknown;
                     continue;
                 }
                 uint64_t elems = 1;

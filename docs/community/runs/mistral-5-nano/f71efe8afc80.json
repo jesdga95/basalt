@@ -1,0 +1,38 @@
+{
+  "submitter": "giveen",
+  "date": "2026-12-18",
+  "commit": "72a72749b5",
+  "engine_version": "0.9.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 8,
+      "power_w": 180,
+      "pcie": "4.0 x4",
+      "h2d_gbps": 6.8,
+      "sm_mhz": 1980,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 247,
+  "cpu": "Intel Core Ultra 9 285K, 24 cores",
+  "ram_gbps": 76.2,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 138.5,
+  "prefill_64k_tps": 142.3,
+  "decode_tps": 68.3,
+  "decode_conv_tps": 51.1,
+  "decode_struct_tps": 75.6,
+  "decode_prose_tps": 53.8,
+  "accept_conv_pct": 58.4,
+  "accept_struct_pct": 84.4,
+  "accept_prose_pct": 50.8,
+  "draft_len_conv": 0.7,
+  "draft_len_struct": 2.0,
+  "draft_len_prose": 0.6,
+  "engine_args": "--gpu 0 --max-context 59375 --kv int8"
+}

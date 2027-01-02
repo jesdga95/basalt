@@ -1,0 +1,35 @@
+{
+  "submitter": "ROG_Strix_G18",
+  "date": "2026-12-17",
+  "commit": "bb70ebecd4",
+  "engine_version": "0.8.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5080 Laptop GPU",
+      "vram_gib": 16,
+      "power_w": 175,
+      "pcie": "5.0 x8"
+    }
+  ],
+  "ram_gib": 31,
+  "cpu": "Intel Core Ultra 9 275HX, 24 cores",
+  "ram_gbps": 76.2,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 9259.3,
+  "prefill_64k_tps": 10713.6,
+  "decode_tps": 420.4,
+  "decode_conv_tps": 274.9,
+  "decode_struct_tps": 558.2,
+  "decode_prose_tps": 214.7,
+  "accept_conv_pct": 63.1,
+  "accept_struct_pct": 92.5,
+  "accept_prose_pct": 49.9,
+  "draft_len_conv": 3.2,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.2,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

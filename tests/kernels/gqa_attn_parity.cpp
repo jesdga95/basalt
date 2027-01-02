@@ -7,8 +7,56 @@
 // whatever the window width or the row's place in it; the prompt kernel's rows agree with decode's within fp16 rounding.
 // Exit 77 without a GPU.  Prints one line per check and a microbench line for the decode and prompt kernels.
 #include "gqa_attn_parity.hpp"
+#include <cstring>
+#include <random>
 
 using namespace gqa_attn_parity_test;
+
+// A drafter prompt chunk can exceed its ring. Compare each surviving K and V with the
+// same row written to a linear cache. A nonzero start checks both the cell and the rotation.
+static bool prompt_ring() {
+    constexpr int rows = 4096, heads = 8, hd = 128, width = heads * hd, start = 24576;
+    std::vector<float> x(rows * width), norm(hd, 1.f);
+    std::vector<int32_t> pos(rows * 3);
+    std::mt19937 gen(812);
+    std::normal_distribution<float> dist;
+    for (float& v : x) v = dist(gen);
+    for (int i = 0; i < rows * 3; ++i) pos[i] = start + i / 3;
+    float *k = dev<float>(x.size()), *v = dev<float>(x.size()), *kn = dev<float>(hd);
+    int32_t* p = dev<int32_t>(pos.size());
+    ck(cudaMemcpy(k, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice), "ring keys");
+    for (float& f : x) f = dist(gen);
+    ck(cudaMemcpy(v, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice), "ring values");
+    ck(cudaMemcpy(kn, norm.data(), hd * sizeof(float), cudaMemcpyHostToDevice), "ring norm");
+    ck(cudaMemcpy(p, pos.data(), pos.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "ring positions");
+    basalt::kernels::RopeSpec rope;
+    rope.rot = hd;
+    rope.theta = 10000000.f;
+    uint16_t *kc = dev<uint16_t>(x.size()), *vc = dev<uint16_t>(x.size());
+    const auto read = [&](int cap, std::vector<uint16_t>& keys, std::vector<uint16_t>& values) {
+        basalt::kernels::attn_qk_prepare(nullptr, k, v, nullptr, kn, 1e-6f, rope, p, rows, 0, heads, nullptr, kc, vc,
+                                         cap ? start : 0, nullptr, hd, false, cap);
+        ck(cudaMemcpy(keys.data(), kc, keys.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost), "read ring keys");
+        ck(cudaMemcpy(values.data(), vc, values.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost), "read ring values");
+    };
+    std::vector<uint16_t> keys(x.size()), values(x.size());
+    read(0, keys, values);
+    bool ok = true;
+    for (const int cap : {4096, 2304, 17}) {
+        std::vector<uint16_t> dk(cap * width), dv(cap * width);
+        read(cap, dk, dv);
+        int errors = 0;
+        for (int t = rows - cap; t < rows; ++t) {
+            const int cell = (start + t) % cap;
+            for (int i = 0; i < width; ++i)
+                errors += dk[cell * width + i] != keys[t * width + i] || dv[cell * width + i] != values[t * width + i];
+        }
+        std::printf("drafter prompt ring: %d rows, %d cells, %d different K/V pairs\n", rows, cap, errors);
+        ok &= errors == 0;
+    }
+    cudaFree(k); cudaFree(v); cudaFree(kn); cudaFree(p); cudaFree(kc); cudaFree(vc);
+    return ok;
+}
 
 int main(int argc, char** argv) {
     int n_dev = 0;
@@ -19,6 +67,7 @@ int main(int argc, char** argv) {
     std::mt19937 rng(7);
     std::normal_distribution<float> nd(0.f, 1.f);
     int fails = 0;
+    if (!prompt_ring()) ++fails;
 
     // ---- attn_qk_prepare: q/k norm, partial rope with M-RoPE axes, cache write; unscaled, then under YaRN x2 past the
     // trained 262,144 against transformers' YaRN (_compute_yarn_parameters: the frequency blend by pair index, cos and sin
@@ -107,7 +156,7 @@ int main(int argc, char** argv) {
     nvfp4_qk_prepare_checks(nd, fails);
 
     // ---- attention: a cache of L cells, decode windows and a prompt chunk
-    const int64_t L = 3000, max_cells = 4096;
+    const int64_t L = 3000, max_cells = 8192;   // four chunks per split selects the two-tile kernel
     std::vector<uint16_t> kc((size_t) max_cells * NKV * HD), vc(kc.size());
     for (auto& x : kc) x = basalt::kernels::f16_from_f32(nd(rng));
     for (auto& x : vc) x = basalt::kernels::f16_from_f32(nd(rng));
@@ -384,6 +433,28 @@ int main(int argc, char** argv) {
                                          max_cells, d_out, nullptr, nullptr, q8);
         std::vector<float> g8((size_t) NH * HD);
         ck(cudaMemcpy(g8.data(), d_out, g8.size() * 4, cudaMemcpyDeviceToHost), "copy");
+        // The aligned vector load and unaligned scalar load must give the
+        // same rows, including a partially filled second query tile.
+        float* shifted = dev<float>(8 * NH * HD + 1);
+        for (int rows : {5, 6, 7, 8}) {
+            const float* aligned = d_q + (size_t) (TP - rows) * NH * HD;
+            const size_t n = (size_t) rows * NH * HD;
+            ck(cudaMemcpy(shifted + 1, aligned, n * sizeof(float), cudaMemcpyDeviceToDevice), "shift query");
+            std::vector<float> a(n), b(n);
+            auto run = [&](const float* input, std::vector<float>& output) {
+                basalt::kernels::gqa_decode_attn(input, nullptr, nullptr, NH, NKV, p0 + TP - rows, rows, d_scr,
+                                                 max_cells, d_out, nullptr, nullptr, q8);
+                ck(cudaMemcpy(output.data(), d_out, n * sizeof(float), cudaMemcpyDeviceToHost), "query staging");
+            };
+            run(aligned, a);
+            run(shifted + 1, b);
+            if (std::memcmp(a.data(), b.data(), n * sizeof(float)) != 0 ||
+                std::memcmp(a.data() + n - g8.size(), g8.data(), g8.size() * sizeof(float)) != 0) {
+                std::printf("int8 cache: query staging differs at %d rows\n", rows);
+                ++fails;
+            }
+        }
+        cudaFree(shifted);
         Err e8;
         for (int j = 0; j < NH * HD; ++j) e8.add(g8[(size_t) j], w8[(size_t) j]);
         std::printf("int8 cache: decode max abs %.3g rel %.3g vs double on the dequantized cells\n", e8.abs, e8.rel);
@@ -423,6 +494,19 @@ int main(int argc, char** argv) {
             // the prompt's QK reads int8 queries; its P V rounds each probability times its cell's scale to u8 per row per
             // 64-cell tile (half a step of 1/255 of the tile's largest product each), summed exactly in int32
             if (p8q.abs > 2e-2 || p8.abs > 3e-2) ++fails;
+        }
+        // Extending the prompt across a key tile must not change the rows whose causal mask hid the new cells.
+        std::vector<float> all((size_t) TP * NH * HD), prefix(all.size());
+        basalt::kernels::gqa_prompt_attn(d_q, nullptr, nullptr, NH, NKV, 0, TP, d_ob, nullptr, q8);
+        ck(cudaMemcpy(all.data(), d_ob, all.size() * sizeof(float), cudaMemcpyDeviceToHost), "full prompt");
+        for (int n : {1, 15, 16, 17, 63, 64, 65, 127, 128, 129, 255, 256, 257}) {
+            const size_t bytes = (size_t) n * NH * HD * sizeof(float);
+            basalt::kernels::gqa_prompt_attn(d_q, nullptr, nullptr, NH, NKV, 0, n, d_ob, nullptr, q8);
+            ck(cudaMemcpy(prefix.data(), d_ob, bytes, cudaMemcpyDeviceToHost), "prompt prefix");
+            if (std::memcmp(prefix.data(), all.data(), bytes) != 0) {
+                std::printf("int8 cache: the first %d prompt rows differ in a longer call\n", n);
+                ++fails;
+            }
         }
         cudaFree(d_qb);
         cudaFree(d_ob);

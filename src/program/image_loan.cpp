@@ -36,6 +36,46 @@ int64_t image_lend_floor_rows(const std::vector<int32_t>& slot_of, const std::ve
     return floor;
 }
 
+int64_t image_lend_room(int64_t live, int64_t floor, int64_t prompt_first, bool file_refill) {
+    if (live <= 0) return 0;
+    if (file_refill) return live;
+    const int64_t lend_first = prompt_first >= 0 ? prompt_first : live;
+    return std::max<int64_t>(0, live - std::min<int64_t>(floor, lend_first));
+}
+
+bool image_kv_giveback_needed(int64_t need_slots, int64_t live, int64_t ram_room,
+                              const std::vector<int32_t>& slot_of, const std::vector<uint8_t>& in_ram,
+                              size_t row0, size_t row1, bool file_refill) {
+    if (need_slots <= 0 || need_slots <= ram_room) return false;
+    if (need_slots > live || !file_refill) return true;
+    if (in_ram.empty()) return false;
+    const size_t end = std::min({row1, slot_of.size(), in_ram.size()});
+    for (size_t i = row0; i < end; ++i)
+        if (slot_of[i] < 0 && in_ram[i] != 0) return true;
+    return false;
+}
+
+bool image_loan_owed(bool encoder_attached, size_t lent, int64_t lent_chunk) {
+    return !encoder_attached && lent > 0 && lent_chunk == 0;
+}
+
+bool prompt_loan_out(size_t lent, int64_t lent_chunk) {
+    return lent > 0 && lent_chunk > 0;
+}
+
+bool prompt_loan_owed(bool read_open, size_t lent, int64_t lent_chunk) {
+    return !read_open && prompt_loan_out(lent, lent_chunk);
+}
+
+bool return_loan(std::vector<std::pair<int32_t, int32_t>>& lent, std::vector<int32_t>& slot_of,
+                 const std::function<bool()>& landed) {
+    if (lent.empty()) return true;
+    if (!landed()) return false;
+    for (const auto& [expert, slot] : lent) slot_of[(size_t) expert] = slot;
+    lent.clear();
+    return true;
+}
+
 std::vector<std::pair<int, int64_t>> kv_giveback_order(const std::vector<KvHold>& holds, int64_t floor) {
     struct Spare { int i; int64_t kept, spare; bool active; };
     std::vector<Spare> v;

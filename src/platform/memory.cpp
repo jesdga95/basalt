@@ -1,6 +1,11 @@
 // src/platform/memory.cpp - see include/basalt/platform/memory.hpp.
 // This file: locking memory resident and the host regions.
 #include "memory_internal.hpp"
+#include <new>
+#include <sstream>
+#if defined(_WIN32)
+#include <psapi.h>
+#endif
 
 namespace basalt::platform {
 
@@ -32,6 +37,7 @@ struct WorkingSetQuota {
     bool usable = false;     // and the read succeeded
     std::string read_note;
     SIZE_T max0 = 0;
+    SIZE_T last_max = 0;
     DWORD flags0 = 0;
     WorkingSetLedger ledger;
 };
@@ -40,18 +46,54 @@ WorkingSetQuota& working_set_quota() {
     return *q;
 }
 
-/// Sets the process minimum the ledger says is due. The minimum goes in as the hard limit while any region is held:
-/// only a hard minimum keeps locked pages from being trimmed back out. Once none is held the process's own flags
-/// return. The maximum stays soft, so the process can still grow past it. Returns what went wrong, else empty.
-/// The caller holds `q.mu`.
+const char* working_set_hint(DWORD error) {
+    if (error != ERROR_PRIVILEGE_NOT_HELD) return "";
+    struct {
+        TOKEN_MANDATORY_LABEL label;
+        BYTE sid[SECURITY_MAX_SID_SIZE];
+    } info{};
+    DWORD size = 0;
+    if (!GetTokenInformation(GetCurrentProcessToken(), TokenIntegrityLevel, &info, sizeof info, &size) ||
+        !IsWellKnownSid(info.label.Label.Sid, WinLowLabelSid))
+        return "";
+    return ". Process runs at Low Integrity. Check the executable's integrity label";
+}
+
+/// Keep the minimum hard while a region is held. Restore the original flags on the last release.
+/// Both changes can trim the working set, so size a soft maximum from the live resident bytes
+/// on the way down as well as up. Never relax an existing hard maximum. The caller holds q.mu.
 std::string apply_working_set(WorkingSetQuota& q, uint64_t previous) {
-    const uint64_t min = q.ledger.minimum();
-    const SIZE_T max = (std::max)(q.max0, (SIZE_T) (min + WorkingSetLedger::kSlack));
-    const DWORD flags = q.ledger.held() == 0 ? q.flags0 : (QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE);
-    if (SetProcessWorkingSetSizeEx(GetCurrentProcess(), (SIZE_T) min, max, flags)) return {};
+    const SIZE_T min = (SIZE_T) q.ledger.minimum();
+    const bool hard = (q.flags0 & QUOTA_LIMITS_HARDWS_MAX_ENABLE) != 0;
+    const DWORD flags = q.ledger.held() == 0 ? q.flags0 : QUOTA_LIMITS_HARDWS_MIN_ENABLE |
+                        (hard ? QUOTA_LIMITS_HARDWS_MAX_ENABLE : QUOTA_LIMITS_HARDWS_MAX_DISABLE);
+    const HANDLE process = GetCurrentProcess();
+    SIZE_T max = q.max0;
+    if (hard && min > max) {
+        q.ledger.refused(previous);
+        return "working-set minimum exceeds the process's hard maximum";
+    }
+    if (!hard) {
+        PROCESS_MEMORY_COUNTERS pm{};
+        if (K32GetProcessMemoryInfo(process, &pm, sizeof pm)) {
+            max = (SIZE_T) q.ledger.soft_maximum(q.max0, pm.WorkingSetSize);
+        } else if (min > previous) {
+            const DWORD error = GetLastError();
+            q.ledger.refused(previous);
+            return "K32GetProcessMemoryInfo failed (error " + std::to_string(error) + ")";
+        } else {
+            // Still unwind the minimum and flags if the query fails on release.
+            max = (std::max)(q.max0, q.last_max);
+        }
+    }
+    if (SetProcessWorkingSetSizeEx(process, min, max, flags)) {
+        q.last_max = max;
+        return {};
+    }
+    const DWORD error = GetLastError();
     q.ledger.refused(previous);
     return "SetProcessWorkingSetSizeEx(" + std::to_string((unsigned long long) (min >> 20)) + " MiB) failed (error " +
-           std::to_string(GetLastError()) + ")";
+           std::to_string(error) + ")" + working_set_hint(error);
 }
 
 /// Makes room in the minimum for `bytes` about to be locked. A quota that cannot be raised is reported and the lock
@@ -165,21 +207,11 @@ void unlock_resident(void* p, uint64_t bytes) {
 #endif
 }
 
-uint64_t total_physical_memory() {
-#if defined(_WIN32)
-    MEMORYSTATUSEX ms{};
-    ms.dwLength = sizeof ms;
-    return GlobalMemoryStatusEx(&ms) ? (uint64_t) ms.ullTotalPhys : 0;
-#else
-    const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGE_SIZE);
-    return pages > 0 && page > 0 ? (uint64_t) pages * (uint64_t) page : 0;
-#endif
-}
-
 // ---------------------------------------------------------------------------------------------------- host regions
 
 #if !defined(_WIN32)
 std::string commit_headroom_note() { return {}; }
+std::optional<uint64_t> available_commit() { return std::nullopt; }
 #endif
 
 #if defined(_WIN32)
@@ -202,6 +234,13 @@ std::string commit_headroom_note() {
     return "; " + gib_size((uint64_t) ms.ullAvailPageFile) + " of commit charge free out of " +
            gib_size((uint64_t) ms.ullTotalPageFile) + " (RAM plus page file), " +
            gib_size((uint64_t) ms.ullTotalPhys) + " of RAM";
+}
+
+std::optional<uint64_t> available_commit() {
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof ms;
+    if (!GlobalMemoryStatusEx(&ms)) return std::nullopt;
+    return (uint64_t) ms.ullAvailPageFile;
 }
 
 
@@ -279,7 +318,11 @@ void free_region(void* p, uint64_t bytes) {
     VirtualFree(p, 0, MEM_RELEASE);
 }
 
-bool pin_budget(uint64_t& limit, std::string& why, const char* luid, uint32_t node_mask, bool shared_mapping) {
+std::string arena_source_version(const std::string&) { return {}; }
+uint64_t shared_region_fill_id(const void*, uint64_t) { return 0; }
+void mark_shared_region_filled(void*, uint64_t, uint64_t) {}
+
+bool pin_budget(uint64_t& limit, std::string& why, const char* luid, uint32_t node_mask, PinMapping mapping) {
     limit = 0;
     why.clear();
     if (!luid || !node_mask) return false;
@@ -301,12 +344,12 @@ bool pin_budget(uint64_t& limit, std::string& why, const char* luid, uint32_t no
                 // budget bounds nothing and the driver's refusal is the limit.
                 if (info.Budget == 0) continue;
                 uint64_t budget = info.Budget;
-                if (shared_mapping) {
+                if (mapping == PinMapping::Shared) {
                     // Multiple mapping consumers stay within the OS's reservable working-set allowance.
                     const uint64_t available = std::min<uint64_t>(info.AvailableForReservation, budget);
                     budget = available + std::min<uint64_t>(info.CurrentReservation, budget - available);
                 }
-                const uint64_t reserve = pin_reserve(budget);
+                const uint64_t reserve = pin_reserve(budget, mapping);
                 const uint64_t free = budget > info.CurrentUsage ? budget - info.CurrentUsage : 0;
                 const uint64_t allowance = free > reserve ? free - reserve : 0;
                 if (!found || allowance < limit) {
@@ -344,7 +387,8 @@ struct SharedArenaHeader {
     uint32_t header_bytes;
     uint64_t arena_bytes;
     uint64_t arena_hash;
-    uint64_t reserved[4];
+    uint64_t filled_hash;   // source version once every byte after the header is written, otherwise zero
+    uint64_t reserved[3];
 };
 static_assert(sizeof(SharedArenaHeader) <= kSharedArenaHeaderBytes);
 
@@ -565,7 +609,35 @@ void free_region(void* p, uint64_t bytes) {
     munmap(p, bytes);
 }
 
-bool pin_budget(uint64_t&, std::string&, const char*, uint32_t, bool) { return false; }   // no OS-side budget below the driver's own limit
+bool pin_budget(uint64_t&, std::string&, const char*, uint32_t, PinMapping) { return false; }
+
+namespace {
+SharedArenaHeader* shared_header(const void* mapping_base, uint64_t shared_hash) {
+    if (mapping_base == nullptr || shared_hash == 0) return nullptr;
+    auto* hdr = (SharedArenaHeader*) mapping_base;
+    if (std::memcmp(hdr->magic, kSharedArenaMagic, sizeof hdr->magic) != 0 || hdr->arena_hash != shared_hash)
+        return nullptr;
+    return hdr;
+}
+}  // namespace
+
+std::string arena_source_version(const std::string& path) {
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0) return {};
+    return std::to_string(st.st_dev) + ":" + std::to_string(st.st_ino) + ":" + std::to_string(st.st_size) + ":" +
+           std::to_string(st.st_mtim.tv_sec) + ":" + std::to_string(st.st_mtim.tv_nsec) + ":" +
+           std::to_string(st.st_ctim.tv_sec) + ":" + std::to_string(st.st_ctim.tv_nsec);
+}
+
+uint64_t shared_region_fill_id(const void* mapping_base, uint64_t shared_hash) {
+    const SharedArenaHeader* hdr = shared_header(mapping_base, shared_hash);
+    return hdr ? __atomic_load_n(&hdr->filled_hash, __ATOMIC_ACQUIRE) : 0;
+}
+
+void mark_shared_region_filled(void* mapping_base, uint64_t shared_hash, uint64_t fill_id) {
+    if (SharedArenaHeader* hdr = shared_header(mapping_base, shared_hash))
+        __atomic_store_n(&hdr->filled_hash, fill_id, __ATOMIC_RELEASE);
+}
 #endif
 
 void* alloc_region(uint64_t bytes, RegionBacking& got, std::string& note, const std::string& shared_file,
@@ -576,6 +648,31 @@ void* alloc_region(uint64_t bytes, RegionBacking& got, std::string& note, const 
         mapping_bytes = bytes;
     }
     return p;
+}
+
+void* alloc_reclaimable(size_t bytes) {
+    if (bytes == 0) return nullptr;
+#if defined(_WIN32)
+    if (bytes >= kReclaimableAllocThreshold) {
+        void* p = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!p) throw std::bad_alloc();
+        return p;
+    }
+#endif
+    return ::operator new(bytes);
+}
+
+void free_reclaimable(void* p, size_t bytes) noexcept {
+    if (!p) return;
+#if defined(_WIN32)
+    if (bytes >= kReclaimableAllocThreshold) {
+        (void) VirtualFree(p, 0, MEM_RELEASE);
+        return;
+    }
+#else
+    (void) bytes;
+#endif
+    ::operator delete(p);
 }
 
 }  // namespace basalt::platform

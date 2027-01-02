@@ -4,7 +4,7 @@ import unittest
 import urllib.error
 import urllib.request
 
-from serve.monitor import CHARS, Monitor, clear, gather
+from serve.monitor import CHARS, Monitor, _dump_bounded, _truncate, clear, gather
 
 
 class _Svc:
@@ -122,6 +122,22 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual((rec["reasoning"], rec["output"]), ("tt", "tx"))
         self.assertEqual(rec["usage"], {"output_tokens": 3})
         mon.finish()
+
+    def test_timings_for_a_reply_without_a_timings_field_belong_to_this_request(self):
+        mon = _monitor()
+        rec = mon.begin("/v1/messages", {})
+        mon.note_timings({"predicted_per_second": 25})
+        mon.svc.last_timings = {"predicted_per_second": 50}
+        mon.finish()
+        self.assertEqual(mon.detail(rec)["timings"], {"predicted_per_second": 25})
+
+    def test_error_without_generation_does_not_inherit_the_previous_rate(self):
+        mon = _monitor()
+        mon.svc.last_timings = {"predicted_per_second": 50}
+        rec = mon.begin("/v1/chat/completions", {"messages": []})
+        mon.json(400, {"error": {"message": "No messages provided."}})
+        mon.finish()
+        self.assertEqual(mon.detail(rec)["timings"], {})
 
     def test_json_reply_captures_body_usage_and_errors(self):
         mon = _monitor()
@@ -287,6 +303,41 @@ class MonitorTest(unittest.TestCase):
             httpd.server_close()
         self.assertEqual(resp.count(b"HTTP/1."), 1, resp)   # the bug sent a second 401 after the first
         self.assertIn(b"401", resp)
+
+    def test_http_detail_escapes_lone_surrogates_and_keeps_the_record(self):
+        from pathlib import Path
+
+        from serve.engine.mock import MockEngine
+        from serve.frontend import ChatTemplate
+        from serve.handler import serve
+        from serve.service import Service
+        from serve.util.text import ByteTokenizer
+
+        tok = ByteTokenizer()
+        root = Path(__file__).resolve().parents[2]
+        svc = Service(MockEngine(tok, "ok"), tok, ChatTemplate.from_file(root / "serve/chat_template.jinja"))
+        request = {"model": "basalt", "messages": [
+            {"role": "user", "content": "high \ud83d, low \udfff, intact café 🚀, literal \\ud83d"}
+        ]}
+        record = svc.monitor.begin("/v1/chat/completions", request)
+        svc.monitor.finish()
+        httpd = serve(svc, port=0)
+        url = f"http://127.0.0.1:{httpd.server_address[1]}/api/monitor?id={record['id']}"
+        try:
+            with urllib.request.urlopen(url, timeout=10) as response:
+                body = response.read()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.headers.get_content_type(), "application/json")
+                self.assertEqual(int(response.headers["Content-Length"]), len(body))
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+        self.assertIn(b"high \\ud83d,", body)
+        self.assertIn(b"low \\udfff,", body)
+        self.assertIn("café 🚀".encode("utf-8"), body)
+        detail = json.loads(body.decode("utf-8"))
+        self.assertEqual(detail["input"], record["input"])
+        self.assertEqual(json.loads(detail["input"]), request)
 
     def test_clear_endpoint_needs_the_key(self):
         from pathlib import Path
@@ -601,6 +652,246 @@ class MonitorTest(unittest.TestCase):
         finally:
             sys.setswitchinterval(prev_interval)
         self.assertEqual(errors, [])
+
+    def test_dump_bounded_matches_full_json_dumps_and_truncate(self):
+        from unittest.mock import patch
+
+        def full(obj, indent=2):
+            return _truncate(json.dumps(obj, ensure_ascii=False, indent=indent))
+
+        # Under cap, exact cap, and over cap (for bare JSON strings, quotes add 2 chars).
+        cases = [
+            {},
+            [],
+            "",
+            {"k": "a" * (CHARS - 16)},
+            "a" * (CHARS - 3),
+            "a" * (CHARS - 2),
+            "a" * (CHARS - 1),
+            "a" * CHARS,
+            "a" * (CHARS + 1),
+            # Unicode / non-ASCII / control chars / escapes / lone surrogates.
+            {"msg": "café 🚀 汉 \ud83d \udfff \\ \" \n \x00 \x1f" * 5000},
+            {"msg": "汉" * (CHARS // 2)},
+            # Multi-MiB single base64-like string and chunked list payload.
+            {"model": "m", "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "QUJD" * (768 * 1024)}}
+            ]}]},
+            {"chunks": ["QUJD" * 4096 for _ in range(256)]},
+            # Oversized keys (including prefix colliding with an earlier key), empty containers, tuples, non-str keys.
+            {"abc": 1, "abc" + "x" * (CHARS + 10): "val"},
+            {"empty_lists": [[] for _ in range(CHARS + 50)]},
+            {"empty_dicts": [{} for _ in range(CHARS + 50)]},
+            {"t": (1, 2, "x" * (CHARS + 10), 3)},
+            {1: "int", True: "bool", None: "none", "nan": float("nan"), "inf": float("inf")},
+        ]
+        for idx, obj in enumerate(cases):
+            for indent in (2, None):
+                with self.subTest(case=idx, indent=indent):
+                    self.assertEqual(_dump_bounded(obj, indent=indent), full(obj, indent=indent))
+
+        # Small-limit boundary sweep across nested structures, including [[1], [2]].
+        tiny_cases = ({"a": "bc", "d": "ef"}, [[1], [2]], [[], [1]], {"abc": 1, "abcdef": 2}, {"": "x"}, [{"a": "b"}])
+        for limit in range(7):
+            with patch("serve.monitor.CHARS", limit):
+                for obj in tiny_cases:
+                    for indent in (2, None):
+                        with self.subTest(limit=limit, obj=obj, indent=indent):
+                            want = json.dumps(obj, ensure_ascii=False, indent=indent)
+                            self.assertEqual(_dump_bounded(obj, indent=indent), (want[:limit], len(want) > limit))
+
+        # Does not mutate caller payload, and preserves circular-reference fallback in begin().
+        req = {"model": "test-model", "messages": [{"role": "user", "content": "x" * (CHARS + 50)}]}
+        original_len = len(req["messages"][0]["content"])
+        mon = _monitor()
+        rec = mon.begin("/v1/chat/completions", req)
+        self.assertEqual(len(req["messages"][0]["content"]), original_len)
+        self.assertEqual((rec["input"], rec["input_truncated"]), full(req, indent=2))
+        mon.finish()
+
+        cyc = {"model": "test-model"}
+        cyc["self"] = cyc
+        with self.assertRaises(ValueError):
+            _dump_bounded(cyc)
+        rec_cyc = mon.begin("/v1/chat/completions", cyc)
+        self.assertEqual((rec_cyc["input"], rec_cyc["input_truncated"]), _truncate(repr(cyc)))
+        mon.finish()
+
+        # Monitor.json() uses compact bounded dump by default and skips dumping when `encoded` is supplied.
+        reply = {"id": "r1", "content": "y" * (CHARS + 50), "usage": {"completion_tokens": 3}}
+        rec2 = mon.begin("/v1/chat/completions", {"model": "test-model"})
+        mon.json(200, reply)
+        self.assertEqual((rec2["response"], rec2["response_truncated"]), full(reply, indent=None))
+        self.assertEqual(rec2["usage"], {"completion_tokens": 3})
+        mon.finish()
+
+        rec3 = mon.begin("/v1/chat/completions", {"model": "test-model"})
+        pre = json.dumps(reply, ensure_ascii=False)
+        with patch("serve.monitor._dump_bounded", side_effect=AssertionError("should not re-serialize")):
+            mon.json(200, reply, encoded=pre)
+        self.assertEqual((rec3["response"], rec3["response_truncated"]), _truncate(pre))
+        mon.finish()
+
+    def test_handler_json_serializes_once_and_preserves_lone_surrogates(self):
+        import io
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from serve.engine.mock import MockEngine
+        from serve.frontend import ChatTemplate
+        from serve.handler import make_handler
+        from serve.service import Service
+        from serve.util.text import ByteTokenizer
+
+        tok = ByteTokenizer()
+        root = Path(__file__).resolve().parents[2]
+        svc = Service(MockEngine(tok, "ok"), tok, ChatTemplate.from_file(root / "serve/chat_template.jinja"))
+        cls = make_handler(svc)
+
+        class FakeHandler:
+            sse_open = False
+
+            def __init__(self):
+                self.svc = svc
+                self.status = None
+                self.headers = {}
+                self.wfile = io.BytesIO()
+
+            def send_response(self, code):
+                self.status = code
+
+            def send_header(self, k, v):
+                self.headers[k] = v
+
+            def _cors(self):
+                pass
+
+            def end_headers(self):
+                pass
+
+        rec = svc.monitor.begin("/v1/chat/completions", {"model": "basalt"})
+        try:
+            payload = {"id": "x", "text": "high \ud83d, café 🚀"}
+            raw_expected = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+            h = FakeHandler()
+            with patch("serve.handler.json.dumps", wraps=json.dumps) as spy_dumps, \
+                 patch("serve.monitor._dump_bounded", side_effect=AssertionError("should not re-serialize")):
+                cls._json(h, 200, payload)
+            self.assertEqual(spy_dumps.call_count, 1)
+            self.assertEqual(h.status, 200)
+            self.assertEqual(h.wfile.getvalue(), raw_expected.encode("utf-8", errors="backslashreplace"))
+            self.assertEqual(rec["response"], raw_expected)
+            self.assertFalse(rec["response_truncated"])
+        finally:
+            svc.monitor.finish()
+
+        # allow_nan=False failure still records the reply via monitor.json before re-raising.
+        rec_nan = svc.monitor.begin("/v1/chat/completions", {"model": "basalt"})
+        try:
+            with self.assertRaises(ValueError):
+                cls._json(FakeHandler(), 200, {"bad": float("nan")})
+            self.assertEqual(rec_nan["response"], '{"bad": NaN}')
+        finally:
+            svc.monitor.finish()
+
+
+class StreamedOutcome(unittest.TestCase):
+    """How the request list shows a streamed request that failed, finished or lost its client, on each API."""
+    BODIES = {"/v1/chat/completions": {"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "none"},
+              "/v1/messages": {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 100},
+              "/v1/responses": {"input": "hi"}}
+
+    @classmethod
+    def setUpClass(cls):
+        import threading
+        from pathlib import Path
+
+        from serve.engine.mock import MockEngine
+        from serve.frontend import ChatTemplate
+        from serve.handler import serve
+        from serve.service import Service
+        from serve.util.text import ByteTokenizer
+
+        class Engine(MockEngine):
+            error = None                                # raised after the first tokens
+            hold = False                                # wait for the client to leave after them
+            sent = threading.Event()                    # they are on their way to the client
+
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None):
+                yield from self.tok.encode("</think>\n\npartial")
+                self.sent.set()
+                if self.hold:
+                    self.left = cancel.wait(20)
+                if self.error is not None:
+                    raise self.error
+
+        tok = ByteTokenizer()
+        cls.engine = Engine(tok, "", max_context=4096)
+        root = Path(__file__).resolve().parents[2]
+        cls.svc = Service(cls.engine, tok, ChatTemplate.from_file(root / "serve/chat_template.jinja"))
+        cls.httpd = serve(cls.svc, port=0)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def ask(self, path, error=None, hold=False):
+        """(the stream's text, the finished record); with `hold` the client leaves in the middle."""
+        import time
+        self.engine.sent.clear()
+        self.engine.error, self.engine.hold, self.engine.left = error, hold, False
+        self.svc.monitor.clear()
+        req = urllib.request.Request(f"http://127.0.0.1:{self.httpd.server_address[1]}{path}",
+                                     json.dumps({"model": "basalt", "stream": True, **self.BODIES[path]}).encode(),
+                                     {"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            self.assertEqual(r.status, 200)
+            text = "" if hold else r.read().decode()
+            self.assertTrue(self.engine.sent.wait(20))
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:              # the record closes just after the reply's last byte
+            rows = self.svc.monitor.snapshot()["requests"]
+            if rows and rows[0]["finished_at"] is not None:
+                return text, self.svc.monitor.snapshot(rows[0]["id"])
+            time.sleep(0.01)
+        self.fail("the request did not finish")
+
+    def test_a_stream_that_fails_is_an_error(self):
+        from serve.engine.errors import EngineDied, EngineError
+        endings = {
+            "/v1/chat/completions": 'data: {"error": {"type": "server_error", "message": "%s"}}\n\ndata: [DONE]\n\n',
+            "/v1/messages": 'event: error\ndata: {"type": "error", "error": {"type": "api_error", "message": "%s"}}\n\n'}
+        for error, status, message in (
+                (EngineDied("the engine ended"), 503, "the engine ended; the next request restarts it"),
+                (EngineError("a device wait timed out"), 500, "a device wait timed out")):
+            for path in self.BODIES:
+                with self.subTest(path=path, status=status):
+                    text, rec = self.ask(path, error)
+                    if path in endings:
+                        self.assertTrue(text.endswith("\n\n" + endings[path] % message), text[-400:])
+                    else:
+                        name, _, data = text.rstrip("\n").rpartition("\n\n")[2].partition("\ndata: ")
+                        self.assertEqual(name, "event: response.failed")
+                        self.assertNotIn("event: error", text)
+                        self.assertEqual(json.loads(data)["response"]["error"], {"code": "server_error", "message": message})
+                    self.assertEqual((rec["state"], rec["http_status"], rec["error"]), ("error", status, {"message": message}))
+                    self.assertIn("partial", rec["output"])      # the text sent before the failure stays
+                    self.assertIn(message, rec["response"])
+
+    def test_a_stream_that_finishes_is_completed(self):
+        for path in self.BODIES:
+            with self.subTest(path=path):
+                _, rec = self.ask(path)
+                self.assertIn("partial", rec["output"])
+                self.assertEqual((rec["state"], rec["http_status"], rec["error"]), ("completed", 200, None))
+
+    def test_a_client_that_leaves_is_no_error(self):
+        for path in self.BODIES:
+            with self.subTest(path=path):
+                _, rec = self.ask(path, hold=True)
+                self.assertTrue(self.engine.left)
+                self.assertEqual((rec["state"], rec["http_status"], rec["error"]), ("completed", 200, None))
 
 
 if __name__ == "__main__":

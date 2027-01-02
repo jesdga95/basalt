@@ -4,12 +4,68 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 from serve.engine.process import ProcessEngine
+from serve.prompt import ADAPTER_KEY
 from serve.tests import test_parallel
 
 
 class ParallelSlots(test_parallel.ParallelCase):
+    def _wait_log(self, pred, desc):
+        deadline = time.monotonic() + 10
+        while True:
+            lines = self.log.read_text().splitlines() if self.log.exists() else []
+            if any(len(p) == 4 and pred(p) for p in (line.split() for line in lines)):
+                return
+            if time.monotonic() >= deadline:
+                self.fail(f"timed out waiting for {desc}: {lines}")
+            time.sleep(0.01)
+
+    def _admission_race(self, long_q, short_q):
+        def timed(text):
+            reply = self.chat(text)["choices"][0]["message"]["content"]
+            return reply, time.monotonic()           # when the reply came in
+
+        # The background starts solo. Only send the short request once the long read is beside an active slot.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            bg = pool.submit(self.chat, "background LONGREPLY", max_tokens=60)
+            self._wait_log(lambda p: p[0] == "GEN", "background generation")
+            long_reply = pool.submit(timed, long_q)
+            self._wait_log(lambda p: p[0] == "BGEN" and int(p[2]) > 1000 and int(p[3]) > 0, "long admission")
+            short_reply = timed(short_q)
+            bg.result()
+            return {long_q: long_reply.result(), short_q: short_reply}
+
+    def test_an_admission_gives_way_too(self):
+        """A long admission gives way to a short request while another slot decodes."""
+        self.start(3)
+        long_q, short_q = "long " * 600, "short"
+        res = self._admission_race(long_q, short_q)
+        self.assertEqual(res[long_q][0], "ok, done.")
+        self.assertLess(res[short_q][1], res[long_q][1], res)    # the short reply came in first
+        log = self.log.read_text().splitlines()
+        self.assertTrue(any(x.startswith("YIELD ") for x in log), log)
+        self.assertFalse(any(self.engine.slot_busy))
+
+    def test_a_silent_admission_gives_way_without_progress_lines(self):
+        """The engine reads a prompt beside the slots' windows and sends no progress line: a short request that
+        arrives meanwhile still gets the engine at the next chunk boundary, and the long read finishes after it."""
+        self.start(3, nopp=True)
+        long_q, short_q = "long " * 600, "short"
+        res = self._admission_race(long_q, short_q)
+        self.assertEqual(res[long_q][0], "ok, done.")
+        self.assertEqual(res[short_q][0], "ok, done.")
+        self.assertLess(res[short_q][1], res[long_q][1], res)    # the short reply came in first
+        log = self.log.read_text().splitlines()
+        yields = [x for x in log if x.startswith("YIELD ")]
+        self.assertEqual(len(yields), 1, log)
+        # the long prompt was sent twice: the part read, then again from the slot that held it
+        longs = [x.split()[2] for x in log if x.startswith("BGEN") and int(x.split()[2]) > 1000]
+        self.assertEqual(len(longs), 2, log)
+        self.assertEqual(longs[0], longs[1])
+        self.assertFalse(any(self.engine.slot_busy))
+
     def test_left_alone_on_a_continuous_engine_it_stays_in_its_slot(self):
         """A continuous engine runs a lone slot's solo window where it is: a request left alone is not stopped and
         admitted again (one BGEN a request)."""
@@ -25,6 +81,25 @@ class ParallelSlots(test_parallel.ParallelCase):
         kinds = [x.split()[0] for x in self.log.read_text().splitlines()]
         self.assertEqual(kinds, ["BGEN", "BGEN"], kinds)
         self.assertFalse(any(self.engine.slot_busy))
+
+    def test_wrap_up_passes_return_to_the_slot_their_last_pass_ended_in(self):
+        """Four short conversations fill four slots; each one's next pass keeps only part of what its slot holds (the
+        last pass ran on past it), so no slot looks like a continuation, yet every pass goes back to its own slot."""
+        self.start(4, slot_cache=True, continuous=True, share_head=True)
+        cancel = threading.Event()
+        stamps = [{} for _ in range(4)]
+        prompts = [list(bytes([65 + i]) * 100) for i in range(4)]          # far under SHARED_HEAD_MIN
+        outs = []
+        for i in range(4):
+            outs.append([t for t in self.engine.generate_batched(prompts[i], 64, {}, cancel, stamps=stamps[i]) if t is not None])
+            self.assertIn("last_slot", stamps[i])
+        first = [s["last_slot"][0] for s in stamps]
+        self.assertEqual(sorted(first), [0, 1, 2, 3], first)
+        for i in (3, 0, 2, 1):                                               # the wrap-up passes arrive out of order
+            for _ in self.engine.generate_batched(prompts[i] + outs[i][:5] + list(b" wrap"), 16, {}, cancel, stamps=stamps[i]):
+                pass
+            self.assertIn("last_slot", stamps[i])
+            self.assertEqual(stamps[i]["last_slot"][0], first[i], (i, first))
 
     def test_next_turn_goes_back_to_its_slot(self):
         self.start(2)
@@ -42,7 +117,7 @@ class ParallelSlots(test_parallel.ParallelCase):
         # the slot holds the prompt and every token fed: all of the reply but its last token. The engine says which
         # slot covers the next turn's prompt, and the pick follows it
         nxt = a + first[:-1] + [10, 11]
-        handle, n = self.engine._hold_prompt(nxt, None)
+        handle, n, _ = self.engine._hold_prompt(nxt, None)
         with self.engine.ctl:
             meet, _ = self.engine._meet(handle, self.engine.gen)
         self.engine._send(f"PFREE {handle}")
@@ -51,6 +126,35 @@ class ParallelSlots(test_parallel.ParallelCase):
         self.assertEqual(len(covered), 1, meet)
         self.assertEqual(meet[covered[0]], len(a) + len(first) - 1)
         self.assertEqual(self.engine.pick_slot(meet, n), covered[0])
+
+    def test_a_match_names_the_adapter_its_run_names(self):
+        """LEFT and PMATCH ask for the same adapter as GEN, including after a yield."""
+        self.start(3, left=True)
+        sent, send = [], self.engine._send
+        self.engine._send = lambda line, **kw: (sent.append(line), send(line, **kw))[1]
+        cancel = threading.Event()
+
+        def run(text, sampling):
+            return list(self.engine.generate(list(text), 64, sampling, cancel))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            bg = pool.submit(run, b"background LONGREPLY", {})
+            self._wait_log(lambda p: p[0] == "GEN", "background generation")
+            long = pool.submit(run, b"long " * 600, {ADAPTER_KEY: "Qwen4%20pi"})
+            self._wait_log(lambda p: p[0] == "BGEN" and int(p[2]) > 1000 and int(p[3]) > 0, "long admission")
+            run(b"short", {})
+            long.result()
+            bg.result()
+        self.assertTrue(any(x.startswith("YIELD ") for x in self.log.read_text().splitlines()))
+        runs = {}                                       # a prompt's handle -> whether its GEN lines name the adapter
+        for line in sent:
+            if "GEN " in line.split("#")[0] and "#" in line:
+                runs.setdefault(int(line.rsplit("#", 1)[1].split("+")[0]), set()).add(" adapter=Qwen4%20pi " in line)
+        matches = [line.split() for line in sent if line.startswith("PMATCH ")]
+        named = [m for m in matches if runs.get(int(m[1])) == {True}]
+        self.assertTrue(named, sent)
+        self.assertIn(f"LEFT {named[0][1]} adapter=Qwen4%20pi", sent)
+        for m in matches:
+            self.assertEqual(m[2:], ["adapter=Qwen4%20pi"] if runs.get(int(m[1])) == {True} else [], (m, sent))
 
     def test_a_failed_window_names_its_error(self):
         # a batch window fails while every request reads its own slot's lines, so no request reads the engine's ERR
@@ -86,7 +190,7 @@ class ParallelSlots(test_parallel.ParallelCase):
             reply.close()
         slot = next(b for b, owner in e.slot_owner.items() if owner == "a")
         host = e.slot_held[slot]  # PMATCH also refreshes the host's idle-slot counts.
-        handle, _ = e._hold_prompt(prompt + list(b"ok, done.") + [10], None)
+        handle, _, _ = e._hold_prompt(prompt + list(b"ok, done.") + [10], None)
         try:
             with e.ctl:
                 match, _ = e._meet(handle, e.gen)
@@ -477,6 +581,28 @@ class ParallelSlots(test_parallel.ParallelCase):
         self.assertIn("custom-9", owners)
         self.assertIn("custom-10", owners)
 
+    def test_codex_headers_name_a_session_after_every_other_name(self):
+        self.start(4)
+        self.together([lambda: self.chat_session("alpha " * 10, {"session-id": "shared", "thread-id": "thread-1"}),
+                       lambda: self.chat_session("beta " * 10, {"session-id": "only-session"}),
+                       lambda: self.chat_session("gamma " * 10, {"thread-id": "lost", "x-session-id": "explicit"})])
+        owners = set(self.engine.slot_owner.values())
+        self.assertEqual(owners, {"thread-1", "only-session", "explicit"})
+
+    def test_raw_completions_honor_opencode_session_pinning(self):
+        self.start(3)
+
+        def complete(prompt):
+            req = urllib.request.Request(self.base + "/v1/completions",
+                                         data=json.dumps({"prompt": prompt, "max_tokens": 64}).encode(),
+                                         headers={"Content-Type": "application/json", "x-session-id": "parent",
+                                                  "x-opencode-session-id": "worker", "x-session-conversations": "1"})
+            with urllib.request.urlopen(req, timeout=30) as response:
+                return json.load(response)
+        self.together([lambda: complete("alpha " * 10), lambda: complete("beta " * 14)])
+        self.assertEqual(len(self.slots_of("worker")), 1)
+        self.assertFalse(self.slots_of("parent"))
+
     def test_x_session_conversations_1_pins_session_to_one_slot(self):
         self.start(3)
         h = {"x-session-id": "pi-1", "x-session-conversations": "1"}
@@ -616,3 +742,92 @@ class ParallelSlots(test_parallel.ParallelCase):
             self.chat("long " * 1100)
         self.assertEqual(cm.exception.code, 400)
         self.assertIn("(1024)", cm.exception.read().decode())
+
+    def test_slot_drafts_snapshots_are_thread_safe(self):
+        """Concurrent _note_bdone writers and get_slot_drafts readers: no torn snapshot, no lost update."""
+        e = ProcessEngine("missing-executable", [], lazy=True)
+        writers, rounds = 4, 300
+        errors, seen = [], {"snapshots": 0, "nonempty": 0}
+        gate = threading.Barrier(writers + 1)  # the reader starts only once every writer landed its first round
+        stop = threading.Event()
+
+        def write(slot: int):
+            try:
+                for n in range(1, rounds + 1):
+                    e._note_bdone(slot, ["BDONE", str(slot), "9", "stop", "1.0", str(n), str(3 * n)])
+                    if n == 1:
+                        gate.wait(10)
+            except BaseException as exc:
+                errors.append(exc)
+
+        def read():
+            try:
+                gate.wait(10)
+                while not stop.is_set():
+                    snap = e.get_slot_drafts()
+                    if not isinstance(snap, dict) or any(
+                        not isinstance(v, tuple) or len(v) != 3 for v in snap.values()
+                    ):
+                        errors.append(AssertionError(f"torn snapshot: {snap!r}"))
+                        return
+                    seen["snapshots"] += 1
+                    seen["nonempty"] += bool(snap)
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=write, args=(s,)) for s in range(writers)]
+        reader = threading.Thread(target=read)
+        for t in threads + [reader]:
+            t.start()
+        for t in threads:
+            t.join(10)
+            self.assertFalse(t.is_alive())
+        stop.set()
+        reader.join(10)
+        self.assertFalse(reader.is_alive())
+        self.assertEqual(errors, [])
+        drafts = e.get_slot_drafts()
+        self.assertEqual(set(drafts), set(range(writers)))  # no lost update: every slot survived
+        for s in range(writers):
+            self.assertEqual(drafts[s][0], rounds)          # the slot's last write wins
+            self.assertEqual(drafts[s][1], 3 * rounds)
+        self.assertGreater(seen["nonempty"], 0)
+
+    def test_slot_drafts_lazy_fallback_without_lock(self):
+        """A ProcessEngine built via __new__ (no __init__, no drafts lock): writes and snapshots work unlocked."""
+        e = ProcessEngine.__new__(ProcessEngine)
+        e.slot_drafts = {}                                  # an instance dict: the class default stays untouched
+        self.assertNotIn("_slot_drafts_lock", e.__dict__)
+        writers, rounds = 4, 200
+        errors, stop = [], threading.Event()
+
+        def write(slot: int):
+            try:
+                for n in range(1, rounds + 1):
+                    e._note_bdone(slot, ["BDONE", str(slot), "9", "stop", "1.0", str(n), str(3 * n)])
+            except BaseException as exc:
+                errors.append(exc)
+
+        def read():
+            try:
+                while not stop.is_set():
+                    e.get_slot_drafts()
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=write, args=(s,)) for s in range(writers)]
+        reader = threading.Thread(target=read)
+        for t in threads + [reader]:
+            t.start()
+        for t in threads:
+            t.join(10)
+            self.assertFalse(t.is_alive())
+        stop.set()
+        reader.join(10)
+        self.assertFalse(reader.is_alive())
+        self.assertEqual(errors, [])                        # the lazy getattr fallback covers the write and the read path
+        drafts = e.get_slot_drafts()
+        self.assertEqual(set(drafts), set(range(writers)))
+        for s in range(writers):
+            self.assertEqual(drafts[s][0], rounds)
+        self.assertEqual(ProcessEngine.slot_drafts, {})

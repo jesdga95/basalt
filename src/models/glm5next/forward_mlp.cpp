@@ -230,7 +230,7 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
         if (n_fetched) {
             fetched.start[ngf] = nef;
             fetched.ng[0] = ngf;
-            tier->await_fetch(session_.stream());   // the copies the fetch started, now landed
+            if (!tier->await_fetch(session_.stream(), err)) return false;   // the copies the fetch started, now landed
             if (ngf) gpu_share(fetched, ngf, nef, plan_dev_[1]);
         }
         // The experts the peer is fetching into its own scratch slots go behind their copies, on its card.

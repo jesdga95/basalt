@@ -17,12 +17,25 @@
 // A drafter with stated chances against a lookup proposal (choose_window):
 //  12. no proposal keeps the drafter's window; a long, reliable copy takes a wider window than confident drafts would;
 //  13. a short copy that keeps failing loses to confident drafts; windows past 8 rows stay within the cap.
+// Drafting against plain rounds (draft_next, observe_round):
+//  14. drafting that commits more tokens per ms than plain rounds keeps drafting (after a short plain probe);
+//  15. drafting that loses pauses for most rounds, measures itself again, and drafts again when its rounds get cheap;
+//  16. an untimed policy always drafts.
+// A draft tree, which states no chances, against a copy that does not go on as it does (choose's `parts`):
+//  17. the tree keeps the window while its last one held to its end; once one broke off, the long match has it again.
+// Over a long run:
+//  18. uneven round times never carry a cost out of the measured range, nor do rounds without a time after them.
 #include "basalt/spec/draft_policy.hpp"
+#include "basalt/spec/suffix_drafter.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <random>
 
 using basalt::spec::DraftPolicy;
+using basalt::spec::SuffixDrafter;
+using basalt::spec::WideCopy;
 
 namespace {
 int g_fail = 0;
@@ -151,6 +164,27 @@ int run_draft_policy_test() {
         const float sure[7] = {0.99f, 0.99f, 0.99f, 0.99f, 0.99f, 0.99f, 0.99f};
         check(!p.choose_window(sure, 7, 5, 4).lookup, "drafter vs lookup: a failing short copy loses to sure drafts");
     }
+    {   // The cost of a second row is 0.35. Both near ties are inside the 1.5% rate band.
+        DraftPolicy p(DraftPolicy::kMaxT, 0.03, true, 1.0, true);
+        DraftPolicy ordinary(DraftPolicy::kMaxT), fixed(DraftPolicy::kMaxT, 0.03, false, 1.0, true);
+        const float below = 0.34f, above = 0.36f, weak = 0.30f, strong = 0.69f;
+        for (int i = 0; i < 7; ++i) p.observe_cost(2, 1.35);
+        check(p.window(&below, 1) == 1, "no width preference during warmup");
+        p.observe_cost(2, 1.35);
+        for (int i = 0; i < 8; ++i) {
+            ordinary.observe_cost(2, 1.35);
+            fixed.observe_cost(2, 1.35);
+        }
+        check(ordinary.window(&below, 1) == 1 && fixed.window(&below, 1) == 1, "ordinary and untimed policies keep the best rate");
+        check(p.window(&below, 1) == 2 && p.may_verify(&below, 0, 1), "near tie keeps the second row and allows its draft");
+        check(p.window(&weak, 1) == 1 && !p.may_verify(&weak, 0, 1), "a clear loss still drops the second row");
+        // Lookup expects 1.75 tokens. It beats 1.69 by the 3% margin only at the unadjusted neural rate.
+        check(p.choose_window(&strong, 1, 1, 4).lookup, "lookup competes against the unadjusted rate");
+        p.observe_cost(1, 1.0);
+        check(p.window(&above, 1) == 1 && !p.may_verify(&above, 0, 1), "near tie keeps a single row and stops early");
+        p.observe_cost(1, 0.0);
+        check(p.window(&above, 1) == 2, "a round without a timing clears the preference");
+    }
     {   // may_verify: a draft it rules out is in no window of any later chances, and stopping there keeps the window
         std::mt19937 rng(11);
         std::uniform_real_distribution<float> u(0.0f, 1.0f);
@@ -247,6 +281,243 @@ int run_draft_policy_test() {
                   p.cost_ms(8) < p.cost_ms(1) * 1.25,
               "observe_cost: learns flat resident cost curve across early windows");
         check(p.chance_rate(0.05f) == q0, "observe_cost: leaves drafter confidence bins untouched");
+    }
+    {
+        // rounds of a loop: plain 7 ms; drafted rounds commit `tok` tokens in `dms` ms (from round `cheap` on, `dms2`)
+        const auto loop = [](DraftPolicy& p, int rounds, double tok, double dms, int cheap, double dms2, int& drafted) {
+            bool before = false;
+            drafted = 0;
+            for (int i = 0; i < rounds; ++i) {
+                const bool now = p.draft_next();
+                const double ms = (i >= cheap ? dms2 : dms) * (now ? 1.0 : 0.0) + (now ? 0.0 : 7.0);
+                p.observe_round(before, now, before ? 3 : 1, before && now ? (int) tok : 1, ms);
+                if (now && i >= rounds / 2) ++drafted;
+                before = now;
+            }
+        };
+        DraftPolicy good(5);
+        int d = 0;
+        loop(good, 400, 2.0, 9.0, 1 << 30, 0.0, d);   // 0.22 tokens/ms against 0.14
+        check(d > 190, "drafting that pays: drafts nearly every round");
+        DraftPolicy bad(5);
+        loop(bad, 800, 1.2, 9.5, 1 << 30, 0.0, d);    // 0.126 tokens/ms against 0.143
+        check(d < 60, "drafting that loses: paused for most rounds");
+        check(bad.plain_rate() > bad.drafting_rate(), "drafting that loses: measured below plain rounds");
+        DraftPolicy turn(5);
+        loop(turn, 2000, 1.2, 9.5, 400, 5.0, d);      // drafting gets cheap: 0.24 tokens/ms
+        check(d > 900, "drafting that turns cheap: drafts again");
+        DraftPolicy fixed(5, 0.03, false);
+        loop(fixed, 100, 1.0, 50.0, 1 << 30, 0.0, d);
+        check(d == 50, "untimed: always drafts");
+    }
+    {
+        DraftPolicy full(DraftPolicy::kMaxT);
+        DraftPolicy mixed(DraftPolicy::kMaxT, 0.03, true, 0.2);
+        bool mono_full = true, mono_mixed = true;
+        for (int t = 1; t <= DraftPolicy::kMaxT; ++t) {
+            const double cf = full.cost_ms(t), cm = mixed.cost_ms(t);
+            mono_full = mono_full && std::isfinite(cf) && cf > 0.0 && (t == 1 || cf > full.cost_ms(t - 1));
+            mono_mixed = mono_mixed && std::isfinite(cm) && cm > 0.0 && (t == 1 || cm > mixed.cost_ms(t - 1));
+        }
+        check(mono_full && mono_mixed, "kShape covers 1..kMaxT with finite strictly increasing costs");
+        const float zero[20] = {};
+        check(full.window(zero, 20) == 1, "zero-acceptance drafts do not pick t >= 17");
+        const double cost = full.cost_ms(DraftPolicy::kMaxT);
+        full.observe(true, 64, 63, 0, 100.0);
+        check(full.cost_ms(DraftPolicy::kMaxT) == cost, "a wider series leaves the calibrated costs alone");
+        full.observe_cost(17, 40.0);
+        bool finite_after = true;
+        for (int t = 1; t <= DraftPolicy::kMaxT; ++t)
+            finite_after = finite_after && std::isfinite(full.cost_ms(t)) && full.cost_ms(t) > 0.0;
+        check(finite_after, "observe_cost(17, 40.0) keeps every cost finite and positive");
+    }
+    {   // uneven round times move the scale and the bases apart: over a long run no cost may leave the measured range
+        DraftPolicy p(6);
+        const float sure[5] = {0.99f, 0.99f, 0.99f, 0.99f, 0.99f};
+        p.observe_cost(1, 10.0);        // goes stale: the drift must not come back through its base
+        bool held = true;
+        for (int i = 0; i < 1000000; ++i) {
+            p.observe_cost(4, i % 2 ? 10.0 : 40.0);
+            const double c = p.cost_ms(4);
+            held = held && c > 10.0 && c < 40.0;
+        }
+        check(held, "a million uneven rounds keep a size's cost between its fastest and slowest round");
+        const double before = p.cost_ms(4), one = p.cost_ms(1);
+        for (int i = 0; i < 100; ++i) p.observe_cost(4, 0.0);
+        check(p.cost_ms(4) == before && p.cost_ms(1) == one, "rounds without a time leave every cost as it was");
+        p.observe_cost(4, before);
+        check(std::fabs(p.cost_ms(4) - before) < 1e-9 * before, "the next timed round goes on from there");
+        for (int i = 0; i < 300; ++i) p.observe_cost(1 + i % 6, 25.0);
+        bool settled = true;
+        for (int t = 1; t <= 6; ++t) settled = settled && std::fabs(p.cost_ms(t) - 25.0) < 1.0;
+        check(settled && p.window(sure, 5) == 6, "after them, even rounds settle every cost and sure drafts fill the window");
+    }
+    std::printf(g_fail ? "FAIL\n" : "PASS\n");
+    return g_fail ? 1 : 0;
+}
+
+int run_wide_copy_test() {
+    g_fail = 0;
+    std::printf("wide_copy_test\n");
+    constexpr int kNeural = 4, kLookup = 32, kShort = 5, kStrong = SuffixDrafter::LONG_ORDER, kSure = 2 * SuffixDrafter::LONG_ORDER;
+    // the rows a copy behind `match` gets with plenty of room: what the solo loop and a slot's window ask
+    const auto rows = [&](const WideCopy& w, int match, bool greedy, bool constrained) {
+        return SuffixDrafter::lookup_rows(kNeural, kLookup, 1000, greedy, constrained, w.cap(kNeural, kLookup, match));
+    };
+    const auto copied = [&](WideCopy& w, int match, int t, int accepted) { w.observe(kNeural, kLookup, true, match, t, accepted); };
+    const auto plain = [&](WideCopy& w) { w.observe(kNeural, kLookup, false, 0, kNeural, 1); };
+    for (const bool grammar : {false, true}) {   // sampled alone, sampled under a grammar
+        WideCopy w;
+        check(rows(w, kShort, false, grammar) == kNeural, "a request starts at the neural width");
+        check(rows(w, kStrong, false, grammar) == 8, "a strong match starts at 8 rows");
+        int t = kNeural;
+        bool doubles = true;
+        for (const int next : {8, 16, 32, 32}) {
+            copied(w, kShort, t, t - 1);
+            t = rows(w, kShort, false, grammar);
+            doubles = doubles && t == next;
+        }
+        check(doubles, "copies that hold double the width up to the verifier's");
+        copied(w, kShort, 32, 2);
+        check(rows(w, kShort, false, grammar) == kNeural, "a wide miss goes back to the neural width at once");
+        check(rows(w, kStrong, false, grammar) == kNeural, "a strong match waits for the cooldown too");
+        check(rows(w, kSure, false, grammar) == 16, "a match of twice LONG_ORDER goes through, at half the width");
+        plain(w);
+        check(rows(w, kShort, false, grammar) == kNeural, "the cooldown lasts two rounds");
+        plain(w);
+        check(rows(w, kShort, false, grammar) == 16, "after it the copy goes on at half the width");
+        copied(w, kShort, 16, 4);   // 4 of 15: under 0.35
+        plain(w);
+        plain(w);
+        check(rows(w, kShort, false, grammar) == 8, "a low acceptance halves the width again");
+    }
+    {
+        WideCopy w;
+        check(rows(w, kShort, true, true) == kNeural && rows(w, kStrong, true, true) == 8, "greedy under a grammar ramps the same way");
+        check(rows(w, kShort, true, false) == kLookup, "greedy and unconstrained: the whole width at once");
+    }
+    {
+        WideCopy w;
+        copied(w, kStrong, 8, 6);   // t - 2
+        check(rows(w, kShort, false, false) == 16, "a clean strong start doubles from its own width");
+        copied(w, kShort, 16, 8);   // neither clean nor a miss
+        check(rows(w, kShort, false, false) == 16, "a middling round leaves the width");
+        copied(w, kShort, 16, 1);
+        copied(w, kShort, kNeural, 3);
+        check(rows(w, kShort, false, false) == kNeural, "a short clean copy does not end the cooldown early");
+        copied(w, kSure, kNeural, 3);
+        check(rows(w, kShort, false, false) == 16, "a long match that holds does");
+    }
+    {
+        WideCopy w;
+        copied(w, kShort, 2, 0);
+        copied(w, kShort, 2, 1);
+        check(rows(w, kShort, false, false) == kNeural, "a window of two rows proves nothing");
+        copied(w, kShort, kNeural, 0);
+        check(rows(w, kStrong, false, false) == 8, "a miss at the neural width costs no cooldown");
+    }
+    {
+        WideCopy w;
+        check(w.series_cap(kNeural, kLookup) == 16, "a series starts at 16 rows");
+        copied(w, 0, 16, 15);
+        check(w.series_cap(kNeural, kLookup) == 32, "a series that holds doubles");
+        const auto miss = [&] {
+            copied(w, 0, 16, 1);
+            const bool waits = w.series_cap(kNeural, kLookup) == kNeural;
+            plain(w);
+            plain(w);
+            return waits;
+        };
+        check(miss() && miss() && w.series_cap(kNeural, kLookup) == 16, "a series that breaks off waits, then tries again");
+        copied(w, 0, 16, 15);   // the count starts over
+        check(miss() && miss() && w.series_cap(kNeural, kLookup) > kNeural, "a series that holds clears the misses before it");
+        check(miss() && w.series_cap(kNeural, kLookup) == kNeural, "three misses in a row end the request's wide series");
+        copied(w, kShort, kNeural, 3);
+        check(rows(w, kShort, false, false) == 8 && w.series_cap(kNeural, kLookup) == kNeural, "copies behind a match go on without them");
+    }
+    {
+        WideCopy same;
+        copied(same, 32, 8, 7);
+        check(same.cap(8, 8, 32) == 8 && same.series_cap(8, 8) == 8 && same.cap(1, 1, 32) == 1,
+              "a verifier no wider than the drafter's window has no wide copies");
+    }
+    {   // greedy copies that always hold say nothing about sampled ones
+        DraftPolicy p(DraftPolicy::kMaxT);
+        const double prior = p.lookup_rate(30, true);
+        for (int i = 0; i < 60; ++i) p.observe(true, 16, 15, 30, cost(16));
+        check(p.lookup_rate(30) > 0.99 && p.lookup_rate(30, true) == prior, "a greedy streak leaves the sampled rate alone");
+        for (int i = 0; i < 60; ++i) p.observe(true, 16, 1, 30, cost(16), true);
+        check(p.lookup_rate(30, true) < 0.6 && p.lookup_rate(30) > 0.99, "sampled misses leave the greedy rate alone");
+        check(p.choose(4, 31, 30).t > p.choose(4, 31, 30, true).t, "each kind's window follows its own rate");
+        const float ch[3] = {0.5f, 0.5f, 0.5f};
+        check(p.choose_window(ch, 3, 31, 30).t > p.choose_window(ch, 3, 31, 30, true).t, "against stated chances too");
+    }
+    {   // a tree of 15 drafts, then a copy of 31 tokens behind a long match that goes on otherwise
+        constexpr int kTree = 16, kCopy = 31, kMatch = 30;
+        const auto resident = [](int t) { return 10.0 + 0.2 * t; };   // a row costs little: every weight is on the card
+        DraftPolicy p(DraftPolicy::kMaxT);
+        for (int i = 0; i < 20; ++i) p.observe(false, kTree, 5, 0, resident(kTree));   // the text before the copy
+        for (int i = 0; i < 20; ++i) p.observe(true, kCopy + 1, kCopy, kMatch, resident(kCopy + 1));
+        const auto takes = [&](bool parts) { return p.choose(kTree, kCopy, kMatch, false, parts).lookup; };
+        check(takes(true) && takes(false), "a tree that broke off gives way to a long match");
+        p.observe(false, kTree, kTree - 1, 0, resident(kTree));
+        check(!takes(true) && p.choose(kTree, kCopy, kMatch, false, true).t == kTree, "one that held keeps its window where the copy parts from it");
+        check(takes(false), "a copy that goes on as the tree does still widens the window");
+        check(p.choose(kTree, kCopy, kMatch, true, true).lookup == p.choose(kTree, kCopy, kMatch, true, false).lookup,
+              "sampled choose() ignores parts so parting from a tree never shifts the odds");
+        p.observe(true, kCopy + 1, kCopy, kMatch, resident(kCopy + 1));
+        check(!takes(true), "a copy between them does not change that");
+        p.observe(false, kTree, kTree - 2, 0, resident(kTree));
+        check(takes(true), "the next tree that breaks off gives way again");
+    }
+    {   // Causal window/choose_window/window_with_tail remove lookahead bias under sampling.
+        const auto exact_p0 = [](bool test0, bool test1) {
+            const double p[2] = {0.5, 0.5};
+            const double q[2] = {0.9, 0.1};
+            const bool t[2] = {test0, test1};
+            const double r0 = std::max(0.0, p[0] - q[0]);
+            const double r1 = std::max(0.0, p[1] - q[1]);
+            const double res0 = r0 / (r0 + r1);
+            double out = 0.0;
+            for (int d = 0; d < 2; ++d) {
+                if (t[d]) {
+                    const double a = std::min(1.0, p[d] / q[d]);
+                    out += q[d] * (a * (d == 0 ? 1.0 : 0.0) + (1.0 - a) * res0);
+                } else {
+                    out += q[d] * p[0];
+                }
+            }
+            return out;
+        };
+        DraftPolicy pol(8, 0.05, /*timed=*/true, /*off_card_share=*/0.0, /*stabilize_width=*/false);
+        const double nl_ms[8] = {10.0, 13.5, 14.0, 18.0, 22.0, 26.0, 30.0, 34.0};
+        for (int r = 0; r < 20; ++r)
+            for (int t = 1; t <= 8; ++t) pol.observe_cost(t, nl_ms[t - 1]);
+        const float hi[2] = {0.30f, 0.99f};
+        const float lo[2] = {0.30f, 0.01f};
+        const int w_hi_old = pol.window(hi, 2, false), w_lo_old = pol.window(lo, 2, false);
+        check(w_hi_old == 3 && w_lo_old == 1 && std::fabs(exact_p0(w_hi_old >= 2, w_lo_old >= 2) - 0.55) < 1e-12,
+              "lookahead window() rescues draft 0 (P=0.55)");
+        const int w_hi_new = pol.window(hi, 2, true), w_lo_new = pol.window(lo, 2, true);
+        check(w_hi_new == 1 && w_lo_new == 1 && std::fabs(exact_p0(w_hi_new >= 2, w_lo_new >= 2) - 0.50) < 1e-12,
+              "causal window() stops left-to-right (P=0.50)");
+        check(pol.window_with_tail(hi, 1, 2) == 1 && pol.window_with_tail(lo, 1, 2) == 1,
+              "window_with_tail keeps causal neural prefix");
+        DraftPolicy tail_pol(11, 0.03, /*timed=*/false, /*off_card_share=*/1.0, /*stabilize_width=*/false);
+        const float tail_ok[6] = {0.97f, 0.97f, 0.97f, 0.97f, 0.97f, 0.97f};
+        check(tail_pol.window_with_tail(tail_ok, 4, 6) == 7, "window_with_tail adds tail when all neural drafts pass");
+
+        DraftPolicy res(11, 0.03, /*timed=*/false, /*off_card_share=*/0.0, /*stabilize_width=*/false);
+        const float lk_hi[10] = {0.50f, 0.99f, 0.99f, 0.99f, 0.99f, 0.99f, 0.99f, 0.99f, 0.99f, 0.99f};
+        const float lk_lo[10] = {0.50f, 0.05f, 0.05f, 0.05f, 0.05f, 0.05f, 0.05f, 0.05f, 0.05f, 0.05f};
+        const auto old_a = res.choose_window(lk_hi, 10, 2, 8, true, false);
+        const auto old_b = res.choose_window(lk_lo, 10, 2, 8, true, false);
+        check(!old_a.lookup && old_b.lookup && std::fabs(exact_p0(!old_a.lookup, !old_b.lookup) - 0.55) < 1e-12,
+              "lookahead choose_window() flips lookup choice (P=0.55)");
+        const auto new_a = res.choose_window(lk_hi, 10, 2, 8, true, true);
+        const auto new_b = res.choose_window(lk_lo, 10, 2, 8, true, true);
+        check(new_a.lookup == new_b.lookup && std::fabs(exact_p0(!new_a.lookup, !new_b.lookup) - 0.50) < 1e-12,
+              "causal choose_window() agrees regardless of later drafts (P=0.50)");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

@@ -12,6 +12,14 @@
 
 namespace basalt::models::deepseek41::ctxp {
 
+// Returning borrowed expert slots frees physical pages but cannot enlarge the logical pool.
+inline std::string pool_refusal(uint64_t budget, uint64_t first, int device) {
+    if (budget >= first) return {};
+    return "deepseek41: CUDA" + std::to_string(device) + " KV pool cannot back the first position (" +
+           std::to_string(budget) + " bytes available, " + std::to_string(first) +
+           " needed). Check --vram-reserve-mib and --max-running or free VRAM";
+}
+
 /// --kv's values: fp8 (the default) the packed rows, fp16 plain rows (attn_index.hpp's CacheFormat). An empty or other
 /// name gives false.
 inline bool cache_format(const std::string& name, CacheFormat& f) {
@@ -139,6 +147,14 @@ inline Plan plan_context(int64_t requested, int64_t native, uint64_t free_bytes,
                  " MiB for the caches of a full context, a quarter or more of the free memory; a prompt that fills it leaves the expert tier smaller";
     p.context = requested;
     return p;
+}
+
+/// Whether a captured DeepSeek 4.1 decode graph should instantiate with `cudaGraphInstantiateFlagUseNodePriority`.
+/// Single-token head graphs (T == 1) keep per-node stream priority so the attention branches run ahead of the main
+/// chain and hyper-connection mixes; multi-token verify windows (T > 1) and `--reproducible` runs use uniform launch
+/// priority (0) to avoid node-priority scheduling drift across repeated runs, and tail graphs have no side branches.
+inline bool graph_use_node_priority(bool head, int T, bool reproducible) {
+    return head && T == 1 && !reproducible;
 }
 
 }  // namespace basalt::models::deepseek41::ctxp

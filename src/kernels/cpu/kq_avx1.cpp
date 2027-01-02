@@ -1,4 +1,4 @@
-// src/kernels/cpu/kq_avx1.cpp - the AVX1 router dot for older CPUs (see kq_avx1.hpp).  From rwkeyes' upstream
+// src/kernels/cpu/kq_avx1.cpp - the AVX1 router dot for older CPUs (see kq_avx1.hpp).  From rwkeyes' Strata
 // fork (MIT), its AVX1 floor.
 //
 // It replaces a scalar std::fma fallback that is orders of magnitude slower on a layer's router

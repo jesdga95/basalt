@@ -41,5 +41,9 @@ int main() {
     check(vram_reserve_line(resolve_vram_reserve(true, 500, 1024, 0)) == "500 MiB (--vram-reserve-mib)", "log line, given");
     check(vram_reserve_line(resolve_vram_reserve(false, 0, 1024, 0)) == "1024 MiB (the model's default)", "log line, default");
     check(vram_reserve_line(resolve_vram_reserve(true, 0, 1024, 128)).find("raised to it") != std::string::npos, "log line, raised");
+    const std::string reserve = "With --expert-cache auto, try raising --vram-reserve-mib";
+    check(low_vram_advice(0) == reserve && low_vram_advice(1) == reserve, "solo and pooled single slot: reserve advice only");
+    check(low_vram_advice(2) == "With 2 slots loaded, try --max-running 1 first. " + reserve, "two slots: suggest one first");
+    check(low_vram_advice(3) == "With 3 slots loaded, try --max-running 2 first. " + reserve, "three slots: suggest two first");
     return failures != 0;
 }

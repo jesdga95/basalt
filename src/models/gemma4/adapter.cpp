@@ -53,11 +53,12 @@ public:
         f.trigger = "<|tool_call>";
         return f;
     }
-    // A reply's thinking: <|channel>thought\n ... <channel|>, then the answer.
+    // A reply's thinking: <|channel>thought\n ... <channel|>, then the answer (the model emits <|channel> itself).
     program::grammar::ReplyForm reply_form() const override {
         program::grammar::ReplyForm f;
         f.think_open = "<|channel>";
         f.think_close = "<channel|>";
+        f.reply_opens_think = true;
         return f;
     }
     PreTokenizer pretokenizer() const override {
@@ -74,7 +75,7 @@ public:
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
     // one architecture for every size: the pack's experts and layer count name it
     // --kv: the attention caches; --spec, --suffix-draft, --draft-log: the drafter's windows
-    model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}}; }
+    model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"nvfp4"}}; }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt gemma4")) return code;
         // the pack's assistant drafter offers its own draft count plus the anchor unless --spec caps it

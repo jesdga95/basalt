@@ -291,10 +291,10 @@ class Plan:
 
 
 class Converter:
-    def __init__(self, a, pool, record):
+    def __init__(self, ck: Shards, pool):
         import arch as A
-        self.a, self.pool = a, pool
-        self.ck = Shards(a.checkpoint, a.stream_shards, record)
+        self.pool = pool
+        self.ck = ck
         self.plan = Plan(self.ck)
         self.arch = A.for_architecture("deepseek41")
         self.spool = pathlib.Path(tempfile.mkdtemp(prefix="ds41-spool-"))
@@ -306,10 +306,10 @@ class Converter:
         return R.form(key, dt, shape, self.arch)
 
     # ---------------------------------------------------------------- the other tensors
-    def spool_shard(self, f: str):
+    def spool_shard(self, f: str, prefix: str = ""):
         """Every item whose last shard is `f`, converted into the spool."""
         for key, (kind, srcs, extra) in self.plan.items.items():
-            if self.plan.trigger[key] != f or key in self.out:
+            if self.plan.trigger[key] != f or key in self.out or not key.startswith(prefix):
                 continue
             if kind == "gate_product":
                 q, k = (self.ck_values(n) for n in srcs)
@@ -500,6 +500,34 @@ def side_gguf(c: Converter, prefix: str, kv: dict):
     return g
 
 
+def write_dspark(job, directory, kv, name, workers, source_record):
+    """Supply a GGUF pack's drafter from the release index and only the shards that hold mtp.*."""
+    import deepseek41_release as R
+    ck = Shards(directory, False, source_record)
+    if ck.config.get("model_type") != "deepseek_v41":
+        raise S.ConvertError("--dspark needs a DeepSeek-V4.1 release")
+    for f in ("tokenizer.json", "tokenizer_config.json"):
+        if not (directory / f).is_file():
+            raise S.ConvertError(f"{directory / f} not found")
+    typed_tok, release = R.model_kv(directory, ck.config, name)
+    keys = ["deepseek41.embedding_length", "deepseek41.block_count", "tokenizer.ggml.tokens"]
+    keys.extend(k for k in release if k.startswith("deepseek41.dspark."))
+    for key in keys:
+        if kv.get(key) != release[key]:
+            raise S.ConvertError(f"--dspark: {key} differs between the checkpoint and GGUF")
+    with multiprocessing.Pool(workers) as pool:
+        c = Converter(ck, pool)
+        try:
+            for f in c.plan.files:
+                c.spool_shard(f, "dspark/")
+            g = side_gguf(c, "dspark/", R.dspark_kv(c.ck.config, typed_tok, name))
+            job.chunks("dspark/gguf", g.chunks())
+            files = ("config.json", "model.safetensors.index.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja")
+            return [source_record(directory / f) for f in files if (directory / f).is_file()] + ck.records
+        finally:
+            c.close()
+
+
 def build(a, Job, source_record) -> None:
     """--checkpoint DIR of DeepSeek's release: the whole pack from DIR."""
     import arch as A
@@ -516,7 +544,7 @@ def build(a, Job, source_record) -> None:
             for f in ("tokenizer.json", "tokenizer_config.json"):
                 if not (d / f).is_file():
                     raise S.ConvertError(f"{d / f} not found")
-            c = Converter(a, pool, source_record)
+            c = Converter(Shards(a.checkpoint, a.stream_shards, source_record), pool)
             name = a.name or d.name
             typed_tok, kv = R.model_kv(d, c.ck.config, name)
         except S.ConvertError as e:
