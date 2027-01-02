@@ -46,4 +46,9 @@ void check_prompt_chunk(void (*check)(bool, const char*), const Pack& pack, KvTy
           "the prompt grid stays inside the smallest chunk's buffers");
     check(ring_cells(small.geo) == (512 + kSmallChunk + 95) / 96 * 96 && prompt_grid(0, kSmallChunk) == kSmallChunk,
           "a start's chunk sizes its rings and its grid");
+    check(prompt_chunk(small.geo) == kSmallChunk, "prompt scratch follows the selected chunk");
+    Pack native = pack;
+    native.geo.native = true;
+    check(prompt_chunk(native.geo) == kNativeChunk && auto_chunk(native, lone_req, ctx, kv, gran, rows, 0, 0) == kChunk,
+          "native MMQ keeps its scratch chunk and checkpoint grid under auto placement");
 }

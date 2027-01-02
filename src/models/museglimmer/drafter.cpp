@@ -14,19 +14,24 @@ namespace basalt::models::museglimmer {
 namespace {
 
 // A tap's rows through its block of the feature projection, added into `dacc` (tap 0 writes it).
-// STQ_PAIR1 takes FP32 `x` directly without packing to BF16; NVFP4 packs into `act` first.
+// STQ_PAIR1 takes FP32 `x` directly. The other formats pack into `act` first.
 void tap_into(const DraftWeights& w, int j, const float* x, int rows, int E, void* act, float* dacc, float* tmp,
               const wg::Workspace& ws, const StqDecodeScratch* stq, cudaStream_t s) {
     float* out = j == 0 ? dacc : tmp;
+    const Mat& fc = w.fc[j];
     if (w.stq_fc[j].blob) {
         stq_dense_gemm(dense_of(w.stq_fc[j]), x, false, out, E, rows, *stq, s);
     } else {
         wg::pack(x, E, E, rows, act, s);
-        wg::Call c;
-        c.fmt = wg::Format::Nvfp4;
-        c.K = E;
-        c.m[0] = {w.fc[j].w, w.fc[j].rows, w.fc[j].scale, out, E};
-        wg::gemm(c, act, rows, ws, s);
+        if (fc.native) {
+            native_product(fc, act, out, E, rows, s);
+        } else {
+            wg::Call c;
+            c.fmt = wg::Format::Nvfp4;
+            c.K = E;
+            c.m[0] = {fc.w, fc.rows, fc.scale, out, E};
+            wg::gemm(c, act, rows, ws, s);
+        }
     }
     if (j > 0) bk::add_scaled(dacc, tmp, nullptr, (int64_t) rows * E, s);
 }

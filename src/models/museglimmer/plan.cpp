@@ -44,6 +44,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     p.kv = ask.kv;
     p.context = want;
     p.longest = g.context_length;
+    if (g.native && (req.sessions > 1 || ask.cards.size() > 1 || req.vision)) {
+        p.reason = "native Muse Glimmer requires a single text slot and one card";
+        return;
+    }
     if (split) {
         plan_split_memory(ask, pack, want, kv, p);
         return;

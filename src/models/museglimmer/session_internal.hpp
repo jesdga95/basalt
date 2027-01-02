@@ -448,7 +448,7 @@ private:
     void draft_layers(const int32_t* tok, const int32_t* bpos, const spec::dflash2::Seg* seg, int S, const int* r0, int R,
                       cudaStream_t s);
     void draft_head(const void* packed, int rows, cudaStream_t s);
-    void draft_tree(DraftState& ds, const int32_t* tok, const int32_t* anchor, int B, cudaStream_t s);
+    void draft_tree(DraftState& ds, const int32_t* tok, const int32_t* anchor, int B, int depth, cudaStream_t s);
     // batch_draft.cpp: a batch window's rows (their tap sums in the main scratch) into each segment's session's rings
     void batch_commit(const model::BatchView& v, float* dacc = nullptr, void* dact = nullptr, float* dk = nullptr,
                       float* dv = nullptr, int32_t* cpos = nullptr, const int32_t* io = nullptr,

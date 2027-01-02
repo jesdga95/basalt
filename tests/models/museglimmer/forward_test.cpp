@@ -61,6 +61,9 @@ int main(int argc, char** argv) {
         check(wide == mg::kBatchRows && mg::verify_rows(synthetic, one, true) == mg::kRows, "one card expands lookup, a split needs a device pair");
         check(mg::pool_fixed_bytes(g, true, wide) - mg::pool_fixed_bytes(g, true) ==
                   (uint64_t) (wide - mg::kRows) * g.n_vocab * sizeof(float), "extra lookup logits fit beside the same draft rings");
+        g.native = true;
+        check(mg::verify_rows(synthetic, one, false) == mg::kRows, "native lookup fits the Q8_1 projection workspace");
+        g.native = false;
         one.sessions = 2;
         check(mg::verify_rows(synthetic, one, false) == mg::kRows, "batch slots keep the block width");
         one.sessions = 1, one.spec = 8;
@@ -110,6 +113,14 @@ int main(int argc, char** argv) {
                                 : "four sessions share full-batch drafter scratch with the head");
         }
         check(lat_off < lat_on, "later_card_bytes skips drafter prompt buffers when drafting is off");
+        mg::Geometry native = g;
+        native.native = true;
+        native.hd = native.draft.hd = 128;
+        native.draft.n_kv = 8;
+        const uint64_t mixed = mg::PromptPath::bytes(native, true);
+        native.n_head /= 2;
+        check(mg::PromptPath::bytes(native, true) == mixed,
+              "native attention fits inside the gate and up buffers even at full width");
         {
             mg::Pack stq_draft = synthetic;
             stq_draft.has_stq = stq_draft.has_stq_drafter = true;

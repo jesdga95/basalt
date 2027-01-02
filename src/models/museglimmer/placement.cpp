@@ -157,7 +157,16 @@ uint64_t drafter_card_bytes(const Pack& pack) {
 
 uint64_t packed_card_weight_bytes(const Pack& pack, const model::LoadRequest& req, int64_t want) {
     const Geometry& g = pack.geo;
-    uint64_t w = 0;
+    uint64_t w = core::cuda_malloc_bytes((uint64_t) rope_lo_floats(g.hd) * 4) + core::cuda_malloc_bytes((uint64_t) rope_hi_floats(g.hd, want) * 4);
+    if (g.native) {
+        // The loader packs all quantized matrices into one allocation and shares projection scratch.
+        w += core::cuda_malloc_bytes(native_bytes(pack, req.draft)) +
+             core::cuda_malloc_bytes(5ull * kRows * g.n_ff * sizeof(float));
+        for (const auto& [name, t] : pack.tensors)
+            if ((req.draft || !name.starts_with("dflash.")) && (t.type == 0 || t.type == kTypeBF16))
+                w += core::cuda_malloc_bytes(t.bytes);
+        return w;
+    }
     for (const uint64_t lb : packed_layer_weight_bytes(pack)) w += lb;
     for (const auto& [name, t] : pack.tensors) {
         if (name.starts_with("dflash.") || name.starts_with("v.")) continue;   // drafter below; vision staged in RAM
@@ -171,7 +180,6 @@ uint64_t packed_card_weight_bytes(const Pack& pack, const model::LoadRequest& re
         w += core::cuda_malloc_bytes(t.bytes);
     }
     if (req.draft && g.draft.layers > 0) w += drafter_card_bytes(pack);
-    w += core::cuda_malloc_bytes((uint64_t) rope_lo_floats(g.hd) * 4) + core::cuda_malloc_bytes((uint64_t) rope_hi_floats(g.hd, want) * 4);
     return w;
 }
 
@@ -255,7 +263,7 @@ bool prompt_aliases_two(const Geometry& g, int64_t context, KvType kv) {
     const size_t min_b = host_vmm_alias_bytes(g, context, kv);
     const size_t min_floats = (min_b + sizeof(float) - 1) / sizeof(float);
     const size_t stage_bytes =
-        std::max({(size_t) g.chunk * (size_t) g.n_embd, ((size_t) context * kd + 1) / 2, min_floats}) * sizeof(float);
+        std::max({(size_t) prompt_chunk(g) * (size_t) g.n_embd, ((size_t) context * kd + 1) / 2, min_floats}) * sizeof(float);
     const size_t cell_b = (size_t) kv_cell_bytes(kv, g.n_kv, g.hd);
     const size_t stride = (((size_t) context * cell_b) + 255) & ~(size_t) 255;
     return stride + (size_t) context * cell_b <= stage_bytes;
@@ -324,6 +332,7 @@ SingleCardPlacement plan_auto_placement(const Pack& pack, const model::LoadReque
 
 int auto_chunk(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, uint64_t gran, int rows, uint64_t spare,
                uint64_t free_b) {
+    if (pack.geo.native) return pack.geo.chunk;
     Pack p = pack;
     const bool drafter = req.draft && p.geo.draft.layers > 0;
     const int n = std::max(req.sessions, 1);

@@ -45,11 +45,11 @@ void Session::draft_head(const void* packed, int rows, cudaStream_t s) {
 }
 
 // A single block's best-first tree over the head's rows 0 .. B - 2 (`tok`: the block's tokens, `anchor`: its first).
-void Session::draft_tree(DraftState& ds, const int32_t* tok, const int32_t* anchor, int B, cudaStream_t s) {
+void Session::draft_tree(DraftState& ds, const int32_t* tok, const int32_t* anchor, int B, int depth, cudaStream_t s) {
     const DraftWeights& w = m_.drafter();
     const DraftScratch& d = sh_->draft;
-    bk::row_logprobs(sh_->hraw, B - 1, (int) g_.n_vocab, tok + 1, w.g.top_k, d.lp, d.lp_scratch, s, m_.head().rows);
-    bk::candidate_tree(d.lp, bk::kLogprobStride, w.g.top_k, d.sel, w.pred, w.succ, w.g.rank, anchor, B - 1,
+    bk::row_logprobs(sh_->hraw, depth, (int) g_.n_vocab, tok + 1, w.g.top_k, d.lp, d.lp_scratch, s, m_.head().rows);
+    bk::candidate_tree(d.lp, bk::kLogprobStride, w.g.top_k, d.sel, w.pred, w.succ, w.g.rank, anchor, depth,
                        std::min(B, kTreeNodes), ds.tree, s, ds.tree_scale, ds.tree_scale + kTreeNodes, d.pairs);
 }
 
@@ -74,7 +74,7 @@ void Session::draft_solo(int32_t anchor, int64_t pos, int B) {
             wg::norm_pack(d.x + g_.n_embd, w.norm, w.g.eps, g_.n_embd, B - 1, d.act, nullptr, stream_);
             draft_head(d.act, B - 1, stream_);
         }
-        draft_tree(ds, tok, tok, B, stream_);
+        draft_tree(ds, tok, tok, B, B - 1, stream_);
     };
     if (dev) run_solo(block_graph_, d, B, B - 1, pass);
     else pass();
@@ -119,12 +119,12 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             if (b.status == model::Status::Refused) continue;
             return b;
         }
-        // A batch needs only the requested prefix. A solo tree scores the whole block.
+        // A batch needs only the requested prefix. The native head scores only the reachable tree depth.
         int drafts = (int) std::min<int64_t>({B - 1, x.max_window() - 1, m_.context() - pos[i] - 1});
         if (count > 1) drafts = std::min(drafts, n[i]);
         act.push_back({i, drafts, total});
         note_written(ds, pos[i] + B);   // the block's own keys go into the ring
-        total += tree ? B - 1 : drafts;
+        total += tree && !g_.native ? B - 1 : drafts;
     }
     if (act.empty()) return {};
     // the passes run on the first block's session's stream, after every other session's own work; the main scratch's
@@ -137,7 +137,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     cudaStreamWaitEvent(s, sh.draft_done, 0);
     if (sh.split && sh.split->stage0_idle) cudaStreamWaitEvent(s, sh.split->stage0_idle, 0);
     Session& first = *ss[act[0].slot];
-    const bool solo = tree && first.graphs_drafts();
+    const bool solo = tree && !g_.native && first.graphs_drafts();
     if (solo) first.draft_solo(anchors[act[0].slot], pos[act[0].slot], B);
     const int per = std::max(1, std::min(sh.R / B, kernels::kWindowSegsMax));
     // The layers need B rows per block, but the head and selector only need the chosen prefixes.
@@ -185,7 +185,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             const Block& b = act[a];
             DraftState& ds = *ss[b.slot]->ds_;
             if (tree) {   // draft_end offers the tree's nodes directly. Only a batch needs the separate path.
-                draft_tree(ds, d.tok, ds.anchor, B, s);
+                draft_tree(ds, d.tok, ds.anchor, B, g_.native ? b.drafts : B - 1, s);
                 continue;
             }
             const int row = b.row - base;

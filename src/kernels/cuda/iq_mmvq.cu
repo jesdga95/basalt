@@ -3,6 +3,7 @@
 
 #include "iq_kernels_dequant.cuh"
 #include "iq_kernels_multi.cuh"
+#include "iq_kernels_mma.cuh"
 
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
@@ -13,11 +14,32 @@
 #define GGML_COMMON_IMPL_CUDA
 #include "basalt/ggml/ggml_common.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 
 namespace basalt::kernels {
 namespace {
+
+bool aligned_iq3_available() {
+    static std::atomic<int> known[cuda_launch::kMaxDevices];
+    const int dev = cuda_launch::current_device();
+    if (dev < 0) return false;
+    int available = known[dev].load(std::memory_order_relaxed);
+    if (!available) {
+        int major = 0;
+        cudaFuncAttributes s{}, xxs{};
+        const bool capable = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                            major >= 8 && cudaFuncGetAttributes(&s, mmvq_iq3_mma_kernel<21>) == cudaSuccess &&
+                            cudaFuncGetAttributes(&xxs, mmvq_iq3_mma_kernel<18>) == cudaSuccess &&
+                            s.binaryVersion >= 80 && xxs.binaryVersion >= 80;
+        if (!capable) (void) cudaGetLastError();
+        available = capable ? 1 : -1;
+        known[dev].store(available, std::memory_order_relaxed);
+    }
+    return available > 0;
+}
 
 // The codebook tables stay in constant memory here (blocks of 128 threads, one per 4 rows): staging their 2-8 KB per block
 // cost more than it saved, while the grouped expert kernels gain from it (bitwise the same either way).
@@ -48,6 +70,28 @@ __global__ void __launch_bounds__(128) embed_rows_kernel(int ty, const uint8_t* 
 }
 
 }  // namespace
+
+bool iq3_mmvq_aligned(int type, const void* weights, const void* x, float* y, int K, int N, int ncols, int64_t ld,
+                      void* stream) {
+    if ((type != 21 && type != 18) || ncols < 2 || K <= 0 || K % 512 || N <= 0 || N % 32 ||
+        ld < N || ld > INT32_MAX || (((uintptr_t) weights | (uintptr_t) x) & 15) || iq_old_kernels())
+        return false;
+    iq_files::load_modules();
+    if (!aligned_iq3_available()) return false;
+    auto kernel = type == 21 ? mmvq_iq3_mma_kernel<21> : mmvq_iq3_mma_kernel<18>;
+    const size_t rb = iq_row_bytes(type, K);
+    for (int col = 0; col < ncols;) {
+        // Keep the last two columns together when a full tile would leave one.
+        const int left = ncols - col;
+        const int n = left == kGmCols + 1 ? kGmCols - 1 : std::min(left, kGmCols);
+        const auto* q = (const block_q8_1*) x + (size_t) col * (K / 32);
+        launch_pdl(kernel, dim3((unsigned) (N / 32)), dim3(256), 0, (cudaStream_t) stream,
+                   (const uint8_t*) weights, rb, q, y + col * ld, K, N, n, (int) ld);
+        col += n;
+    }
+    check("iq3_mmvq_aligned");
+    return true;
+}
 
 void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     iq_files::load_modules();

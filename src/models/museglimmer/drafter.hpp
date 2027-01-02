@@ -224,6 +224,7 @@ struct DraftOps {
             return;
         }
         const Mat& m = k == spec::dflash2::Kind::O ? L.o : L.down;
+        if (m.native) return native_product(m, a, y, m.rows, R, s);
         kernels::wgemm::Call c;
         c.fmt = kernels::wgemm::Format::Nvfp4;
         c.K = m.K;
@@ -232,6 +233,11 @@ struct DraftOps {
     }
     void qkv(int l, const float*, const void* a, float* q, float* k, float* v, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
+        if (L.q.native) {
+            native_product(L.q, a, q, L.q.rows, R, s);
+            native_product(L.k, nullptr, k, L.k.rows, R, s);
+            return native_product(L.v, nullptr, v, L.v.rows, R, s);
+        }
         if (L.stq_q.blob || L.stq_k.blob || L.stq_v.blob) {
             kernels::wgemm::Call c;
             c.fmt = kernels::wgemm::Format::Nvfp4;
@@ -258,6 +264,7 @@ struct DraftOps {
     }
     void swiglu(int l, const float*, const void* a, float*, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
+        if (L.gate.native) return native_glu(L.gate, L.up, a, hbuf, R, s);
         if (L.stq_gate.blob && L.stq_up.blob) {
             if (L.stq_down.blob) {
                 mlp_in = a;   // defer to prod(Kind::Down) so stq_dense_mlp fuses SwiGLU with down's input Hadamard in FP32
@@ -279,6 +286,10 @@ struct DraftOps {
     }
     void kv(int l, const void* a, float* k, float* v, int n) {
         const DraftLayer& L = w.layers[(size_t) l];
+        if (L.k.native) {
+            native_product(L.k, a, k, L.k.rows, n, s);
+            return native_product(L.v, nullptr, v, L.v.rows, n, s);
+        }
         if (L.stq_k.blob || L.stq_v.blob) {
             kernels::wgemm::Call c;
             c.fmt = kernels::wgemm::Format::Nvfp4;

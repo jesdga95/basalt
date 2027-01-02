@@ -120,7 +120,7 @@ void check_grouped_ref(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, st
     const size_t xq_bytes = (size_t) G.n_tok * (H / 32) * 36;
     std::vector<uint8_t> xq(xq_bytes);
     ck(cudaMemcpy(xq.data(), G.dxq, xq_bytes, cudaMemcpyDeviceToHost), "xq");
-    const auto xd = dequant_q8_1(xq, (size_t) G.n_tok * H);
+    const auto xd = iq_reference::dequant_q8_1(xq, (size_t) G.n_tok * H);
     float* df = dalloc<float>((size_t) FF * H);   // one role matrix dequantized at a time
     std::vector<float> wg((size_t) FF * H), wu((size_t) FF * H), wd;
     std::vector<float> hf((size_t) FF);
@@ -140,7 +140,7 @@ void check_grouped_ref(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, st
         if (dt == 39) {
             std::vector<uint8_t> dw((size_t) H * G.L.d_row);
             ck(cudaMemcpy(dw.data(), blob + G.L.down_off, dw.size(), cudaMemcpyDeviceToHost), "down");
-            wd = mxfp4_dequant_host(dw.data(), H, FF);
+            wd = iq_reference::mxfp4_dequant_host(dw.data(), H, FF);
             k::iq_dequant_f32(dt, blob + G.L.down_off, H * FF, df, s);
             std::vector<float> wgpu((size_t) FF * H);
             ck(cudaMemcpy(wgpu.data(), df, wgpu.size() * 4, cudaMemcpyDeviceToHost), "down gpu");
