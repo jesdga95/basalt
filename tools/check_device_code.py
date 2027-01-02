@@ -3,6 +3,8 @@
 
     python3 tools/check_device_code.py BUILD_DIR [--list N]
 
+Each CUDA object must contain all native images requested by its own Ninja compile flags.
+
 A clean build waits for its CUDA files, and a CUDA file compiles for as long as it has machine code: about 15 CPU-seconds a
 megabyte, more for a kernel that is one large function. So the machine code is what this counts, from the finished objects:
 the same on every machine and with a compiler cache, which seconds are not. KERNEL_KB bounds one kernel, OBJECT_KB one
@@ -32,35 +34,62 @@ WINDOW_KERNELS = {"dm_peer_kernel": 3300}
 
 
 def text_sections(path):
-    """(kernel, bytes) of every .text.<kernel> section of a 64-bit ELF file."""
+    """(kernel, bytes) for each .text.<kernel> in a little-endian CUDA ELF64 file."""
     d = path.read_bytes()
-    if d[:4] != b"\x7fELF":
-        return
+    # EI_CLASS, EI_DATA, EI_VERSION and e_machine (EM_CUDA).
+    if len(d) < 64 or d[:7] != b"\x7fELF\x02\x01\x01" or struct.unpack_from("<H", d, 18)[0] != 190:
+        raise ValueError("invalid CUDA ELF64 header")
     off, = struct.unpack_from("<Q", d, 40)
     size, count, names = struct.unpack_from("<HHH", d, 58)
-    if count == 0:   # more than 65279 sections: the first header holds the numbers
+    if off < 64 or size != 64 or off + size > len(d):
+        raise ValueError("invalid section header offset or size")
+    if count == 0:   # extended section numbering lives in the first header
         count, = struct.unpack_from("<Q", d, off + 32)
-    head = [struct.unpack_from("<IIQQQQII", d, off + i * size) for i in range(count)]
     if names == 0xffff:
-        names = head[0][6]
-    base = head[names][4]
-    for h in head:
-        start = base + h[0]
-        name = d[start:d.index(b"\0", start)].decode("latin1")
+        names, = struct.unpack_from("<I", d, off + 40)
+    if not 0 < names < count or off + count * size > len(d):
+        raise ValueError("invalid section table")
+    kind, = struct.unpack_from("<I", d, off + names * size + 4)
+    base, length = struct.unpack_from("<QQ", d, off + names * size + 24)
+    if kind != 3 or not length or base + length > len(d) or d[base + length - 1] != 0:
+        raise ValueError("invalid section string table")
+    for i in range(1, count):
+        pos = off + i * size
+        index, kind = struct.unpack_from("<II", d, pos)
+        if index >= length:
+            raise ValueError("invalid section name offset")
+        start = base + index
+        name = d[start:d.index(b"\0", start, base + length)].decode("latin1")
         if name.startswith(".text."):
-            yield name[6:], h[5]
+            offset, n = struct.unpack_from("<QQ", d, pos + 24)
+            if kind != 1 or (n and offset < 64) or offset + n > len(d):
+                raise ValueError(f"invalid code section {name}")
+            yield name[6:], n
 
 
 def device_code(cuobjdump, obj):
     with tempfile.TemporaryDirectory() as t:
         r = subprocess.run([cuobjdump, "-xelf", "all", str(obj)], cwd=t, capture_output=True, text=True)
         cubins = sorted(pathlib.Path(t).iterdir())
-        if r.returncode != 0 and "does not contain device code" not in r.stderr + r.stdout:
-            sys.exit(f"cuobjdump failed for {obj}: {r.stderr.strip()}")
+        diagnostic = (r.stderr + r.stdout).strip()
+        if not cubins and "does not contain device code" in diagnostic:
+            return collections.Counter(), set()
+        if r.returncode:
+            sys.exit(f"cuobjdump failed for {obj}: {diagnostic or r.returncode}")
+        if not cubins:
+            sys.exit(f"{obj}: no native cubin extracted (possible PTX-only object): {diagnostic}")
         by_kernel = collections.Counter()
+        archs = set()
         for c in cubins:
-            by_kernel.update(dict(text_sections(c)))   # an object built for more than one architecture holds a copy each
-        return by_kernel
+            # cuobjdump names each extracted copy <object>.<index>.<architecture>.cubin.
+            match = re.search(r"\.(sm_\w+)\.cubin$", c.name)
+            archs.add(match[1] if match else "unknown")
+            try:
+                for kernel, n in text_sections(c):
+                    by_kernel[kernel] += n
+            except ValueError as exc:
+                sys.exit(f"{obj}: malformed cubin {c.name}: {exc}")
+        return by_kernel, archs
 
 
 def source(obj):
@@ -85,23 +114,60 @@ def over_limits(code):
     return bad
 
 
+def cuda_targets(ninja):
+    """Native images requested by each CUDA compilation edge, including source-specific peer flags."""
+    targets = {}
+    for obj, block in re.findall(r"^build (\S+\.cu\.(?:o|obj)):[^\n]*((?:\n  [^\n]*)*)", ninja, re.M):
+        if "/tests/" in obj:
+            continue
+        flags = re.search(r"^  FLAGS = (.*)$", block, re.M)
+        # CMake emits code=[compute_N,sm_N] or code=[sm_Na]. Peer images use code=sm_N.
+        codes = re.findall(r"\bcode=(\[[^]]+\]|sm_\w+)", flags[1] if flags else "")
+        targets[obj] = {arch for code in codes for arch in re.findall(r"\bsm_\w+", code)}
+    return targets
+
+
+def coverage_error(obj, expected, actual):
+    if not actual:   # cuobjdump explicitly identified a host-only input
+        return None
+    if not expected:
+        return f"{obj}: no native CUDA target found in Ninja FLAGS"
+    missing = expected - actual
+    if missing:
+        return f"{obj}: missing native images {', '.join(sorted(missing))} (found {', '.join(sorted(actual))})"
+    return None
+
+
 def main():
     args = sys.argv[1:]
     show = int(args[args.index("--list") + 1]) if "--list" in args else 0
     build = pathlib.Path(args[0]).resolve()
     ninja = (build / "build.ninja").read_text(errors="replace")
-    # the default build's objects: the tests' own kernels are not in it
-    objs = sorted({m for m in re.findall(r"^build (\S+\.cu\.(?:o|obj)):", ninja, re.M)
-                   if "/tests/" not in m and (build / m).exists()})
+    expected = cuda_targets(ninja)
+    objs = sorted(obj for obj in expected if (build / obj).exists())
+    errors = []
     cuobjdump = shutil.which("cuobjdump")
     if not cuobjdump or not objs:
         sys.exit("no cuobjdump on PATH" if not cuobjdump else f"no CUDA objects in {build}")
     with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
-        code = dict(zip(objs, pool.map(lambda o: device_code(cuobjdump, build / o), objs)))
+        results = pool.map(lambda o: device_code(cuobjdump, build / o), objs)
+        code, archs = {}, set()
+        for obj, (kernels, targets) in zip(objs, results):
+            error = coverage_error(obj, expected[obj], targets)
+            if error:
+                errors.append(error)
+            code[obj] = kernels
+            archs.update(targets)
+    total = sum(sum(k.values()) for k in code.values())
+    if errors:
+        sys.exit("\n".join(["CUDA architecture coverage failed:", *errors]))
+    if not total:
+        sys.exit(f"no machine code in {len(objs)} CUDA objects under {build}")
     if show:
         for o, k in sorted(code.items(), key=lambda i: -sum(i[1].values()))[:show]:
             print(f"{sum(k.values()) / 1024:8.0f} KB {len(k):4d} kernels, largest {max(k.values(), default=0) / 1024:5.0f} KB  {o}")
-    print(f"{len(objs)} CUDA objects, {sum(sum(k.values()) for k in code.values()) / 1024 / 1024:.1f} MB of device code")
+    print(f"{len(objs)} CUDA objects, {sum(any(k.values()) for k in code.values())} with code, "
+          f"{', '.join(sorted(archs))}, {total / 1024 / 1024:.1f} MB of device code")
     bad = over_limits(code)
     if bad:
         sys.exit("\n".join(["Device code over its limit. A clean build of the engine takes longer with every kilobyte of it:", *bad,

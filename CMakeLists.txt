@@ -186,6 +186,7 @@ include(${CMAKE_CURRENT_LIST_DIR}/cmake/tests_runs_kernels.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/tests_host.cmake)
 endif()
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/cpu_prefill_libs.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/kernel_stack.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/tests_prefill_cpu.cmake)
 # Sources compiled together, and the standard library as one precompiled header: after every target.
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/batches.cmake)

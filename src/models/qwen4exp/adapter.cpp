@@ -18,10 +18,6 @@
 #include "basalt/program/qwen_forms.hpp"
 #include "basalt/core/elastic_kv.hpp"
 
-#ifdef BASALT_QWEN4EXP_HAS_KERNEL_STACK
-#include "models/qwen4exp/kernel_stack.hpp"
-#endif
-
 namespace basalt::models::qwen4exp {
 namespace {
 
@@ -100,9 +96,6 @@ public:
     }
     // the prompt path's Gemm handles (prefill/gemm.cu) and the image encoder's set their workspace after their stream
     bool blas_own_workspaces() const override { return true; }
-#ifdef BASALT_QWEN4EXP_HAS_KERNEL_STACK
-    size_t kernel_stack_limit_bytes() const override { return measured_kernel_stack_bytes(); }
-#endif
 
     // peer: the main card, kDmMaxX peers with their own rings and one more; split: one stage per card (SplitDrive);
     // tensor: two cards, each with half of every layer (experts split along their ff rows)

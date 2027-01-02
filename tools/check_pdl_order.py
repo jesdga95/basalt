@@ -178,23 +178,26 @@ def scan_function(name, lines):
 
 
 def scan_file(path, cuobjdump):
-    """(mangled name, [(address, roots, whether a wait can follow)]) for every PDL function in the file's SASS with loads before its wait."""
+    """(mangled name, architecture, [(address, roots, whether a wait can follow)]) for every PDL function in the file's SASS with loads before its wait."""
     proc = subprocess.Popen([cuobjdump, '-sass', path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                             encoding='utf-8', errors='replace')
     err_chunks = []
     err_thread = threading.Thread(target=lambda: err_chunks.append(proc.stderr.read()), daemon=True)
     err_thread.start()
-    results, name, lines = [], None, []
+    results, name, lines, arch = [], None, [], 'unknown'
 
     def flush():
         if name is not None:
             r = scan_function(name, lines)
             if r:
-                results.append((name, r))
+                results.append((name, arch, r))
 
     try:
         for line in proc.stdout:
-            if 'Function : ' in line:
+            if line.startswith('arch = '):
+                flush()
+                name, lines, arch = None, [], line.partition('=')[2].strip()
+            elif 'Function : ' in line:
                 flush()
                 name, lines = line.split('Function : ')[1].strip(), []
             elif name is not None:
@@ -250,13 +253,12 @@ def main():
     if not files:
         print('check_pdl_order: no objects with device code under %s' % ' '.join(a.paths), file=sys.stderr)
         return 1
+    files.sort()
     with ProcessPoolExecutor(max_workers=a.jobs) as ex:
-        per_file = list(ex.map(functools.partial(scan_file, cuobjdump=a.cuobjdump), sorted(files)))
-    funcs = {}
-    for res in per_file:
-        for name, loads in res:
-            funcs[name] = loads
-    names = sorted(funcs)
+        per_file = ex.map(functools.partial(scan_file, cuobjdump=a.cuobjdump), files)
+        # The same symbol can have different loads in each cubin, even within one object.
+        scans = [(path, name, arch, loads) for path, res in zip(files, per_file) for name, arch, loads in res]
+    names = sorted({name for _, name, _, _ in scans})
     if not names:   # no SASS at all (cuobjdump missing, objects without device code) passes nothing
         print('check_pdl_order: no function with a load before ACQBULK in %d file(s): is %s working?' %
               (len(files), a.cuobjdump), file=sys.stderr)
@@ -264,31 +266,31 @@ def main():
     fams = dict(zip(names, (family(d) for d in demangle(names))))
     if a.list:
         seen = {}
-        for n in names:
-            seen.setdefault(fams[n], set()).update(*(r for _, r, _ in funcs[n]))
+        for _, n, _, loads in scans:
+            seen.setdefault(fams[n], set()).update(*(r for _, r, _ in loads))
         for fam in sorted(seen):
             print(fam, ','.join(sorted(seen[fam])))
         return 0
     rules = load_allow(a.allow)
     bad = 0
-    for n in names:
+    for path, n, arch, loads in scans:
         allowed = set()
         for rx, al in rules:
             if rx.match(fams[n]):
                 allowed |= al
-        for addr, r, waits in funcs[n]:
+        for addr, r, waits in loads:
             if not waits and 'plain' in allowed:   # the path of a plain launch
                 continue
             if not r <= allowed:
                 bad += 1
                 print('%s: load at /*%04x*/ before ACQBULK reads %s (allowed: %s)' %
                       (fams[n], addr, ','.join(sorted(r)), ','.join(sorted(allowed)) or 'nothing'), file=sys.stderr)
-                print('    %s' % n, file=sys.stderr)
+                print('    %s [%s] %s' % (path, arch, n), file=sys.stderr)
     if bad:
         print('check_pdl_order: %d load(s) before the grid dependency wait not in %s: read producer data after '
               'pdl_wait() without __restrict__, or list the audited weights' % (bad, a.allow), file=sys.stderr)
         return 1
-    print('check_pdl_order: %d PDL functions with loads before the wait, every one audited' % len(names))
+    print('check_pdl_order: %d PDL function instances with loads before the wait, every one audited' % len(scans))
     return 0
 
 

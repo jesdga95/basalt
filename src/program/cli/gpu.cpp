@@ -1,4 +1,5 @@
 #include "gpu.hpp"
+#include "kernel_stack.hpp"
 
 #include "basalt/core/card_link.hpp"
 #include "basalt/kernels/wait_abort.hpp"
@@ -63,7 +64,7 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
             c.device = (int) d;
             c.info = (size_t) i < visible.size() ? visible[(size_t) i] : bp::GpuCard{};
             c.index = i;
-            if (choice.mode == bp::GpuMode::Tensor && !o.gpu_plan) {
+            if (!o.gpu_plan && (choice.mode == bp::GpuMode::Tensor || !c.info.cc_major)) {
                 int major = 0, minor = 0;
                 if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, c.device) != cudaSuccess ||
                     cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, c.device) != cudaSuccess) {
@@ -153,29 +154,28 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
         if (tried > 0) basalt::log::info("basalt", "peer access: %d of %d ordered pairs enabled", pairs, tried);
     }
     // Pre-allocate the 64-byte mapped wait-abort word on each chosen card before model loading claims VRAM/pinned RAM.
-    // An opted-in model sets its stack limit before the load measures VRAM.
-    const size_t stack_bytes = adapter != nullptr ? adapter->kernel_stack_limit_bytes() : 0;
-    bool stack_set = stack_bytes != 0;
+    // Set each card's stack limit before the load measures VRAM.
     int prev = 0;
     const bool have_prev = cudaGetDevice(&prev) == cudaSuccess;
     if (!have_prev) (void) cudaGetLastError();
     for (const auto& c : gc.cards) {
         if (cudaSetDevice(c.device) != cudaSuccess) {
             (void) cudaGetLastError();
-            stack_set = false;
             continue;
         }
         (void) basalt::kernels::wait_abort_try_init();
+        const int cc = c.info.cc_major * 10 + c.info.cc_minor;
+        const size_t stack_bytes = measured_kernel_stack_bytes(cc);
         if (!stack_bytes) continue;
         if (const cudaError_t e = cudaDeviceSetLimit(cudaLimitStackSize, stack_bytes); e != cudaSuccess) {
-            stack_set = false;
             basalt::log::warn("basalt", "gpu %d: stack limit %zu bytes refused: %s", c.device, stack_bytes,
                               cudaGetErrorString(e));
             (void) cudaGetLastError();
+        } else {
+            basalt::log::info("basalt", "gpu %d stack limit: %zu bytes a thread", c.device, stack_bytes);
         }
     }
     if (have_prev) (void) cudaSetDevice(prev);
-    if (stack_set) basalt::log::info("basalt", "gpu stack limit: %zu bytes a thread", stack_bytes);
     return std::nullopt;
 }
 
