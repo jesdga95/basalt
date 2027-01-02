@@ -250,11 +250,18 @@ cudaError_t PromptPath::alloc_all() {
     // output. Once the experts have been combined, the latent, indexer and key products
     // can use the update if the normalized latent lives separately in xr. The products
     // writing the update use xa beyond the scan output (attention has finished reading xa).
+    // When a GDP block is not MXFP8 in/out, PromptPath::bf16 (gdp_ab) and gdp_gate_norm write
+    // act_ while w_->proj is live; aliasing act_ onto w_->upd (which overlays w_->proj when
+    // overlay is active) clobbers upper rows of Q/K/V/gate in w_->proj.
+    const bool gdp_uses_act = std::any_of(m_.blocks().begin(), m_.blocks().end(), [](const BlockWeights& b) {
+        return b.b.kind == Kind::Gdp && (b.gdp.in.type != kTypeMxfp8 || !b.gdp.in.parts.empty() ||
+                                         b.gdp.out.type != kTypeMxfp8 || !b.gdp.out.parts.empty());
+    });
     const int64_t width = std::max<int64_t>(g.n_embd, (int64_t) g.n_head * g.head_dim);
     const size_t half = (size_t) R * g.n_embd * sizeof(uint16_t);
     own_scan_bufs_ = false;
-    inp_alias_ = ok && w_->latn == w_->xr && 2 * g.gdp.out_cols() <= g.n_embd && mx::act_bytes(R, width) <= half &&
-                 input_bytes(g, R, true) <= 2 * half;
+    inp_alias_ = ok && !gdp_uses_act && w_->latn == w_->xr && 2 * g.gdp.out_cols() <= g.n_embd &&
+                 mx::act_bytes(R, width) <= half && input_bytes(g, R, true) <= 2 * half;
     if (inp_alias_) {
         route_act_ = reinterpret_cast<uint16_t*>(w_->routed);
         act_ = reinterpret_cast<uint16_t*>(w_->upd);

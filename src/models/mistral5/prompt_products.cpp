@@ -342,6 +342,37 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     if (staging_) cudaStreamWaitEvent(st, copied_[l % banks_], 0);
     if (!mxfp4) {
         const int LT = g.n_latent, k = g.n_used, F = g.n_ff_exp;
+        // When lay_work overlays w.upd inside w.ex_rows, w.lat (inside w.upd) overlaps out.
+        // Non-MXFP4 experts run in row tiles and read FP32 lat per tile, so copy lat into the
+        // dead route_act_ buffer (or a temporary) before earlier tiles overwrite w.lat.
+        float* lat_tmp = nullptr;
+        const size_t lat_bytes = (size_t) rows * (size_t) LT * sizeof(float);
+        const uintptr_t lat0 = reinterpret_cast<uintptr_t>(lat), lat1 = lat0 + lat_bytes;
+        const uintptr_t out0 = reinterpret_cast<uintptr_t>(out);
+        const uintptr_t out1 = out0 + (size_t) rows * (size_t) k * (size_t) LT * sizeof(float);
+        if (lat0 < out1 && out0 < lat1) {
+            const size_t ra_cap = inp_alias_ ? (size_t) rows_ * (size_t) g.n_embd * sizeof(float)
+                                             : (size_t) rows_ * (size_t) g.n_embd * sizeof(uint16_t);
+            const uintptr_t ra0 = reinterpret_cast<uintptr_t>(route_act_), ra1 = ra0 + ra_cap;
+            const bool ra_ok = route_act_ && ra_cap >= lat_bytes &&
+                               !(ra0 < out1 && out0 < ra1) && !(ra0 < lat1 && lat0 < ra1);
+            float* dst = ra_ok ? reinterpret_cast<float*>(route_act_) : nullptr;
+            if (!dst) {
+                if (cudaMallocAsync(&lat_tmp, lat_bytes, st) != cudaSuccess)
+                    throw std::runtime_error("mistral5 prompt iq experts: out of device memory for latent copy");
+                dst = lat_tmp;
+            }
+            if (cudaMemcpyAsync(dst, lat, lat_bytes, cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+                if (lat_tmp) cudaFreeAsync(lat_tmp, st);
+                throw std::runtime_error("mistral5 prompt iq experts: failed to copy latent rows");
+            }
+            lat = dst;
+        }
+        struct LatGuard {
+            float* p;
+            cudaStream_t st;
+            ~LatGuard() { if (p) cudaFreeAsync(p, st); }
+        } lat_guard{lat_tmp, st};
         const bool use_mmq = mmq::built() && mmq::supported(el.gu_type) && mmq::fits(el.gu_type, F) &&
                              mmq::supported(el.d_type) && mmq::fits(el.d_type, LT) &&
                              mmq::read_past_bytes(el.gu_type, LT) == 0 && mmq::read_past_bytes(el.d_type, F) == 0;
