@@ -43,6 +43,22 @@ static void check_prompt_chunks() {
           "a new part must not be read as short windows");
     check(prompt_chunk_floor(2048, INT64_MAX) > 16384, "a large window limit disables all narrow grids");
     check(alone_part_rows(4096, true, 0, 0, false, 2048) == 65536, "an empty part has no cut");
+    using basalt::models::qwen4exp::serve::split_mtp_chunks;
+    for (int rows : {0, 8192, 12288, 16383})
+        check(!split_mtp_chunks(rows, 8192, 2048), "a short read stays whole between MTP windows");
+    check(!split_mtp_chunks(16384, 8192, 4097), "a full half chunk must still stream");
+    check(!split_mtp_chunks(20500, 8192, 2048), "a new cut must not leave a twenty-row tail");
+    check(split_mtp_chunks(16384, 8192, 4096), "the shortest eligible read can split exactly at the floor");
+    check(!split_mtp_chunks(20481, 8192, 1024), "the last fused chunk cannot shrink to a single row");
+    for (int tail = 0; tail < 8192; ++tail) {
+        const int rows = 16384 + tail;
+        const bool split = split_mtp_chunks(rows, 8192, 2048);
+        const int last = (rows - 1) % (split ? 4096 : 8192) + 1;
+        if ((last < 2048 && last != tail) || (!split && (tail <= 4096 || tail >= 6144))) {
+            check(false, "halving the grid must preserve the expert path of every tail");
+            break;
+        }
+    }
 
     check(beside_loan_limit(1216, true, 3000, 0) == 1216, "a backed loan beside decoding slots stops at the cap");
     check(beside_loan_limit(1216, true, 3000, 2500) == 500, "the KV's share leaves the backed slots still live");

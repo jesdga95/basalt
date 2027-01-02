@@ -33,6 +33,13 @@ inline int alone_part_rows(int64_t cap, bool integrated, int64_t from, int64_t e
     return (int) cap;
 }
 
+/// Keep short reads whole. A new tail must clear both cutoffs. An existing short tail stays on its path.
+inline bool split_mtp_chunks(int64_t rows, int width, int64_t minimum) {
+    if (rows < 2 * width || width / 2 < minimum) return false;
+    const int tail = (int) (rows % width);
+    return tail <= width / 2 || tail >= width / 2 + minimum;
+}
+
 inline bool can_overlap_ple(program::GpuMode mode, uint64_t resident_bytes, uint64_t pinned_bytes,
                             int64_t backed_slots, int64_t loan_and_kv_slots) {
     return mode == program::GpuMode::One && resident_bytes > 0 && pinned_bytes == resident_bytes &&

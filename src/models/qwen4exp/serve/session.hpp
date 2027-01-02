@@ -207,6 +207,7 @@ private:
         return sp;
     }
     int alone_rows_ = kAloneRows;  ///< the grid for this span while no other slot is running
+    bool split_mtp_ = false;         ///< Give the other slots a window halfway through the usual chunk.
     int64_t read_from_ = INT64_MAX;   ///< prefill_from (a picture before it keeps the read between the windows)
     bool read_pictures_ = false;      ///< prefill_from: the request brings pictures, which keep it there too
     /// Engine::read_beside_ok for this slot's read; else `why`.
