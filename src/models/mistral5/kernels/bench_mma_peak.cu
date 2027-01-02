@@ -17,6 +17,12 @@ constexpr double kFlopPerMma = 2.0 * 16.0 * 8.0 * 32.0;
 
 __device__ __forceinline__ void mma_w4a8(float* c, unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
                                          unsigned b1, unsigned sfa, unsigned sfb) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+    // This capability has no block-scaled warp MMA at all, and this probe times exactly that instruction, so
+    // there is nothing to substitute: run_mma_peak_bench() says so on these targets and the kernel is never
+    // launched, which is why the body here stays empty.
+    (void)c; (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1; (void)sfa; (void)sfb;
+#else
     constexpr unsigned short kBid = 0;
     constexpr unsigned short kTid = 0;
     asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
@@ -24,6 +30,7 @@ __device__ __forceinline__ void mma_w4a8(float* c, unsigned a0, unsigned a1, uns
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb),
                    "h"(kBid), "h"(kTid));
+#endif
 }
 
 __global__ void __launch_bounds__(kThreads) mma_peak_kernel(float* __restrict__ out, unsigned long long iters) {
@@ -49,6 +56,12 @@ void run_mma_peak_bench() {
     cudaDeviceProp prop{};
     if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) basalt::throw_runtime("cudaGetDeviceProperties failed");
     const int max_blocks = prop.multiProcessorCount * 8;
+    if (prop.major < 12) {
+        // The probe times the block-scaled W4A8 MMA itself, which this compute capability does not have.
+        std::printf("MMA PEAK mxf8f6f4 e4m3xe2m1 m16n8k32: not available on sm_%d%d (no block-scaled warp MMA)\n",
+                    prop.major, prop.minor);
+        return;
+    }
     float* d_out = nullptr;
     if (cudaMalloc(&d_out, (size_t) max_blocks * kThreads * sizeof(float)) != cudaSuccess)
         basalt::throw_runtime("cudaMalloc failed");

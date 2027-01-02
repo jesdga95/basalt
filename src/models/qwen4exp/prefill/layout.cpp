@@ -322,6 +322,7 @@ size_t fp4_h_bytes(size_t rows) {
 // Every layer's experts are NVFP4 on the FP4 path, so a chunk of FP4_MIN_TOKENS or more never runs MMQ.
 bool fp4_every_layer() {
     static const bool all = [] {
+        if (!fp4::kBlockScaledPromptProducts) return false;
         const auto& lay = basalt::kernels::cpu::expert_layout();
         const MmqPlan& mp = mmq_plan();
         if (!lay.native || lay.fmt.empty() || !mp.any || mp.layer.size() < lay.fmt.size()) return false;

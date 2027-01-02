@@ -81,7 +81,8 @@
     X(1, cublasLtMatrixLayoutCreate,                                                                                      \
       (cublasLtMatrixLayout_t * matLayout, cudaDataType type, uint64_t rows, uint64_t cols, int64_t ld),                  \
       (matLayout, type, rows, cols, ld))                                                                                  \
-    X(1, cublasLtMatrixLayoutDestroy, (cublasLtMatrixLayout_t matLayout), (matLayout))
+    X(1, cublasLtMatrixLayoutDestroy, (cublasLtMatrixLayout_t matLayout), (matLayout))                                          \
+    X(1, cublasLtMatmulDescDestroy, (cublasLtMatmulDesc_t matmulDesc), (matmulDesc))
 
 namespace basalt::platform {
 

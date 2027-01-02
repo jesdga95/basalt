@@ -38,4 +38,42 @@ __device__ __forceinline__ void put_block(float v, void* planes, size_t col, int
     if ((col & 31) == 0) dst[scale_off(rows, width) + col / 32] = code;
 }
 
+
+// A card without a block-scaled warp MMA: the e4m3 x e4m3 product is the identical dot product (each 32-element
+// block's sum scaled once, as the block-scaled instruction scales it in its epilogue). There is no e4m3 x e2m1
+// product here, so asking for one is a compile error rather than a wrong number.
+// 0xFF is not a scale: the block-scaled instruction yields NaN there, so this propagates NaN too rather than turning
+// a corrupt scale into a silent zero.
+template <int KS>
+__device__ __forceinline__ void mma_e4m3_sm110(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
+                                               unsigned sfb) {
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    const int lane = threadIdx.x & 31;
+    const int g = lane >> 2, t = lane & 3;
+    auto ue8m0 = [](unsigned w) -> float {
+        const unsigned e = (w >> (KS * 8)) & 0xFFu;
+        return e == 0u ? __uint_as_float(0x00400000u)
+                       : (e == 0xFFu ? __uint_as_float(0x7FC00000u) : __uint_as_float(e << 23));
+    };
+    const float sa0 = ue8m0(__shfl_sync(0xffffffffu, sfa, (g << 2) | 0));
+    const float sa1 = ue8m0(__shfl_sync(0xffffffffu, sfa, (g << 2) | 1));
+    const float sb0 = ue8m0(__shfl_sync(0xffffffffu, sfb, (2 * t) << 2));
+    const float sb1 = ue8m0(__shfl_sync(0xffffffffu, sfb, (2 * t + 1) << 2));
+    c[0] += d0 * (sa0 * sb0);
+    c[1] += d1 * (sa0 * sb1);
+    c[2] += d2 * (sa1 * sb0);
+    c[3] += d3 * (sa1 * sb1);
+}
+
+template <int KS, bool BF4>
+__device__ __forceinline__ void mma_sm110(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
+                                          unsigned sfb) {
+    static_assert(!BF4, "no e2m1 block-scaled product on this capability: this build must never ask for one");
+    mma_e4m3_sm110<KS>(c, a, b0, b1, sfa, sfb);
+}
+
 }  // namespace basalt::prefill::mxfp8

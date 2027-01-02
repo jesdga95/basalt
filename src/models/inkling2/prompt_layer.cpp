@@ -248,7 +248,9 @@ void Prompt::peer_join(int n) {
 bool Prompt::local_experts(const LayerWeights& w, int n, int rows) {
     const int E = g_.n_embd, F = g_.n_ff_exp, k = g_.n_used, pairs = rows * k;
     bk::moe_sort(b().ids, rows, k, n, b().sort_scr, b().bounds, b().tok, b().dst, b().exp, strm());
-    if (w.gu_type == kTypeNvfp4 && w.d_type == kTypeNvfp4 && fp4_shape()) {
+    // Where the block-scaled kind is absent the substitution costs more than these experts are worth: MMQ's INT8
+    // tensor cores read the same NVFP4 blobs.
+    if (basalt::prefill::fp4::kBlockScaledPromptProducts && w.gu_type == kTypeNvfp4 && w.d_type == kTypeNvfp4 && fp4_shape()) {
         return experts_fp4(w, n, rows);
     }
     if (w.gu_type == kTypeMxfp8 && w.d_type == kTypeMxfp8 && mxfp8_shape()) {

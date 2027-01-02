@@ -104,9 +104,11 @@ struct Prefill::Run::Chunk::Experts {
         form.scale_down = mmq_dt == GGML_TYPE_NVFP4;
         return form;
     }
-    // NVFP4 experts: FP4 block-scaled tensor cores, read in place from the blobs
-    const bool fp4_l = use_mmq && lay.native && mmq_gt == GGML_TYPE_NVFP4 && mmq_dt == GGML_TYPE_NVFP4 &&
-                       lay.fmt[(size_t) l].tail != 0 && T >= FP4_MIN_TOKENS;
+    // NVFP4 experts: FP4 block-scaled tensor cores, read in place from the blobs - where the card has the kind.
+    // Without it the MMQ route takes the experts' rows instead of the substitution.
+    const bool fp4_l = basalt::prefill::fp4::kBlockScaledPromptProducts && use_mmq && lay.native &&
+                       mmq_gt == GGML_TYPE_NVFP4 && mmq_dt == GGML_TYPE_NVFP4 && lay.fmt[(size_t) l].tail != 0 &&
+                       T >= FP4_MIN_TOKENS;
     // (the fused int8 kernels keep no FP32 input of the down product: a run whose adapter needs it takes MMQ)
     const bool fused_nat = use_mmq && stream_all && !chunk.expert_steps && lay.native &&
                            fused::native_supported(mmq_gt, mmq_dt, mmq_ut, lay.fmt[(size_t) l].n_embd,

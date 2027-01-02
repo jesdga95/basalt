@@ -5,10 +5,17 @@
 // (each expert's rows padded to whole tiles), so a tile's codes and scales are one contiguous, bank-swizzled run.
 #pragma once
 
+#include "basalt/core/cuda_cc.hpp"
+
 #include <cstddef>
 #include <cstdint>
 
 namespace basalt::prefill::fp4 {
+
+/// Whether this build's compute capability carries the warp-level block-scaled MMA the FP4 and MXFP8 prompt products
+/// run on. Where it is absent, a route that also has the INT8 MMQ form takes MMQ rather than a dequantizing
+/// substitution, so the capability is named here once instead of at every call site.
+inline constexpr bool kBlockScaledPromptProducts = basalt::core::kCudaCCMajor >= 12;
 
 constexpr int kTileTokens = 64;
 constexpr int kMaxExperts = 16;   // experts per launch
