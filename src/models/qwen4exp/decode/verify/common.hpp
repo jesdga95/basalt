@@ -15,10 +15,15 @@ constexpr float EPS = 1e-6f;
 using Clock = std::chrono::steady_clock;
 inline double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
-// A bias can promote a token outside the head's exact shortlist, even on a greedy row.
+/// Whether the penalties change any score of a row that has a history.
+inline bool penalized(const basalt::kernels::SamplerParams& sp) {
+    return sp.penalty_last_n > 0 && (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
+}
+
+// A bias or a penalty can bring up a token outside the head's exact shortlist, even on a greedy row.
 inline bool needs_exact_head(const basalt::kernels::SamplerParams& sp, int vocab, bool sampled) {
     using namespace basalt::kernels;
-    return sp.logit_bias != nullptr || (sampled && sampler_list_len(sp.top_k, vocab) > kSamplerNarrowMax);
+    return sp.logit_bias != nullptr || penalized(sp) || (sampled && sampler_list_len(sp.top_k, vocab) > kSamplerNarrowMax);
 }
 
 struct Bump {

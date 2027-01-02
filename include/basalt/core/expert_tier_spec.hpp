@@ -90,7 +90,8 @@ struct ExpertTierSpec {
     int profile_layers = 0;
     int profile_layer_lo = 0;
     /// CPU uses that earn a slot (policy::count_use) for every placement; 0: the repeat-miss rule with RAM holding all
-    /// experts and kPromoteUses with the file's, the way the first model ran them.
+    /// experts (and on spilling layer-split stages whose victim_half_life and admit_margin already gate promotions),
+    /// and kPromoteUses on other spilling tiers.
     int admit_uses = 0;
     /// Copies (bus fetches and promotions) a window may claim per row; 0: 128 a window whatever its rows, the way the first
     /// model ran them. A window's rows route to mostly different experts, so a per-row budget keeps their admissions.

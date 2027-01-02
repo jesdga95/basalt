@@ -1,8 +1,11 @@
-// include/basalt/models/qwen4exp/kernels/kv_disk.hpp - disk-backed extension of qwen4exp KV streaming (INT8 or FP16).
+// include/basalt/models/qwen4exp/kernels/kv_disk.hpp - disk-backed extension of qwen4exp KV streaming (INT8, FP16,
+// NVFP4).
 //
 // Keeps KvStreamMap + CLOCK residency unchanged on GPU, holds a small circular host ring for in-flight / recent KV
 // blocks plus compact per-block FP16 scales in RAM (INT8 only), and stores committed blocks in one shared DirectFile
-// backing store on disk: INT8 K+V code blocks (4096 B) or unquantized FP16 K+V blocks (8192 B, no scales).
+// backing store on disk: INT8 K+V code blocks (4096 B), unquantized FP16 K+V blocks (8192 B, no scales), or NVFP4
+// blocks (1152 + 1152 B with inline E4M3 scales) in one 4096 B sector with 1792 B of zero padding, so every offset
+// stays sector aligned and scattered decode reads keep INT8's one-sector granularity.
 #pragma once
 
 #include <atomic>
@@ -15,6 +18,7 @@
 #include <vector>
 
 #include "basalt/models/qwen4exp/kernels/kv_disk_prefetch.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
@@ -22,8 +26,39 @@
 
 namespace basalt::kernels {
 
-/// One committed INT8 KV block (K codes + V codes for 4 cells x 2 kv_heads x 256 dims = 4096 B).
-inline constexpr int64_t kKvDiskPageBytes = 4096;   // one INT8 block (4 cells, K+V codes); FP16 blocks are 8192 B
+/// One committed KV block on disk: one 4096-byte sector (4 cells x 2 kv_heads x 256 dims) for INT8 and NVFP4;
+/// FP16 blocks are 8192 B (raw K + V).
+inline constexpr int64_t kKvDiskPageBytes = 4096;
+/// Whether `fmt` has a disk backing store: INT8 (codes + FP16 scale tables in RAM), FP16 (raw K/V) or NVFP4 (scales
+/// inline in the packed groups).
+inline bool kv_disk_format(int fmt) { return fmt == kKvInt8 || fmt == kKvF16 || fmt == kKvQ4; }
+/// One half (K or V) of a disk block in bytes: INT8 codes, raw FP16 K/V, or packed NVFP4 groups with inline E4M3
+/// scales. 0 for a format without a disk store.
+inline int64_t kv_disk_half_code_bytes(const QsaShapes& s, int fmt) {
+    const int64_t rows = (int64_t) s.n_head_kv * (int64_t) s.page_size;
+    if (fmt == kKvInt8) return rows * (int64_t) s.head_dim;
+    if (fmt == kKvF16) return rows * (int64_t) s.head_dim * 2;
+    if (fmt == kKvQ4) return rows * (int64_t) (s.head_dim / QK4_0) * (int64_t) sizeof(block_q4_0);
+    return 0;
+}
+/// One half's FP16 scale run in bytes: INT8 only (one scale per 64 values); FP16 and NVFP4 carry none.
+inline int64_t kv_disk_half_scale_bytes(const QsaShapes& s, int fmt) {
+    if (fmt != kKvInt8) return 0;
+    return (int64_t) s.n_head_kv * (int64_t) s.page_size * (int64_t) (s.head_dim / KV_Q8_GROUP) * (int64_t) sizeof(uint16_t);
+}
+/// Bytes one block takes on disk and in the staging/flush buffers: INT8 and NVFP4 use one 4096 B sector, FP16 K + V.
+inline int64_t kv_disk_page_bytes(const QsaShapes& s, int fmt) {
+    if (fmt == kKvF16) return kv_disk_half_code_bytes(s, fmt) * 2;
+    return kKvDiskPageBytes;
+}
+/// Byte offset of `block_id` of `layer` in the backing file: one `page`-byte block per id, layers contiguous, so every
+/// offset is a multiple of DirectFile::alignment().
+inline uint64_t kv_disk_file_offset(int layer, int64_t max_blocks, int64_t block_id,
+                                    int64_t page = kKvDiskPageBytes) {
+    return (uint64_t) ((int64_t) layer * max_blocks + block_id) * (uint64_t) page;
+}
+/// Host ring slot of `block_id`: the un-flushed blocks live in the circular ring of `ring_blocks` blocks.
+inline int64_t kv_disk_ring_slot(int64_t block_id, int64_t ring_blocks) { return block_id % ring_blocks; }
 /// Default per-layer circular host ring capacity in blocks (512 blocks = 2048 tokens).
 inline constexpr int64_t kKvDiskDefaultRingBlocks = 512;
 /// Maximum distinct blocks a single 8-row verify window (main's widest: 8 queries x 514 blocks) can select: the
@@ -87,20 +122,19 @@ struct KvDiskDevCtl {
 };
 inline KvDiskBytes kv_disk_bytes(const QsaShapes& s, int n_layers, int64_t max_blocks, int64_t staging_blocks,
                                  int fmt = kKvInt8) {
-    const uint64_t elems = (uint64_t) s.n_head_kv * (uint64_t) s.page_size * (uint64_t) s.head_dim;
-    const uint64_t half_code_bytes = elems * (fmt == kKvF16 ? 2ull : 1ull);   // K (or V): 1 B/elem int8, 2 B/elem fp16
-    const uint64_t page_bytes = half_code_bytes * 2;                         // one block: K + V
-    const uint64_t scale_elems = fmt == kKvInt8
-                                     ? (uint64_t) s.n_head_kv * (uint64_t) s.page_size * (uint64_t) (s.head_dim / KV_Q8_GROUP)
-                                     : 0;
-    const uint64_t half_scale_bytes = scale_elems * 2;   // FP16 scales, K and V (int8 only)
-    const uint64_t pf_cap = (uint64_t) (staging_blocks < kKvDiskMaxPrefetchBlocks ? staging_blocks : kKvDiskMaxPrefetchBlocks);
-    const uint64_t q8p_vram = s.idx_dim > 0
+    const uint64_t page_bytes = (uint64_t) kv_disk_page_bytes(s, fmt);   // one block: K + V
+    const uint64_t half_scale_bytes = (uint64_t) kv_disk_half_scale_bytes(s, fmt);   // FP16 scales, K and V (INT8 only)
+    const bool prefetch = fmt != kKvQ4;   // NVFP4 has no prefetch path (its scales are inline)
+    const uint64_t pf_cap =
+        prefetch ? (uint64_t) (staging_blocks < kKvDiskMaxPrefetchBlocks ? staging_blocks : kKvDiskMaxPrefetchBlocks) : 0;
+    const uint64_t q8p_vram = prefetch && s.idx_dim > 0
                                   ? (uint64_t) n_layers * (uint64_t) max_blocks * ((uint64_t) s.idx_dim + sizeof(uint16_t)) +
                                         (uint64_t) n_layers * sizeof(int32_t)
                                   : 0;
-    const uint64_t pf_vram = (uint64_t) kKvDiskPfMaxRows * (uint64_t) kKvDiskPfHistBins * sizeof(uint32_t) +
-                             (uint64_t) (kKvDiskPfMaxRows + 8) * sizeof(int32_t);
+    const uint64_t pf_vram = prefetch
+                                 ? (uint64_t) kKvDiskPfMaxRows * (uint64_t) kKvDiskPfHistBins * sizeof(uint32_t) +
+                                       (uint64_t) (kKvDiskPfMaxRows + 8) * sizeof(int32_t)
+                                 : 0;
     KvDiskBytes b;
     b.pinned = sizeof(KvDiskDoorbell) + (uint64_t) staging_blocks * 2 * sizeof(int32_t) +
                pf_cap * sizeof(int32_t) +
@@ -129,7 +163,8 @@ struct KvDiskDev {
     const volatile int64_t* flushed_blocks = nullptr;   ///< mapped [1] device pointer for this layer
     int half_code_bytes = 0;
     int half_scale_bytes = 0;
-    int fmt = 0;                                       ///< kKvInt8 (codes + scales) or kKvF16 (raw fp16 K/V)
+    int page_bytes = (int) kKvDiskPageBytes;   ///< one staged block: K + V (4096 INT8/NVFP4, 8192 FP16)
+    int fmt = 0;                                       ///< kKvInt8 (codes + scales), kKvF16 (raw fp16 K/V) or kKvQ4 (NVFP4)
 };
 
 struct KvDiskCounters {
@@ -155,7 +190,8 @@ public:
     KvDiskBacking& operator=(const KvDiskBacking&) = delete;
 
     /// Initializes the backing file in `dir`, shared staging buffers, and the host I/O worker.
-    /// `fmt`: kKvInt8 (default; 4096 B codes + per-64 FP16 scales) or kKvF16 (unquantized; 8192 B raw FP16 K/V).
+    /// `fmt`: kKvInt8 (default; 4096 B codes + per-64 FP16 scales), kKvF16 (unquantized; 8192 B raw FP16 K/V) or kKvQ4
+    /// (NVFP4: 4096 B sector, inline E4M3 scales).
     bool init(const std::string& dir, int n_layers, int64_t max_blocks, const QsaShapes& s, std::string& err,
               int64_t ring_blocks = kKvDiskDefaultRingBlocks, int64_t staging_blocks = kKvDiskMaxWindowBlocks,
               int fmt = kKvInt8);
@@ -165,7 +201,8 @@ public:
 
     /// Registers one layer's host circular ring pointers (CPU-accessible host addresses) and allocates scale tables.
     /// INT8: ring_k/ring_v are the int8 codes, ring_ks/ring_vs the scales.  FP16: ring_k/ring_v are the raw FP16 K/V
-    /// buffers (the same byte layout), ring_ks/ring_vs are null (no scales).
+    /// buffers (the same byte layout), ring_ks/ring_vs are null (no scales).  NVFP4: ring_k/ring_v are the packed
+    /// blocks (scales inline), ring_ks/ring_vs are null.
     bool register_layer(int layer, int8_t* ring_k, int8_t* ring_v, uint16_t* ring_ks, uint16_t* ring_vs,
                         std::string& err);
 
@@ -302,7 +339,7 @@ private:
     int half_code_bytes_ = 0;
     int half_scale_bytes_ = 0;
     int half_scale_elems_ = 0;
-    int64_t page_bytes_ = kKvDiskPageBytes;   ///< one block: 2 * half_code_bytes_ (4096 INT8 / 8192 FP16)
+    int64_t page_bytes_ = kKvDiskPageBytes;   ///< one block on disk: 4096 INT8/NVFP4 / 8192 FP16
     int fmt_ = kKvInt8;
 
     // Pinned mapped host allocations (CPU writes/reads via host ptr, GPU via dev ptr).

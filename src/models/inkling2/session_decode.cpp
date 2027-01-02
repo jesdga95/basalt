@@ -223,8 +223,11 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
 model::Result Session::resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
     std::string e;
     if (!logits_ || logits_gen_ != sh_->logits_gen || row < 0 || row >= head_rows_) return {model::Status::Error, "inkling2: the row is not in the last window"};
+    kernels::SamplerParams sp = sampling_;
+    sp.n_drawn = 0;   // the row is drawn again under the mask, whatever its draft was
+    sp.drafts = nullptr;
     int32_t t = 0;
-    if (!draws_.redraw(head_rows(), row, sampling_, allow_mask, bias, false, pick_ + 24, &t, e))
+    if (!draws_.redraw(head_rows(), row, sp, allow_mask, bias, false, pick_ + 24, &t, e))
         return {model::Status::Error, "inkling2: " + e};
     token = t;
     return {};

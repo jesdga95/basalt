@@ -178,7 +178,8 @@ void gqa_window_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
 }
 
 void gqa_window_attn_segs(const float* q, int n_head, int n_kv, int head_dim, const GqaWindowSeg* segs, int n_seg,
-                          float* scratch, int64_t scratch_cells, float* out, void* stream, bool wide, uint16_t* out16) {
+                          float* scratch, int64_t scratch_cells, float* out, void* stream, bool wide, uint16_t* out16,
+                          const KvRingPtrs* kv_dev) {
     if (n_seg < 1 || n_seg > kMaxSegs || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX ||
         (head_dim != 128 && head_dim != 256)) {
         basalt::log::error("basalt", "gqa_window_attn_segs: invalid arguments");
@@ -187,6 +188,7 @@ void gqa_window_attn_segs(const float* q, int n_head, int n_kv, int head_dim, co
     const int n_chunks = (int) ((scratch_cells + CHUNK - 1) / CHUNK) + 1;
     DecSegs d;
     d.n = n_seg;
+    d.kv_dev = kv_dev;
     for (int k = 0; k < n_seg; ++k) {
         const GqaWindowSeg& g = segs[k];
         if (g.T < 1 || g.window <= 0 || g.pos0 < 0 || g.cap <= 0 || g.hi < g.pos0 + g.T || g.min_pos < 0 ||
