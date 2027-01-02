@@ -1,5 +1,6 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "helpers.hpp"
@@ -12,18 +13,16 @@ int fatal_start_error(const std::string& text) {
     return 1;
 }
 void checkpoint_parts(const basalt::core::ModelGeometry& g, const basalt::core::SessionState& ss,
-                      const std::vector<std::unique_ptr<GpuStage>>& stages, uint64_t& bytes, std::vector<uint64_t>& parts) {
+                      const std::vector<std::unique_ptr<GpuStage>>& stages, const basalt::core::SessionState* tp_ss,
+                      uint64_t& bytes, std::vector<uint64_t>& parts) {
     bytes = 0;
     parts.clear();
-    auto add = [&](const basalt::core::SessionState& u) {
-        bytes += basalt::core::conversation_checkpoint_bytes(u, g);
-        basalt::core::ConversationStateSizes z;
-        std::string ze;
-        const bool known = basalt::core::conversation_session_sizes(g, u, z, ze);
-        parts.push_back(known && z.gdn >= basalt::core::CheckpointBytes::allocator_type::kMinBytes ? (uint64_t) z.gdn : 0);
-    };
-    add(ss);
-    for (const auto& st : stages) add(st->ss);
+    uint64_t state_bytes = basalt::core::conversation_checkpoint_bytes(ss, g);
+    for (const auto& st : stages) state_bytes += basalt::core::conversation_checkpoint_bytes(st->ss, g);
+    if (tp_ss != nullptr) state_bytes += basalt::core::conversation_checkpoint_bytes(*tp_ss, g);
+    if (state_bytes == 0) return;
+    bytes = state_bytes + basalt::core::kRunningHeadBytes;
+    parts.push_back(bytes >= basalt::core::CheckpointBytes::allocator_type::kMinBytes ? bytes : 0);
 }
 
 bool arena_skip(const std::vector<std::string>& shards, const basalt::core::Json& meta, const basalt::core::PackFiles& pack,
@@ -33,6 +32,11 @@ bool arena_skip(const std::vector<std::string>& shards, const basalt::core::Json
     // blocks for them)
     if (const basalt::core::Json* di = meta.get("dense_i8"))
         if (const basalt::core::Json* t = di->get("tensors"))
+            for (const auto& kv : t->members)
+                if (basalt::core::NativeDense::projection_name(kv.first)) skip.insert(kv.first);
+    // the projections the pack holds as dense STQ-Trellis copies are served from those (meta.dense_stq)
+    if (const basalt::core::Json* ds = meta.get("dense_stq"))
+        if (const basalt::core::Json* t = ds->get("tensors"))
             for (const auto& kv : t->members)
                 if (basalt::core::NativeDense::projection_name(kv.first)) skip.insert(kv.first);
     skip.insert("output.weight");

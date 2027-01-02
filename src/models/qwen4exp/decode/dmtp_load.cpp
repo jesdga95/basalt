@@ -313,14 +313,6 @@ bool DmtpDrafter::load(const FileRange& section, const FileRange& vocab, const J
     const auto& host = section.held ? *section.held : local;
     if (host.size() != section.bytes) { err = "dmtp: wrong section size"; return false; }
     bool ok = true;
-    // BF16: the section's bytes, as they are, to the device; rounded: each tensor on its own
-    if (wf == DmtpWeights::Bf16) {
-        w_ = (uint8_t*) dev(section.bytes, ok);
-        if (!ok || cudaMemcpy(w_, host.data(), section.bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
-            err = "dmtp: the weights do not fit on the device";
-            return false;
-        }
-    }
     auto find = [&](const std::string& name, int64_t elems, uint64_t& off) {
         if (!dflash2_span(tens->get(name), (uint64_t) elems * 2, section.bytes, off)) {
             err = "dmtp: tensor " + name + " is missing or has the wrong size";
@@ -332,10 +324,6 @@ bool DmtpDrafter::load(const FileRange& section, const FileRange& vocab, const J
         uint64_t off = 0;
         Mat m;
         if (!find(name, elems, off)) return m;
-        if (w_ != nullptr) {
-            m.w = w_ + off;
-            return m;
-        }
         void* d = dev((size_t) elems * 2, ok);
         if (!ok || cudaMemcpy(d, host.data() + off, (size_t) elems * 2, cudaMemcpyHostToDevice) != cudaSuccess) {
             err = "dmtp: the weights do not fit on the device";
@@ -495,9 +483,11 @@ bool DmtpDrafter::load(const FileRange& section, const FileRange& vocab, const J
             r.k = (uint16_t*) dev((size_t) r.cap * KV * 2, ok);
             r.v = (uint16_t*) dev((size_t) r.cap * KV * 2, ok);
         }
+    const size_t commit_bytes = (size_t) R * N * sizeof(uint16_t);
+    const size_t draft_bytes = wg::act_bytes(std::max({wide, lr, cr, AQ, (int64_t) c_.ff}));
     for (Lane& ln : lane_) {
         ln.taps = (uint16_t*) dev((size_t) R * NT * N * 2, ok);
-        ln.act = dev((size_t) R * NT * N * 2, ok);
+        ln.act = dev(std::max(commit_bytes, draft_bytes), ok);
         ln.ctx = (float*) dev((size_t) R * N * 4, ok);
         ln.kb = (float*) dev((size_t) R * KV * 4, ok);
         ln.vb = (float*) dev((size_t) R * KV * 4, ok);

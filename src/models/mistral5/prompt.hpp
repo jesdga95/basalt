@@ -87,8 +87,9 @@ public:
     /// Before a read of `rows` more rows: the tier lends the room, the buffers (for up to kMaxChunk of them) and the
     /// staging open and the experts' tables are written. Already begun with buffers that wide, it only picks between a routed read
     /// and a pass; after decode windows (windows_ran()) it opens again. A group of pictures asks for pass_chunks streams of that width.
+    /// When full context does not fit in the host-KV stage loan, kv_end sizes a prompt-end fallback loan.
     /// On a memory shortage, restore the tier and set windows for the rest of this read.
-    bool begin(cudaStream_t st, int rows, bool& windows, std::string& err, int pass_chunks = 0);
+    bool begin(cudaStream_t st, int rows, bool& windows, std::string& err, int pass_chunks = 0, int64_t kv_end = 0);
     /// The rows a chunk of the open buffers takes.
     int chunk_rows() const { return rows_; }
     /// A pass: up to pass_cap() chunks of chunk_rows() rows, each with its own streams and rows (use), run block by
@@ -250,6 +251,7 @@ private:
     cudaEvent_t kv_src_ready_ = nullptr, kv_copied_ = nullptr;
     uint8_t* kv_stage_ = nullptr;
     size_t kv_stage_cap_ = 0;
+    bool kv_stage_loan_ = false;   // the tier owns this slice until end() gives back the loan
     int64_t kv_pass_end_ = 0, kv_chunk_end_ = 0, kv_pass_staged_ = 0;
     int kv_pass_layer_ = -1;
     bool kv_copy_pending_ = false;
@@ -368,6 +370,9 @@ private:
     cudaEvent_t pass_ev_[2] = {nullptr, nullptr};   // around a pass's layers,
     bool pass_timed_ = false;                       // whether the first is recorded,
     int pass_rows_ = 0, timed_rows_ = 0;            // its rows so far, and all of them once the second is
+    double pass_copy_ms_ = 0;                       // the link's time an expert in a pass (copy_ms_ is a routed read's), from page-locked memory,
+    cudaEvent_t pass_link_ev_[2] = {nullptr, nullptr};   // around the copies of one of its layers,
+    int pass_link_timed_ = 0, pass_staged_ = 0;     // so many of them, and those of the last pass that was timed
     RoutedChoices choices_;
     int judged_rows_ = -1;                          // routed_pays()'s last answer
     bool judged_ = false;

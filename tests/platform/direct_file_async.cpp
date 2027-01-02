@@ -23,6 +23,7 @@
 #endif
 using basalt::platform::DirectFile;
 using basalt::platform::Completion;
+using basalt::platform::FileCache;
 
 static void check(bool ok, const char* why) { if (!ok) throw std::runtime_error(why); }
 struct FileCloser { void operator()(std::FILE* f) const { std::fclose(f); } };
@@ -186,11 +187,12 @@ static void test_mapped_elsewhere() {
     check(cached.fd >= 0, "cannot open a cached descriptor");
     char head[64];
     check(pread_all(cached.fd, head, sizeof head, page + 5) && head[0] == 'B', "the cached read failed");
-    for (bool mapped : {false, true}) {
+    for (const FileCache cache : {FileCache::Bypass, FileCache::BypassOnLinux, FileCache::Use}) {
         DirectFile f;
         std::string error;
-        call_ok(f.open(fx.name, error, 2, mapped), error, "open beside a mapping");
+        call_ok(f.open(fx.name, error, 2, cache), error, "open beside a mapping");
         check(f.size() == file_bytes, "size mismatch beside a mapping");
+        if (cache == FileCache::Use) check(!f.bypasses_cache(), "a cached open bypasses the cache");
         const unsigned reads = pages + 1 + past_end;   // the short last page, whole pages, then past the end
         std::memset(fx.memory, 0, (size_t) reads * page);
         for (unsigned i = 0; i < reads; ++i) {
@@ -237,7 +239,7 @@ static void test_buffered_waiters() {
     Fixture fx(count, 'w');
     DirectFile f;
     std::string error;
-    call_ok(f.open(fx.name, error, 4, true), error, "open for buffered waiters");
+    call_ok(f.open(fx.name, error, 4, FileCache::Use), error, "open for buffered waiters");
     check(!f.bypasses_cache(), "expected buffered reads");
     std::atomic<unsigned> ready{0};
     Completion results[count]{};
@@ -259,6 +261,76 @@ static void test_buffered_waiters() {
         check(c.tag < count && !seen[c.tag], "buffered waiter got a repeated or invalid tag");
         seen[c.tag] = true;
     }
+}
+
+/// A buffered open takes reads that start, end and land anywhere, and writes nothing around them. An unbuffered open of
+/// the same file rejects every one of them.
+static void test_unaligned_buffered_reads() {
+    using basalt::platform::ReadRequest;
+    const uint32_t page = DirectFile::alignment();
+    constexpr unsigned pages = 8, tail = 123, slot_pages = 5;   // each read gets its own slot of the buffer
+    const uint64_t file_bytes = (uint64_t) pages * page + tail;
+    struct Case { uint64_t offset; uint32_t length, shift; };   // shift: of the destination from a page boundary
+    const Case cases[] = {
+        {0, page, 1},                           // only the destination is unaligned
+        {1, page, 0},                           // only the offset
+        {0, page - 1, 0},                       // only the length
+        {page - 1, 2, page - 1},                // across a page boundary of the file and of the buffer
+        {page + 3584, 2 * page + 513, 3584},    // all three, over several pages
+        {3 * page + 7, 1, 511},
+        {file_bytes - 777, 777, 5},             // up to the end of the file
+        {file_bytes - 50, 100, 9},              // short there
+        {file_bytes + 5, 10, 13},               // past it
+    };
+    constexpr unsigned count = sizeof cases / sizeof cases[0];
+    Fixture fx(count * slot_pages, 0);
+    std::string bytes((size_t) file_bytes, 0);
+    for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = (char) (i * 31 + i / page);
+    {
+        std::ofstream output(fx.name, std::ios::binary | std::ios::trunc);
+        output.write(bytes.data(), (std::streamsize) bytes.size());
+        check((bool) output, "cannot write the test contents");
+    }
+    DirectFile strict, f;
+    std::string error;
+    call_ok(strict.open(fx.name, error, 1), error, "unbuffered open");
+    call_ok(f.open(fx.name, error, 4, FileCache::Use), error, "buffered open");
+    check(strict.bypasses_cache() && strict.needs_alignment(), "an unbuffered open must need alignment");
+    check(!f.bypasses_cache() && !f.needs_alignment(), "a buffered open must not need alignment");
+
+    constexpr char fill = 0x5a;
+    std::memset(fx.memory, fill, (size_t) count * slot_pages * page);
+    ReadRequest reqs[count];
+    for (unsigned i = 0; i < count; ++i) {
+        reqs[i] = ReadRequest{cases[i].offset, fx.at(i * slot_pages + 1) + cases[i].shift, cases[i].length, i};
+        check(strict.submit_batch(&reqs[i], 1, error) == 0, "an unbuffered open accepted an unaligned read");
+    }
+    check(f.submit_batch(reqs, count, error) == count, "a buffered open rejected an unaligned read");
+    bool seen[count]{};
+    for (unsigned got = 0; got < count; ++got) {
+        Completion c;
+        check(f.wait(&c, 1, 5000) == 1 && c.ok, "unaligned read failed");
+        check(c.tag < count && !seen[c.tag], "unaligned read repeated or wrong");
+        seen[c.tag] = true;
+        const Case& r = cases[c.tag];
+        const uint64_t left = r.offset < file_bytes ? file_bytes - r.offset : 0;
+        check(c.bytes == (left < r.length ? left : r.length), "unaligned read has the wrong length");
+        const char* slot = fx.at(c.tag * slot_pages);
+        const char* dst = slot + page + r.shift;
+        check(c.bytes == 0 || std::memcmp(dst, bytes.data() + r.offset, c.bytes) == 0, "unaligned read data mismatch");
+        for (const char* p = slot; p < slot + (size_t) slot_pages * page; ++p)
+            check((p >= dst && p < dst + r.length) || *p == fill, "an unaligned read wrote outside its destination");
+    }
+
+    char byte = 0;
+    error.clear();
+    check(!f.submit(0, nullptr, 1, 0, error) && !error.empty(), "a read into a null buffer accepted");
+    check(!f.submit(0, &byte, 0, 0, error), "an empty read accepted");
+    check(!f.submit(UINT64_MAX, &byte, 1, 0, error) && !f.submit((uint64_t) INT64_MAX, &byte, 1, 0, error),
+          "a read past the largest file offset accepted");
+    check(!f.read_all(1, fx.at(0), page, error), "an unaligned synchronous read accepted");
+    Completion extra;
+    check(f.wait(&extra, 1, 0) == 0, "a rejected read produced a completion");
 }
 
 /// The same descriptor serves concurrent positional reads without mixing offsets, including a short final sector.
@@ -405,6 +477,93 @@ static void test_wait_bounds_and_wakes(unsigned max) {
     Completion extra;
     check(f.wait(&extra, 1, 0) == 0, "extra completion after every one was returned");
     f.close();
+}
+
+#if defined(__linux__)
+// This assertion is opt-in: run the test alone in a cgroup v2 unit with I/O PSI enabled.
+static long long io_full_pressure_us() {
+    std::ifstream cgroup("/proc/self/cgroup");
+    std::string line;
+    while (std::getline(cgroup, line)) {
+        if (!line.starts_with("0::")) continue;
+        std::ifstream pressure("/sys/fs/cgroup" + line.substr(3) + "/io.pressure");
+        while (std::getline(pressure, line)) {
+            if (!line.starts_with("full ")) continue;
+            const auto total = line.find("total=");
+            if (total != std::string::npos) return std::stoll(line.substr(total + 6));
+        }
+    }
+    throw std::runtime_error("cgroup v2 I/O pressure unavailable");
+}
+#endif
+
+static long long test_indefinite_idle_wake(DirectFile& f, bool check_psi) {
+    long long delta = 0;
+#if defined(__linux__)
+    long long before = 0;
+    if (check_psi) before = io_full_pressure_us();
+#endif
+    // The delayed wake must release a waiter that had no read to submit.
+    std::jthread waker([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(check_psi ? 500 : 20));
+        f.wake();
+    });
+    Completion c;
+    check(f.wait(&c, 1, -1) == 1 && c.tag == DirectFile::WAKE_TAG && c.ok && c.bytes == 0,
+          "indefinite idle wake lost or corrupt");
+#if defined(__linux__)
+    if (check_psi) delta = io_full_pressure_us() - before;
+#endif
+    waker.join();
+    check(f.wait(&c, 1, 0) == 0, "extra completion after idle wake");
+    return delta;
+}
+
+/// Idle before and after a burst deep enough to start the read shards; every genuine read still completes.
+static void test_indefinite_idle_after_reads(bool check_psi) {
+    using basalt::platform::ReadRequest;
+    constexpr unsigned pages = 300;
+    const uint32_t page = DirectFile::alignment();
+    Fixture fx(pages, 'k');
+    DirectFile f;
+    std::string error;
+    call_ok(f.open(fx.name, error), error, "open for idle test");
+    const long long before = test_indefinite_idle_wake(f, check_psi);
+    std::memset(fx.memory, 0, (size_t) pages * page);
+    std::vector<ReadRequest> reqs(pages);
+    for (unsigned i = 0; i < pages; ++i)
+        reqs[i] = ReadRequest{(uint64_t) i * page, fx.at(i), page, i};
+    check(f.submit_batch(reqs.data(), reqs.size(), error) == pages, "submit idle-test burst");
+    std::vector<bool> seen(pages, false);
+    unsigned received = 0;
+    while (received < pages) {
+        Completion batch[32];
+        const int n = f.wait(batch, 32, -1);
+        check(n > 0, "indefinite read wait lost a completion");
+        for (int i = 0; i < n; ++i) {
+            const Completion& c = batch[i];
+            check(c.ok && c.bytes == page && c.tag < pages && !seen[c.tag], "wrong read completion");
+            seen[c.tag] = true;
+            ++received;
+            for (unsigned k = 0; k < page; ++k) check(fx.at(c.tag)[k] == 'k', "idle-test read data mismatch");
+        }
+    }
+    const long long after = test_indefinite_idle_wake(f, check_psi);
+    f.close();
+    check(!f.is_open(), "idle test close failed");
+    call_ok(f.open(fx.name, error), error, "idle test reopen");
+    std::memset(fx.at(0), 0, page);
+    call_ok(f.submit(0, fx.at(0), page, 1000, error), error, "idle test submit after reopen");
+    Completion c;
+    check(f.wait(&c, 1, -1) == 1 && c.ok && c.bytes == page && c.tag == 1000, "idle test reopen read failed");
+    for (unsigned k = 0; k < page; ++k) check(fx.at(0)[k] == 'k', "idle test reopen read data mismatch");
+    f.close();
+    if (check_psi) {
+        std::printf("500 ms idle waits, I/O full PSI delta: %lld us before, %lld us after %u reads\n",
+                    before, after, pages);
+        check(before >= 0 && before < 100000 && after >= 0 && after < 100000,
+              "idle wake accounted as I/O stall");
+    }
 }
 
 /// Batch submission past the ring capacity (600 pages), partial validation failure, and immediate wake poll.
@@ -597,6 +756,7 @@ static void test_buffered_fallback_on_tmpfs() {
     check(f.is_open(), "tmpfs DirectFile not open");
     check(f.size() == (uint64_t) pages * page + tail, "tmpfs DirectFile size mismatch");
     if (rejects_direct) check(!f.bypasses_cache(), "tmpfs buffered fallback reported bypasses_cache() == true");
+    check(f.needs_alignment() && !f.submit(1, cleanup.mem, page, 0, error), "tmpfs open accepted an unaligned read");
 
     const unsigned reads = pages + 2;   // full pages, short last page, and one past EOF
     std::memset(cleanup.mem, 0, (size_t) reads * page);
@@ -663,76 +823,4 @@ static void test_failed_read_names_error() {
     f.close();
 }
 
-int main() {
-    const std::string name = temp_path();
-    void* memory = DirectFile::alloc_aligned(4096 * 18);
-    try {
-        check(memory != nullptr, "buffer allocation");
-        {
-            std::ofstream f(name, std::ios::binary);
-            const std::string bytes(4096 * 16 + 17, 'x');
-            f.write(bytes.data(), (std::streamsize) bytes.size());
-            check(f.is_open() && (bool) f, ("cannot write the test file to " + name).c_str());
-        }
-        DirectFile f;
-        std::string error;
-        call_ok(f.open(name, error), error, "open");
-#if defined(__linux__)
-        const auto t_start = std::chrono::steady_clock::now();
-        Completion timed;
-        for (int j = 0; j < 20; ++j) check(f.wait(&timed, 1, 1) == 0, "unexpected completion");
-        const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t_start).count();
-        std::printf("20 idle 1ms waits: %lld us\n", (long long)micros);
-        check(micros >= 18000, "1 ms positive wait behaves as a poll");
-#endif
-        check(!f.submit(1, memory, 4096, 0, error), "unaligned request accepted");
-        for (unsigned i = 0; i < 17; ++i)
-            call_ok(f.submit(i * 4096, static_cast<char*>(memory) + i * 4096, 4096, i, error), error, "submit");
-        std::vector<bool> seen(17);
-        unsigned count = 0;
-        while (count < 17) {
-            Completion c[17]; int n = f.wait(c, 17, 5000);
-            check(n > 0, "completion timeout");
-            for (int i = 0; i < n; ++i) {
-                check(c[i].tag < 17 && !seen[c[i].tag], "wrong or repeated completion");
-                seen[c[i].tag] = true; ++count;
-                check(c[i].ok && c[i].bytes == (c[i].tag == 16 ? 17u : 4096u), "incorrect full/EOF completion");
-                check(static_cast<char*>(memory)[c[i].tag * 4096] == 'x', "read data mismatch");
-            }
-        }
-        std::jthread waker([&] { f.wake(); });
-        Completion c; check(f.wait(&c, 1, 5000) == 1 && c.tag == DirectFile::WAKE_TAG, "wake lost");
-        waker.join();
-        call_ok(f.submit(0, memory, 4096, 99, error), error, "submit before close");
-        f.close(); // Must drain outstanding buffer writes before returning.
-        std::memset(memory, 0, 4096);
-        call_ok(f.open(name, error), error, "reopen");
-        check(f.wait(&c, 1, 0) == 0, "stale completion on reopen");
-        call_ok(f.submit(0, memory, 4096, 100, error), error, "submit after reopen");
-        check(f.wait(&c, 1, 5000) == 1 && c.ok && c.tag == 100, "reopened read failed");
-        f.close();
-        test_bounded_opens();
-        test_mapped_elsewhere();
-        test_failed_read_names_error();
-        test_close_with_reads_in_flight();
-        const unsigned maxes[] = {1u, 2u, 3u, 7u, 17u};   // one slot and a batch across the boundary
-        for (unsigned max : maxes) test_wait_bounds_and_wakes(max);
-        test_submit_batch_and_overflow();
-        test_large_reads_beside_small_ones();
-#if defined(__linux__)
-        test_deep_batch_without_descriptors();
-#endif
-#if defined(_WIN32)
-        test_buffered_waiters();
-        test_unbuffered_descriptor();
-#else
-        test_buffered_fallback_on_tmpfs();
-#endif
-        DirectFile::free_aligned(memory); std::remove(name.c_str());
-        std::cout << "direct_file_async: passed queued/batched reads, short EOF, wake, close drain, reopen, beside a view\n";
-        return 0;
-    } catch (const std::exception& e) {
-        DirectFile::free_aligned(memory); std::remove(name.c_str());
-        std::cerr << e.what() << '\n'; return 1;
-    }
-}
+#include "direct_file_async_main.inc"

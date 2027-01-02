@@ -1,5 +1,6 @@
 #include "models/mistral5/session_internal.hpp"
 
+#include "basalt/core/cuda_error.hpp"
 #include "basalt/core/device_take.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
@@ -16,6 +17,7 @@
 #include "basalt/log.hpp"
 #include "basalt/platform/clock.hpp"
 #include "models/mistral5/prompt.hpp"
+#include "models/mistral5/staged_rows.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -29,6 +31,7 @@ namespace bk = basalt::kernels;
 bool Session::settle_tp2(int64_t pos, std::string& err) {
     if (pos == 0) {
         win_rows_ = 0; mtp_next_ = 0; div_win_ = div_ready_ = false, mtp_exact_ = -1;
+        rec_valid_ = false;   // new conversation: a stale chain record can never authenticate
         const size_t conv_b = (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4;
         m_.tp_worker().run_pair(
             [&] { cudaMemsetAsync(gs_, 0, gs_floats_ * 4, stream_); cudaMemsetAsync(gconv_, 0, conv_b, stream_); },
@@ -141,7 +144,12 @@ bool Session::settle_tp2(int64_t pos, std::string& err) {
                 if (!gr.begin(st, er)) return false;
                 if (!emit_body(rank, er)) { std::string ig; (void) gr.end(st, ig); return false; }
                 return gr.end(st, er);
-            } catch (const std::exception& e) { er = e.what(); return false; }
+            } catch (const std::exception& e) {
+                er = e.what();
+                std::string ig;
+                (void) gr.end(st, ig);   // the direct run below would be recorded, not run
+                return false;
+            }
         };
         core::CapturedGraph gr0, gr1;
         bool cap0 = false, cap1 = false;
@@ -163,22 +171,34 @@ bool Session::settle_tp2(int64_t pos, std::string& err) {
     auto run_settle = [&](int rank, std::string& er) -> bool {
         const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
         Work& rw = rank == 0 ? w_ : r1_.w;
-        if (m > 0) {
-            cudaMemcpyAsync(rw.io, mtp_io, (size_t) 2 * rw.R * sizeof(int32_t), cudaMemcpyHostToDevice, st);
-            cudaEventRecord(mtp_io_ev_[rank][mslot], st);
+        if (m > 0) {   // the body reads rw.io: without this copy it would settle the rows staged last and report success
+            const cudaError_t ce = (cudaError_t) stage_rows(
+                [&] {
+                    return (int) cudaMemcpyAsync(rw.io, mtp_io, (size_t) 2 * rw.R * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+                },
+                [&] { return (int) cudaEventRecord(mtp_io_ev_[rank][mslot], st); },
+                [&] { (void) cudaStreamSynchronize(st); });
+            if (ce != cudaSuccess) {
+                (void) cudaGetLastError();   // reported here: the next window's check must not meet it again
+                er = "staging the MTP rows: " + core::cuda_error_text(ce);
+                return false;
+            }
         }
-        const bk::PdlScope pdl(true, true);
-        if (smode == SMode::Replay) {
-            auto& smap = rank == 0 ? settle_graphs_ : r1_.settle_graphs;
-            return smap.at(skey).launch(st, er);
-        }
-        return emit_body(rank, er);
+        try {
+            const bk::PdlScope pdl(true, true);
+            if (smode == SMode::Replay) {
+                auto& smap = rank == 0 ? settle_graphs_ : r1_.settle_graphs;
+                return smap.at(skey).launch(st, er);
+            }
+            return emit_body(rank, er);
+        } catch (const std::exception& e) { er = e.what(); return false; }
     };
     bool ok0 = false, ok1 = false;
     std::string e0, e1;
     m_.tp_worker().run_pair([&] { ok0 = run_settle(0, e0); }, [&] { ok1 = run_settle(1, e1); });
     if (!ok0 || !ok1) {
         err = !ok0 ? e0 : e1;
+        stale_ = true;   // a card's state may have moved on: settling the same rows again would apply them twice
         return false;
     }
     if (m_.mtp(0)) mtp_next_ = to;

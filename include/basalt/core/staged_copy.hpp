@@ -33,8 +33,12 @@ public:
                  std::string& err);
     /// Waits until every queued copy has landed.
     bool wait(std::string& err);
+    /// Wait even after an earlier failure in a group of copies. Keep the first error.
+    /// An unconfirmed drain ends the engine before the stage returns its buffers.
+    void wait_and_update(bool& ok, std::string& err);
 
 private:
+    bool queue_error(cudaError_t ce, std::string& err);
     bool release();
     int src_dev_ = -1, dst_dev_ = -1;
     size_t piece_ = 0;

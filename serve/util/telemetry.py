@@ -12,6 +12,7 @@ import platform
 import sys
 import threading
 import time
+import weakref
 
 HISTORY = 60
 
@@ -20,14 +21,18 @@ HISTORY = 60
 _nvml_lock = threading.Lock()
 _nvml_lib = None
 _nvml_ready = False
+_nvml_users = 0
 
 
 def _load_nvml():
-    """Load and initialize the NVML shared library once per process; None when unavailable."""
-    global _nvml_lib, _nvml_ready
+    """Acquire a share of one NVML initialization while readers overlap."""
+    global _nvml_lib, _nvml_ready, _nvml_users
     with _nvml_lock:
-        if _nvml_ready:
+        if _nvml_users:
+            _nvml_users += 1
             return _nvml_lib
+        if _nvml_ready and _nvml_lib is None:
+            return None
         names = ["libnvidia-ml.so.1", "libnvidia-ml.so"]
         if sys.platform == "win32":
             # Windows ships NVML as nvml.dll (System32); the .so names never load there, which left
@@ -36,8 +41,8 @@ def _load_nvml():
             nvml_dll = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "System32", "nvml.dll")
             if os.path.exists(nvml_dll):
                 names.insert(0, nvml_dll)
-        lib = None
-        for n in names:
+        lib = _nvml_lib
+        for n in names if lib is None else ():
             try:
                 lib = ctypes.CDLL(n)
                 break
@@ -53,9 +58,20 @@ def _load_nvml():
         except (AttributeError, OSError):
             _nvml_ready = True
             return None
+        _nvml_users = 1
         _nvml_lib = lib
         _nvml_ready = True
         return lib
+
+
+def _release_nvml(lib):
+    global _nvml_users
+    with _nvml_lock:
+        if lib is not _nvml_lib or not _nvml_users:
+            return
+        _nvml_users -= 1
+        if not _nvml_users:
+            lib.nvmlShutdown()
 
 
 class _Nvml:
@@ -74,6 +90,8 @@ class _Nvml:
         self.dev = None
         if self.lib is None:
             return
+        # Short-lived readers in vram.py share this initialization with the sampler.
+        weakref.finalize(self, _release_nvml, self.lib)
         try:
             h = ctypes.c_void_p()
             get = getattr(self.lib, "nvmlDeviceGetHandleByIndex_v2", None) or self.lib.nvmlDeviceGetHandleByIndex
@@ -219,6 +237,9 @@ def machine_cards(factory=gpu_reader) -> list[dict]:
                 return []
         except (AttributeError, OSError):
             return []
+        finally:
+            if lib is not None:
+                _release_nvml(lib)
         numbers = list(range(count.value))
     elif all(x.strip().isascii() and x.strip().isdigit() for x in visible.split(",")):
         numbers = [int(x) for x in visible.split(",")]
@@ -292,38 +313,57 @@ def _r2(v):
 
 
 class Telemetry:
-    def __init__(self, extra=None, gpu_indices=None, gpu_factory=gpu_reader, tick=None):
+    def __init__(self, extra=None, gpu_indices=None, gpu_factory=gpu_reader, tick=None, active_cards=None):
         """`extra()` returns the server's own speeds, recorded each second. `gpu_indices`: the engine's cards
-        (NVML numbering); `gpu_factory(index)` returns a reader with ok(), read(), name() and optionally
+        (NVML numbering), or active_cards() supplies them on each tick; `gpu_factory(index)` returns a reader with ok(), read(), name() and optionally
         driver_version(), cuda_version(). `tick()` runs after each sample (the server's high-water marks)."""
         self.extra, self.tick = extra, tick
-        self.mem_peak: dict[int, int] = {}              # each card's most memory used since the sampler started
+        self.mem_peak: dict[int, int] = {}              # peak for the current residency
         self.lock = threading.Lock()
         self.now: dict = {"gpus": [], "cpu": None, "cpu_cores": None, "ram_used": None, "ram_total": None, "ram_cached": None,
                           "disk_read_mb": None}       # a sample's keys, before the first sample
         self.hist = {k: collections.deque(maxlen=HISTORY) for k in SERIES}
         self.slot_hist = collections.deque(maxlen=HISTORY)     # per sample: each slot's tok/s
-        self.gpus = [(i, g) for i, g in ((i, gpu_factory(i)) for i in dict.fromkeys(gpu_indices or [0])) if g.ok()]
-        self.gpu_hist = {i: {k: collections.deque(maxlen=HISTORY) for k in GPU_SERIES} for i, _ in self.gpus}
+        self.active_cards = active_cards
+        self.gpu_factory = gpu_factory
+        self.gpus = []
+        self.gpu_hist = {}
         try:
             import psutil  # noqa: F401
             self.ps = sys.modules["psutil"]
         except ImportError:
             self.ps = None
         self.fallback = _CpuRamFallback()
-        first = self.gpus[0][1] if self.gpus else None
         self.static = {
-            "gpus": [{"index": i, "name": g.name(), "bus": g.bus_id() if hasattr(g, "bus_id") else None}
-                     for i, g in self.gpus],
             "cpu_name": _cpu_name(),
             "cores": (self.ps.cpu_count(logical=False) if self.ps else None) or None,
             "threads": os.cpu_count(),
-            "driver": first.driver_version() if hasattr(first, "driver_version") else None,
-            "cuda": first.cuda_version() if hasattr(first, "cuda_version") else None,
         }
+        self._set_cards([] if active_cards else (gpu_indices if gpu_indices is not None else [0]))
         self._disk_prev = None
         self._stopped = threading.Event()
         threading.Thread(target=self._loop, daemon=True).start()
+
+    def _set_cards(self, indices):
+        """Only the sampler owns readers. Publish card changes together with their history."""
+        indices = list(dict.fromkeys(indices))
+        if indices == [i for i, _ in self.gpus] and "gpus" in self.static:
+            return
+        old = dict(self.gpus)
+        readers = [(i, old[i] if i in old else self.gpu_factory(i)) for i in indices]
+        readers = [(i, g) for i, g in readers if g.ok()]
+        first = readers[0][1] if readers else None
+        cards = [{"index": i, "name": g.name(), "bus": g.bus_id() if hasattr(g, "bus_id") else None}
+                 for i, g in readers]
+        driver = first.driver_version() if hasattr(first, "driver_version") else None
+        cuda = first.cuda_version() if hasattr(first, "cuda_version") else None
+        with self.lock:
+            self.gpus = readers
+            self.static.update(gpus=cards, driver=driver, cuda=cuda)
+            self.now = {**self.now, "gpus": [g for g in self.now["gpus"] if g["index"] in indices]}
+            self.mem_peak = {i: v for i, v in self.mem_peak.items() if i in indices}
+            self.gpu_hist = {i: self.gpu_hist.get(i) or {k: collections.deque(maxlen=HISTORY) for k in GPU_SERIES}
+                             for i, _ in self.gpus}
 
     def stop(self) -> None:
         """End the sampling thread; the readings taken so far stay readable."""
@@ -399,6 +439,11 @@ class Telemetry:
 
     def _loop(self):
         while not self._stopped.is_set():
+            if self.active_cards:
+                try:
+                    self._set_cards(self.active_cards())
+                except Exception:  # noqa: BLE001 - keep CPU, RAM and disk available if discovery fails
+                    self._set_cards([])
             self.record(self.sample())
             if self.tick:
                 try:
@@ -406,6 +451,8 @@ class Telemetry:
                 except Exception:  # noqa: BLE001 - telemetry must never take the server down
                     pass
             self._stopped.wait(1.0)
+        if self.active_cards:
+            self._set_cards([])
 
     def current(self):
         """The latest readings and machine details, without the chart history."""

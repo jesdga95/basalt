@@ -66,21 +66,39 @@ void Prefill::set_stage(int64_t layer_begin, int64_t layer_end, Prefill* next) {
     }
 }
 
+static bool peer_all_in_place(const core::ModelGeometry& g, const MmqPlan& mp) {
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    if (!lay.native || MMQ_GROUP > mmq::kGatherGroupMax || lay.fmt.size() < (size_t) g.n_layers) return false;
+    bool any = false;
+    for (int64_t l = 0; l < g.n_layers; ++l) {
+        if ((size_t) l >= mp.layer.size() || !mp.layer[(size_t) l]) continue;
+        any = true;
+        const auto& f = lay.fmt[(size_t) l];
+        const int ut = f.up_type >= 0 ? f.up_type : f.gu_type;
+        if (mmq::read_past_bytes(f.gu_type, g.n_embd) != 0 ||
+            mmq::read_past_bytes(ut, g.n_embd) != 0 ||
+            mmq::read_past_bytes(f.d_type, g.n_ff) != 0)
+            return false;
+    }
+    return any;
+}
+
 // The peer card's prompt buffers for routed-only chunks of up to `Tp` tokens in launches of up to `G` rows: the shared
 // transport's dimensions, in one place so that the tier's reserve and the allocation count the same bytes.
 static PeerShare::Dims share_dims(const core::ModelGeometry& g, int64_t Tp, int64_t G, const MmqPlan& mp) {
+    const bool zc = peer_all_in_place(g, mp);
     PeerShare::Dims d;
     d.n_embd = g.n_embd;
     d.n_ff = g.n_ff;
-    d.group_bytes = peer_down_at(mp) + MMQ_GROUP * mp.d_max + MMQ_TAIL + MMQ_SCALES;
+    d.group_bytes = zc ? MMQ_SCALES : (peer_down_at(mp) + MMQ_GROUP * mp.d_max + MMQ_TAIL + MMQ_SCALES);
     d.act_bytes = mmq::q8_bytes(Tp, g.n_embd);
     d.max_tokens = (int) Tp;
     d.max_rows = Tp * g.n_expert_used;   // no row cap: only the row tables grow with it
     d.n_expert = (int) g.n_expert;
     d.launch_experts = MMQ_GROUP;
     d.launch_rows = G;
-    // one group buffer, as many as its own gathers had: the group's gather follows the last group's products
-    d.stage_bufs = 1;
+    // In-place layers only stage the 16-byte scale tails per expert, so two buffers overlap point_group with MMQ.
+    d.stage_bufs = zc ? 2 : 1;
     d.bufs = 2;
     d.reduce_tokens = (int) Tp;
     return d;
@@ -110,7 +128,7 @@ bool Prefill::set_peer(core::PeerExperts* peer, std::string& err, PeerOptions op
     if (peer == nullptr || !peer->valid()) { m.pp.reset(); return true; }
     if (!mmq_plan().any) {
         m.pp.reset();
-        if (mmq_plan().mx8_any) return true;   // MXFP8 runs on CUDA0, reading peer/RAM blobs via staging
+        if (mmq_plan().mx8_any || mmq_plan().stq_any) return true;   // MXFP8 / STQ-PAIR1 run on CUDA0, reading peer/RAM blobs via staging
         err = "prefill peer: needs the MMQ prompt path";
         return false;
     }

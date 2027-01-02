@@ -1,9 +1,11 @@
 // src/artifact/gguf_file.cpp - the GGUF v3 reader: type names, block geometry, the header's values, the tensor directory.
 #include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/platform/file.hpp"
 #include "basalt/artifact/gguf_split.hpp"
 
 #include <algorithm>
 #include <limits>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <utility>
@@ -422,13 +424,22 @@ MetaValue read_value(Cursor& c, MetaType t, int depth) {
     return v;
 }
 
-std::map<std::string, std::shared_ptr<const VirtualGguf>>& gguf_virtual_registry() {
-    static std::map<std::string, std::shared_ptr<const VirtualGguf>> r;
+namespace {
+
+std::mutex virtual_gguf_mutex;
+
+auto& gguf_virtual_registry() {
+    static std::multimap<std::string, std::weak_ptr<const VirtualGguf>> r;
     return r;
 }
 
-void gguf_register_virtual(const std::string& path, std::shared_ptr<const VirtualGguf> v) {
-    gguf_virtual_registry()[path] = std::move(v);
+}  // namespace
+
+void gguf_register_virtual(const std::string& path, const std::shared_ptr<const VirtualGguf>& v) {
+    const std::lock_guard<std::mutex> lock(virtual_gguf_mutex);
+    auto& registry = gguf_virtual_registry();
+    std::erase_if(registry, [](const auto& entry) { return entry.second.expired(); });
+    registry.emplace(path, v);
 }
 
 GgufFile::GgufFile(const std::string& path) : path_(path) {
@@ -465,10 +476,18 @@ void GgufFile::open() {
     // A read-only view: the pages are the cache manager's or page cache's, demand faulted, and nothing here writes
     // to them.
     std::string why;
-    const auto& reg = gguf_virtual_registry();
-    const auto it = range_bytes_ ? reg.end() : reg.find(path_);
-    const bool is_virtual = it != reg.end();
-    auto m = platform::MappedFile::open_ro(is_virtual && !it->second->data_path.empty() ? it->second->data_path : path_, &why);
+    std::shared_ptr<const VirtualGguf> view;
+    if (!range_bytes_) {
+        const std::lock_guard<std::mutex> lock(virtual_gguf_mutex);
+        const auto& registry = gguf_virtual_registry();
+        // A temporary registration shadows an older pack only while its owner is alive.
+        auto [first, last] = registry.equal_range(path_);
+        while (last != first && !view) view = (--last)->second.lock();
+    }
+    const std::string& data_path = view && !view->data_path.empty() ? view->data_path : path_;
+    if (view) file_ = view->file;
+    auto m = file_ ? platform::MappedFile::open_ro_fd(file_->fd(), data_path, &why)
+                   : platform::MappedFile::open_ro(data_path, &why);
     if (!m) throw std::runtime_error(why);
     map_ = std::move(*m);
     base_ = map_.data();
@@ -480,10 +499,10 @@ void GgufFile::open() {
         parse();
         return;
     }
-    if (is_virtual) {
+    if (view) {
         virtual_ = true;
-        meta_ = it->second->meta;
-        tensors_ = it->second->tensors;
+        meta_ = view->meta;
+        tensors_ = view->tensors;
         version_ = 3;
         data_start_ = 0;
         alignment_ = 1;

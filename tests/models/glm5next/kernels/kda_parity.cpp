@@ -62,6 +62,9 @@ float* d_alloc(size_t bytes) {
     return (float*) p;
 }
 
+// The larger one; a NaN stays (fmax would drop it).
+float worse(float a, float b) { return b > a || std::isnan(b) ? b : a; }
+
 }  // namespace
 
 int main() {
@@ -127,8 +130,8 @@ int main() {
             cudaMemcpy(out_gpu.data(), d_out, n_v * 4, cudaMemcpyDeviceToHost);
             cudaMemcpy(state.data(), d_state, n_state * 4, cudaMemcpyDeviceToHost);
             oracle_step(state_cpu, sq, sk, sv, sg, sb, out_cpu, kHeads, kDk, kDv);
-            for (size_t i = 0; i < n_v; ++i) worst = std::fmax(worst, std::fabs(out_gpu[i] - out_cpu[i]));
-            for (size_t i = 0; i < n_state; ++i) worst = std::fmax(worst, std::fabs(state[i] - state_cpu[i]));
+            for (size_t i = 0; i < n_v; ++i) worst = worse(worst, std::fabs(out_gpu[i] - out_cpu[i]));
+            for (size_t i = 0; i < n_state; ++i) worst = worse(worst, std::fabs(state[i] - state_cpu[i]));
         }
         std::printf("dk=%d dv=%d: max |gpu - oracle| = %.3e\n", kDk, kDv, worst);
         if (worst >= 1e-4f) {

@@ -29,8 +29,19 @@ from serve.service_turn import ServiceTurn
 from serve.service_finish import ServiceFinish
 
 
-# the parser's states while no block, or message, of the reply is open yet: thinking may still come first
-UNOPENED = ("between", "header")
+# the parser's states while no block, or message, of the reply is open yet: thinking may still come first.
+# "content" is one of them for a dialect that stays there until the model opens thinking.
+UNOPENED = ("between", "content", "header")
+
+
+def still_thinking(state: str, thinking: bool, thinking_n: int, answered: bool) -> bool:
+    """Whether a thinking reply is still in its thinking. After thinking has been written, "content" is the answer."""
+    if state == "reasoning":
+        return True
+    if not (thinking and not answered and state in UNOPENED):
+        return False
+    return state != "content" or not thinking_n
+
 
 # diagnostics, off unless the server flag sets them
 DEBUG = False            # --debug: one line per request plus the raw model text
@@ -47,6 +58,16 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
         self.history = primary.history
         self.monitor = primary.monitor
         self.request_ctx = primary.request_ctx
+
+    def _stream_tool_args_enabled(self, sampling) -> bool:
+        value = (sampling or {}).get("stream_tool_args")
+        if value is not None and not isinstance(value, bool):
+            with self.status_lock:
+                if not getattr(self, "_stream_tool_args_warning_emitted", False):
+                    print(f"[server] warning: stream_tool_args must be a boolean, got {value!r}; "
+                          "using buffered tool arguments", flush=True)
+                    self._stream_tool_args_warning_emitted = True
+        return value is True
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None, session=None,
             live=None, stream_tools: bool = True, pin_session: bool = False, on_taken=None) -> Iterator[tuple[str, object]]:
@@ -74,6 +95,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
         budget_req = sampling
         budget_ready = False
         sampling = self.with_defaults(sampling)
+        stream_tool_args = (self._stream_tool_args_enabled(sampling) and stream_tools
+                            and bool((sampling or {}).get("stream")))
         # A request that runs its thinking at its own temperature needs the tag that ends it: the engine reads the
         # reply's picks, so the serve sends the token id, or the ordinary tokens that spell it. Apply the model and
         # launch defaults first so they get the same IDs as an explicit request.
@@ -86,6 +109,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                 if 1 < len(seq) <= 4:
                     sampling["think_close_seq"] = ",".join(str(i) for i in seq)
         parser = self.dialect.parser_for_prompt(ids, self.tok, thinking, tools, stream_tools=stream_tools, grammar=spec)
+        self.dialect.configure_streaming(parser, stream_tool_args=stream_tool_args)
         if force and hasattr(parser, "set_forced_opening"):
             parser.set_forced_opening(force)
         parallel = (sampling or {}).get("parallel_tool_calls") is not False
@@ -385,7 +409,9 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                     if (not closed_early
                                             and (can_close_thinking(parser, detok)
                                                  or (self.dialect.closes_message_for_call
-                                                     and parser.state == "reasoning" and not detok.pending()))):
+                                                     and (parser.state == "reasoning"
+                                                          or getattr(parser, "continues_reasoning", lambda: False)())
+                                                     and not detok.pending()))):
                                         n -= 1              # the end token is not part of the reply
                                         ended_thinking = True
                                         break
@@ -437,8 +463,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                         continue
                                     if not (live is not None and live.answer_now.is_set()):
                                         think_stagnated = watch.stagnated(piece, True, self.thinking_max_codeblocks)
-                                        if not ((self.thinking_loop_tokens and watch.run_n >= self.thinking_loop_tokens)
-                                                or think_stagnated):
+                                        if not (watch.looping(self.thinking_loop_tokens) or think_stagnated):
                                             pending_pieces.append(piece)
                                             continue
                                 raw_piece = piece
@@ -500,10 +525,10 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                 if think_stagnated is None:
                                     think_stagnated = watch.stagnated(raw_piece, parser.state == "reasoning",
                                                                       self.thinking_max_codeblocks)
-                                if (((self.thinking_loop_tokens and watch.run_n >= self.thinking_loop_tokens) or think_stagnated)
-                                        and can_close_thinking(parser, detok)):
+                                think_looped = watch.looping(self.thinking_loop_tokens) or think_stagnated
+                                if think_looped and can_close_thinking(parser, detok):
                                     wrap = looped = True
-                                    loop_reason = think_stagnated or f"repeated one token {watch.run_n} times"
+                                    loop_reason = think_looped
                                     watch.reset_fences()
                                     break
                                 if reopen_force:
@@ -553,9 +578,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                         if wrap:
                                             break
                                 if live is not None:
-                                    live.state = "thinking" if (
-                                        parser.state == "reasoning"
-                                        or (thinking and parser.state in UNOPENED and not answered)) else "answering"
+                                    live.state = "thinking" if still_thinking(
+                                        parser.state, thinking, thinking_n, answered) else "answering"
                                     if live.answer_now.is_set() and parser.state == "reasoning":
                                         if soft is not None:
                                             soft.set()      # the close follows the engine's last token
@@ -696,6 +720,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                     else:
                                         prompt = prompt + seg + extra
                                     parser = self.dialect.parser(thinking if rewrite else False, tools, stream_tools=stream_tools)
+                                    self.dialect.configure_streaming(parser, stream_tool_args=stream_tool_args)
                                     detok, tail = Detokenizer(self.tok, self.marks), ""
                                     if not rewrite:    # the markup note already closed the thinking block
                                         closed_early, force, budget = True, None, None
@@ -744,9 +769,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                         if ended_thinking or wrap:
                             sampling = self._ban_reasoning(sampling)
                         if live is not None:
-                            live.state = "thinking" if (
-                                parser.state == "reasoning"
-                                or (thinking and parser.state in UNOPENED and not answered)) else "answering"
+                            live.state = "thinking" if still_thinking(
+                                parser.state, thinking, thinking_n, answered) else "answering"
                         if stops is not None and stops.hit is not None:
                             finish = "stop"
                             break

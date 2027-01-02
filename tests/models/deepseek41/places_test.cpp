@@ -1,6 +1,7 @@
 // tests/models/deepseek41/places_test.cpp - the places an adapter may change in a DeepSeek 4.1 model: each at the index the engine
 // looks it up by, under the names files use; and what a prompt without one takes. No device.
 #include "models/deepseek41/attn_batch.hpp"
+#include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/pack.hpp"
 #include "models/deepseek41/places.hpp"
 
@@ -40,8 +41,18 @@ int main() {
     check(is(1, At::Engram, 6144, 25600, "engram_kv.weight", "engram.wkv") && at(0, At::Engram).gguf.empty(), "the Engram projection, on its layers only");
     check(is(2, At::OutAfter, 5120, 5120, "attn_output_b.output", "") && is(2, At::DownAfter, 5120, 5120, "ffn_down_shexp.output", ""), "the steps on outputs");
     check(at(1, At::Stream).kind == basalt::adapter::Place::Kind::Residual && at(1, At::Stream).in == 5120, "the residual streams");
-    check(names.count("blk.0.ffn_down_exps.weight") == 0, "no routed expert");
+    check(is(0, At::ExpertDown, 2304, 5120, "ffn_down_exps.weight", "mlp.experts.down_proj") &&
+              at(0, At::ExpertDown).experts == 384 && names.count("layers.0.ffn.experts.w2") == 1 &&
+              names.count("blk.0.ffn_gate_exps.weight") == 0 && names.count("blk.0.ffn_up_exps.weight") == 0,
+          "the routed experts' down projection only");
     check(attn_batch_fixed_bytes(CacheFormat::Fp8, 16) > attn_batch_fixed_bytes(CacheFormat::Fp8, 0), "only an adapter adds to a prompt's scratch");
+    check(ctxp::graph_use_node_priority(true, 1, false), "single-token non-reproducible head graph keeps node priority");
+    check(!ctxp::graph_use_node_priority(true, 2, false) && !ctxp::graph_use_node_priority(true, 8, false),
+          "multi-token verify head graphs use uniform launch priority");
+    check(!ctxp::graph_use_node_priority(true, 1, true) && !ctxp::graph_use_node_priority(true, 8, true),
+          "reproducible mode disables graph node priority");
+    check(!ctxp::graph_use_node_priority(false, 1, false) && !ctxp::graph_use_node_priority(false, 8, false),
+          "tail graphs always use uniform launch priority");
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }
