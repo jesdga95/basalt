@@ -74,8 +74,81 @@ class VramQueue(Slots):
             finally:
                 resume.set()
                 second.join(5)
-        self.assertEqual(first["reserve_mib"], 512)
+        self.assertEqual((first["status"], first["reserve_mib"]), ("pending", 512))
+        self.assertIsNone(self.svc.vram_worker)
         self.assertEqual(errors, ["below floor"])
+
+    def test_completed_replacement_is_not_the_first_posts_result(self):
+        apply = self.svc._apply_vram
+
+        def replace(wait, job):
+            if job["reserve_mib"] == 512:
+                self.assertEqual(self.svc.vram(1024)["status"], "ok")
+            return apply(wait, job)
+
+        with mock.patch.object(self.svc, "_apply_vram", replace):
+            first = self.svc.vram(512)
+        self.assertEqual((first["status"], first["reserve_mib"]), ("pending", 512))
+        self.assertEqual(self.seen, [1024])
+        self.assertIsNone(self.svc.vram_worker)
+
+    def test_stopped_service_rejects_idle_and_busy_resizes(self):
+        self.svc.stop()
+        with self.assertRaises(EngineDied):
+            self.svc.vram(512)
+        with self.svc.fifo, self.assertRaises(EngineDied):
+            self.svc.vram(1024)
+        self.assertEqual(self.seen, [])
+        self.assertIsNone(self.svc.vram_state()["pending"])
+
+    def test_shutdown_during_busy_attempt_retires_job(self):
+        apply = self.svc._apply_vram
+
+        def stopping(wait, job):
+            result = apply(wait, job)
+            self.svc.stop()
+            return result
+
+        with self.svc.fifo, mock.patch.object(self.svc, "_apply_vram", stopping), self.assertRaises(EngineDied):
+            self.svc.vram(512)
+        self.assertIsNone(self.svc.vram_state()["pending"])
+        self.assertIsNone(self.svc.vram_worker)
+
+    def test_worker_drains_replacement_after_unexpected_engine_error(self):
+        resize = self.engine.vram
+        replies = []
+
+        def fail_first(reserve):
+            if reserve == 512:
+                replies.append(self.svc.vram(1024))
+                raise OSError("engine pipe closed")
+            return resize(reserve)
+
+        self.svc.vram_worker = threading.current_thread()
+        self.svc.vram_queued = {"reserve_mib": 512}
+        with mock.patch.object(self.engine, "vram", fail_first):
+            self.svc._vram_worker()
+        self.assertEqual(replies[0]["status"], "pending")
+        self.assertEqual(self.seen, [1024])
+        self.assertIsNone(self.svc.vram_state()["pending"])
+        self.assertIsNone(self.svc.vram_worker)
+
+    def test_exiting_worker_leaves_new_worker_in_place(self):
+        cv = self.svc.vram_cv
+        successor = threading.Thread()
+        self.svc.vram_worker = threading.current_thread()
+
+        def release(*args):
+            cv.release()
+            if guard.__exit__.call_count == 1:
+                with cv:
+                    self.svc.vram_worker = successor
+
+        with mock.patch.object(self.svc, "vram_cv", wraps=cv) as guard:
+            guard.__enter__.side_effect = cv.acquire
+            guard.__exit__.side_effect = release
+            self.svc._vram_worker()
+        self.assertIs(self.svc.vram_worker, successor)
 
     def test_completed_job_is_gone_at_fifo_release(self):
         fifo = self.svc.fifo

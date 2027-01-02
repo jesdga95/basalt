@@ -91,7 +91,10 @@ class ServiceLoad:
 
     def stop(self):
         """Shutdown has begun: a request still in flight no longer restarts the engine."""
-        self.stopping.set()
+        with self.vram_cv:
+            self.stopping.set()
+            self.vram_queued = None
+            self.vram_cv.notify_all()
 
     def load_progress(self) -> dict | None:
         """The running load: {"kind": "weights" | "wake", and for weights "percent", "gib"} from the engine's log, else None."""
@@ -225,6 +228,8 @@ class ServiceLoad:
             raise ValueError("this engine cannot resize its VRAM use")
         mine = {"reserve_mib": reserve_mib}
         with self.vram_cv:
+            if self.stopping.is_set():
+                raise EngineDied("the server is stopping")
             replaced = self.vram_queued is not None
             self.vram_queued = mine
         out = self._apply_vram(0, mine)
@@ -316,7 +321,7 @@ class ServiceLoad:
                 try:
                     if self._apply_vram(0.2) is None:
                         time.sleep(0.05)
-                except (ValueError, EngineDied) as e:
+                except Exception as e:  # _apply_vram retired the failed job, but a replacement may be waiting
                     print(f"[server] warning: queued VRAM reserve not applied ({e})", flush=True)
         finally:
             with self.vram_cv:
