@@ -424,7 +424,7 @@ Flow Request::restore() {
         bool admitted = runtime_.capture_admit_reclaiming(need, floor, "a disk read", &why);
         if (!admitted && why.check != basalt::core::AdmitCheck::NoTelemetry && runtime_.conversations &&
             (runtime_.conversations->retained_bytes() > 0 || runtime_.conversations->prefault_bytes() > 0)) {
-            runtime_.conversations->limit_reuse(0);
+            runtime_.conversations->drop_retained();
             runtime_.shed_park_pool();
             admitted = runtime_.capture_admit_reclaiming(need, floor, "a disk read", &why);
         }
@@ -543,8 +543,10 @@ Flow Request::restore() {
             // is then read back from RAM or disk), or the request waits. One more try then, from wherever the start is held now.
             const bool was_admitted = room_admitted_;
             if (!was_admitted) {
-                runtime_.limit_disk_prefix(std::max(slot_b, 0), 0);
-                runtime_.slot_session(std::max(slot_b, 0)).kv_trim(0);
+                auto& dest = runtime_.slot_session(slot_b);
+                if (runtime_.conversations) runtime_.conversations->limit_reuse(0, &dest);
+                runtime_.limit_disk_prefix(slot_b, 0);
+                dest.kv_trim(0);
                 runtime_.park_keep = -1;
                 admit_reused_ = slot_tokens;
                 if (const Flow flow = admit_room(); flow != Flow::proceed) return flow;
@@ -645,6 +647,8 @@ Flow Request::restore() {
         admit_reused_ = resume;
         if (const Flow flow = admit_room(); flow != Flow::proceed) {
             if (slot_source >= 0) {
+                if (runtime_.conversations)
+                    runtime_.conversations->limit_reuse(0, &runtime_.slot_session(std::max(slot_b, 0)));
                 runtime_.limit_disk_prefix(std::max(slot_b, 0), 0);
                 runtime_.slot_session(std::max(slot_b, 0)).kv_trim(0);
                 runtime_.live.clear();
@@ -748,7 +752,6 @@ Flow Request::restore() {
     // came, reasoning and all) leaves the anchor where the run began; any other starts a run at its own turn end
     turn_anchor = !from_live || resume == 0 || (slot_source >= 0 && slot_ck != nullptr);
     read_from = resume;
-    drop_stale_reuse();   // another session may have overwritten the cells since
     runtime_.conversations->limit_reuse(read_from, &runtime_.slot_session(std::max(slot_b, 0)));
     runtime_.limit_disk_prefix(std::max(slot_b, 0), read_from);
     runtime_.pp_total = n;
