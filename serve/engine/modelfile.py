@@ -122,7 +122,11 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
            "arch": (meta.get("gguf_kv") or {}).get("general.architecture"),
            "chat_protocol": chat_protocol(meta.get("gguf_kv") or {}), "log": str(cdir / "engine.log"),
            "tokenizer": tokenizer_files(mf)}
-    if vision and (dialect := dialect_for(cfg["arch"])).in_engine_vision:
+    # An explicit vision-exe names a sidecar encoder even for a dialect whose main engine encodes in-engine:
+    # the TP2 glimmer engine swallows --vision (no encoder inside it), its pictures go through the separate
+    # vision sidecar binary, which speaks the same ENC/OK protocol as the in-engine encoder.
+    sidecar_asked = bool(vision) and vision != "dynamic" and bool(spec.vision_exe)
+    if vision and (dialect := dialect_for(cfg["arch"])).in_engine_vision and not sidecar_asked:
         if vision != "dynamic":
             raise ValueError(f"this model's images are encoded in the engine: --vision dynamic, not {vision}")
         if dialect.vision_layers_key:
