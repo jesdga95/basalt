@@ -41,6 +41,7 @@ int main() {
     check(is(1, At::Engram, 6144, 25600, "engram_kv.weight", "engram.wkv") && at(0, At::Engram).gguf.empty(), "the Engram projection, on its layers only");
     check(is(2, At::OutAfter, 5120, 5120, "attn_output_b.output", "") && is(2, At::DownAfter, 5120, 5120, "ffn_down_shexp.output", ""), "the steps on outputs");
     check(at(1, At::Stream).kind == basalt::adapter::Place::Kind::Residual && at(1, At::Stream).in == 5120, "the residual streams");
+    check(at(1, At::StreamJoint).kind == basalt::adapter::Place::Kind::Residual && at(1, At::StreamJoint).in == 4 * 5120 && at(1, At::StreamJoint).out == 4 * 5120, "the joint 4-stream residual");
     check(is(0, At::ExpertDown, 2304, 5120, "ffn_down_exps.weight", "mlp.experts.down_proj") &&
               at(0, At::ExpertDown).experts == 384 && names.count("layers.0.ffn.experts.w2") == 1 &&
               names.count("blk.0.ffn_gate_exps.weight") == 0 && names.count("blk.0.ffn_up_exps.weight") == 0,

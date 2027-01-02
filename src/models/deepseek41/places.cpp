@@ -3,6 +3,7 @@
 
 #include "basalt/models/deepseek41/attn.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
+#include "basalt/models/deepseek41/kernels.hpp"
 #include "models/deepseek41/pack.hpp"
 
 #include <algorithm>
@@ -39,6 +40,9 @@ adapter::Places adapter_places(const Geometry& g, const std::vector<int>& engram
         Place& s = p.list[(size_t) place_of(l, At::Stream)];
         s.kind = Place::Kind::Residual;
         s.in = s.out = E;
+        Place& sj = p.list[(size_t) place_of(l, At::StreamJoint)];
+        sj.kind = Place::Kind::Residual;
+        sj.in = sj.out = kHcMult * E;
     }
     for (size_t i = 0; i < p.list.size(); ++i) p.list[i].layer = (int) i / (int) At::kCount;
     return p;

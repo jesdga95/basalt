@@ -322,9 +322,13 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(w.looping(256), "")
 
     def test_the_loop_safeguard_can_be_turned_off(self):
+        from unittest.mock import patch
+        from serve.service_think import ThinkWatch
         self.svc.thinking_loop_tokens = 0
         self.engine.THOUGHT = "Let me see. " + "0" * 400
-        code, b = self.openai(max_tokens=2000)
+        with patch.object(ThinkWatch, "token") as record:
+            code, b = self.openai(max_tokens=2000)
+        record.assert_not_called()
         self.assertEqual(code, 200, b)
         self.assertEqual(b["choices"][0]["message"]["reasoning_content"], self.engine.THOUGHT)
         self.assertEqual(len(self.engine.prompts), 1)
