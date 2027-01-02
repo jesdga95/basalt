@@ -31,11 +31,12 @@ void SuffixDrafter::reset() {
 }
 
 void SuffixDrafter::clear_history(size_t next_tokens) {
+    // Release on reset or two short histories in a row. One short turn between long ones should not
+    // force a full rehash on the next long prompt.
+    const bool release = !next_tokens || (next_tokens <= kFirstCap && hist_.size() <= kFirstCap);
     hist_.clear();
     older_.clear();
-    // A history that outgrew these tables releases them on reset instead of holding them for a smaller one.
-    // Keep the index for another long prompt so append need not repeatedly grow and rehash it.
-    if (next_tokens <= kFirstCap && mask_ + 1 > 4 * kFirstCap) {
+    if (release && mask_ + 1 > 4 * kFirstCap) {
         std::vector<Slot>(kFirstCap).swap(table_);
         std::vector<Slot>(kFirstCap).swap(long_);
         std::vector<uint32_t>().swap(dirty_);

@@ -345,6 +345,16 @@ void unit_tests() {
         const int count = big.propose(16, reused);
         check(count > 0 && count == reference.propose(16, rebuilt) && std::equal(reused, reused + count, rebuilt),
               "a long replacement proposes the same tokens with reused and fresh tables");
+        auto mixed = big;
+        for (int offset : {1, 2}) {
+            const auto* short_doc = replacement.data() + offset;
+            mixed.sync(short_doc, 8192);
+            SuffixDrafter short_ref;
+            short_ref.sync(short_doc, 8192);
+            const int n = mixed.propose(16, reused);
+            check(n > 0 && n == short_ref.propose(16, rebuilt) && std::equal(reused, reused + n, rebuilt),
+                  "both short replacements after a long history match a fresh index");
+        }
         big.reset();
         check(big.size() == 0 && big.last_match() == 0, "a reset after a large history leaves size and match at zero");
         SuffixDrafter fresh;
