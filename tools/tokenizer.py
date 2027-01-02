@@ -142,9 +142,11 @@ class Tokenizer:
             parts = m.split(" ")
             if len(parts) != 2:
                 raise ValueError("merge %d is not a pair: %r" % (i, m))
-            if parts[0] not in self.ids or parts[1] not in self.ids:
+            left, right = self.ids.get(parts[0]), self.ids.get(parts[1])
+            if left is None or right is None:
                 raise ValueError("merge %d names a token outside the vocabulary: %r" % (i, m))
-            self.ranks[(parts[0], parts[1])] = i
+            # Keep the vocabulary strings alive in the keys instead of two split strings per merge.
+            self.ranks[(tokens[left], tokens[right])] = i
         if pre not in PRE_PATTERNS and pre not in QWEN_PRES:
             print("tokenizer: unknown tokenizer.ggml.pre %r, splitting text as Qwen3.5 does; token ids may differ "
                   "from the model's" % pre, file=sys.stderr)

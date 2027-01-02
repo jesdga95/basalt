@@ -74,6 +74,23 @@ def make(tokens, merges, types, cap=None):
     return tk
 
 
+class MergeRanks(unittest.TestCase):
+    def test_merge_keys_share_the_vocabulary_strings(self):
+        tokens = ["alpha", "beta", "gamma", "世界"]
+        tk = T.Tokenizer(tokens, ["alpha beta", "beta gamma", "alpha 世界", "alpha beta"])
+        self.assertEqual(tk.ranks, {("alpha", "beta"): 3, ("beta", "gamma"): 1, ("alpha", "世界"): 2})
+        for left, right in tk.ranks:
+            self.assertIs(left, tokens[tk.ids[left]])
+            self.assertIs(right, tokens[tk.ids[right]])
+
+    def test_bad_merge_still_reports_its_position(self):
+        for bad in ("alpha missing", "missing beta"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "merge 1 names a token outside"):
+                T.Tokenizer(["alpha", "beta"], ["alpha beta", bad])
+        with self.assertRaisesRegex(ValueError, "merge 0 is not a pair"):
+            T.Tokenizer(["alpha", "beta"], ["alpha  beta"])
+
+
 class PieceMemo(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
