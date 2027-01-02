@@ -101,6 +101,19 @@ void Session::drop_row0() {
         for (ngram::PleReader::Ticket& t : reads) finish_read(t);
 }
 
+// Speculative lookahead count for layer `il + 1`: non-zero only when the next layer is on the same card and has
+// disk-backed experts eligible for RAM prefetch (zero overhead and unchanged CUDA graph when file_frac == 0).
+int Session::lookahead_count(int il, int T) const {
+    if (il + 1 >= g_.n_layers || m_.card_of(il + 1) != card_ || !ops_) return 0;
+    std::string e;
+    const core::ExpertTier* tier = ops_->expert_tier(e);
+    if (!tier || !tier->has_file_experts(il + 1 - m_.tier_lo(card_))) return 0;
+    // Top-k mean margin gate admits at most n_used - 1 ranks per token (1..2 on flat tokens, 5..6 on sharp ones); cap at 8.
+    int k_ahead = std::clamp(g_.n_used - 1, 1, 8);
+    if (lossy_ && lossy_->route_tail_skip() > 0) k_ahead = std::min(k_ahead, lossy_->route_tail_skip());
+    return T * k_ahead;
+}
+
 // The layer's work up to the router and the expert inputs' copy to the host, optionally behind the previous
 // layer's tail. Everything here is capturable: positions are read from device memory.
 bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool with_prev_tail, int T) {
@@ -189,7 +202,16 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
         if (!ops_->stage_rows(T, normed_, row_st_, err_)) return false;
         DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
     }
-    route_tokens(m_, il, normed_, wf(il, "exp_probs_b.bias"), T, ra, rlogits_, ids_, rw_, st);
+    const int n_ahead = lookahead_count(il, T);
+    if (n_ahead > 0) {
+        const int k_ahead = n_ahead / T;
+        route_tokens_with_lookahead(m_, il, il + 1, normed_, wf(il, "exp_probs_b.bias"),
+                                    wf(il + 1, "exp_probs_b.bias"), T, ra, k_ahead,
+                                    rlogits_, rlogits_ + (size_t) g_.n_expert * T,
+                                    ids_, ids_ + (size_t) T * g_.n_used, rw_, st);
+    } else {
+        route_tokens(m_, il, normed_, wf(il, "exp_probs_b.bias"), T, ra, rlogits_, ids_, rw_, st);
+    }
     if (lossy_ && lossy_->route_tail_skip() > 0)
         kernels::route_tail_skip(ids_, rw_, ra.held, T * g_.n_used, g_.n_used, lossy_->route_tail_skip(), g_.n_expert,
                                  lossy_->route_counts(), st, lossy_->route_file_frac());
@@ -197,7 +219,8 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     dump("ffn_moe_topk", il, pos, ids_, (size_t) g_.n_used * sizeof(int32_t));
     dump("ffn_moe_weights_scaled", il, pos, rw_, (size_t) g_.n_used * sizeof(float));
     DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
-    ops_->stage_ids(T, ids_, st);
+    if (n_ahead > 0) ops_->stage_ids_with_ahead(T, ids_, n_ahead, st);
+    else ops_->stage_ids(T, ids_, st);
     // it needs no routing: it runs while the host finds the routed experts' places; coef_f is only read by the tail
     if (fused_) {
         const bool ok = T == 1 ? ops_->shared_expert(il, normed_, sh_out_, st, err_)
@@ -413,6 +436,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
             if (!enqueue_head(il, pos, token, st, false)) return false;
             if (!en.layers.empty() && il == en.layers[efirst_]) engram_ask(false);
             if (il == 0 || (split_ && il == xcut_)) ops_->begin_token(pos, T);
+            ops_->set_staged_ahead(lookahead_count(il, 1));
             if (!ops_->routed_experts_staged(il, normed_, ids_, rw_, moe_out_, st, err_)) return false;
             if (!enqueue_tail(il, pos, st)) return false;
         } else {
@@ -486,6 +510,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
             };
             if (deferred_eng < en.layers.size()) ops_->set_routed_overlap(run_deferred, &def_eng);
             ops_->set_staged_act(normed_);
+            ops_->set_staged_ahead(lookahead_count(il, T));
             const bool routed_ok = T == 1 ? ops_->routed_and_shared_staged(il, normed_, ids_, rw_, ffn_sum_, sh_out_, st, err_)
                                           : ops_->routed_shared_window(il, T, rw_, ffn_sum_, sh_out_, st, err_);
             ops_->set_routed_overlap(nullptr, nullptr);

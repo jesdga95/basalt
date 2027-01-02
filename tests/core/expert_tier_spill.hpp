@@ -500,5 +500,324 @@ static int check_spill(const std::string& path, int fd, const std::vector<uint8_
         }
         std::remove(mpath.c_str());
     }
+    // Speculative 1-layer-ahead prefetch: zero-overhead when file_frac == 0, Ready hit, in-flight promotion without
+    // duplicate read, stale-layer cancellation, and safe teardown.
+    {
+        // 1. file_frac == 0 (all experts in VRAM + RAM): has_file_experts() is false and prefetch_ahead is a no-op.
+        core::ExpertTierSpec full_spec;
+        full_spec.area = "basalt test";
+        full_spec.name = "test";
+        full_spec.n_layers = kLayers;
+        full_spec.n_expert = kExperts;
+        full_spec.top_k = 2;
+        full_spec.n_embd = kDim;
+        full_spec.n_ff = kDim;
+        for (int l = 0; l < kLayers; ++l)
+            full_spec.layers.push_back({kQ4K, kQ4K, (uint64_t) l * kExperts * blob, blob, 0.f});
+        full_spec.path = path;
+        full_spec.fd = fd;
+        full_spec.range = core::FileRange(path, 0, data.size());
+        full_spec.diag_tier_ram = kExperts;
+        full_spec.diag_tier_vram = kSlots;
+        auto full_p = std::make_unique<core::ExpertTier>(full_spec);
+        core::LoadPlan plan;
+        std::string err;
+        core::Loader loader;
+        CHECK(full_p->open({}, nullptr, plan, err) && loader.run(plan, err) && full_p->attach(err));
+        CHECK(!full_p->has_file_reads());
+        CHECK(!full_p->has_file_experts(0));
+        const int32_t dummy_ids[] = {kSlots, kSlots + 1};
+        CHECK(full_p->prefetch_ahead(1, dummy_ids, 1, 2, err));
+        CHECK(full_p->ahead_issued() == 0);
+    }
+    {
+        // 2. file_frac > 0: prefetch hit, in-flight promotion, zero-eviction on miss, rank auto-pruning, and teardown.
+        core::ExpertTierSpec spec;
+        spec.area = "basalt test";
+        spec.name = "test";
+        spec.n_layers = kLayers;
+        spec.n_expert = kExperts;
+        spec.top_k = 3;
+        spec.n_embd = kDim;
+        spec.n_ff = kDim;
+        for (int l = 0; l < kLayers; ++l)
+            spec.layers.push_back({kQ4K, kQ4K, (uint64_t) l * kExperts * blob, blob, 0.f});
+        spec.path = path;
+        spec.fd = fd;
+        spec.range = core::FileRange(path, 0, data.size());
+        spec.diag_tier_ram = 16;
+        spec.diag_tier_vram = kSlots;
+        auto tier_p = std::make_unique<core::ExpertTier>(spec);
+        auto& tier = *tier_p;
+        core::LoadPlan plan;
+        std::string err;
+        core::Loader loader;
+        CHECK(tier.open({}, nullptr, plan, err) && loader.run(plan, err) && tier.attach(err));
+        CHECK(tier.has_file_reads() && tier.has_file_experts(1));
+
+        // 2a. Prefetch layer 1 disk expert and let it land before lookup -> instant hit, accurately counted in file_lookups().
+        const int32_t e_ready = kExperts - 1;
+        const int64_t files_before = tier.file_lookups();
+        CHECK(tier.prefetch_ahead(1, &e_ready, 1, 1, err));
+        CHECK(tier.ahead_issued() == 1);
+        for (int spin = 0; spin < 200; ++spin) std::this_thread::yield();
+        tier.begin_token(1);
+        core::ExpertTier::Lookup lk;
+        CHECK(tier.lookup(1, &e_ready, 1, lk, err));
+        CHECK(tier.ahead_hits() + tier.ahead_inflight_hits() == 1);
+        CHECK(tier.file_lookups() == files_before + 1);
+        CHECK(tier.await_reads(err));
+        CHECK(lk.host[0] && std::memcmp(lk.host[0], data.data() + ((size_t) 1 * kExperts + e_ready) * blob, blob) == 0);
+
+        // 2a-dup. Duplicate expert id in lookup matches a single prefetched blob cleanly without double-issuing.
+        const int32_t e_dup = kExperts - 10;
+        CHECK(tier.prefetch_ahead(1, &e_dup, 1, 1, err));
+        tier.begin_token(1);
+        const int32_t dup_ids[] = {e_dup, e_dup};
+        CHECK(tier.lookup(1, dup_ids, 2, lk, err));
+        CHECK(tier.await_reads(err));
+        CHECK(lk.host[0] && lk.host[1] &&
+              std::memcmp(lk.host[0], data.data() + ((size_t) 1 * kExperts + e_dup) * blob, blob) == 0 &&
+              std::memcmp(lk.host[1], data.data() + ((size_t) 1 * kExperts + e_dup) * blob, blob) == 0);
+
+        // 2b. Immediate lookup after prefetch_ahead with 1 matched + 1 unmatched -> promoted or hit, unmatched canceled.
+        const int32_t pair_ahead[] = {kExperts - 2, kExperts - 3};
+        const int64_t hits_2b = tier.ahead_hits() + tier.ahead_inflight_hits();
+        CHECK(tier.prefetch_ahead(1, pair_ahead, 1, 2, err));
+        tier.begin_token(1);
+        const int32_t want_one = kExperts - 2;
+        CHECK(tier.lookup(1, &want_one, 1, lk, err));
+        CHECK(tier.ahead_hits() + tier.ahead_inflight_hits() == hits_2b + 1);
+        CHECK(tier.await_reads(err));
+        CHECK(lk.host[0] && std::memcmp(lk.host[0], data.data() + ((size_t) 1 * kExperts + want_one) * blob, blob) == 0);
+
+        // 2c. Zero speculative RAM eviction: a mispredicted prefetch never evicts resident RAM experts.
+        int pinned_before = 0;
+        for (int e = 0; e < kExperts; ++e)
+            if (tier.locate(2, e).pinned) ++pinned_before;
+        const int32_t miss_ahead[] = {kExperts - 1, kExperts - 2, kExperts - 3, kExperts - 4};
+        CHECK(tier.prefetch_ahead(2, miss_ahead, 1, 4, err));
+        tier.begin_token(1);
+        const int32_t l2_hit = 0;
+        CHECK(tier.lookup(2, &l2_hit, 1, lk, err));
+        CHECK(tier.await_reads(err));
+        int pinned_after = 0;
+        for (int e = 0; e < kExperts; ++e)
+            if (tier.locate(2, e).pinned) ++pinned_after;
+        CHECK(pinned_after == pinned_before);
+
+        // 2d. Stale cancellation: prefetch layer 2, then lookup layer 1 -> layer 2 prefetch cleanly canceled.
+        const int32_t e_stale = kExperts - 4;
+        CHECK(tier.prefetch_ahead(2, &e_stale, 1, 1, err));
+        tier.begin_token(1);
+        const int32_t l1_hit = 0;
+        CHECK(tier.lookup(1, &l1_hit, 1, lk, err));
+        CHECK(lk.dev[0] != nullptr);
+        tier.settle();
+
+        // 2e. Rank-major ordering across multi-token windows (T=2, k_ahead=2): rank 0 of both tokens issued & matched.
+        const int32_t win_ahead[] = {kExperts - 6, kExperts - 7, kExperts - 8, kExperts - 9};
+        const int64_t hits_before = tier.ahead_hits() + tier.ahead_inflight_hits();
+        CHECK(tier.prefetch_ahead(2, win_ahead, 2, 2, err));
+        tier.begin_token(2);
+        const int32_t want_r0[] = {kExperts - 6, kExperts - 8};
+        CHECK(tier.lookup(2, want_r0, 2, lk, err));
+        CHECK(tier.ahead_hits() + tier.ahead_inflight_hits() == hits_before + 2);
+        CHECK(tier.await_reads(err));
+        CHECK(lk.host[0] && std::memcmp(lk.host[0], data.data() + ((size_t) 2 * kExperts + want_r0[0]) * blob, blob) == 0);
+        CHECK(lk.host[1] && std::memcmp(lk.host[1], data.data() + ((size_t) 2 * kExperts + want_r0[1]) * blob, blob) == 0);
+
+        // 2f. forget_use() drains any active prefetch cleanly, and destructor drains an active prefetch without race/crash.
+        const int32_t e_forget = kExperts - 11;
+        CHECK(tier.prefetch_ahead(2, &e_forget, 1, 1, err));
+        tier.forget_use();
+        const int32_t e_dtor = kExperts - 5;
+        CHECK(tier.prefetch_ahead(2, &e_dtor, 1, 1, err));
+    }
+    {
+        // 3. Deferred alloc_ram_slot(e) for matched Pending prefetches: preserves clean victim order, avoids evicting
+        //    victims before landing, and commits to RAM on finish_reads() (via await_reads()).
+        core::ExpertTierSpec spec;
+        spec.area = "basalt test";
+        spec.name = "test-ahead-defer-ram";
+        spec.n_layers = kLayers;
+        spec.n_expert = kExperts;
+        spec.top_k = 3;
+        spec.n_embd = kDim;
+        spec.n_ff = kDim;
+        for (int l = 0; l < kLayers; ++l)
+            spec.layers.push_back({kQ4K, kQ4K, (uint64_t) l * kExperts * blob, blob, 0.f});
+        spec.path = path;
+        spec.fd = fd;
+        spec.range = core::FileRange(path, 0, data.size());
+        spec.diag_tier_ram = 16;
+        spec.diag_tier_vram = kSlots;
+        auto tier_p = std::make_unique<core::ExpertTier>(spec);
+        auto& tier = *tier_p;
+        core::LoadPlan plan;
+        std::string err;
+        core::Loader loader;
+        CHECK(tier.open({}, nullptr, plan, err) && loader.run(plan, err) && tier.attach(err));
+
+        std::vector<int32_t> ram_experts, disk_experts;
+        for (int32_t e = 0; e < kExperts; ++e) {
+            const auto loc = tier.locate(0, e);
+            if (!loc.dev && loc.pinned) ram_experts.push_back(e);
+            else if (!loc.dev && !loc.pinned) disk_experts.push_back(e);
+        }
+        CHECK(ram_experts.size() == 16 && disk_experts.size() >= 10);
+        if (ram_experts.size() == 16 && disk_experts.size() >= 10) {
+            const int32_t cold_1 = ram_experts[0];
+            const int32_t cold_2 = ram_experts[1];
+            core::ExpertTier::Lookup lk;
+            // Establish strict recency/use order: cold_1 (0 uses) < cold_2 (1 use) < ram_experts[2..15] (2 uses).
+            tier.begin_token(1);
+            CHECK(tier.lookup(0, &cold_2, 1, lk, err));
+            for (int rep = 0; rep < 2; ++rep) {
+                for (size_t i = 2; i < ram_experts.size(); ++i) {
+                    tier.begin_token(1);
+                    CHECK(tier.lookup(0, &ram_experts[i], 1, lk, err));
+                }
+            }
+            const int32_t e_def = disk_experts[7];
+            const int32_t e_demand = disk_experts[8];
+            const int64_t hits_before = tier.ahead_hits() + tier.ahead_inflight_hits();
+            const int64_t inflight_before = tier.ahead_inflight_hits();
+            CHECK(tier.prefetch_ahead(0, disk_experts.data(), 1, 8, err));
+            tier.begin_token(1);
+            const int32_t want[] = {e_def, e_demand};
+            CHECK(tier.lookup(0, want, 2, lk, err));
+            CHECK(tier.ahead_hits() + tier.ahead_inflight_hits() == hits_before + 1);
+            if (tier.ahead_inflight_hits() > inflight_before) {
+                // Pending match deferred RAM slot allocation until finish_reads(): e_def is not pinned yet,
+                // cold_2 is not evicted yet, and all 14 hot RAM experts remain pinned.
+                CHECK(lk.reading[0] && !tier.locate(0, e_def).pinned);
+                CHECK(tier.locate(0, cold_2).pinned);
+                for (size_t i = 2; i < ram_experts.size(); ++i) CHECK(tier.locate(0, ram_experts[i]).pinned);
+            }
+            CHECK(tier.await_reads(err));
+            CHECK(tier.locate(0, e_def).pinned && tier.locate(0, e_demand).pinned);
+            CHECK(tier.ram_blob(0, e_def) &&
+                  std::memcmp(tier.ram_blob(0, e_def), data.data() + (size_t) e_def * blob, blob) == 0);
+            CHECK(tier.ram_blob(0, e_demand) &&
+                  std::memcmp(tier.ram_blob(0, e_demand), data.data() + (size_t) e_demand * blob, blob) == 0);
+            CHECK(!tier.locate(0, cold_1).pinned && !tier.locate(0, cold_2).pinned);
+            for (size_t i = 2; i < ram_experts.size(); ++i) CHECK(tier.locate(0, ram_experts[i]).pinned);
+        }
+    }
+    {
+        // 4. Per-tier EWMA precision circuit-breaker: throttles after >= 16 low-precision batches (< 0.50),
+        //    probes once every 16 tokens, recovers when precision >= 0.55, and is bypassed when
+        //    diag_tier_frozen == true or reproducible == true.
+        auto make_cb_spec = [&](bool frozen, bool reproducible) {
+            core::ExpertTierSpec spec;
+            spec.area = "basalt test";
+            spec.name = "test-ahead-cb";
+            spec.n_layers = kLayers;
+            spec.n_expert = kExperts;
+            spec.top_k = 2;
+            spec.n_embd = kDim;
+            spec.n_ff = kDim;
+            for (int l = 0; l < kLayers; ++l)
+                spec.layers.push_back({kQ4K, kQ4K, (uint64_t) l * kExperts * blob, blob, 0.f});
+            spec.path = path;
+            spec.fd = fd;
+            spec.range = core::FileRange(path, 0, data.size());
+            spec.diag_tier_ram = 16;
+            spec.diag_tier_vram = kSlots;
+            spec.diag_tier_frozen = frozen;
+            spec.reproducible = reproducible;
+            return spec;
+        };
+        auto pick_disk = [](const core::ExpertTier& tier, int layer) -> int32_t {
+            for (int32_t e = kExperts - 1; e >= 0; --e) {
+                const auto loc = tier.locate(layer, e);
+                if (!loc.dev && !loc.pinned) return e;
+            }
+            return -1;
+        };
+
+        // 4a. Adaptive tier: trip, throttle, periodic 1-in-16 probe, and recover.
+        {
+            auto tier_p = std::make_unique<core::ExpertTier>(make_cb_spec(/*frozen=*/false, /*reproducible=*/false));
+            auto& tier = *tier_p;
+            core::LoadPlan plan;
+            std::string err;
+            core::Loader loader;
+            CHECK(tier.open({}, nullptr, plan, err) && loader.run(plan, err) && tier.attach(err));
+
+            const int32_t e_card = 0;
+            core::ExpertTier::Lookup lk;
+            for (int i = 0; i < 16; ++i) {
+                const int32_t e_disk = pick_disk(tier, 1);
+                CHECK(e_disk >= 0);
+                tier.begin_token(1);
+                CHECK(tier.prefetch_ahead(1, &e_disk, 1, 1, err));
+                CHECK(tier.lookup(1, &e_card, 1, lk, err));
+                CHECK(tier.await_reads(err));
+            }
+            CHECK(tier.ahead_issued() == 16 && tier.ahead_throttled() == 0);
+
+            // 13 high-precision probes (1 per 16 tokens) raise EWMA from 0.0 to 1 - (15/16)^13 (~0.568 >= 0.55).
+            for (int probe = 0; probe < 13; ++probe) {
+                const int n_skips = probe == 0 ? 15 : 16;
+                const int64_t issued_before = tier.ahead_issued();
+                const int64_t throttled_before = tier.ahead_throttled();
+                const int32_t e_skip = pick_disk(tier, 1);
+                CHECK(e_skip >= 0);
+                for (int skip = 0; skip < n_skips; ++skip) {
+                    tier.begin_token(1);
+                    CHECK(tier.prefetch_ahead(1, &e_skip, 1, 1, err));
+                }
+                CHECK(tier.ahead_throttled() == throttled_before + n_skips);
+                CHECK(tier.ahead_issued() == issued_before);
+
+                // Periodic probe token fires and matches (precision == 1.0).
+                const int32_t e_probe = pick_disk(tier, 1);
+                CHECK(e_probe >= 0);
+                tier.begin_token(1);
+                CHECK(tier.prefetch_ahead(1, &e_probe, 1, 1, err));
+                CHECK(tier.ahead_issued() == issued_before + 1);
+                CHECK(tier.ahead_throttled() == throttled_before + n_skips);
+                CHECK(tier.lookup(1, &e_probe, 1, lk, err));
+                CHECK(tier.await_reads(err));
+            }
+            // Recovered: the immediately following token is no longer throttled.
+            const int64_t issued_rec = tier.ahead_issued();
+            const int64_t throttled_rec = tier.ahead_throttled();
+            const int32_t e_after = pick_disk(tier, 1);
+            CHECK(e_after >= 0);
+            tier.begin_token(1);
+            CHECK(tier.prefetch_ahead(1, &e_after, 1, 1, err));
+            CHECK(tier.ahead_issued() == issued_rec + 1);
+            CHECK(tier.ahead_throttled() == throttled_rec);
+            CHECK(tier.lookup(1, &e_after, 1, lk, err));
+            CHECK(tier.await_reads(err));
+        }
+
+        // 4b. Bypass when diag_tier_frozen == true OR reproducible == true.
+        for (int bypass_mode : {0, 1}) {
+            auto tier_p = std::make_unique<core::ExpertTier>(
+                make_cb_spec(/*frozen=*/bypass_mode == 0, /*reproducible=*/bypass_mode == 1));
+            auto& tier = *tier_p;
+            core::LoadPlan plan;
+            std::string err;
+            core::Loader loader;
+            CHECK(tier.open({}, nullptr, plan, err) && loader.run(plan, err) && tier.attach(err));
+
+            const int32_t e_card = 0;
+            core::ExpertTier::Lookup lk;
+            for (int i = 0; i < 20; ++i) {
+                const int32_t e_disk = pick_disk(tier, 1);
+                CHECK(e_disk >= 0);
+                tier.begin_token(1);
+                CHECK(tier.prefetch_ahead(1, &e_disk, 1, 1, err));
+                CHECK(tier.lookup(1, &e_card, 1, lk, err));
+                CHECK(tier.await_reads(err));
+            }
+            CHECK(tier.ahead_throttled() == 0);
+            CHECK(tier.ahead_issued() == 20);
+        }
+    }
     return 0;
 }

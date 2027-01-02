@@ -174,8 +174,14 @@ private:
     }
     /// Start file reads into RAM, protecting every expert in ids. Mark the reads in reading.
     bool read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err);
+    /// Allocate a RAM slot for `(layer, e)` without evicting any expert in `protect_ids[0..protect_k)`.
+    int32_t alloc_ram_slot(int layer, int e, const int32_t* protect_ids, int protect_k);
     /// Every read of the last batch has landed. A failed one leaves its RAM place vacant.
     bool finish_reads(std::string& err);
+    bool ahead_adaptive_ok() const { return !s_.diag_tier_frozen && !s_.reproducible; }
+    void cancel_ahead();
+    void cancel_ahead_slot(int& slot_idx);
+    bool ensure_ahead_stage();
     const uint8_t* blob_of(int layer, int e) const;
     const uint8_t* slot_ptr(int32_t slot) const;
     uint64_t slot_total() const { return (uint64_t) (base_slots() + ext_slots()); }   ///< slot numbers in use
@@ -394,9 +400,33 @@ private:
     platform::FileCache prompt_cache_ = platform::FileCache::BypassOnLinux;   ///< see prompt_cache()
     std::vector<core::FileReads::Blob> blobs_;    ///< the reads of the last lookup or visit
     FileReads::ReadState read_states_[kMaxK] = {};
+    const FileReads::ReadState* read_ptrs_[kMaxK] = {};
+    bool read_ahead_[kMaxK] = {};                ///< entry satisfied by a Ready lookahead prefetch hit in the last lookup
     int read_index_[kMaxK] = {};                 ///< its entry -> blob in the current batch (duplicate picks share a blob)
     int read_experts_[kMaxK] = {};               ///< blob -> expert, for invalidating failed reads
     int read_layer_ = 0;
+    static constexpr int kMaxAhead = 16;
+    struct AheadBatch {
+        int layer = -1, count = 0;
+        uint64_t gen = 0;
+        int32_t experts[kMaxAhead] = {};
+        int32_t slots[kMaxAhead] = {};
+        uint8_t* stage_ptr[kMaxAhead] = {};
+        bool matched[kMaxAhead] = {};
+        bool defer_ram[kMaxAhead] = {};
+        FileReads::ReadState states[kMaxAhead] = {};
+        std::atomic<bool> cancel[kMaxAhead] = {};
+    };
+    AheadBatch ahead_[2];
+    int ahead_cur_ = -1, ahead_promoted_ = -1;
+    int32_t ahead_protect_ids_[kMaxK] = {};
+    int ahead_protect_k_ = 0;
+    uint8_t* ahead_stage_buf_ = nullptr;
+    size_t ahead_stage_stride_ = 0;
+    float ahead_ema_hit_ = 1.0f;
+    uint32_t ahead_ema_obs_ = 0;
+    bool ahead_throttled_mode_ = false;
+    uint64_t ahead_next_probe_token_ = 0;
     std::vector<std::vector<int32_t>> vacant_ram_; ///< failed reads' RAM places, available for another demand read
     bool visit_reads_ = false;              ///< visit, not lookup, reads the file experts
     uint64_t visits_ = 0;                   ///< the visits so far, visited_'s clock (stamp_ follows a window later)
@@ -502,3 +532,4 @@ private:
 
     core::ExpertMapTally map_;              ///< the expert map's cells, counted from the first expert_pairs()
     int64_t hits_ = 0, cpu_ = 0, ram_hits_ = 0, promoted_ = 0, promoted_home_ = 0, promoted_peer_ = 0, upgraded_peer_ = 0, fetched_ = 0, dropped_ = 0, peer_hits_ = 0, file_hits_ = 0;
+    int64_t ahead_issued_ = 0, ahead_hits_ = 0, ahead_inflight_hits_ = 0, ahead_throttled_ = 0;

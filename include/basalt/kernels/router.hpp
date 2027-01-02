@@ -61,4 +61,32 @@ bool router_select_latent_rows(int rows);
 void router_select(const float* logits, const float* bias, int n_tokens, const RouterArgs& a, int32_t* ids, float* weights,
                    void* stream);
 
+/// Standardized dispersion/margin gate thresholds for speculative 1-layer-ahead router selection:
+///   (b_hi - b_lo) >= kRouterAheadSpanSigma * sigma
+///   (b_r  - b_lo) * k >= sum(b_j - b_lo)  AND  (b_r - b_lo) >= kRouterAheadMarginSigma * sigma
+inline constexpr float kRouterAheadSpanSigma = 1.25f;
+inline constexpr float kRouterAheadMarginSigma = 0.60f;
+
+/// Speculative 1-layer-ahead selection from precomputed `logits_ahead` [T][a.n_expert] + `bias_next`
+/// (without `--route-prior`), using full top-`a.k` statistics and the standardized dispersion/margin gate,
+/// writing `ahead_ids` [T][k_ahead] (`-1` for gated-out ranks). Matches the lookahead half of
+/// `router_with_lookahead` / `router_bf16_with_lookahead` bit-for-bit.
+void router_select_ahead(const float* logits_ahead, const float* bias_next, int n_tokens,
+                         const RouterArgs& a, int k_ahead, int32_t* ahead_ids, void* stream);
+
+/// Fused dual-router for layer L and speculative 1-layer-ahead lookahead for layer L+1 from the same input `x`.
+/// Layer L's `(logits, ids, weights)` match `router` / `router_bf16` bit-for-bit; `ahead_ids` [T][k_ahead]
+/// (1 <= k_ahead <= a.k) holds the top-`k_ahead` experts of `gate_next` + `bias_next` (without `--route-prior`)
+/// that pass the standardized dispersion/margin gate, or `-1` otherwise.
+void router_with_lookahead(const float* x, const float* gate, const float* bias,
+                           const float* gate_next, const float* bias_next,
+                           int n_tokens, const RouterArgs& a, int k_ahead,
+                           float* logits, float* logits_ahead,
+                           int32_t* ids, int32_t* ahead_ids, float* weights, void* stream);
+void router_bf16_with_lookahead(const float* x, const uint16_t* gate, const float* bias,
+                                const uint16_t* gate_next, const float* bias_next,
+                                int n_tokens, const RouterArgs& a, int k_ahead,
+                                float* logits, float* logits_ahead,
+                                int32_t* ids, int32_t* ahead_ids, float* weights, void* stream);
+
 }  // namespace basalt::kernels

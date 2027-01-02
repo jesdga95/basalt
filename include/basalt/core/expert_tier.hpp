@@ -204,6 +204,16 @@ public:
                     const uint64_t* before);
     /// The reads the last lookup started have landed. (A visit ends its own.)
     bool await_reads(std::string& err) { return visit_reads_ || finish_reads(err); }
+    /// True when this tier has an open file reader caching disk experts into RAM (not direct-VRAM-SSD or shared RAM).
+    bool has_file_reads() const { return reads_.is_open() && !direct_vram_ssd_ && !shared_held_; }
+    /// True when `layer` has disk-backed experts eligible for speculative RAM prefetch.
+    bool has_file_experts(int layer) const {
+        return has_file_reads() && !visit_reads_ && !tier_failed_ && homes_.file > 0 && layer >= 0 &&
+               layer < n_layers_ && !ram_.empty() && ram_[(size_t) layer] != nullptr;
+    }
+    /// Speculatively prefetches disk-only experts of `next_layer` into RAM places at lower priority than demand reads.
+    /// Instant no-op when `!has_file_experts(next_layer)`.
+    bool prefetch_ahead(int next_layer, const int32_t* ahead_ids, int n_tokens, int k_ahead, std::string& err);
     /// Whether `visit`, not `lookup`, reads the file experts: ExpertTierSpec::visit_reads, where it applies.
     bool visit_reads() const { return visit_reads_; }
     /// How a model's prompt path opens its own reads of file experts: as the tier's refills (policy::refill_cache), but
@@ -385,6 +395,10 @@ public:
     int64_t peer_lookups() const { return peer_hits_; }
     /// Of the CPU's, those read from the file.
     int64_t file_lookups() const { return file_hits_; }
+    int64_t ahead_issued() const { return ahead_issued_; }
+    int64_t ahead_hits() const { return ahead_hits_; }
+    int64_t ahead_inflight_hits() const { return ahead_inflight_hits_; }
+    int64_t ahead_throttled() const { return ahead_throttled_; }
     /// True when every expert of every layer in this tier currently resides on the main card.
     bool all_on_main() const;
     /// The experts only the file holds.

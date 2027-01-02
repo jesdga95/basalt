@@ -260,14 +260,14 @@ bool KernelOps::ensure_staging(std::string& err) {
         // the hits plan of a token and the CPU's rows are mapped host memory read by kernels (a captured launch reads
         // the plan at replay): no copy-engine job queues behind the promotion copies, and the host sync at the top of
         // each layer orders their reuse; the other plans travel in a kernel's parameters
-        if (!c.host((void**) &c.h_plan, sizeof(ExpertPlan), kMapped) || !c.host((void**) &c.h_ids, kLookupK * 4, kMapped) ||
+        if (!c.host((void**) &c.h_plan, sizeof(ExpertPlan), kMapped) || !c.host((void**) &c.h_ids, 2 * kLookupK * 4, kMapped) ||
             !c.host((void**) &c.h_join, 64, kMapped) || cudaHostGetDevicePointer((void**) &c.d_join, c.h_join, 0) != cudaSuccess ||
             cudaHostGetDevicePointer(&c.d_plan_host, c.h_plan, 0) != cudaSuccess ||
             cudaHostGetDevicePointer((void**) &c.d_ids_host, c.h_ids, 0) != cudaSuccess) {
             err = "deepseek41: cannot allocate the pinned expert staging";
             return false;
         }
-        for (int k = 0; k < kLookupK; ++k) c.h_ids[k] = kIdPending;
+        for (int k = 0; k < 2 * kLookupK; ++k) c.h_ids[k] = kIdPending;
         *c.h_join = 0;
         const size_t join_off = ((size_t) routed * g_.n_embd * 4 + 255) & ~(size_t) 255;
         c.d_peer_join = (uint32_t*) ((uint8_t*) c.ex_rows + join_off);

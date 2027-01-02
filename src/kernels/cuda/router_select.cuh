@@ -25,10 +25,10 @@ struct SelectScratch {
 // k-th score from below (k distinct experts reach it), so only experts at or above it can rank below k, and they are
 // ranked among themselves.
 // kPrior (--route-prior): the experts `held` holds gain `prior` on the score the rank is taken from; their weights stay s.
-template <bool kPrior, bool kSigmoid10 = false>
+template <bool kPrior, bool kSigmoid10 = false, bool kAheadMeanGate = false>
 __device__ void router_select_token(const float* __restrict__ logits, const float* __restrict__ bias, int n_expert,
                                     int k, float scale, int gate, int32_t* __restrict__ ids, float* __restrict__ weights,
-                                    SelectScratch& sh, const ResidentTabs& held, float prior) {
+                                    SelectScratch& sh, const ResidentTabs& held, float prior, int k_emit = 0) {
     if constexpr (kSigmoid10) {
         n_expert = 512;
         k = 10;
@@ -88,7 +88,7 @@ __device__ void router_select_token(const float* __restrict__ logits, const floa
             }
         }
         __syncthreads();
-        if (e < k) {
+        if (weights && e < k) {
             float sum = 0.f;
 #pragma unroll
             for (int r = 0; r < 10; ++r) sum += sh.sel[r];
@@ -96,18 +96,81 @@ __device__ void router_select_token(const float* __restrict__ logits, const floa
         }
         return;
     }
+    __shared__ float a_sum[kMaxExpert / 32];
+    __shared__ float a_sq[kMaxExpert / 32];
+    __shared__ int a_cnt[kMaxExpert / 32];
+    const bool fin = kAheadMeanGate && (e < n_expert) && isfinite(b);
+    if constexpr (kAheadMeanGate) {
+        float vs = fin ? b : 0.f;
+        int vc = fin ? 1 : 0;
+#pragma unroll
+        for (int o = 16; o; o >>= 1) {
+            vs += __shfl_xor_sync(0xffffffffu, vs, o);
+            vc += __shfl_xor_sync(0xffffffffu, vc, o);
+        }
+        if (lane == 0) {
+            a_sum[warp] = vs;
+            a_cnt[warp] = vc;
+        }
+    }
     __syncthreads();
+    int tot_cnt = 0;
+    float mu = 0.f;
+    if constexpr (kAheadMeanGate) {
+        float tot_sum = 0.f;
+        for (int w = 0; w < nw; ++w) {
+            tot_sum += a_sum[w];
+            tot_cnt += a_cnt[w];
+        }
+        mu = tot_cnt > 0 ? tot_sum / (float) tot_cnt : 0.f;
+        const float d = fin ? (b - mu) : 0.f;
+        float vq = d * d;
+#pragma unroll
+        for (int o = 16; o; o >>= 1) vq += __shfl_xor_sync(0xffffffffu, vq, o);
+        if (lane == 0) a_sq[warp] = vq;
+    }
+    int my_rank = k;
     if (cand) {
         int rank = 0;
         for (int j = 0; j < sh.n; ++j) rank += (sh.lb[j] > b) | ((sh.lb[j] == b) & (sh.le[j] < e));
         if (rank < k) {
-            sh.sel[rank] = s;
-            ids[rank] = e;
+            if constexpr (kAheadMeanGate) {
+                sh.sel[rank] = b;
+                my_rank = rank;
+            } else {
+                sh.sel[rank] = s;
+                ids[rank] = e;
+            }
         }
     }
     __syncthreads();
+    if constexpr (kAheadMeanGate) {
+        if (my_rank < k_emit) {
+            float tot_sq = 0.f;
+            for (int w = 0; w < nw; ++w) tot_sq += a_sq[w];
+            const float sigma = tot_cnt >= 2 ? sqrtf(tot_sq / (float) tot_cnt) : 0.f;
+            bool keep = false;
+            if (k == 1) {
+                keep = isfinite(sh.sel[0]) &&
+                       (n_expert == 1 || (tot_cnt >= 2 && sigma > 0.f && (sh.sel[0] - mu) >= kRouterAheadSpanSigma * sigma));
+            } else {
+                const float b_hi = sh.sel[0], b_lo = sh.sel[k - 1];
+                if (isfinite(b_hi) && isfinite(b_lo) && b_hi > b_lo && tot_cnt >= 2 && sigma > 0.f) {
+                    const float span = b_hi - b_lo;
+                    if (span >= kRouterAheadSpanSigma * sigma) {
+                        float sum = 0.f;
+                        for (int r = 0; r < k; ++r) sum += sh.sel[r] - b_lo;
+                        const float margin = sh.sel[my_rank] - b_lo;
+                        keep = (margin * (float) k >= sum) && (margin >= kRouterAheadMarginSigma * sigma);
+                    }
+                }
+            }
+            ids[my_rank] = keep ? e : -1;
+        }
+        return;
+    }
     // A lane per selected rank. Every lane folds the same scores in rank order.
-    if (e >= k) return;
+    if (!weights || e >= k) return;
     if (gate == 2) {   // softmax over the chosen logits, the largest first
         float sum = 0.f;
         for (int r = 0; r < k; ++r) sum += expf(sh.sel[r] - sh.sel[0]);

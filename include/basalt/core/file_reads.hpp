@@ -12,6 +12,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -25,10 +26,12 @@ public:
     using ReadState = std::atomic<State>;
 
     /// `bytes` of the file at `off` go to `dst`. An optional state is published after every piece of the blob lands.
+    /// An optional `cancel` flag aborts further 256 KiB pieces of a speculative prefetch blob.
     struct Blob {
         uint64_t off = 0, bytes = 0;
         uint8_t* dst = nullptr;
         ReadState* state = nullptr;
+        const std::atomic<bool>* cancel = nullptr;
     };
 
     FileReads() = default;
@@ -52,6 +55,17 @@ public:
     bool busy() const { return started_; }
     /// The batch has landed; false (with `err`) when a blob could not be read.
     bool wait(std::string& err);
+    /// Starts a lower-priority speculative prefetch batch. Demand reads (`start`) always dispatch before queued prefetch
+    /// reads and interleave ahead of in-flight unpromoted speculative reads; each 256 KiB piece checks its blob's `cancel`
+    /// flag before issuing. Returns a generation token for `prefetch_done` / `wait_prefetch` / `promote_prefetch`.
+    /// Destinations, states and cancel flags stay alive until `wait_prefetch(gen)` or `cancel_prefetch()`.
+    uint64_t start_prefetch(const std::vector<Blob>& blobs);
+    /// Promotes an in-flight or queued speculative prefetch batch `gen` to full demand queue depth.
+    void promote_prefetch(uint64_t gen);
+    bool prefetch_done(uint64_t gen) const { return gen == 0 || prefetch_done_gen_.load(std::memory_order_acquire) >= gen; }
+    void wait_prefetch(uint64_t gen);
+    /// Cancels and drains all queued or in-flight speculative prefetch reads.
+    void cancel_prefetch();
     /// Wait until this blob has landed; false if any of its pieces could not be read. Still call `wait` to drain the batch.
     bool wait_one(const ReadState& state, std::string& err);
     /// Waits until more of the entries marked in `reading` have landed, and moves their marks to `landed`, which holds no
@@ -59,6 +73,8 @@ public:
     /// was left, -1 when a blob could not be read (the marks mean nothing then). Still call `wait` to drain the batch.
     /// With `wait` false it returns at once: 0 also while every entry left is still out, which keep their marks.
     int next_landed(const ReadState* states, const int* index, bool* reading, bool* landed, int n, bool wait = true);
+    /// Same as `next_landed`, where entry i names its state pointer directly (allowing demand and promoted prefetch reads).
+    int next_landed(const ReadState* const* states, bool* reading, bool* landed, int n, bool wait = true);
 
 private:
     struct Piece {
@@ -71,8 +87,10 @@ private:
         size_t blob = 0;
     };
     void run();
-    bool read_direct(const std::vector<Blob>& blobs);
-    bool read_buffered(const std::vector<Blob>& blobs);
+    void read_direct_loop();
+    bool read_buffered(const std::vector<Blob>& blobs, bool speculative, uint64_t prefetch_gen = 0);
+    bool take_demand(std::vector<Blob>& out);
+    void finish_demand(bool ok);
     void complete(const Blob& blob, bool ok);
 
     platform::DirectFile direct_;
@@ -82,11 +100,26 @@ private:
     int depth_ = 0;               ///< the most reads in flight
     uint8_t* stage_ = nullptr;    ///< depth_ aligned buffers of one piece each; null if the file needs no alignment
     std::vector<Piece> pieces_;
+    std::vector<Piece> demand_pieces_;
     std::thread thread_;
     std::mutex mu_;
     std::condition_variable cv_;
+    struct PrefetchItem {
+        uint64_t gen = 0;
+        std::vector<Blob> blobs;
+    };
     std::vector<Blob> batch_;
-    bool ready_ = false, done_ = false, ok_ = true, quit_ = false;
+    std::deque<PrefetchItem> prefetch_queue_;
+    uint64_t prefetch_submit_gen_ = 0;
+    std::atomic<uint64_t> prefetch_done_gen_{0};
+    std::atomic<uint64_t> prefetch_promoted_gen_{0};
+    std::atomic<bool> prefetch_cancel_all_{false};
+    std::atomic<bool> demand_pending_{false};
+    std::atomic<bool> prefetch_pending_{false};
+    bool ready_ = false, done_ = true, ok_ = true, quit_ = false;
+    bool demand_running_ = false;
+    bool prefetch_running_ = false;
+    bool direct_open_ = false;
     bool started_ = false;        ///< caller side: a batch is out
 };
 
