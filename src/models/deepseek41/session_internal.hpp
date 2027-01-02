@@ -19,6 +19,7 @@
 #include "basalt/ggml/ggml.h"
 
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/tp_allreduce.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/q6k_vhead.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -282,6 +283,7 @@ private:
     uint64_t prefill_lend_bytes(int tokens, int64_t rows_after = 0, bool text_prompt = true) const;
     bool dual_prompt_ok(int tokens, int cap, int64_t rows_after, bool text_prompt) const;
     void lend_tiers(uint64_t need_bytes = 0);
+    void lend_peer_reserve(uint64_t bytes);
     bool ensure_positions(int64_t positions, std::string& err);
     model::Result prompt_failed(const std::string& err, model::Status status = model::Status::Error);
     // The caches' positions or the prompt workspaces found no room: refused, as kv_back refuses a short pool.
@@ -377,6 +379,26 @@ private:
     bool batch_layers_stage1(const model::BatchView& v);
     // session_step.cpp
     bool step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out);
+    /// The window's head on the head card after its last layer: the collapse, the norm, the logits and the draws.
+    bool emit_head(int T, int64_t pos, bool want_out, int32_t* next, float* logits_out);
+    // gpu-mode tensor (session_tp2.cpp): rank 1's state stands in cs_[1] (set_card(1) brings it in) while nc_ stays 1:
+    // the tier, the prompt path and the batch see rank 0 alone
+    bool tp_init(std::string& err);
+    bool step_tp(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out);
+    bool tp_tail_both(int il, int64_t pos, int T);
+    bool tp_failed();   // after a failed window: the pair's waits released, its counters zeroed
+    bool tp_mirror(int64_t from, int64_t positions, std::string& err);   // rank 0's read of from.. becomes rank 1's too
+    bool tp_dead_ = false;   // the pair did not recover from a failed window: the session takes no more windows
+    // session_tp2_batch.cpp: a batch window's layers on both ranks, and what a failed one leaves (every segment's
+    // sequence ends: the ranks may hold different rows of its caches)
+    bool batch_layers_tp(const model::BatchView& v);
+    void tp_batch_lost(model::BatchSession* const* segs, int n);
+    bool tp_batch_init(kernels::TpLink link, std::string& err);   // the sessions' shared batch pair, by the first session
+    bool tp_batch_usable() const;
+    uint8_t* tp_batch_bounce(size_t bytes);   // the sessions' shared mirror bounce on rank 0's card (null: none)
+    bool tp_batch_timed_out() const;
+    bool tp_batch_broken() const;   // the shared pair did not recover: no window of any session runs
+    int states() const { return tp_ ? 2 : nc_; }   // the cards that hold this session's layer state
 
     // ---- gpu-mode split: the current card's state stands in the members, the other card's in its CardState (the
     // hy4flash session's pattern). cs_[c] holds card c's state while another card is current; while its own card is,
@@ -411,15 +433,15 @@ private:
     };
 
     // One card's pieces, live or stored: never cs_[card_] itself.
-    cudaStream_t stream_on(int c) const { return !split_ || c == card_ ? stream_ : cs_[(size_t) c].stream; }
+    cudaStream_t stream_on(int c) const { return (!split_ && !tp_) || c == card_ ? stream_ : cs_[(size_t) c].stream; }
     float* dfeat_on(int c) const { return !split_ || c == card_ ? dfeat_ : cs_[(size_t) c].dfeat; }
     cudaEvent_t feat_ev_on(int c) const { return !split_ || c == card_ ? feat_ev_ : cs_[(size_t) c].feat_ev; }
     cudaEvent_t feat_xfer_ev_on(int c) const {
         return !split_ || c == card_ ? feat_xfer_ev_ : cs_[(size_t) c].feat_xfer_ev;
     }
-    float* ekv_on(size_t k, int c) const { return !split_ || c == card_ ? ekv_[k] : cs_[(size_t) c].ekv[k]; }
-    float* erow_d_on(size_t k, int c) const { return !split_ || c == card_ ? erow_d_[k] : cs_[(size_t) c].erow_d[k]; }
-    void* eq8_on(size_t k, int c) const { return !split_ || c == card_ ? eq8_[k] : cs_[(size_t) c].eq8[k]; }
+    float* ekv_on(size_t k, int c) const { return (!split_ && !tp_) || c == card_ ? ekv_[k] : cs_[(size_t) c].ekv[k]; }
+    float* erow_d_on(size_t k, int c) const { return (!split_ && !tp_) || c == card_ ? erow_d_[k] : cs_[(size_t) c].erow_d[k]; }
+    void* eq8_on(size_t k, int c) const { return (!split_ && !tp_) || c == card_ ? eq8_[k] : cs_[(size_t) c].eq8[k]; }
     bool hand_off_out(int R);
     bool hand_off_in(int R);
     bool hand_off_rows(int R);
@@ -455,6 +477,14 @@ private:
     int xcut_ = 0;                    // the first layer the head card runs
     int head_ = 0;                    // the card that runs the last layer, the head and the draws
     bool split_ = false;
+    bool tp_ = false;                 // gpu-mode tensor: rank 1 in cs_[1] / op_[1], every layer on both ranks
+    kernels::TpSync tp_sync_[2];      // the ranks' all-reduce pair (two a layer: the attention's and the FFN's partials)
+    float* tp_logits1_ = nullptr;     // rank 1: its half of the vocabulary's logits [kMaxWindow][V/2] (on its card)
+    float* tp_logits0_ = nullptr;     // rank 0: its half before a window's rows take their place in logits_
+    cudaEvent_t tp_head_ev_ = nullptr;   // rank 1's half has landed in rank 0's logits_
+    uint8_t* tp_bounce_ = nullptr;       // plain memory on rank 0's card the prompt's mirror goes through
+    static constexpr size_t kTpBounce = 32ull << 20;
+    bool tp_head(int T);   // both halves of the head into logits_ on rank 0 (its stream waits for rank 1's)
     bool peer_ = false;               // the cards can copy to each other's memory directly
     bool split_pipe_overlap_ = false; // another microbatch's stage 1 is concurrently active on card 1
     CardState cs_[2];

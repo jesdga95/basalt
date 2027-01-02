@@ -46,7 +46,11 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
     }
     op_[(size_t) 0]->turn_regions(s.regions);
     s.stream = stream_on(0);
-    if (split_) {   // the head card's pieces follow the others in the checkpoint's bytes, moved on their own card
+    if (tp_) {   // tensor mode: rank 1's rolling state rides as the peer's pieces
+        op_[1]->turn_regions(s.peer_regions);
+        s.peer_stream = cs_[1].stream;
+        s.peer_device = cs_[1].dev;
+    } else if (split_) {   // the head card's pieces follow the others in the checkpoint's bytes, moved on their own card
         op_[(size_t) head_]->turn_regions(s.peer_regions);
         s.peer_stream = stream_on(head_);
         s.peer_device = cs_[(size_t) head_].dev;
@@ -58,7 +62,7 @@ model::Result Session::running_restored(int64_t pos, const uint8_t*) {
     if (!ops_) return {model::Status::Error, "no state yet"};
     if (pos < 0 || pos > kv_valid_) return {model::Status::Error, "deepseek41: cannot restore running state past valid KV cells"};
     kv_valid_ = pos;
-    for (int c = 0; c < nc_; ++c) op_[(size_t) c]->turn_restored();
+    for (int c = 0; c < states(); ++c) op_[(size_t) c]->turn_restored();
     whole_from_ = 0;
     if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
     feat_n_ = 0;
@@ -175,6 +179,10 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     std::string e;
     kv_valid_ = 0;
     if (!op_[(size_t) 0]->restore_cache(stream_on(0), kv, e)) return {model::Status::Error, e};
+    if (tp_) {   // tensor mode: both ranks hold every layer's caches
+        ToCard r1(*this, 1);
+        if (!op_[1]->restore_cache(stream_, kv, e)) return {model::Status::Error, e};
+    }
     if (split_) {
         size_t n0 = 0;
         for (int il = 0; il < g_.n_layers; ++il)
@@ -236,7 +244,7 @@ model::Result Session::set_history(const int32_t* tokens, int64_t n) {
 
 void Session::kv_trim(int64_t positions) {
     const int64_t keep = std::max<int64_t>(0, positions);
-    for (int c = 0; c < nc_; ++c) {
+    for (int c = 0; c < states(); ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         op_[(size_t) c]->trim_to(keep);
     }
@@ -267,7 +275,7 @@ int Session::kv_fits_after(int64_t positions, const ModelSession& freed) {
     if (!other || &other->m_ != &m_) return -1;
     std::array<core::KvCardNeed, 2> cards{};
     size_t n = 0;
-    for (int c = 0; c < nc_; ++c) {
+    for (int c = 0; c < states(); ++c) {   // tensor mode: rank 1's caches fill its own card's pool
         if (!op_[(size_t) c] || !other->op_[(size_t) c]) continue;
         const core::SharedKvPool& shared = m_.kv_pool(c);
         const std::lock_guard<std::mutex> lk(shared.mu);
@@ -305,14 +313,14 @@ void Session::kv_room_take() {
 
 std::vector<Session::CardKv> Session::kv_by_card() const {
     std::vector<CardKv> out;
-    for (int c = 0; c < nc_; ++c)
+    for (int c = 0; c < states(); ++c)
         if (op_[(size_t) c]) out.push_back({m_.card_device(c), op_[(size_t) c]->kv_backing()});
     return out;
 }
 
 std::vector<Session::CardKv> Session::kv_unmapped_by_card() const {
     std::vector<CardKv> out;
-    for (int c = 0; c < m_.cards(); ++c)
+    for (int c = 0; c < m_.ranks(); ++c)
         if (const uint64_t held = m_.kv_pool(c).reservoir.free_bytes(); held > 0) out.push_back({m_.card_device(c), held});
     return out;
 }

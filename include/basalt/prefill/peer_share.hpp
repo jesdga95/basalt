@@ -115,6 +115,10 @@ public:
     int stage_capacity(int n_tokens = 0) const;
     /// Frees any temporary peer-side reduction buffer so idle / decode paths retain full free VRAM.
     void release_reduce();
+    /// While a read holds the prompt path, `bytes` of `Dims::peer_reserve_bytes` are free for the share's temporary
+    /// buffers (the room the reserve keeps for what that read has already placed, such as its caches); `release_reduce`
+    /// frees those buffers and keeps the whole reserve again.
+    void lend_reserve(size_t bytes);
     /// Starts staging the first groups of the next `run`, whose experts (in that order) are known before its routing:
     /// their copies go on while the main card reads the layer's attention. `run` then takes the same experts, in order.
     void prepare(const Layer& L, const std::vector<Expert>& experts);

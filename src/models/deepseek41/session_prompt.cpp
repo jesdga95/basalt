@@ -42,6 +42,9 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             if (!ensure_positions(r.pos + r.n_tokens, err)) return positions_failed(err);
             if (!prefill_ && !kept && plan_tokens >= kLendTierTokens)
                 lend_tiers(prefill_lend_bytes(plan_tokens, r.rows_after));
+            // rank 1's caches have their room for this read now: until the prompt path closes, the part of the peer's
+            // reserve kept for them goes to the prompt share's buffers (deeper staging, the peer-side sum)
+            if (tp_ && plan_tokens >= kLendTierTokens) lend_peer_reserve(m_.context_bytes(1));
             if (!prefill_ && !make_prefill_fit(plan_tokens, err, r.rows_after)) {
                 // a long context's caches left no room: a short prompt/tail runs decode windows
                 // beside the hot VRAM tier without lending it; a longer read borrows the tier's memory
@@ -72,6 +75,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             kv_valid_ = std::min(kv_valid_, r.pos);
             if (!prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, r, r.next_tokens, r.next_n))
                 return prompt_failed(err);
+            if (tp_ && !tp_mirror(r.pos, (int64_t) hist_.size(), err)) return prompt_failed(err);   // rank 0 read it for both
             kv_valid_ = (int64_t) hist_.size();
             if (prefill_->left_rows()) whole_from_ = prefillp::whole_from(r.pos + r.n_tokens + r.rows_after, kWindow);
             if (!r.more) {
@@ -126,7 +130,7 @@ model::Result Session::prepare() {
 
 size_t Session::running_bytes() const {
     size_t n = 0;
-    for (int c = 0; c < nc_; ++c)
+    for (int c = 0; c < states(); ++c)
         if (op_[(size_t) c]) n += op_[(size_t) c]->turn_bytes();
     return n;
 }
@@ -266,6 +270,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     tap_features();
     kv_valid_ = std::min(kv_valid_, pos);
     if (!prefill_->run_embeddings(rows, n_rows, pos, hist_, err, callbacks)) return prompt_failed(err);
+    if (tp_ && !tp_mirror(pos, (int64_t) hist_.size(), err)) return prompt_failed(err);   // rank 0 read the image for both
     kv_valid_ = (int64_t) hist_.size();
     close_prompt_path(/*reset_prompt=*/false);
     return {};
@@ -276,7 +281,7 @@ model::Result Session::kv_back(int64_t positions) {
     if (positions > m_.context()) return {model::Status::Refused, "deepseek41: positions past the context"};
     std::string e;
     if (ensure_positions(positions, e)) return {};
-    for (int c = 0; c < nc_; ++c)
+    for (int c = 0; c < states(); ++c)
         if (op_[(size_t) c]->kv_pool_short()) return {model::Status::Refused, e};
     return {model::Status::Error, e};
 }
@@ -464,11 +469,17 @@ void Session::lend_tiers(uint64_t need_bytes) {
     }
 }
 
+void Session::lend_peer_reserve(uint64_t bytes) {
+    std::string te;
+    for (int c = 0; c < nc_; ++c)
+        if (core::ExpertTier* t = op_[(size_t) c]->expert_tier(te)) t->lend_peer_reserve(bytes);
+}
+
 bool Session::ensure_positions(int64_t positions, std::string& err) {
     for (int pass = 0;; ++pass) {
         int c = 0;
-        while (c < nc_ && op_[(size_t) c]->ensure_positions(positions, err)) ++c;
-        if (c == nc_) return true;
+        while (c < states() && op_[(size_t) c]->ensure_positions(positions, err)) ++c;
+        if (c == states()) return true;
         // a kept prompt workspace's copy-ahead buffer is room the caches may have: once, then the growth is tried again
         if (pass || !prefill_ || !prefill_->drop_ahead()) return false;
         basalt::log::info("basalt deepseek41", "copies ahead given back: the caches need their room at %lld positions",
@@ -483,6 +494,11 @@ bool Session::ensure_positions(int64_t positions, std::string& err) {
 model::Result Session::prompt_failed(const std::string& err, model::Status status) {
     in_prompt_ = false;
     reopen_plan_ = 0;
+    if (tp_) {   // tensor mode: rank 1 may hold part of the read (a mirror cut short): the sequence starts over
+        hist_.clear();
+        kv_valid_ = 0;
+        whole_from_ = 0;
+    }
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         cudaStreamSynchronize(stream_on(c));
@@ -502,6 +518,7 @@ model::Result Session::prompt_failed(const std::string& err, model::Status statu
         core::OnDevice here(cs_[(size_t) c].dev);
         core::ExpertTier* t = op_[(size_t) c]->expert_tier(e);
         if (!t) continue;
+        t->release_peer_reduce();   // and the peer keeps its whole reserve again
         if (!t->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
         t->grow_start();
     }
@@ -513,7 +530,7 @@ model::Result Session::prompt_failed(const std::string& err, model::Status statu
 }
 
 model::Result Session::positions_failed(const std::string& err) {
-    for (int c = 0; c < nc_; ++c)
+    for (int c = 0; c < states(); ++c)
         if (op_[(size_t) c]->kv_pool_short()) return prompt_no_room(err);
     return prompt_failed(err);
 }

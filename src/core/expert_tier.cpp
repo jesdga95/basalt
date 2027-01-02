@@ -786,6 +786,11 @@ void ExpertTier::release_peer_reduce() {
         if (sh) sh->release_reduce();
 }
 
+void ExpertTier::lend_peer_reserve(uint64_t bytes) {
+    for (auto& sh : shares_)
+        if (sh) sh->lend_reserve((size_t) bytes);
+}
+
 // Second card `card`'s prompt share takes its buffers before the card's slots are sized, and the prices of its layers.
 bool ExpertTier::open_share(size_t card, std::string& err) {
     // A model that states no prompt chunk has no prompt share: the peer holds and computes experts, and the model's own

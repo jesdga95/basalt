@@ -152,6 +152,9 @@ public:
     /// batch window. Made by the first session on the card.
     std::shared_ptr<void>& ops_scratch(int card) const { return ops_scratch_[(size_t) card]; }
     std::shared_ptr<void>& window_rows(int card) const { return window_rows_[(size_t) card]; }
+    /// gpu-mode tensor with several sessions: what their batch windows share (session_tp2_batch.cpp's TpBatchStore: the
+    /// all-reduce pair and the prompt mirror's bounce), made by the first session.
+    std::shared_ptr<void>& tp_batch_store() const { return tp_batch_store_; }
     /// The session whose short read's workspaces stay between its reads (the tier plans room for one such set): a session
     /// about to make prompt workspaces has the holder give its set back first.
     void*& short_prompt_holder() const { return short_holder_; }
@@ -178,6 +181,20 @@ public:
     int device() const { return device_; }
     /// The cards the run splits its layers over: 1, or 2 with gpu-mode split.
     int cards() const { return cut_ > 0 ? 2 : 1; }
+    /// gpu-mode tensor: two ranks run every layer, each with its half of the dense products (model_tp2.cpp); the
+    /// routed experts run as in peer mode, the second card a peer of the first card's tier.
+    bool tensor_mode() const { return tp_; }
+    /// The cards that hold a layer state: the split's cards, or the two ranks of tensor mode.
+    int ranks() const { return tp_ ? 2 : cards(); }
+    /// Whether `card` holds layer l's state (its ring, caches and weights).
+    bool owns(int card, int l) const { return tp_ ? (card == 0 || card == 1) : card_of(l) == card; }
+    /// Tensor `suffix` of layer `layer` as rank `rank` reads it: in tensor mode its half or its copy on that rank's
+    /// card, else the one tensor every card reads.
+    const DevTensor* tensor_r(int rank, int layer, const char* suffix) const;
+    const DevTensor* tensor_rn(int rank, const std::string& name) const;
+    /// The rank's TP products in tensor mode: q_b's and wo_a's halves in their rows, wo_b's and the shared expert's
+    /// down halves in their columns, made once the start's reads landed.
+    bool tp_finish(std::string& err);
     /// True only on a single-GPU non-split, non-peer run.
     bool single_gpu() const { return cut_ == 0 && gpus_.mode == program::GpuMode::One && gpus_.cards.size() <= 1; }
     /// The card that runs layer `l` and owns its caches (0 with one card).
@@ -243,6 +260,19 @@ private:
 
     /// Opens the pack and allocates every dense tensor, their reads queued in `reads`.
     bool load(core::LoadPlan& reads, bool ple_ram, std::string& err);
+    bool tp_load(core::LoadPlan& reads, int dense_file, std::string& err);   // model_tp2.cpp
+    bool tp_open(const model::LoadRequest& req, std::string& err);
+    void tp_reserve_peer(const model::LoadRequest& req);
+
+    bool tp_ = false;                         ///< gpu-mode tensor (model_tp2.cpp)
+    static constexpr int kTpSessionGraphMib = 256;   ///< each further tensor-mode session's graphs and buffers, per card
+    std::map<std::string, DevTensor> tp_dev_[2];   ///< per rank: its halves and (rank 1) its copies; views own no memory
+    struct TpCols {                           ///< a column half made in tp_finish from the whole tensor on card 0
+        std::string name;
+        int rank = 0;
+    };
+    std::vector<TpCols> tp_cols_;
+    std::vector<std::pair<void*, int>> tp_owned_;   ///< the memory tp_dev_ owns, with its device
 
     core::LoadPlan* planning_ = nullptr;
     CacheFormat cache_format_ = CacheFormat::Fp8;
@@ -273,6 +303,7 @@ private:
     mutable std::array<SharedTier, 2> shared_tier_;
     mutable std::array<std::shared_ptr<void>, 2> decode_iws_;
     mutable std::array<std::shared_ptr<void>, 2> ops_scratch_, window_rows_;
+    mutable std::shared_ptr<void> tp_batch_store_;
     mutable void* short_holder_ = nullptr;
     mutable std::shared_ptr<Prefill> shared_prefill_;
     mutable std::array<std::shared_ptr<AttnBatch>, 2> shared_attn_batch_;

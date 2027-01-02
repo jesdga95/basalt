@@ -105,6 +105,12 @@ limit passes over an expert whose copy to the main card is already under way, so
 compared with the parent build, whose rule ignores the copies: mean KLD 0.398248 to 0.400129, paired +0.001881 (95% CI -0.000261 to
 +0.004093), top-1 80.33% to 80.34% (+0.02 points, -0.20 to +0.24), PPL ratio 0.99976 (0.99648 to 1.00298).
 
+In `--gpu-mode tensor` the cards' halves of the dense products join in two FP32 all-reduces a layer, in a fixed order, so the
+output is not bitwise to peer mode. After a 40,000-token prompt (tier frozen, 48 greedy steps) against peer mode on main: KLD 2.0e-6
+a step (max 1.1e-5), greedy identical, top-1 100%. Against `dsv41-bf16-base.kld` (100 chunks, 25,500 rows, `--reproducible`): peer
+PPL 2.8082, KLD 0.227726, top-1 85.64%; tensor PPL 2.7972, KLD 0.227502, top-1 85.74%; paired by chunk KLD -0.00022 (95% CI
+-0.00172 to +0.00126), top-1 +0.10 points (-0.10 to +0.31).
+
 ### Prompt skip
 
 Past layer 20, a row reads only its own 127-position window and layer 20's compressed rows. A row more than 2,668 positions from the

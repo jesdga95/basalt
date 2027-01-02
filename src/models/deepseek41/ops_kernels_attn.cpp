@@ -6,7 +6,7 @@ namespace basalt::models::deepseek41 {
 
 CompressArgs KernelOps::compress_args(int il) {
     const int ratio = g_.compress_ratio[(size_t) il];
-    auto T = [&](const char* s) { return m_.tensor(il, s); };
+    auto T = [&](const char* s) { return m_.tensor_r(card_, il, s); };
     const DevTensor *wc = T("attn_compressor_kv.weight"), *cn = T("attn_compressor_norm.weight");
     const DevTensor *wg = ratio == 2 ? T("attn_compressor_gate.weight") : nullptr;
     const DevTensor *ik = T("indexer.attn_k.weight"), *ikn = T("indexer.k_norm.weight");
@@ -74,7 +74,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
                const float* x, float* out, void* stream, std::string& err) {
     const int ratio = g_.compress_ratio[(size_t) il];
     const int kind = ratio ? 1 : 0;
-    auto W = [&](const char* s) { return m_.tensor(il, s); };
+    auto W = [&](const char* s) { return m_.tensor_r(card_, il, s); };
     const DevTensor *wkv = W("attn_kv.weight"), *kvn = W("attn_kv_a_norm.weight"), *qa = W("attn_q_a.weight"),
                     *qan = W("attn_q_a_norm.weight"), *qb = W("attn_q_b.weight"), *oa = W("attn_output_a.weight"),
                     *ob = W("attn_output_b.weight"), *sk = W("attn_sinks.weight");
@@ -173,7 +173,15 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
             indexer_rank(ia, qr_ + (size_t) row0[i] * kAttnQRank, dpos(i), nr[i], iws_, br_[1]);
         }
     }
-    if (touched(il, At::Qb)) {   // and before the heads' rotation
+    if (m_.tensor_mode()) {   // the rank's heads 32r..32r+31 from its half of q_b's rows, in their place of q_
+        constexpr int kHalf = kAttnHeads / 2 * kAttnHeadDim;
+        float* qh = R == 1 ? q_ + (size_t) card_ * kHalf : tp_q_;
+        kernels::native_mmvq(qb->type, qb->ptr, xq2_, qh, kAttnQRank, kHalf, R, stream);
+        if (R > 1 && cudaMemcpy2DAsync(q_ + (size_t) card_ * kHalf, (size_t) kAttnHeads * kAttnHeadDim * 4, tp_q_, (size_t) kHalf * 4,
+                                       (size_t) kHalf * 4, (size_t) R, cudaMemcpyDeviceToDevice, ms) != cudaSuccess)
+            return failed("tensor-mode query heads");
+        rope_rows(q_, R * kAttnHeads, kAttnHeadDim, kAttnHeads, qpos, rope_[kind], false, stream);
+    } else if (touched(il, At::Qb)) {   // and before the heads' rotation
         kernels::native_mmvq(qb->type, qb->ptr, xq2_, q_, kAttnQRank, kAttnHeads * kAttnHeadDim, R, stream);
         adapt(il, {{At::Qb, q_}}, qr_, R, 0, stream);
         rope_rows(q_, R * kAttnHeads, kAttnHeadDim, kAttnHeads, qpos, rope_[kind], false, stream);
@@ -204,6 +212,10 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
         a.pos = dp;
         a.rope = rope_[kind];
         a.xq_out = xq_;
+        if (m_.tensor_mode()) {   // the rank's heads only: the other half of xq_ goes unread (attn_out_tp)
+            a.head_lo = card_ * (kAttnHeads / 2);
+            a.n_heads = kAttnHeads / 2;
+        }
         sparse_mqa(a, mws_, stream);
     } else {
         MqaBatchArgs ba;
@@ -230,13 +242,45 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
                 ba.row_local[row0[i] + t] = (uint8_t) t;
             }
         }
+        if (m_.tensor_mode()) {   // as the solo call: the rank's heads only
+            ba.head_lo = card_ * (kAttnHeads / 2);
+            ba.n_heads = kAttnHeads / 2;
+        }
         sparse_mqa_batch(ba, kMaxT, mws_, stream);
     }
 
+    if (m_.tensor_mode()) {
+        return attn_out_tp(il, xq_, R, out, stream) || failed("tensor-mode output groups");
+    }
     AttnOutWeights ow{oa->ptr, oa->type, ob->ptr, ob->type};
     attn_out_q8(xq_, ow, R, xq_, oa_, out, stream);
     adapt(il, {{At::Out, out}}, oa_, R, 0, stream);
     adapt(il, {{At::OutAfter, out}}, out, R, 0, stream);
+    return true;
+}
+
+// The rank's output groups 4r..4r+3 of each row, packed so the grouped product reads them as 4 groups, then wo_b's
+// columns of them: the rank's partial of the projection (the all-reduce adds the other rank's).
+bool KernelOps::attn_out_tp(int il, const void* attn_q8, int R, float* out, void* stream) {
+    constexpr int kHalfGroups = kAttnGroups / 2;
+    const DevTensor *oa = m_.tensor_r(card_, il, "attn_output_a.weight"), *ob = m_.tensor_r(card_, il, "attn_output_b.weight");
+    const size_t gq = kernels::native_q8_1_bytes(kAttnGroupIn, 1);
+    if (cudaMemcpy2DAsync(tp_xo_, kHalfGroups * gq, (const uint8_t*) attn_q8 + (size_t) card_ * kHalfGroups * gq, kAttnGroups * gq,
+                          kHalfGroups * gq, (size_t) R, cudaMemcpyDeviceToDevice, (cudaStream_t) stream) != cudaSuccess)
+        return false;
+    constexpr int kHalfOut = kHalfGroups * kAttnOutRank;   // 4096
+    if (oa->type == 46) {
+        kernels::native_mxfp8_mmvq_grouped(oa->ptr, tp_xo_, oa_, kAttnGroupIn, kAttnOutRank, kHalfGroups, R, stream);
+    } else {
+        const size_t group_w = kernels::native_mmvq_weight_bytes(oa->type, kAttnGroupIn, kAttnOutRank);
+        for (int t = 0; t < R; ++t)
+            for (int g = 0; g < kHalfGroups; ++g)
+                kernels::native_mmvq(oa->type, (const uint8_t*) oa->ptr + (size_t) g * group_w,
+                                     (const uint8_t*) tp_xo_ + (size_t) (t * kHalfGroups + g) * gq,
+                                     oa_ + (size_t) t * kHalfOut + (size_t) g * kAttnOutRank, kAttnGroupIn, kAttnOutRank, 1, stream);
+    }
+    kernels::native_quantize_q8_1(oa_, xq_, kHalfOut, R, stream);   // the MQA rows are packed: xq_ is free again
+    kernels::native_mmvq(ob->type, ob->ptr, xq_, out, kHalfOut, kAttnEmbd, R, stream);
     return true;
 }
 

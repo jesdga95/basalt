@@ -84,6 +84,7 @@ struct PeerShare::Impl {
     int main = -1, peer = -1;
     bool p2p_m2p = false;
     Dims d;
+    size_t reserve_lent = 0;   ///< bytes of d.peer_reserve_bytes a read lends the share's temporary buffers (lend_reserve)
     std::vector<void*> dev_peer, host;
     // main card
     cudaStream_t s_main = nullptr, s_rows = nullptr;

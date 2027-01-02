@@ -84,7 +84,9 @@ public:
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
     // a prompt reads on the serving thread with the windows between its chunks (Session::prefill_beside_rows)
     bool reads_beside(const program::CommonOptions&) const override { return false; }
-    program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2, 0, true}; }   // peer/split; peer_ada: prefill_ffn.cu builds for sm_89
+    // gpu-mode tensor: a batch window's direct launches go out beside the other rank's spinning all-reduce
+    bool batch_waits_across(const program::CommonOptions& o) const override { return o.gpu_mode == "tensor"; }
+    program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2, 2, true}; }   // peer/split/tensor; peer_ada: prefill_ffn.cu builds for sm_89
     void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { DsModel::plan_memory(ask, out); }
 
 

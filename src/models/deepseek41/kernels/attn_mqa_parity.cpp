@@ -166,6 +166,27 @@ Result run(const Case& c, uint32_t seed, bool bench, const char* name) {
         same = std::memcmp(v.data(), got.data() + (size_t) t * 64 * 512, v.size() * sizeof(float)) == 0;
     }
 
+    // a head range (gpu-mode tensor: a rank's half) gives its heads the bits of the call over every head, the others untouched
+    bool halves = true;
+    for (int lo = 0; lo < 64 && halves; lo += 32) {
+        MqaArgs b = a;
+        b.head_lo = lo;
+        b.n_heads = 32;
+        Dev<float> oh((size_t) c.T * 64 * 512);
+        dstest::check(cudaMemset(oh.p, 0, (size_t) c.T * 64 * 512 * 4), "zero");
+        b.out = oh.p;
+        sparse_mqa(b, dws.p, s);
+        dstest::check(cudaStreamSynchronize(s), "head range");
+        const auto v = oh.down();
+        for (int t = 0; t < c.T && halves; ++t)
+            for (int h = 0; h < 64 && halves; ++h) {
+                const size_t at = ((size_t) t * 64 + h) * 512;
+                if (h >= lo && h < lo + 32) halves = std::memcmp(v.data() + at, got.data() + at, 512 * 4) == 0;
+                else
+                    for (int d = 0; d < 512 && halves; ++d) halves = v[at + d] == 0.0f;
+            }
+    }
+
     // fused Q8_1 merge output must match native_quantize_q8_1(out) byte for byte
     const size_t q8_bytes = basalt::kernels::native_q8_1_bytes(64 * 512, c.T);
     Dev<uint8_t> dq8_ref(q8_bytes), dq8_fused(q8_bytes);
@@ -188,11 +209,12 @@ Result run(const Case& c, uint32_t seed, bool bench, const char* name) {
     }
     uint64_t hash = 1469598103934665603ull;   // FNV-1a of the output bits: equal across kernel versions = bitwise
     for (float f : got) { uint32_t u; std::memcpy(&u, &f, 4); hash = (hash ^ u) * 1099511628211ull; }
-    std::printf("%-26s T=%d sel=%3d win=%3d  max_abs %.2e  rms_rel %.2e  token-independent %s  q8_out %s  = fp32 rows %s  bits %016llx\n",
+    std::printf("%-26s T=%d sel=%3d win=%3d  max_abs %.2e  rms_rel %.2e  token-independent %s  q8_out %s  = fp32 rows %s  "
+                "head halves %s  bits %016llx\n",
                 name, c.T, c.n_sel, c.win_n[0], e.max_abs, e.rms_rel, same ? "yes" : "NO", q8_ok ? "yes" : "NO",
-                tc_path ? "tc" : (same_f32 ? "yes" : "NO"), (unsigned long long) hash);
+                tc_path ? "tc" : (same_f32 ? "yes" : "NO"), halves ? "yes" : "NO", (unsigned long long) hash);
     cudaStreamDestroy(s);
-    return {e.max_abs, e.rms_rel, same && same_f32 && q8_ok};
+    return {e.max_abs, e.rms_rel, same && same_f32 && q8_ok && halves};
 }
 
 }  // namespace
@@ -348,6 +370,29 @@ int main() {
                     ok32 ? "bitwise" : "DIFF", ok_q8 ? "bitwise" : "DIFF");
         v.expect(ok8 && ok32 && ok_q8, "ragged sparse_mqa_batch bitwise parity");
         ba.xq_out = nullptr;
+
+        // a head range (gpu-mode tensor: a rank's half) in the batch: its heads' bits as over every head, the rest untouched
+        bool bhalves = true;
+        for (int lo = 0; lo < kAttnHeads && bhalves; lo += kAttnHeads / 2) {
+            Dev<float> oh((size_t) R * kAttnHeads * kAttnHeadDim);
+            dstest::check(cudaMemset(oh.p, 0, (size_t) R * kAttnHeads * kAttnHeadDim * 4), "zero");
+            MqaBatchArgs bh = ba;
+            bh.head_lo = lo;
+            bh.n_heads = kAttnHeads / 2;
+            bh.out = oh.p;
+            sparse_mqa_batch(bh, kMaxT, ws8.p, nullptr);
+            dstest::check(cudaDeviceSynchronize(), "batch head range");
+            const auto hv = oh.down();
+            for (int r = 0; r < R && bhalves; ++r)
+                for (int h = 0; h < kAttnHeads && bhalves; ++h) {
+                    const size_t at = ((size_t) r * kAttnHeads + h) * kAttnHeadDim;
+                    if (h >= lo && h < lo + kAttnHeads / 2) bhalves = std::memcmp(hv.data() + at, r_ref.data() + at, kAttnHeadDim * 4) == 0;
+                    else
+                        for (int d = 0; d < kAttnHeadDim && bhalves; ++d) bhalves = hv[at + d] == 0.0f;
+                }
+        }
+        std::printf("ragged batch head halves: %s\n", bhalves ? "bitwise" : "DIFF");
+        v.expect(bhalves, "ragged sparse_mqa_batch head range parity");
 
         const double bytes = (double) R * (kAttnWindow * kWinRowBytes + kSel * kCompRowBytes + 2 * kAttnHeads * kAttnHeadDim * 4);
         dstest::bench_line("mqa 8-seg seq R=36 fp8/fp4", dstest::bench_us([&] {

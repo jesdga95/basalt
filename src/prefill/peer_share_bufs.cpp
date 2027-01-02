@@ -398,7 +398,24 @@ int PeerShare::stage_capacity(int n_tokens) const {
 }
 
 void PeerShare::release_reduce() {
-    if (m_) m_->free_reduce();
+    if (!m_) return;
+    m_->free_reduce();
+    if (m_->reserve_lent > 0) {   // a launch buffer set the lent room paid for goes too
+        m_->drain();
+        const core::OnDevice od(m_->peer);
+        if (m_->s_prod) cudaStreamSynchronize(m_->s_prod);
+        if (m_->s_out) cudaStreamSynchronize(m_->s_out);
+        m_->free_lazy_out();
+    }
+    m_->d.peer_reserve_bytes += m_->reserve_lent;
+    m_->reserve_lent = 0;
+}
+
+void PeerShare::lend_reserve(size_t bytes) {
+    if (!m_) return;
+    const size_t all = m_->d.peer_reserve_bytes + m_->reserve_lent;
+    m_->reserve_lent = std::min(bytes, all);
+    m_->d.peer_reserve_bytes = all - m_->reserve_lent;
 }
 
 }  // namespace basalt::prefill

@@ -6,7 +6,7 @@ namespace basalt::models::deepseek41 {
 // a decode window with tensor dumps runs in turn
 bool Session::batch_ready() const {
     std::string e;
-    if (!dump_dir_.empty()) return false;
+    if (!dump_dir_.empty() || tp_dead_ || (tp_ && !tp_batch_usable())) return false;
     for (int c = 0; c < nc_; ++c) {
         const core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
         if (!t || !op_[(size_t) c]->graph_capable()) return false;
@@ -79,15 +79,28 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         }
     }
     if (need_x0()) broadcast_streams(cur_, x_, v.w.rows, (int) n, st);
+    if (tp_) {   // tensor mode: rank 1 starts from the same rows
+        ToCard r1(*this, 1);
+        for (int i = 0; i < v.n; ++i) {
+            const Session* s = static_cast<const Session*>(v.ss[i]);
+            const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
+            if (cudaMemcpyAsync(cur_ + (size_t) sg.row0 * n, s->h_emb_, (size_t) sg.rows * n * sizeof(float), cudaMemcpyHostToDevice,
+                                stream_) != cudaSuccess) {
+                err = "the embeddings' copy to rank 1 failed";
+                return false;
+            }
+        }
+        if (need_x0()) broadcast_streams(cur_, x_, v.w.rows, (int) n, stream_);
+    }
     return true;
 }
 
 bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     err_.clear();
     LossyWindow lossy(*this);
-    if (batch_layers(v)) return true;
+    if (tp_ ? batch_layers_tp(v) : batch_layers(v)) return true;
     err = err_.empty() ? "deepseek41: the batch window failed" : err_;
-    return false;
+    return false;   // tensor mode: batch_end (every exit after the stage) recovers the pair and ends the segments' sequences
 }
 
 bool Session::batch_forward_stage0(const model::BatchView& v, std::string& err) {
@@ -170,7 +183,15 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
 // The batch leaves its leader on the head card, where its last layers ran: end every batch back on the first,
 // where the engine is served.
 bool Session::batch_end(std::optional<cudaError_t> synced) {
-    const bool ok = synced == cudaSuccess;
+    bool ok = synced == cudaSuccess;
+    // tensor mode: a wait past its timeout lets the window end with rows the ranks do not agree on
+    if (tp_ && ok && tp_batch_timed_out()) ok = false;
+    if (tp_ && !ok && !batch_cells_.empty()) {
+        std::vector<model::BatchSession*> ss;
+        for (const auto& [session, end] : batch_cells_) ss.push_back(session);
+        set_card(0);
+        tp_batch_lost(ss.data(), (int) ss.size());
+    }
     if (ok)
         for (const auto& [session, end] : batch_cells_) session->kv_valid_ = end;
     batch_cells_.clear();
@@ -185,7 +206,7 @@ bool Session::batch_prologue(const int32_t* tokens, int T, int64_t pos, bool car
     if (!prefillp::may_decode(pos, whole_from_)) return fail(kSkippedRows);
     if (pos > 0 && (int64_t) hist_.size() < pos)
         return fail("positions must be consecutive from 0 (the session keeps one sequence)");
-    const int c_end = card0_only ? 1 : nc_;
+    const int c_end = card0_only ? 1 : states();   // tensor mode: both ranks hold the session's layer state
     if (pos == 0) {
         whole_from_ = 0;
         for (int c = 0; c < c_end; ++c) op_[(size_t) c]->reset();
@@ -196,6 +217,12 @@ bool Session::batch_prologue(const int32_t* tokens, int T, int64_t pos, bool car
         // and the last window's queued compressions must be read on that card's stream here instead
         std::string se;
         for (int c = 0; c < c_end; ++c) {
+            if (tp_ && c == 1) {   // rank 1's on its own stream, landed before the leader's rank 1 reads them
+                ToCard r1(*this, 1);
+                if (!op_[1]->stage_token(pos, T, stream_, se)) return fail(se);
+                if (core::window_sync::host_sync(stream_) != cudaSuccess) return fail("rank 1's staged rows did not land");
+                continue;
+            }
             if (!op_[(size_t) c]->stage_token(pos, T, stream_on(c), se)) return fail(se);
             if (split_ && core::window_sync::host_sync(stream_on(c)) != cudaSuccess) return fail("the staged rows did not land");
         }
@@ -382,8 +409,9 @@ bool Session::run_batch_head(const model::BatchView& v, int R, void* st) {
         const Session* s = static_cast<const Session*>(v.ss[i]);
         slots[i] = {v.head[i], v.head[i] > 0 && s->can_use_vhead(v.head[i], v.reqs[i].logits != nullptr)};
     }
+    // tensor mode: the exact head, as its solo windows take (their halves are exact), so a batch picks the same tokens
     const bool use_vhead =
-        v.n <= kMaxRows &&
+        !tp_ && v.n <= kMaxRows &&
         vhead_batch_eligible(m_.vhead_proxy() != nullptr, m_.vhead_ws() != nullptr, q8_ != nullptr,
                              kernels::q6k_vhead_supported(n, g_.n_vocab, R), slots, ns);
     if (use_vhead) {
