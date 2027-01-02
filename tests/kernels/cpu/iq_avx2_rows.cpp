@@ -1,6 +1,7 @@
 // tests/kernels/cpu/iq_avx2_rows.cpp - iq_avx2_test row cases: Q2_0 down rows, the native Q8_K quantizer and exact multi-token
 // gate/up dispatch.
 #include "iq_avx2_test.hpp"
+#include <bit>
 
 namespace iq_avx2_test {
 int iq_rows_cases(bool vnni, bool bmi2, bool avx512, int& bad, int& compared, std::mt19937& rng,
@@ -99,6 +100,90 @@ int iq_rows_cases(bool vnni, bool bmi2, bool avx512, int& bad, int& compared, st
             }
         }
         std::printf("  act_quant_q8_1_avx2 vs scalar (edge values, %d chunks): %d bit-diffs\n", got.nchunks, quant_diffs);
+    }
+
+    // Probe each code position with a one-hot activation. Each packed byte
+    // runs through all 256 inputs, with different values in adjacent bytes.
+    {
+        constexpr int rows = 256, stride = 19;
+        std::vector<uint8_t> w(rows * stride);
+        for (int r = 0; r < rows; ++r) {
+            w[r * stride + 1] = 0x3c;  // fp16 one
+            for (int j = 0; j < 16; ++j) w[r * stride + 2 + j] = (uint8_t) (r + 17 * j);
+        }
+        cpu::ActQ a{};
+        a.nchunks = 2;
+        a.scale[0] = a.scale[1] = 1.f;
+        const cpu::ActQ* ap = &a;
+        float result[rows], *out = result;
+        for (int i = 0; i < 64; ++i) {
+            a.q[i] = 1;
+            a.hx[i / 32] = 1.f;
+            cpu::q2_0_gguf_rows_multi_avx2(w.data(), stride, 1, &ap, 1, &out, 0, rows);
+            for (int r = 0; r < rows; ++r) {
+                const int code = (w[r * stride + 2 + i / 4] >> (2 * (i % 4))) & 3;
+                if (result[r] != code - 1.f) ++bad;
+                ++compared;
+            }
+            a.q[i] = 0;
+            a.hx[i / 32] = 0.f;
+        }
+    }
+
+    // Odd row strides exercise unaligned half loads. Compare every token position to the old single-token rows.
+    {
+        constexpr uint16_t scales[] = {0, 0x8000, 1, 0x83ff, 0x0400, 0x3800, 0xbc00, 0x7bff, 0xfbff};
+        constexpr int rows = 11;
+        uint64_t hash = 14695981039346656037ULL;
+        for (int nb : {10, 40}) {
+            const int stride = 18 * nb + 1;
+            std::vector<uint8_t> data(rows * stride + 1);
+            auto* w = data.data() + 1;
+            for (int r = 0; r < rows; ++r)
+                for (int b = 0; b < nb; ++b) {
+                    auto* block = w + r * stride + 18 * b;
+                    std::memcpy(block, &scales[(r + b) % 9], 2);
+                    for (int i = 2; i < 18; ++i) block[i] = (uint8_t) (r * 29 + b * 17 + i * 53);
+                }
+            cpu::ActQ a[8]{};
+            float ref[8][rows]{};
+            for (int t = 0; t < 8; ++t) {
+                a[t].nchunks = 2 * nb;
+                for (int j = 0; j < 2 * nb; ++j) {
+                    int sum = 0;
+                    for (int i = 0; i < 32; ++i) {
+                        const int q = (i * 53 + t * 17 + j * 19) % 256 - 128;
+                        a[t].q[32 * j + i] = (int8_t) q;
+                        sum += q;
+                    }
+                    a[t].scale[j] = (float) (j + 1) / 1024.f;
+                    a[t].sum[j] = sum;
+                    a[t].hx[j] = a[t].scale[j] * sum;
+                }
+                const cpu::ActQ* act = &a[t];
+                float* out = ref[t];
+                cpu::q2_0_gguf_rows_multi_avx2_base(w, stride, nb, &act, 1, &out, 0, rows);
+            }
+            for (int nt = 1; nt <= 8; ++nt) {
+                const cpu::ActQ* act[8];
+                float result[8][rows], *out[8];
+                for (int t = 0; t < nt; ++t) {
+                    act[t] = &a[(nt + t) % 8];
+                    out[t] = result[t];
+                    std::fill_n(out[t], rows, -77.f);
+                }
+                cpu::q2_0_gguf_rows_multi_avx2(w, stride, nb, act, nt, out, 1, rows - 1);
+                for (int t = 0; t < nt; ++t) {
+                    ++compared;
+                    if (out[t][0] != -77.f || out[t][rows - 1] != -77.f ||
+                        std::memcmp(out[t] + 1, ref[(nt + t) % 8] + 1, (rows - 2) * sizeof(float))) ++bad;
+                    for (int r = 1; r < rows - 1; ++r)
+                        hash = (hash ^ std::bit_cast<uint32_t>(out[t][r])) * 1099511628211ULL;
+                }
+            }
+        }
+        std::printf("  Q2_0 edge hash %016llx\n", (unsigned long long) hash);
+        if (hash != 0xc7bac9a93b20c1fcULL) ++bad;
     }
 
     // ---- Q2_0 down rows (the pool's ActQ activations): 64-value blocks of 18 bytes, value i in byte i/4 bits 2*(i%4)
@@ -301,13 +386,14 @@ int iq_rows_cases(bool vnni, bool bmi2, bool avx512, int& bad, int& compared, st
                 std::vector<std::vector<float>> out(nt, std::vector<float>(kRows, kGuard));
                 float* op[MAXT];
                 for (int t = 0; t < nt; ++t) op[t] = out[(size_t) t].data();
-                const int rungs = (vnni ? 2 : 1) + (bmi2 ? 1 : 0);
-                for (int v = 0; v < rungs; ++v) {
-                    const bool use_vnni = vnni && v == 1;
-                    auto fn = v == 0 ? cpu::iq_exact_256_rows_base : use_vnni ? cpu::iq_exact_256_rows_vnni
-                                                                              : cpu::iq_exact_256_rows_bmi2;
+                struct ExactRung { const char* tag; decltype(&cpu::iq_exact_256_rows_base) fn; };
+                std::vector<ExactRung> rungs = {{"base", cpu::iq_exact_256_rows_base}};
+                if (vnni) rungs.push_back({"vnni", cpu::iq_exact_256_rows_vnni});
+                if (vnni && cpu::cpu_avxvnni_int8_ok()) rungs.push_back({"vnni_i8", cpu::iq_exact_256_rows_vnni_int8});
+                if (bmi2) rungs.push_back({"bmi2", cpu::iq_exact_256_rows_bmi2});
+                for (const auto& rung : rungs) {
                     for (int t = 0; t < nt; ++t) std::fill(out[(size_t) t].begin(), out[(size_t) t].end(), kGuard);
-                    fn(type, blob.data() + f.down_off, f.d_row, kCols, hp, nt, op, r0, r1);
+                    rung.fn(type, blob.data() + f.down_off, f.d_row, kCols, hp, nt, op, r0, r1);
                     for (int t = 0; t < nt; ++t)
                         for (int r = 0; r < kRows; ++r) {
                             const float want = (r >= r0 && r < r1) ? ref[(size_t) t][(size_t) r] : kGuard;
@@ -380,15 +466,16 @@ int iq_rows_cases(bool vnni, bool bmi2, bool avx512, int& bad, int& compared, st
                     std::vector<std::vector<float>> out(kMaxNt, std::vector<float>(kRows, kGuard));
                     float* op[kMaxNt];
                     for (int t = 0; t < kMaxNt; ++t) op[t] = out[(size_t) t].data();
-                    const int rungs = (vnni ? 2 : 1) + (bmi2 ? 1 : 0);
-                    for (int v = 0; v < rungs; ++v) {
-                        const bool use_vnni = vnni && v == 1;
-                        auto fn = v == 0 ? cpu::iq_exact_256_rows_base : use_vnni ? cpu::iq_exact_256_rows_vnni
-                                                                                  : cpu::iq_exact_256_rows_bmi2;
-                        const char* tag = v == 0 ? "base" : use_vnni ? "vnni" : "bmi2";
+                    struct ExactRung { const char* tag; decltype(&cpu::iq_exact_256_rows_base) fn; };
+                    std::vector<ExactRung> rungs = {{"base", cpu::iq_exact_256_rows_base}};
+                    if (vnni) rungs.push_back({"vnni", cpu::iq_exact_256_rows_vnni});
+                    if (vnni && cpu::cpu_avxvnni_int8_ok()) rungs.push_back({"vnni_i8", cpu::iq_exact_256_rows_vnni_int8});
+                    if (bmi2) rungs.push_back({"bmi2", cpu::iq_exact_256_rows_bmi2});
+                    for (size_t v = 0; v < rungs.size(); ++v) {
+                        const auto& rung = rungs[v];
                         for (int t = 0; t < kMaxNt; ++t)
                             std::fill(out[(size_t) t].begin(), out[(size_t) t].end(), kGuard);
-                        fn(gu_type, blob.data(), base_f.gu_row, kCols, ap, nt, op, r0, r1);
+                        rung.fn(gu_type, blob.data(), base_f.gu_row, kCols, ap, nt, op, r0, r1);
                         size_t diff = 0;
                         for (int t = 0; t < kMaxNt; ++t)
                             for (int r = 0; r < kRows; ++r) {
@@ -398,7 +485,7 @@ int iq_rows_cases(bool vnni, bool bmi2, bool avx512, int& bad, int& compared, st
                         ++compared;
                         if (diff) {
                             std::printf("FAIL: iq_exact_256_rows(%d) %s nt=%d differs (%zu)\n", gu_type,
-                                        tag, nt, diff);
+                                        rung.tag, nt, diff);
                             ++bad;
                         }
                         if (nt == 6 && v == 0) {

@@ -22,242 +22,7 @@ namespace {
 
 using namespace tp_detail;
 
-// Single-block PUSH FP32 All-Reduce (keeps up to 8 float4 per thread in registers for small decode payloads).
-template <int kThreads>
-__global__ void __launch_bounds__(kThreads)
-tp_allreduce_f32_1blk_kernel(const float* in_local, float* out,
-                             float* __restrict__ my_recv_base, float* __restrict__ peer_recv_base,
-                             int n_elems, int stride, int rank,
-                             uint64_t* my_epoch, uint64_t* my_sig, uint64_t* peer_sig,
-                             const uint32_t* abort_flag, uint32_t* timeout_flag) {
-    __shared__ uint64_t s_ep;
-    const int tid = threadIdx.x;
-    // the counter is read only after the grid before is done: a multi-block all-reduce writes it at its end, and
-    // this launch may start under that grid's tail (PDL)
-    pdl_wait();
-    if (tid == 0) {
-        const uint64_t ep = *my_epoch + 1;
-        *my_epoch = ep;
-        s_ep = ep;
-    }
-    __syncthreads();
-    const uint64_t ep = s_ep;
-    const int slot = static_cast<int>(ep & (TpSync::kSlots - 1));
-
-    const int n_vec = n_elems >> 2;
-    const float4* in_v = reinterpret_cast<const float4*>(in_local);
-    float4* peer_v = reinterpret_cast<float4*>(peer_recv_base + (size_t) slot * (size_t) stride);
-    const float4* my_v = reinterpret_cast<const float4*>(my_recv_base + (size_t) slot * (size_t) stride);
-    float4* out_v = reinterpret_cast<float4*>(out);
-
-    float4 reg[8];
-    int r_idx = 0;
-    for (int i = tid; i < n_vec; i += kThreads) {
-        const float4 v = in_v[i];
-        if (r_idx < 8) reg[r_idx++] = v;
-        st_wt_v4_f32(peer_v + i, v);
-    }
-
-    __syncthreads();
-    // Single resident CTA: trigger PDL before spinning on the peer so downstream kernels (e.g., HC FP8 mix) can
-    // stage constant weights during the PCIe wait; they still block at pdl_wait() before reading `out`.
-    pdl_launch_dependents();
-    bool ok = true;
-    if (tid == 0) {
-        __threadfence_system();
-        st_release_sys_u64(peer_sig, ep);
-        ok = spin_wait_sig(my_sig, ep, abort_flag, timeout_flag);
-    }
-    if (__syncthreads_or(!ok)) return;
-
-    r_idx = 0;
-    for (int i = tid; i < n_vec; i += kThreads) {
-        const float4 a = (r_idx < 8) ? reg[r_idx++] : in_v[i];
-        const float4 b = ld_cg_v4_f32(my_v + i);
-        float4 res;
-        if (rank == 0) {
-            res.x = a.x + b.x; res.y = a.y + b.y; res.z = a.z + b.z; res.w = a.w + b.w;
-        } else {
-            res.x = b.x + a.x; res.y = b.y + a.y; res.z = b.z + a.z; res.w = b.w + a.w;
-        }
-        out_v[i] = res;
-    }
-}
-
-// One-warp PUSH FP32 all-max of up to 64 floats in place (both ranks take fmaxf(rank 0's, rank 1's) in that order).
-__global__ void __launch_bounds__(32)
-tp_allmax_f32_kernel(float* __restrict__ buf, float* __restrict__ my_recv_base, float* __restrict__ peer_recv_base,
-                     int n_elems, int stride, int rank, uint64_t* my_epoch, uint64_t* my_sig, uint64_t* peer_sig,
-                     const uint32_t* abort_flag, uint32_t* timeout_flag) {
-    pdl_wait();
-    const int tid = threadIdx.x;
-    uint64_t ep = 0;
-    if (tid == 0) {
-        ep = *my_epoch + 1;
-        *my_epoch = ep;
-    }
-    ep = __shfl_sync(0xffffffffu, ep, 0);
-    const int slot = static_cast<int>(ep & (TpSync::kSlots - 1));
-    float* peer = peer_recv_base + (size_t) slot * (size_t) stride;
-    const float* mine = my_recv_base + (size_t) slot * (size_t) stride;
-    float v[2];
-#pragma unroll
-    for (int j = 0; j < 2; ++j) {
-        const int i = tid + 32 * j;
-        v[j] = i < n_elems ? buf[i] : 0.0f;
-        if (i < n_elems) __stwt(peer + i, v[j]);
-    }
-    __syncwarp();
-    pdl_launch_dependents();
-    bool ok = true;
-    if (tid == 0) {
-        __threadfence_system();
-        st_release_sys_u64(peer_sig, ep);
-        ok = spin_wait_sig(my_sig, ep, abort_flag, timeout_flag);
-    }
-    if (!__all_sync(0xffffffffu, ok)) return;
-    __syncwarp();
-#pragma unroll
-    for (int j = 0; j < 2; ++j) {
-        const int i = tid + 32 * j;
-        if (i >= n_elems) continue;
-        const float o = __ldcg(mine + i);
-        buf[i] = rank == 0 ? fmaxf(v[j], o) : fmaxf(o, v[j]);
-    }
-}
-
-// Multi-block PUSH FP32 All-Reduce for larger payloads (and PDL-enabled small payloads with register caching).
-template <int kThreads>
-__global__ void __launch_bounds__(kThreads)
-tp_allreduce_f32_multi_kernel(const float* in_local, float* out,
-                              float* __restrict__ my_recv_base, float* __restrict__ peer_recv_base,
-                              int n_elems, int stride, int rank,
-                              uint64_t* my_epoch, uint64_t* my_sig, uint64_t* peer_sig,
-                              uint32_t* arrive_cnt, uint64_t* local_ready,
-                              const uint32_t* abort_flag, uint32_t* timeout_flag) {
-    pdl_wait();
-    __shared__ uint64_t s_ep;
-    const int tid = threadIdx.x;
-    const int gtid = blockIdx.x * kThreads + tid;
-    const int gstride = gridDim.x * kThreads;
-    if (tid == 0) {
-        s_ep = *reinterpret_cast<const volatile uint64_t*>(my_epoch) + 1;
-    }
-    __syncthreads();
-    const uint64_t ep = s_ep;
-    const int slot = static_cast<int>(ep & (TpSync::kSlots - 1));
-
-    const int n_vec = n_elems >> 2;
-    const float4* in_v = reinterpret_cast<const float4*>(in_local);
-    float4* peer_v = reinterpret_cast<float4*>(peer_recv_base + (size_t) slot * (size_t) stride);
-    const float4* my_v = reinterpret_cast<const float4*>(my_recv_base + (size_t) slot * (size_t) stride);
-    float4* out_v = reinterpret_cast<float4*>(out);
-
-    float4 reg[4];
-    int r_idx = 0;
-    for (int i = gtid; i < n_vec; i += gstride) {
-        const float4 v = in_v[i];
-        if (r_idx < 4) reg[r_idx++] = v;
-        st_wt_v4_f32(peer_v + i, v);
-    }
-
-    __syncthreads();
-    bool ok = true;
-    if (tid == 0) {
-        if (last_arrival(arrive_cnt, gridDim.x)) {
-            *my_epoch = ep;
-            st_release_sys_u64(peer_sig, ep);
-            ok = spin_wait_sig(my_sig, ep, abort_flag, timeout_flag);
-            if (ok) st_release_gpu_u64(local_ready, ep);
-        } else {
-            // Only a successful wait releases local_ready. Keep the system
-            // acquire for the mapped inbox without testing the epoch twice.
-            ok = spin_wait_gpu_sig(local_ready, ep, abort_flag, timeout_flag);
-            if (ok) (void) ld_acquire_sys_u64(my_sig);
-        }
-    }
-    const bool failed = __syncthreads_or(!ok);
-    pdl_launch_dependents();
-    if (failed) return;
-
-    r_idx = 0;
-    for (int i = gtid; i < n_vec; i += gstride) {
-        const float4 a = (r_idx < 4) ? reg[r_idx++] : in_v[i];
-        const float4 b = ld_cg_v4_f32(my_v + i);
-        float4 res;
-        if (rank == 0) {
-            res.x = a.x + b.x; res.y = a.y + b.y; res.z = a.z + b.z; res.w = a.w + b.w;
-        } else {
-            res.x = b.x + a.x; res.y = b.y + a.y; res.z = b.z + a.z; res.w = b.w + a.w;
-        }
-        out_v[i] = res;
-    }
-}
-
-struct TpDmaBarrier {
-    // Separate cache lines per rank avoid false sharing between the two host threads across the three rendezvous
-    // (`sent`, `posted`, `summed`) of each sliced prompt all-reduce epoch.
-    struct alignas(64) Rank {
-        std::atomic<uint64_t> sent{0};
-        std::atomic<uint64_t> posted{0};
-        std::atomic<uint64_t> summed{0};   // each rank queued this epoch's pushes (recorded sl_push_ev)
-    } r[2];
-};
-
-// both ranks' host threads at epoch `ep` of `field`; false when the sync was aborted
-bool rendezvous(TpDmaBarrier& bar, std::atomic<uint64_t> TpDmaBarrier::Rank::*field, int rank, uint64_t ep,
-                const uint32_t* h_abort) {
-    (bar.r[rank].*field).store(ep, std::memory_order_release);
-    while ((bar.r[1 - rank].*field).load(std::memory_order_acquire) < ep) {
-        if (h_abort != nullptr && *reinterpret_cast<const volatile uint32_t*>(h_abort) != 0u) return false;
-        std::this_thread::yield();
-    }
-    return true;
-}
-
-// the sliced all-reduce's sum of this rank's columns of a slice: rank 0's partial plus rank 1's in FP32 (on both
-// ranks), rounded to BF16 once, into this rank's rows.  Rows [nr] of `row_elems`, this rank's columns [c0, c0 + h),
-// four at a time.  Every access is local VRAM: the copy engine moves the sums to the peer, so no store waits on the link.
-template <int kThreads>
-__global__ void __launch_bounds__(kThreads)
-tp_sliced_sum_kernel(const float* __restrict__ in_local, const float* __restrict__ recv,
-                     uint16_t* __restrict__ out16, int nr, int row_elems, int c0, int h, int rank) {
-    const int hv = h >> 2;
-    for (int row = (int) blockIdx.x; row < nr; row += (int) gridDim.x) {
-        const int64_t row_off = (int64_t) row * row_elems + c0;
-        const int64_t recv_off = (int64_t) row * h;
-        for (int vi = (int) threadIdx.x; vi < hv; vi += kThreads) {
-            const int col = vi << 2;
-            const int64_t at = row_off + col;
-            const float4 a = *reinterpret_cast<const float4*>(in_local + at);
-            const float4 b = ld_cg_v4_f32(reinterpret_cast<const float4*>(recv + recv_off + col));
-            const float4 r0 = rank == 0 ? a : b, r1 = rank == 0 ? b : a;
-            const __nv_bfloat162 lo = __floats2bfloat162_rn(r0.x + r1.x, r0.y + r1.y);
-            const __nv_bfloat162 hi = __floats2bfloat162_rn(r0.z + r1.z, r0.w + r1.w);
-            const uint2 v = make_uint2(*reinterpret_cast<const uint32_t*>(&lo), *reinterpret_cast<const uint32_t*>(&hi));
-            *reinterpret_cast<uint2*>(out16 + at) = v;
-        }
-    }
-}
-
-template <int kThreads>
-__global__ void __launch_bounds__(kThreads)
-tp_sliced_sum_f32_kernel(const float* __restrict__ in_local, const float* __restrict__ recv,
-                         float* __restrict__ out32, int nr, int row_elems, int c0, int h, int rank) {
-    const int hv = h >> 2;
-    for (int row = (int) blockIdx.x; row < nr; row += (int) gridDim.x) {
-        const int64_t row_off = (int64_t) row * row_elems + c0;
-        const int64_t recv_off = (int64_t) row * h;
-        for (int vi = (int) threadIdx.x; vi < hv; vi += kThreads) {
-            const int col = vi << 2;
-            const int64_t at = row_off + col;
-            const float4 a = *reinterpret_cast<const float4*>(in_local + at);
-            const float4 b = ld_cg_v4_f32(reinterpret_cast<const float4*>(recv + recv_off + col));
-            const float4 r0 = rank == 0 ? a : b, r1 = rank == 0 ? b : a;
-            *reinterpret_cast<float4*>(out32 + at) = make_float4(r0.x + r1.x, r0.y + r1.y, r0.z + r1.z, r0.w + r1.w);
-        }
-    }
-}
+#include "tp_allreduce_kernels.cuh"
 
 // the FP32 all-gather variant's begin: per slice, the reduce-scatter's `posted` rendezvous, then the sum and push
 bool sliced_begin_f32_impl(const float* in_local, float* out, float* my_recv_ag, float* peer_recv_ag,
@@ -372,12 +137,13 @@ static size_t word_bytes(const TpSync& s) {
 const char* tp_link_name(TpLink link) { return link == TpLink::P2P ? "P2P" : "host memory"; }
 
 // The pair's buffers.  Both links: the abort and timeout words in mapped host memory, each rank's counters
-// (my_epoch, arrive_cnt, local_ready, head_epoch, head_arrive, rank 0's head scratch) in its own VRAM.  The mailboxes
-// and flags a rank's peer writes (my_sig, head_sig, my_recv_f32, my_recv_sl, rank 0's my_head_topk): with P2P in the rank's own
-// VRAM, the peer writing through peer access; with host memory in one mapped pinned region both cards address.
+// (my_epoch, line_epoch, arrive_cnt, local_ready, head_epoch, head_arrive, rank 0's head scratch) in its own VRAM.  The
+// mailboxes and flags a rank's peer writes (my_sig, head_sig, my_recv_f32, my_recv_sl, rank 0's my_head_topk): with P2P in
+// the rank's own VRAM, the peer writing through peer access; with host memory in one mapped pinned region both cards
+// address, which also holds my_lines.
 // dev0 == dev1 puts both ranks on one card (the parity test runs the P2P layout that way on a pair without peer access).
 bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_t sliced_elems, TpLink link,
-                   std::string& err, bool sliced_f32, bool packed, bool words) {
+                   std::string& err, bool sliced_f32, bool packed, bool words, bool lines) {
     pair[0] = TpSync{};
     pair[1] = TpSync{};
     if (max_f32_elems < 0 || (max_f32_elems & 3) != 0) {
@@ -401,11 +167,12 @@ bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_
     const size_t ag_f32_bytes = prompt && !packed && sliced_f32 ? up(sl_half_elems * sizeof(float)) : 0;
     const size_t topk_bytes = head ? up((size_t) TpSync::kSlots * TpSync::kHeadMaxT * TpSync::kHeadSub * TpSync::kHeadMaxK *
                                         sizeof(uint64_t)) : 0;
+    const size_t line_bytes = host && lines ? up(TpSync::line_ring(TpSync::kLineRows + 1) * sizeof(uint64_t)) : 0;
     // [abort][timeout][sig0][sig1][hsig0][hsig1] 256 B each; with host memory then inbox 0, inbox 1, rank 0's top-k,
-    // sliced areas 0, 1, gathered areas 0, 1 (BF16, or FP32 with `sliced_f32`)
+    // sliced areas 0, 1, gathered areas 0, 1 (BF16, or FP32 with `sliced_f32`), rings of tagged words 0, 1
     const size_t flag_bytes = 6 * 256;
     const size_t total =
-        flag_bytes + (host ? 2 * f32_bytes + topk_bytes + 2 * sl_bytes + 2 * ag_bytes + 2 * ag_f32_bytes : 0);
+        flag_bytes + (host ? 2 * f32_bytes + topk_bytes + 2 * sl_bytes + 2 * ag_bytes + 2 * ag_f32_bytes + 2 * line_bytes : 0);
     uint8_t* h = nullptr;
     {
         const basalt::core::OnDevice on(dev0);
@@ -421,6 +188,7 @@ bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_
     uint8_t* const sl_h[2] = {topk_h + topk_bytes, topk_h + topk_bytes + sl_bytes};
     uint8_t* const ag_h[2] = {sl_h[1] + sl_bytes, sl_h[1] + sl_bytes + ag_bytes};
     uint8_t* const ag32_h[2] = {ag_h[1] + ag_bytes, ag_h[1] + ag_bytes + ag_f32_bytes};
+    uint8_t* const lines_h[2] = {ag32_h[1] + ag_f32_bytes, ag32_h[1] + ag_f32_bytes + line_bytes};
 
     const int devs[2] = {dev0, dev1};
     bool ok = true;
@@ -464,6 +232,11 @@ bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_
             // latency, a copy holds none
             if (prompt) ok = ok && cudaMalloc(&s.sl_stage, sl_bytes) == cudaSuccess;
             if (head && r == 0) s.my_head_topk = static_cast<uint64_t*>(dp(topk_h));
+            if (line_bytes > 0) {
+                s.my_lines = static_cast<uint64_t*>(dp(lines_h[r]));
+                ok = ok && cudaMalloc(&s.line_epoch, TpSync::kLineRows * TpSync::kLineBlocks * sizeof(uint64_t)) == cudaSuccess &&
+                     cudaMemset(s.line_epoch, 0, TpSync::kLineRows * TpSync::kLineBlocks * sizeof(uint64_t)) == cudaSuccess;
+            }
         } else {
             ok = ok && cudaMalloc(&s.my_sig, sizeof(uint64_t)) == cudaSuccess &&
                  cudaMalloc(&s.head_sig, sizeof(uint64_t)) == cudaSuccess &&
@@ -546,6 +319,7 @@ bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_
         pair[r].peer_sig = pair[1 - r].my_sig;
         pair[r].peer_recv_f32 = pair[1 - r].my_recv_f32;
         pair[r].peer_words = pair[1 - r].my_words;
+        pair[r].peer_lines = pair[1 - r].my_lines;
         pair[r].peer_recv_sl = pair[1 - r].my_recv_sl;
         pair[r].peer_recv_ag = pair[1 - r].my_recv_ag;
         pair[r].peer_recv_ag_f32 = pair[1 - r].my_recv_ag_f32;
@@ -563,8 +337,7 @@ bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_
 
 void tp_sync_free(TpSync pair[2]) {
     uint8_t* h = pair[0].h_region ? pair[0].h_region : pair[1].h_region;
-    if (h) *reinterpret_cast<volatile uint32_t*>(h) = 1u;   // abort: no kernel spins past this
-    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (h) std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(h)).store(1u, std::memory_order_release);
     TpDmaBarrier* bar = static_cast<TpDmaBarrier*>(pair[0].dma_bar ? pair[0].dma_bar : pair[1].dma_bar);
     for (int r = 0; r < 2; ++r) {
         if (pair[r].dev >= 0) {
@@ -594,6 +367,7 @@ void tp_sync_free(TpSync pair[2]) {
             if (pair[r].my_epoch) cudaFree(pair[r].my_epoch);
             if (pair[r].arrive_cnt) cudaFree(pair[r].arrive_cnt);
             if (pair[r].local_ready) cudaFree(pair[r].local_ready);
+            if (pair[r].line_epoch) cudaFree(pair[r].line_epoch);
             if (pair[r].head_epoch) cudaFree(pair[r].head_epoch);
             if (pair[r].head_arrive) cudaFree(pair[r].head_arrive);
             if (pair[r].head_r0_arg) cudaFree(pair[r].head_r0_arg);
@@ -606,15 +380,12 @@ void tp_sync_free(TpSync pair[2]) {
 }
 
 void tp_sync_abort(const TpSync& sync) {
-    if (sync.h_abort != nullptr) {
-        *reinterpret_cast<volatile uint32_t*>(sync.h_abort) = 1u;
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-    }
+    if (sync.h_abort) std::atomic_ref<uint32_t>(*sync.h_abort).store(1u, std::memory_order_release);
 }
 
 bool tp_sync_timed_out(const TpSync& sync) {
-    return (sync.h_timeout != nullptr && *reinterpret_cast<const volatile uint32_t*>(sync.h_timeout) != 0u) ||
-           (sync.h_abort != nullptr && *reinterpret_cast<const volatile uint32_t*>(sync.h_abort) != 0u);
+    return (sync.h_timeout && std::atomic_ref<uint32_t>(*sync.h_timeout).load(std::memory_order_acquire)) ||
+           (sync.h_abort && std::atomic_ref<uint32_t>(*sync.h_abort).load(std::memory_order_acquire));
 }
 
 bool tp_sync_recover(TpSync pair[2], int wait_ms, std::string& err) {
@@ -674,6 +445,8 @@ bool tp_sync_recover(TpSync pair[2], int wait_ms, std::string& err) {
                                        sizeof(uint64_t) : 0);
         zero(s.my_sig, sizeof(uint64_t));
         zero(s.head_sig, sizeof(uint64_t));
+        zero(s.my_lines, TpSync::line_ring(TpSync::kLineRows + 1) * sizeof(uint64_t));
+        zero(s.line_epoch, TpSync::kLineRows * TpSync::kLineBlocks * sizeof(uint64_t));
         if (s.my_words != nullptr) ok = ok && cudaMemset(s.my_words, 0xff, word_bytes(s)) == cudaSuccess;
         ok = ok && cudaDeviceSynchronize() == cudaSuccess;
         s.sl_epoch = 0;
@@ -683,16 +456,16 @@ bool tp_sync_recover(TpSync pair[2], int wait_ms, std::string& err) {
             bar->r[r].sent = 0;
             bar->r[r].posted = 0;
             bar->r[r].summed = 0;
+            bar->r[r].met = 0;
+            bar->r[r].led = 0;
         }
     }
     if (!ok) {
         err = std::string("the link's counters could not be reset: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-    *reinterpret_cast<volatile uint32_t*>(pair[0].h_timeout) = 0u;
-    *reinterpret_cast<volatile uint32_t*>(pair[0].h_abort) = 0u;
-    std::atomic_thread_fence(std::memory_order_seq_cst);
+    std::atomic_ref<uint32_t>(*pair[0].h_timeout).store(0u, std::memory_order_release);
+    std::atomic_ref<uint32_t>(*pair[0].h_abort).store(0u, std::memory_order_release);
     return true;
 }
 
@@ -709,7 +482,13 @@ void tp_allreduce_f32(const float* in_local, float* out, int n_elems, const TpSy
         return;
     }
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
-    if (n_elems <= 16384) {
+    if (sync.my_lines != nullptr && n_elems <= TpSync::kLineRows * TpSync::kLineWidth && n_elems % TpSync::kLineWidth == 0) {
+        const int rows = n_elems / TpSync::kLineWidth;
+        const size_t ring = TpSync::line_ring(rows);
+        launch_pdl(tp_allreduce_f32_lines_kernel, dim3(TpSync::kLineBlocks), dim3(512), 0, cs, in_local, out, sync.my_lines + ring,
+                   sync.peer_lines + ring, n_elems / 2, sync.rank, sync.line_epoch + TpSync::kLineBlocks * (rows - 1), sync.d_abort,
+                   sync.d_timeout);
+    } else if (n_elems <= 16384) {
         launch_pdl(tp_allreduce_f32_1blk_kernel<512>, dim3(1), dim3(512), 0, cs,
                    in_local, out, sync.my_recv_f32, sync.peer_recv_f32,
                    n_elems, sync.max_f32_elems, sync.rank,
@@ -722,6 +501,28 @@ void tp_allreduce_f32(const float* in_local, float* out, int n_elems, const TpSy
                    sync.my_epoch, sync.my_sig, sync.peer_sig,
                    sync.arrive_cnt, sync.local_ready, sync.d_abort, sync.d_timeout);
     }
+}
+
+void tp_allreduce_f32_met(const float* in_local, float* out, int n_elems, const TpSync& sync, void* stream) {
+    if (n_elems <= 0) return;
+    auto* bar = static_cast<TpDmaBarrier*>(sync.dma_bar);
+    if (bar == nullptr) {
+        tp_allreduce_f32(in_local, out, n_elems, sync, stream);
+        return;
+    }
+    // an aborted pair launches all the same: the kernel's wait ends on the abort word and the read fails on it
+    const uint64_t ep = bar->r[sync.rank].met.load(std::memory_order_relaxed) + 1;
+    (void) rendezvous(*bar, &TpDmaBarrier::Rank::met, sync.rank, ep, sync.h_abort);
+    // rank 0's launch first, then rank 1's: the two launches never enter the driver at once, and rank 0's is queued
+    // before any kernel of this exchange runs
+    if (sync.rank == 1) {
+        while (bar->r[0].led.load(std::memory_order_acquire) < ep) {
+            if (sync.h_abort && std::atomic_ref<const uint32_t>(*sync.h_abort).load(std::memory_order_acquire)) break;
+            std::this_thread::yield();
+        }
+    }
+    tp_allreduce_f32(in_local, out, n_elems, sync, stream);
+    if (sync.rank == 0) bar->r[0].led.store(ep, std::memory_order_release);
 }
 
 void tp_allmax_f32(float* buf, int n_elems, const TpSync& sync, void* stream) {

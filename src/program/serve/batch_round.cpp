@@ -482,8 +482,9 @@ bool Runtime::batch_round() {
                 return draft_and_end_job(*prev, dp, /*card1_busy=*/true);
             }
         }
-        // Fallback / drain: finish the in-flight microbatch cleanly, then handle remaining slots normally below.
-        if (!drain_split_pipeline()) return false;
+        // Fallback / drain: finish the in-flight microbatch cleanly and end the round. The landed slots have moved past the
+        // positions backed for them: next_batch_window backs them before their next window.
+        return drain_split_pipeline();
     }
 
     std::vector<int> act;
@@ -573,7 +574,6 @@ bool Runtime::batch_round() {
                 gap_offload_ms += std::min(win_ms, std::max(0.0, w.parts.cpu_offload_ms));   // the offload inside gap_work_ms
             }
             if (!slot_window_finish(b, w)) return false;
-            stats_lookups_end();
         }
         return true;
     }
@@ -602,7 +602,25 @@ bool Runtime::batch_round() {
     int spec_cap = 0, per_slot_cap = 0;
     bool confident = false;
     const bool pipe_ready = n_act >= 2 && !any_reading && all_act_pipe_ok();
-    plan_windows(act, n_act, cap, wins, rows, spec_cap, per_slot_cap, confident, n_act, dcost_on);
+    const auto& first = slot_session(act[0]);
+    const int pack_limit = spec && !any_reading && !dcost_on ? first.packed_draft_rows(n_act) : 0;
+    const bool packed = pack_limit > 0 && pack_limit <= cap / n_act &&
+                        std::none_of(act.begin(), act.end(), [&](int b) { return bs[(size_t) b].gate != nullptr; });
+    if (packed) {
+        per_slot_cap = pack_limit;
+        spec_cap = per_slot_cap * n_act;
+        wins.resize(act.size());
+        rows.resize(act.size());
+        const bool full = first.full_draft_windows(n_act);
+        for (size_t i = 0; i < act.size(); ++i) {
+            const BSlot& sl = bs[(size_t) act[i]];
+            if (!full) wins[i].packed_rows = packed_neural_rows(sl.dprob, sl.n_dr, pack_limit);
+            slot_window_begin(act[i], wins[i], per_slot_cap);
+            rows[i] = wins[i].T;
+        }
+    } else {
+        plan_windows(act, n_act, cap, wins, rows, spec_cap, per_slot_cap, confident, n_act, dcost_on);
+    }
 
     // Prime the 2-card split pipeline when >= 2 decoding slots can split into two balanced microbatches.
     int total_rows = 0;
@@ -681,7 +699,7 @@ bool Runtime::batch_round() {
     if (dcost_on && n_act > 1 && ++dc_rounds_ % 256 == 0)
         basalt::log::info("basalt batch", "draft cost: %s", dcost.describe().c_str());
     int round_tokens = 0, round_fin = 0;
-    const bool full_windows = slot_session(act[0]).full_draft_windows(n_act);
+    const bool full_windows = packed || first.full_draft_windows(n_act);
     double round_win_ms = 0.0, round_draft_ms = 0.0;
     int round_win_rows = 0;
     const auto group_busy_reading = [&](const std::vector<size_t>& group) {
@@ -756,8 +774,10 @@ bool Runtime::batch_round() {
         // full draft windows: a slot that drafts asks for the drafts the next round's window can take, its share at the
         // slots that did not finish (a ceiling: admissions and the round's split can leave it less)
         const int n_next = std::max(1, n_act - round_fin);
-        const int next_most = std::min(full_window_rows(slot_session(act[0]).round_rows(n_next), n_next),
-                                       slot_session(act[0]).max_window()) - 1;
+        const int next_cap = packed && n_next == n_act ? spec_cap : first.round_rows(n_next);
+        const int next_most = std::min(full_window_rows(next_cap, n_next), first.max_window()) - 1;
+        const bool check_copies = packed && n_next == n_act && next_most > 0 &&
+                                  next_most <= basalt::spec::DraftPolicy::kMaxT;
         for (const size_t i : group) {
             // bound drafted tokens to what a slot's share of the batch window can verify next round; a confident round's
             // slots draft the most the rule may take, or, when every slot's least drafts pass the cap, the even share
@@ -769,6 +789,23 @@ bool Runtime::batch_round() {
             if (wins[i].want > 0 && full_windows && !dcost_on && next_most > 0) wins[i].want = next_most;
             if (wins[i].want > 0) {
                 const BSlot& sl = bs[(size_t) act[i]];
+                // Decide from committed history before drawing neural drafts. A partial copy or
+                // a rejected grammar preview keeps the normal launch and verification path.
+                if (check_copies && sl.sfx && !sl.script_guard.on && sl.max_new - sl.produced > next_most &&
+                    slot_context(act[i]) - sl.p > next_most) {
+                    int32_t proposal[basalt::spec::DraftPolicy::kMaxT];
+                    const int k = sl.sfx->propose(next_most, proposal);
+                    const int match = sl.sfx->last_match();
+                    if (k == next_most && match >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER &&
+                        (!sl.guard || !sl.guard->on() ||
+                         sl.guard->refine_drafts(proposal, k, k, false, false, false).kept == k)) {
+                        // Keep a zero ask in the batch: dropping the slot could send another
+                        // request down the solo tree path. All slots still commit kept rows.
+                        wins[i].want = 0;
+                        wins[i].sfx_skip = match;
+                        wins[i].sfx_skip_k = k;
+                    }
+                }
                 ds.push_back(&slot_session(act[i]));
                 anchors.push_back(sl.x);
                 dpos.push_back(sl.p);

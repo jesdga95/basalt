@@ -40,8 +40,7 @@ PeerHeads::~PeerHeads() {
 }
 
 bool PeerHeads::init(const MuseGlimmerModel& m) {
-    if (m.sessions() != 1 || m.kv_host_vmm() || m.kv_type() != KvType::I8 || m.pack().has_stq || m.pack().mx8 ||
-        m.cut().cards() != 2 || m.device_of(0) == m.device_of(1)) return false;
+    if (!peer_heads_eligible(m.pack(), m.cut(), m.sessions(), m.kv_host_vmm(), m.kv_type())) return false;
     const int layers = m.geo().n_layers;
     int groups[2] = {};
     for (int l = 0; l < layers; ++l) {
@@ -168,6 +167,7 @@ void Session::capture_heads(SplitGraph& graph, const Attn& a, int layer, int row
             remote.sh.n_kv = 1;
             remote.q = x.qp, remote.gate = x.qg, remote.ld_gate = kPeerWidth, remote.pos = pos;
             remote.act = x.act, remote.scratch = x.attn_scr, remote.max_keys = a.max_keys;
+            remote.max_chunks = a.max_chunks;   // the whole layer's, so both halves split a row's keys alike
             remote.kv_type = KvType::I8, remote.kv.c[0] = dst;
             bk::PdlScope pdl(true, true);
             attn_decode(remote, rows, peer);

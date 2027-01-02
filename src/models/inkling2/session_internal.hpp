@@ -125,6 +125,7 @@ struct Scratch {
     const bk::WindowSegs* at_d_ = nullptr;
     static constexpr int kGuessExperts = 8;     // the experts a window's guess requests a visit (rows x kGuessExperts / rows)
     static constexpr int kGuessRows = 2;        // the widest window guessed (wider ones keep the read-ahead)
+    static constexpr int kOutFillRows = 3;      // the widest window whose output projection is filled ahead
 };
 
 // What the sessions of one model share: the forward scratch (with the layer split, the second card's too), the prompt path,
@@ -135,7 +136,9 @@ struct Shared {
     int max_rows = kWindowRows;
     uint64_t logits_gen = 0;             // widest forward call this model's sessions run
     float* hand = nullptr;                  // the layer split: page-locked slots of a call's rows crossing between the cards,
-    int hand_slots = 0, tap_slot0 = 0;      // the crossings' first, then one per drafter tap
+    int hand_slots = 0, tap_slot0 = 0;      // the crossings' first, then one per drafter tap (fallback when peer is off)
+    bool peer = false;                      // verified peer access between card 0 and card 1
+    bool same_dev = false;                  // both cards of the split share one CUDA device
     std::unique_ptr<PromptRunner> prompt;   // PROMPT HOOK
     std::unique_ptr<CpuExperts> cpu;        // with a spill: the RAM experts' rows
     std::unique_ptr<DsparkBatch> ds_batch;  // DSPARK HOOK: multi-session batched commit & draft
@@ -171,6 +174,7 @@ struct Lane {
     bool fl_on = false;
     bool fl_pending = false;   // a fill forked and its join not queued: a call's end waits for it (drain_fills)
     int fl_blocks = 0;
+    int out_blocks = 0;   // the output projection fill's blocks (0: it does not fit)
 };
 
 }  // namespace session_detail
@@ -315,6 +319,8 @@ public:
     size_t kv_bytes_of(const VisitCache& c) const { return (size_t) kKvHeads * (size_t) c.cap * visit_row_bytes(c.ring); }
     size_t conv_ring_bytes() const { return (size_t) kConvRing * (2 * kKvHeads * kHeadDim + 2 * (size_t) g_.n_embd) * 4; }
     size_t running_bytes() const override;
+    int64_t checkpoint_lag_rows() const override { return kWindowRows; }
+    bool disk_identity_extra(std::string& out) const override;
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
     model::Result running_restored(int64_t pos, const uint8_t* head) override;
 
@@ -375,8 +381,9 @@ private:
 
     // The bytes of a layer's input projection planes (codes, then scales).
     size_t proj_bytes() const { return (size_t) kProj * (size_t) (g_.n_embd / 32 * 34); }
+    size_t out_bytes() const { return (size_t) g_.n_embd * (size_t) (kOutRows / 32 * 34); }
     bool drain_fills() noexcept;
-    int fill_blocks(int device) const;
+    int fill_sms(int device, size_t bytes) const;
     static void join_sides(Lane& k);
     void cross(int from, const Segment& sg, int rows);
     void tap_across(int t, const float* rows_dev, int rows);

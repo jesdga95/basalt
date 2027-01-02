@@ -109,6 +109,9 @@ struct ExpertTierSpec {
     /// The main card keeps its homes whatever room RAM has: for a model whose prompts stage the RAM experts on the card
     /// and never borrow its slots. False: where RAM is roomy the card holds copies only, which a long prompt borrows.
     bool keep_homes = false;
+    /// With homes on one card with memory of its own and no RAM tier: the slots beside the homes are filled from the file, in
+    /// the profile's order.
+    bool copies_from_file = false;
     /// On one card with memory of its own, without the RAM to keep the whole file cached, the thread that computes a layer's
     /// CPU share has the layer's file experts read (ExpertTier::visit): for a model whose lookups come after the window that
     /// needs them. False: a lookup reads them.
@@ -133,6 +136,8 @@ struct ExpertTierSpec {
     /// While the RAM tier caches the file, stage ready pinned RAM hits through non-evicting fetch_scratch under the
     /// adaptive PCIe/CPU split.
     bool fetch_spill_hits = false;
+    /// Submit routed file misses inline on a physical direct I/O device.
+    bool inline_file_reads = false;
     /// The prompt path's host buffers, which are allocated before the RAM tier is sized beside them. Each is optional.
     struct Host {
         std::function<bool(std::string&)> open;                 ///< before the RAM tier is sized

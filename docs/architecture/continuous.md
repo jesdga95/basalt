@@ -52,6 +52,8 @@ one. It builds on [batched decoding](batching.md): the rounds, the driver and th
   slot leaves, the grace timer resets so the next batch starts fresh. While no slot can run beside a disk write a
   bounded `WAIT <slot> <positions>` heartbeat keeps the server's silence watchdog informed. A swapped slot's tokens are the ones it gives unpreempted: the cells and the state come back as
   they were, and nothing is read again.
+- **Restore from disk.** A conversation read back from the disk tier for a new request is read on a worker thread while
+  the running slots keep their windows.
 - **Counts.** After each round the engine says `INFO running=N preempted=N preemptions=N preempted_slots=...`; the server
   shows running, queued and preempted in `/v1/status` and marks a preempted slot in `/slots`.
 
@@ -75,6 +77,10 @@ newest-first preemption with preempted requests resuming before new ones) with t
   chunks of a read, and counts it in full until the answer comes. A read gives way until the reads that passed it, each
   counted as at least 2048 tokens, add up to its own length, and not in its last two chunks. Longer requests wait for a
   read that gave way to finish, leaving free slots available to shorter requests.
+  Short requests that keep coming do not hold up a longer one for ever: those that came after it pass it until their
+  tokens, at least 256 each, add up to its own length, or to 2048 when its read gave way; then it is next. Each counts
+  for only one of those it passes: the oldest of the shortest, up to twice the length of the shortest one, without those
+  that wait for a read that gave way.
   When the pool cannot hold the shorter request beside it, the read keeps the cells of the part it read and backs the rest
   again when it goes on; with no slot running that part too can leave VRAM, as an idle conversation does.
   When its request ends before the read goes on (the client left), the part read stays in the slot as an idle
@@ -137,7 +143,7 @@ These are the limits a model states today, and why:
 | Hy4-flash | windows of 8 rows a slot up to 64 (`batch_rows`); reads alone (`reads_beside` false, `prefill_window_rows` 0) | a window of more rows than a session's own (8) runs on the card's wide buffers, its products in tiles of 8 columns (each row bitwise what it is alone) and its experts asked of the tier once for all its rows (`start_cpu_rows`, `fetch_rows`); the prompt path lends the expert tier and the CPU pool that the windows use |
 | Hy4-flash | a batch window's graphs keyed by a row bucket (multiples of 8) | its layers' graphs are the card's, shared by every slot; the rows past a window's own run the graphs' row-wise kernels and are never read |
 | Qwen3.8-Flash-Next | up to 16 rows per batch slot or 32 rows in a solo window | the device planner has 256 entries (`kDmCap`), enough for 25 rows at ten experts per token. The kernels of 8 columns (`hc_fused`, `dense_tc`, the heads) run a wider window in tiles of 8, each row bitwise what it is alone |
-| Qwen3.8-Flash-Next, Qwen4-35B-A3B | while other slots decode, prompt chunks of 8192 rows: beside the windows on one card with every expert and the K/V resident, room for the read's own buffers, every kernel loaded at the start (`CUDA_MODULE_LOADING=EAGER`, set unless `--drafter` names an MTP drafter or the environment says otherwise), no MTP drafter, no adapter on the request and no picture in it or in what its slot keeps (`Engine::read_beside_ok`, asked at every chunk; no chunk of a longer read under 2048 rows (`prefill_running_min_rows`), and only a read under 1024 rows stays one part); else between windows (`prefill_beside_rows` past its grid); a read of two chunks or less stays one part (`prefill_between_min_rows`); an alone read on one card with every expert resident and room for its own prompt buffers goes in parts of 65536 rows (`prefill_alone_rows`), none under 16384 (`prefill_alone_min_rows`); other alone reads stay one part | the prompt path lends the expert cache's tail and the CPU pool, which the windows use, so a chunk gives the borrowed slots back at its end; a read of 16K stalls the slots about as long as a split read's longest stall; a peer's prompt split reads a whole part as a pipeline over both cards, which a grid cut for windows between its chunks would restart a chunk at a time |
+| Qwen3.8-Flash-Next, Qwen4-35B-A3B | while other slots decode, prompt chunks of 8192 rows: beside the windows on one card with every expert and the K/V resident, room for the read's own buffers, every kernel loaded at the start (`CUDA_MODULE_LOADING=EAGER`, set unless `--drafter` names an MTP drafter, the pack's experts are larger than the card or the environment says otherwise), no MTP drafter and no picture in it or in what its slot keeps (`Engine::read_beside_ok`, asked at every chunk; no chunk of a longer read under 2048 rows (`prefill_running_min_rows`), and only a read under 1024 rows stays one part); else between windows (`prefill_beside_rows` past its grid); a read of two chunks or less stays one part (`prefill_between_min_rows`); an alone read on one card with every expert resident and room for its own prompt buffers goes in parts of 65536 rows (`prefill_alone_rows`), none under 16384 (`prefill_alone_min_rows`); other alone reads stay one part | the prompt path lends the expert cache's tail and the CPU pool, which the windows use; on one card without a fixed or reproducible placement, a between-windows read moves hot routed experts below the loan once and keeps those borrowed tail slots across chunks until the read ends when every lent expert has a RAM copy (returning on demand if elastic K/V moves), while multi-card, fixed-placement, disk-backed or reproducible reads return them at each chunk's end; a read of 16K stalls the slots about as long as a split read's longest stall; a peer's prompt split reads a whole part as a pipeline over both cards, which a grid cut for windows between its chunks would restart a chunk at a time |
 | Qwen4-35B-A3B | same slot limits as Flash-Next. At eight experts per token, the device can plan 32 rows | its hyper-connection reads (`hc8`, at the 2048 widths) run a wider window in tiles of 8 rows, each row bitwise what it is alone |
 | Qwen3.8-Flash-Next, Qwen4-35B-A3B, `--kv` k8v4 or streamed fp16 | every slot runs the verifier's solo windows, the slots taking turns (`batch_rows` 0, no `init_slots`) | the segment attention of batch windows reads unrotated INT8, K8V5, NVFP4 (resident or streamed) or resident FP16 K/V; k8v4 and streamed FP16 have no such kernel, so their rounds are one window a slot, not one window for the round |
 | Qwen3.8-Flash-Next and Qwen4-35B-A3B with `--kv-resident` and an elastic pool | active slots have a fixed GPU K/V window and grow the pooled index as needed | the first session owns the shared RoPE table. An extra slot gives its window back when its conversation leaves VRAM |
@@ -157,10 +163,10 @@ A step holds two classes of rows, and each class keeps one arithmetic whatever t
 - **Decode rows** run the window path (`decode_window`, `decode_batch`): row-invariant products, per-segment attention and
   recurrences.
 
-A kernel never picks its arithmetic by row count when that would change a row's bits: the dense stack's routed experts run
-grouped FP4 products for prompt rows and W4A16 tensor-core products for decode rows at any count. Gemma 4 reads a prompt in
-pieces of the grid in one call or one call a piece: a piece of a decode window's rows (16) runs decode windows, a longer one
-the prompt path.
+A kernel never picks its arithmetic by row count when that would change a row's bits: the dense stack's routed experts
+run grouped FP4 products for prompt rows and W4A16 tensor-core products for decode rows at any count. Gemma 4 reads a
+prompt in pieces of the grid in one call or one call a piece: a piece that ends within its chunk's first 16 rows runs
+decode windows, one that reaches past them the prompt path.
 
 ## Reading beside decode windows
 
@@ -190,12 +196,26 @@ states `prefill_running_min_rows` (0 by default) has no chunk that short beside 
 lie multiples of 256 rows from the read's start: Qwen4-35B-A3B's prompt attention computes 8 neighboring rows of a chunk
 together, and a cut inside such a group would change the bits of the rows after it.
 
+Prompts that arrive together are the exception for a model that states `prefill_burst_rows` (0 by default; Qwen3.8-Flash-Next
+and Qwen4-35B-A3B: 16384). While no running slot has run a window since its admission, a shorter read goes whole on the
+serving thread, so the prompts are read one after another and their replies start together: beside the first replies the
+later prompts read more slowly, and the last reply ends later. At most 65536 rows (`kPromptBurstMax`) are read this way
+before a window runs, and a reply past its first window is never held for it (`prompt_burst_whole`). A request in slot 0 can
+send its first token from its own prompt read; it then waits with the others for its second.
+
 With no slot running, an admission reads in parts of `prefill_alone_rows`, and can give way to a shorter request between two.
 A first or last part shorter than `prefill_alone_min_rows` (0 by default) is read with its neighbor: Qwen3.8-Flash-Next and
 Qwen4-35B-A3B compute a chunk of fewer than 2048 rows on another expert path, with other rounding, so a short part would
 change the read's bits. They only advertise the alone grid on one card when the current residency table and verifier
 hold every expert, and the prompt can keep its buffers in its own memory. A partial-residency or loaned read retains its
 one-part behavior.
+
+On an integrated GPU, a fully resident cold text request starting at position zero can give way after a
+full 4,096, 8,192 or 16,384-token chunk. A shorter tail stays with its neighbor. The engine checks the
+balanced chunks of the final part on both grids. If either could cross the streaming or fused NVFP4
+cutoff, or enter the short-read windows, it keeps the 65,536-token grid and 16,384-token minimum.
+Other chunk widths, restored prefixes and media requests keep that grid as well. A restored prefix
+can shift a cut into an attention tile and change the next token.
 
 A model whose cost a row is not smooth in a window's rows has its rounds shaped by what they measured (`measured_rounds`,
 `batch_plan.hpp`); every other model keeps one group up to its row limit and drafts every round. When the model also reports
@@ -220,7 +240,7 @@ slot waits for another's turn.
 | `copies_cells()`, `can_copy_cells_from(from, positions)`, `copy_cells_from(from, positions)` | with two or more slots, a request can start from another slot's checkpoint, even while that slot decodes. A source missing the checkpoint's draft window is skipped before comparing it with the request's own prefix and the RAM/disk tiers. The chosen source's cells are copied device to device, then its running state. |
 | `idle_copy_limit()`, `copy_idle_end(from, positions)` | Optional extension of the selected checkpoint through a completed text reply. The source must be idle, its committed IDs and next pick must match, and its draft window must still be available. The whole original suffix must fit the model's short read so the extension does not switch from batched prompt arithmetic to decode arithmetic. The destination gets independent state, not shared writable pages. |
 | `running_state(pos, save, rs)`, `running_restored(pos, head)` | the recurrent state's checkpoints |
-| `prefill_window_rows()`, `prefill_beside_rows()`, `prefill_between_min_rows()`, `prefill_alone_rows()`, `prefill_alone_min_rows()`, `prefill_chunk(r)` with `r.beside` | the canonical grid, the shortest chunk read beside windows, the shortest read split between windows, the grid with no slot running and its shortest part, and reads beside windows |
+| `prefill_window_rows()`, `prefill_beside_rows()`, `prefill_between_min_rows()`, `prefill_burst_rows()`, `prefill_alone_rows()`, `prefill_alone_min_rows()`, `prefill_chunk(r)` with `r.beside` | the canonical grid, the shortest chunk read beside windows, the shortest read split between windows, the shortest read not read whole in a burst, the grid with no slot running and its shortest part, and reads beside windows |
 | `batch_rows()`, `round_rows(slots)`, `ModelAdapter::max_slots()` | the rows a batch window holds, the draft rows a round of that many slots fills, the most slots |
 | `measured_rounds()`, `routed_experts()` | when `measured_rounds()` is true with non-zero `routed_experts()`, `DraftCost` prices draft rows in one unsplit batch window from measured window timings; without `routed_experts()`, `GroupPolicy` and `SpecPolicy` shape groups and whole-round drafting |
 | `BatchSession` hooks (`batch_stage`, `batch_forward`, ...) | the decode rows, as in [batched decoding](batching.md) |

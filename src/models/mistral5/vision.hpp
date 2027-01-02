@@ -57,6 +57,9 @@ public:
     bool stage(const Pack& pack, int fd, std::string& err, uint64_t ram_reserve = 0,
                const platform::HostMemory* hm_override = nullptr);
     bool staged() const { return impl_ != nullptr; }
+    bool weights_pinned() const;
+    bool full_pin_refused() const;
+    void set_fail_pinned_weights(bool fail);
     uint64_t weights_bytes() const;
     /// Full pinned size (all layers) and minimum 2-layer streaming ring size.
     static uint64_t staged_bytes_full(const Geometry& g) {
@@ -108,6 +111,12 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    bool fail_pinned_weights_ = false;
 };
+
+/// Allocates staged vision weights: page-locked first, 4 KiB-aligned pageable fallback only on known CUDA pin refusals.
+bool alloc_staged_weights(uint8_t*& ptr, bool& pinned, uint64_t bytes, std::string& err, int simulated_pin_error = 0);
+/// Releases a buffer from `alloc_staged_weights` and clears `ptr` and `pinned`. Returns the CUDA status code.
+int free_staged_weights(uint8_t*& ptr, bool& pinned);
 
 }  // namespace basalt::models::mistral5

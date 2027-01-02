@@ -22,9 +22,9 @@ inline bool prompt_peer_resident(int64_t gpu_slots, int64_t experts, int peer_ho
            (int64_t) peer_homes * 100 >= (int64_t) layer_experts * kPromptPeerMinHomesPercent;
 }
 
-/// `tensor_resident`: a tensor pair with every expert on its cards, which reads in chunks from two windows on.
+/// `tensor_resident`: a tensor pair with every expert on its cards, which reads in chunks from six windows on.
 inline int prompt_chunk_from(bool tensor_resident, bool peer_windows, int window_rows) {
-    if (tensor_resident) return 2 * window_rows;
+    if (tensor_resident) return 6 * window_rows;
     return peer_windows ? kPromptChunkFromPeer : kPromptChunkFrom;
 }
 
@@ -53,6 +53,12 @@ inline int pass_chunks(int rows, int chunk, int cap, int tail_rows, int window_r
 inline int grid_lead(int64_t pos, int rows, int grid) {
     const int64_t in = pos % grid;
     return in == 0 ? 0 : (int) std::min<int64_t>(rows, grid - in);
+}
+
+/// Whether a read that has just taken `n` rows, `done` of its `total` in all, says so: after every chunk, at the end, and in windows (at
+/// most `window` rows) whenever they pass a multiple of `every`. They need not end on one: a lead before the grid can have any length.
+inline bool progress_due(int done, int n, int total, int window, int every) {
+    return n > window || done == total || done / every > (done - n) / every;
 }
 
 /// Whether open buffers of `chunk` rows serve `rows` more rows of a read without being opened anew: their pass holds the full chunks that

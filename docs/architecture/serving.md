@@ -83,7 +83,8 @@ Adapters implementing `copies_cells()` share prefixes directly across slots with
 Parallel restores return borrowed RAM images, including deepest-checkpoint and live matches. The return uses the usual
 global byte budget and slot accounting; an existing image replaces the loan only if it covers every restorable boundary.
 Returning a loan preserves displaced branches sharing only a shallow root. New captures still remove superseded turns.
-Borrowed buffers never become a receiver's retained capture buffers. A sole slot keeps its existing
+A borrowed image can stay in the cache while its receiver runs. When the receiver's conversation is parked and replaces that
+image, the park can take over its K/V buffers (see Restored conversation buffers). A sole slot keeps its existing
 exchange policy. Disk readers retain their existing ownership and lifetime, and incompatible running-state layouts are
 discarded before use.
 
@@ -94,6 +95,13 @@ ordinary running-state save/restore, while positional KV cells below it remain u
 A batch slot may retain this one extra media boundary through turn rotation. It shares the existing checkpoint pool
 and count limit; neither reservation grows. Pool pressure can evict it, and restoration then uses a shorter valid prefix.
 Media boundaries do not change text-only retention. An image block is never split by either boundary.
+
+A client that keeps only its last pictures, such as an agent that sends its last few screenshots, takes one out of the
+history with every new one. Its prompt then changes at that picture's message, in front of both media boundaries, and only
+the system prompt is left to resume from. Where a prompt parts in this way from a conversation held here, the read also
+stops where the message with the next picture begins, at least `--prompt-cache-root` tokens on, so the next step resumes
+there. This state is kept as a stride and takes no place of a turn's checkpoint. A chat that only appends messages has no
+such stop.
 
 `ModelSession::prefill_yieldable()` opts an adapter into cooperative prompt reads. `PrefillRequest::yield`
 asks for a return before another chunk is queued. The adapter fills its committed token count only after all queued
@@ -119,21 +127,33 @@ at least `prefill_between_min_rows` or a window of rows left), and like a fresh 
 
 ## Restored conversation buffers
 
-When a single slot switches to a different text conversation with the disk tier off, it can transfer its
-checkpoint buffers to the outgoing RAM image. The save finishes first. The image takes the buffers only
-after capture succeeds and returns them if the RAM cache refuses it. The cache charges the same bytes as
-for a copy. The free RAM check adds the new checkpoint entries to the capture cost and excludes the buffers
-already in RAM.
-A request resuming part of the live chain keeps that chain in the session.
+A parked image and the slot's checkpoints hold the same running states: a park and a restore share those bytes instead
+of copying them, with any number of slots. A pending save finishes before the park. Code that writes to a shared state
+gets its own copy first. The RAM budget counts a shared state once for each parked checkpoint or live state that holds
+it. The free RAM check adds only the checkpoint entries and their token ids to the capture cost.
 
-Qwen4's outgoing conversation capture can retain host K/V buffers physically restored into the same session.
-Capture reuses complete pages and index rows before the first rewritten token and copies the moving tail and draft.
-The retained buffers count against the conversation RAM budget, and capture admission includes their allocation peak.
-Retained captures reserve at most 256 KiB of spare payload per buffer when extending a loaded tail.
+Qwen4, Muse Glimmer, and Mistral 5 outgoing conversation captures can retain host K/V buffers physically restored into
+the same session. Qwen4 reuses complete pages and index rows before the first rewritten token; Mistral 5 reuses the
+restored prefix up to 16 tokens before the prior tail (covering the MTP row rewritten at `pos - 1`) in both host-VMM
+and packed VRAM layouts and copies only the moving tail.
+The retained buffers count against the conversation RAM budget alongside the capture peak (so keeping reuse requires
+headroom for both the retained image and the capture peak, plus other parked conversations).
+Retained captures reserve at most 256 KiB of spare payload per buffer when extending a loaded tail. If the retained peak
+would exceed the RAM tier budget or host RAM floor, or if `--kv-resident host` growth, idle parking, or disk restore
+hits host RAM pressure, the server drops the optional retained buffers and falls back cleanly.
 When a required RAM-only park would already release retained K/V, its optional stride checkpoints may
 use the room left after that release. The checkpoints cannot cause a release or displace another park.
 Other capture paths save fresh buffers. Disk snapshots keep the same format. After a successful restore, the loaded
 image becomes reusable with the restored token extent as its initial unchanged prefix.
+With more than one slot an image restored from RAM returns to the cache for other requests. The cache records which image
+each session was restored from and the first token the session has rewritten since. When another request displaces that
+conversation from its slot, the park reuses the image's buffers up to that token instead of dropping them. The park copies
+the whole conversation in these cases:
+
+- The image has left the cache or its deepest checkpoint has rotated out of the outgoing chain.
+- The session's cells were overwritten.
+- The RAM budget or the free RAM needs the image's bytes for the new capture.
+- The slot was idle when it was parked.
 
 ### Pictures and videos a conversation has read
 
@@ -143,9 +163,10 @@ for the rows in the conversation's picture keys, so a picture the engine has rea
 alone: the server neither encodes, reads nor writes its rows, and the engine allocates none. A turn then costs its new
 pictures, however many the history holds.
 
-If the engine rejects a named media file with `bad embeddings file`, check the engine version in `/props`
-(`build_info`). Releases before 0.11.0 cannot read the `SVI1` header. Install the matching release binaries
-or rebuild the engine when updating the Python server.
+If the engine rejects a named media file with `bad embeddings file`, or the model sees portrait photos on their side,
+check the engine version in `/props` (`build_info`). Releases before 0.11.0 cannot read the `SVI1` header, and an engine
+older than the server may not turn a photo by its EXIF tag. Install the matching release binaries or rebuild the engine
+when updating the Python server.
 
 The engine looks for the longest start of the prompt it holds before anything moves. When a picture past it came without its
 rows (the conversation was dropped, or the history changed ahead of it), it answers `ERR media rows needed <place,...>`,
@@ -153,6 +174,27 @@ and the server sends the request again with those rows, from its cache or encode
 
 When the same picture appears several times in a batch, `--debug` reports the encoding time once.
 Later uses of those rows show `cache=hit ms=0.0` and keep the picture's token count and canvas size.
+
+With batch slots a model says when other conversations may go on while a request's pictures are encoded (`encode_turns`):
+
+| `encode_turns` | Their windows run | Used by |
+| --- | --- | --- |
+| `None`, the default | once all the pictures are encoded | |
+| `BetweenImages` | before each picture; a video is one piece | Qwen4-35B-A3B on one card |
+| `InsideImage` | every few layers of the encoder, in a video too | Muse Glimmer on one card |
+
+Unless it is `None` (`INFO encode_yields=1`), an encode also gives way as a long prompt read does. The server weighs it in
+tokens, and sends `EYIELD` when a request under half of that waits. The engine ends the encode with the pictures or video
+groups under way and answers `ENC YIELDED <n>`; the server admits the other request and then sends the rest. A video's
+frames stay in RAM until its encode goes on.
+
+A request's pictures go to the engine in commands of up to 64 pictures and 32 megapixels (three A4 pages scanned at 300 dpi).
+Each command has the time limit of 300 s for itself. Before each one the server adds up the tokens of the pictures it knows.
+Once they alone are more than the context, it refuses the request without encoding the others.
+`/v1/messages/count_tokens` encodes them all.
+
+A picture weighs the prompt tokens its size makes, by the model's `image_tokens` (`INFO image_tokens_mp` for a megapixel, at most
+`image_tokens_most`), or 2,048 where the size is not known. A video weighs 32,768.
 
 ### Image embedding handles
 

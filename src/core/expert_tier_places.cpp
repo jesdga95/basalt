@@ -12,16 +12,20 @@
 
 namespace basalt::core {
 
-uint8_t* ExpertTier::place_ptr(int layer, int place) const {
-    const uint64_t off = has_place_off(layer) ? place_off_[(size_t) layer][(size_t) place]
-                                              : (uint64_t) place * s_.layers[(size_t) layer].blob_bytes;
+// A place with slack holds each expert at the page offset it has in the file. That shift follows from the two offsets, so
+// a place that changes experts has no state to update, and reads, copies and lookups all find an expert at one address.
+uint8_t* ExpertTier::place_ptr(int layer, int place, int e) const {
+    const uint64_t slack = core::policy::place_slack(homes_);
+    uint64_t off = has_place_off(layer) ? place_off_[(size_t) layer][(size_t) place]
+                                        : (uint64_t) place * (s_.layers[(size_t) layer].blob_bytes + slack);
+    if (slack > 0 && e >= 0) off += core::policy::place_shift(blob_off_at(layer, e), off);
     return ram_[(size_t) layer] + (size_t) off;
 }
 
 uint64_t ExpertTier::place_cap(int layer, int place) const {
     if (!has_place_off(layer)) return s_.layers[(size_t) layer].blob_bytes;
     const std::vector<uint64_t>& off = place_off_[(size_t) layer];
-    return off[(size_t) place + 1] - off[(size_t) place];
+    return off[(size_t) place + 1] - off[(size_t) place] - core::policy::place_slack(homes_);
 }
 
 const uint8_t* ExpertTier::host_blob(int layer, int e) const {
@@ -38,17 +42,20 @@ const uint8_t* ExpertTier::ram_blob(int layer, int e) const {
 }
 
 uint64_t ExpertTier::held_bytes(int layer) const {
-    if (!has_place_off(layer)) return s_.layers[(size_t) layer].blob_bytes * (uint64_t) cover_;
+    const uint64_t slack = core::policy::place_slack(homes_);
+    if (!has_place_off(layer)) return (s_.layers[(size_t) layer].blob_bytes + slack) * (uint64_t) cover_;
     const bool exact = exact_places(layer);
     uint64_t n = 0;
     for (int e = 0; e < n_expert_; ++e)
-        if (pinned(layer, e)) n += exact ? blob_bytes_at(layer, e) : place_cap(layer, ram_idx_[(size_t) layer * n_expert_ + e]);
+        if (pinned(layer, e))
+            n += exact ? blob_bytes_at(layer, e) : place_cap(layer, ram_idx_[(size_t) layer * n_expert_ + e]) + slack;
     return n;
 }
 
 uint64_t ExpertTier::ram_span(int layer) const {
-    return has_place_off(layer) ? place_off_[(size_t) layer].back()
-                                : s_.layers[(size_t) layer].blob_bytes * (uint64_t) (cover_ + (ram_moves() ? 1 : 0));
+    if (has_place_off(layer)) return place_off_[(size_t) layer].back();
+    return (s_.layers[(size_t) layer].blob_bytes + core::policy::place_slack(homes_)) *
+           (uint64_t) (cover_ + (ram_moves() ? 1 : 0));
 }
 
 int32_t ExpertTier::free_place(int layer, uint64_t bytes) const {
@@ -87,11 +94,12 @@ void ExpertTier::init_ram_classes() {
 uint64_t ExpertTier::tiered_ram_bytes_for(const core::policy::Homes& h, const std::vector<int64_t>& base_counts) const {
     if (h.ram <= 0) return 0;
     const bool want_spare = h.file > 0 || h.main > 0 || h.peer > 0;
+    const uint64_t spare = want_spare ? 1 : 0, slack = core::policy::place_slack(h);
     uint64_t sum = 0;
     std::vector<uint64_t> all, off_gpu, held;
     for (int l = 0; l < n_layers_; ++l) {
         if ((size_t) l >= ram_class_caps_.size() || ram_class_caps_[(size_t) l].empty()) {
-            sum += s_.layers[(size_t) l].blob_bytes * (uint64_t) (h.ram + (want_spare ? 1 : 0));
+            sum += (s_.layers[(size_t) l].blob_bytes + slack) * ((uint64_t) h.ram + spare);
             continue;
         }
         const int copies = h.main > 0 || (size_t) l >= base_counts.size() ? 0 : (int) base_counts[(size_t) l];
@@ -106,6 +114,7 @@ uint64_t ExpertTier::tiered_ram_bytes_for(const core::policy::Homes& h, const st
             if (at == core::policy::Place::Ram) held.push_back(b);
         }
         sum += core::policy::tiered_class_span_bytes(ram_class_caps_[(size_t) l], all, off_gpu, held, want_spare);
+        if (!held.empty()) sum += slack * ((uint64_t) held.size() + spare);
     }
     return sum;
 }
@@ -177,14 +186,18 @@ int32_t ExpertTier::take_home_place(int layer, int incoming_e, uint64_t need_byt
 }
 
 std::vector<uint64_t> ExpertTier::swap_sizes(int layer) const {
+    const bool inc_peer = peer_compact_ && homes_.peer > 0 && !lead_on_;
+    const int copies = homes_.main > 0 ? 0 : (int) base_n(layer);
     return core::policy::swap_sizes_of_ranks(
-        homes_, n_expert_, [&](int r) { return blob_bytes_at(layer, ranked(layer, r)); });
+        homes_, n_expert_, [&](int r) { return blob_bytes_at(layer, ranked(layer, r)); }, copies, inc_peer);
 }
 
 uint64_t ExpertTier::plan_home_swaps(bool any_per_expert, uint64_t base_ram_bytes, uint64_t swap_ram_room) {
     home_swaps_ = false;
+    const bool peer_swap = homes_.peer > 0 && peer_compact_;
     const bool may_swap =
-        any_per_expert && homes_.ram > 0 && homes_.file == 0 && homes_.main > 0 && !split_stage() && !s_.diag_tier_frozen;
+        any_per_expert && homes_.ram > 0 && homes_.file == 0 && (homes_.main > 0 || peer_swap) &&
+        !lead_on_ && !split_stage() && !s_.diag_tier_frozen;
     if (!may_swap) return base_ram_bytes;
     uint64_t swap_ram_bytes = base_ram_bytes;
     for (int l = 0; l < n_layers_; ++l)
@@ -192,14 +205,17 @@ uint64_t ExpertTier::plan_home_swaps(bool any_per_expert, uint64_t base_ram_byte
             for (const uint64_t b : swap_sizes(l)) swap_ram_bytes += b;
     home_swaps_ = swap_ram_bytes > base_ram_bytes && swap_ram_bytes <= swap_ram_room;
     if (home_swaps_)
-        basalt::log::info(s_.area.c_str(), "the main card's homes follow use");
+        basalt::log::info(s_.area.c_str(), "%s follow use",
+                          homes_.main > 0 && peer_swap ? "the main and second card's homes"
+                          : homes_.main > 0            ? "the main card's homes"
+                                                       : "the second card's homes");
     else if (swap_ram_bytes == base_ram_bytes)
         basalt::log::warn(s_.area.c_str(),
-                          "the main card's homes in layers with per-expert sizes stay fixed, which slows decode: "
+                          "the GPU homes in layers with per-expert sizes stay fixed, which slows decode: "
                           "none has the size of an expert in RAM");
     else
         basalt::log::warn(s_.area.c_str(),
-                          "the main card's homes in layers with per-expert sizes stay fixed, which slows decode: "
+                          "the GPU homes in layers with per-expert sizes stay fixed, which slows decode: "
                           "to follow use they need %.1f GiB of RAM for the other experts, %llu MiB more than there is",
                           (double) swap_ram_bytes / 1073741824.0,
                           (unsigned long long) ((swap_ram_bytes - swap_ram_room + 1048575) / 1048576));

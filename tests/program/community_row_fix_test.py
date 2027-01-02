@@ -77,8 +77,10 @@ def check(community, *flags):
 
 with tempfile.TemporaryDirectory() as d:
     # the bench's file is the checker's house format, at the checker's path
-    for case in ("plain", "odd"):
+    for case in ("plain", "odd", "ssd"):
         r = row(case == "odd")
+        if case == "ssd":
+            r.update(ssd_experts=5, ssd_experts_gib=12.5)
         community = fresh(d)
         ran = subprocess.run([exe, "--apply", community, case], capture_output=True, text=True)
         want = os.path.join(community, cb.RUNS_DIR, cb.run_path(r))
@@ -90,6 +92,36 @@ with tempfile.TemporaryDirectory() as d:
         again = subprocess.run([exe, "--apply", community, case], capture_output=True, text=True)
         n = sum(len(fs) for _, _, fs in os.walk(os.path.join(community, cb.RUNS_DIR)))
         report(f"{case} run again overwrites its file", again.returncode == 0 and n == 1 and check(community)[0] == 0)
+
+    # placement is engine output under the preset's locked parameters, not an input constraint: an SSD run and a
+    # resident run of one setup are one setup — each replaces the row in either order, whatever the counts
+    plain_r, ssd_r = row(), dict(row(), ssd_experts=5, ssd_experts_gib=12.5)
+    other = dict(ssd_r, ssd_experts=80, ssd_experts_gib=96.0)
+    report("placement does not split the setup: one id and one pairing whatever the counts",
+           cb.row_id(plain_r) == cb.row_id(ssd_r) == cb.row_id(other) and cb.same_setup(plain_r, ssd_r) and cb.same_setup(ssd_r, other))
+    c = fresh(d)
+    p_plain = os.path.normpath(subprocess.check_output([exe, "--apply", c, "plain"], text=True).strip())
+    again = subprocess.run([exe, "--apply", c, "ssd"], capture_output=True, text=True)
+    n = sum(len(fs) for _, _, fs in os.walk(os.path.join(c, cb.RUNS_DIR)))
+    report("an SSD run replaces the setup's resident row",
+           again.returncode == 0 and os.path.normpath(again.stdout.strip()) == p_plain and n == 1 and check(c)[0] == 0,
+           again.stdout, again.stderr)
+    c = fresh(d)
+    q_ssd = os.path.normpath(subprocess.check_output([exe, "--apply", c, "ssd"], text=True).strip())
+    back = subprocess.run([exe, "--apply", c, "plain"], capture_output=True, text=True)
+    n = sum(len(fs) for _, _, fs in os.walk(os.path.join(c, cb.RUNS_DIR)))
+    report("the resident run replaces the SSD row too",
+           back.returncode == 0 and os.path.normpath(back.stdout.strip()) == q_ssd and n == 1 and check(c)[0] == 0,
+           back.stdout, back.stderr)
+    c = fresh(d)
+    p_a = put(c, ssd_r)
+    p_b = os.path.join(c, cb.RUNS_DIR, "qwen3.8-flash-next", "0123456789ab.json")   # not its id: --dup reads content only
+    cb.write_text(p_b, cb.canonical_row(other))
+    ids = subprocess.check_output([exe, "--ids", p_a, p_b], text=True).split()
+    dup = subprocess.check_output([exe, "--dup", p_a, p_b], text=True)
+    report("rows of one setup pair as duplicates whatever their spill counts",
+           len(set(ids)) == 1 and ids[0] == cb.row_id(ssd_r) == cb.row_id(other) == cb.row_id(plain_r) and dup.split() == ["1", "0"]
+           and cb.same_setup(ssd_r, other), ids, dup)
 
     # Write each layout to the same directory. Comparing just the final rows would miss an overwrite.
     def layout(flags):
@@ -223,6 +255,8 @@ with tempfile.TemporaryDirectory() as d:
         ("numbers and notes", edit(decode_tps=1.5, prefill_16k_tps=2.5, date="2026-11-01", commit="def5678", notes="n"), True),
         ("link figures", gpu(0, pcie="4.0 x8", h2d_gbps=1.5, sm_mhz=2400, mem_mhz=12000), True), ("ram_gbps", edit(ram_gbps=1.5), True),
         ("cpu missing", drop("cpu", "ram_gbps"), True),
+        ("resident regime fields", edit(ssd_experts=0), True),
+        ("spill placement", edit(ssd_experts=5, ssd_experts_gib=12.5), True),
         ("submitter", edit(submitter="other"), False), ("model", edit(model="DeepSeek-V4.1-Flash"), False), ("quant", edit(quant="IQ4_XS"), False),
         ("gpu power", gpu(0, power_w=401), False), ("gpu vram", gpu(1, vram_gib=17), False), ("gpu name", gpu(1, name="RTX 5070"), False),
         ("gpu order", lambda r: r["gpus"].reverse(), False),
@@ -312,9 +346,45 @@ with tempfile.TemporaryDirectory() as d:
                               ("accept_conv_pct", -1, False), ("draft_len_conv", 3.2, True), ("draft_len_prose", 0, False),
                               ("draft_len_struct", True, False), ("engine_args", "--kv int8", True), ("engine_args", "", False),
                               ("engine_args", 5, False), ("engine_args", "x" * 301, False), ("engine_args", "a\nb", False),
+                              ("ple_io", "direct", True), ("ple_io", "ram", True), ("ple_io", "ssd", False),
+                              ("ple_io", "", False), ("ple_io", 1, False),
                               ("decode_other_tps", 1.5, False)):
         r = row()
         r[key] = value
         code, out = check(fresh(d, r))
         report(f"field {key}={value!r:.20}", (code == 0) if valid else (code == 1 and key in out), out)
+
+    # the expert-regime fields are optional, type-checked, and conditionally required: a spill run must say so
+    resident = dict(row(), ssd_experts=0)
+    report("a resident row that names its experts count passes", check(fresh(d, resident))[0] == 0)
+    spill = dict(row(), ssd_experts=5, ssd_experts_gib=12.5)
+    report("a spill row with its GiB passes", check(fresh(d, spill))[0] == 0)
+    # a sub-GiB spill keeps three decimals in the writer's output; the checker accepts it as the positive figure
+    # the > 0 rule demands (one decimal would round 16 MiB to 0.0 and refuse a real spill)
+    small = dict(row(), ssd_experts=1, ssd_experts_gib=round(16.0 / 1024.0, 3))
+    report("a sub-GiB spill row passes", check(fresh(d, small))[0] == 0)
+    keys = list(json.loads(cb.canonical_row({k: spill[k] for k in reversed(list(spill))})))
+    seq = keys[keys.index("draft_len_struct") + 1:keys.index("engine_args")]
+    report("canonical order places the ssd-expert fields after the test fields", seq == list(cb.SSD_EXPERT_KEYS), seq)
+    for key, value, valid in (("ssd_experts", 5, True), ("ssd_experts", 0, True), ("ssd_experts", -1, False),
+                              ("ssd_experts", True, False), ("ssd_experts", "5", False), ("ssd_experts", 2.5, False),
+                              ("ssd_experts_gib", 12.5, True), ("ssd_experts_gib", 0, False), ("ssd_experts_gib", -3.0, False),
+                              ("ssd_experts_gib", "12.5", False)):
+        r = dict(spill)
+        r[key] = value
+        code, out = check(fresh(d, r))
+        report(f"regime field {key}={value!r:.20}", (code == 0) if valid else (code == 1 and key in out), out)
+    for name, r, want in (("a size without an experts count", dict(row(), ssd_experts_gib=12.5), "must report ssd_experts"),
+                          ("a spill row silent about its GiB", dict(row(), ssd_experts=5), "requires ssd_experts_gib"),
+                          ("a spill row with a zero GiB", dict(spill, ssd_experts_gib=0), "ssd_experts_gib")):
+        code, out = check(fresh(d, r))
+        report(f"{name} is refused", code == 1 and want in out, out)
+    c = fresh(d)
+    p = put(c, spill)
+    cb.write_text(p, json.dumps({k: spill[k] for k in reversed(list(spill))}))   # valid JSON, scrambled key order
+    code, out = check(c)
+    code_fix, _ = check(c, "--fix")
+    report("a scrambled regime row is refused and --fix restores the house order",
+           code == 1 and "house format" in out and code_fix == 0 and check(c)[0] == 0 and
+           read(p) == cb.canonical_row(spill).encode("utf-8"), out)
 sys.exit(failed)

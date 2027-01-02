@@ -61,6 +61,18 @@ size_t stored_end(const std::vector<int32_t>& ids, const Checks& checks) {
     return deepest >= 2 && deepest < ids.size() && ids.size() - deepest <= (size_t) kLiveSlack ? deepest : 0;
 }
 
+// Whether `prefix_imgs` matches the subset of `all` whose start position is below `tokens` (allocation-free).
+bool imgs_match_prefix(const std::vector<ConversationImageKey>& prefix_imgs,
+                       const std::vector<ConversationImageKey>& all, int64_t tokens) noexcept {
+    size_t i = 0;
+    for (const auto& k : all) {
+        if (k.start >= tokens) continue;
+        if (i >= prefix_imgs.size() || !(prefix_imgs[i] == k)) return false;
+        ++i;
+    }
+    return i == prefix_imgs.size();
+}
+
 }  // namespace
 
 // The entry of a conversation of `bytes`, not indexed yet: what its indexing allocates, allocated.
@@ -86,11 +98,26 @@ void ConversationStore::stamp_entry_locked(Entry& e) {
     e.id = ++next_id_;
 }
 
+// Under value eviction, a growing conversation inherits reuse hits from any stored shorter (or equal) prefix so its
+// newest turn does not start at 0 hits and lose to its own older snapshot.
+void ConversationStore::inherit_prefix_hits_locked(Entry& fresh) const noexcept {
+    if (!value_eviction_) return;
+    for (const auto& old_ptr : entries_) {
+        const Entry& old = *old_ptr;
+        if (&old == &fresh || !old.mine || old.adapter != fresh.adapter || old.hits <= fresh.hits) continue;
+        if (old.ids.size() > fresh.ids.size() || !std::equal(old.ids.begin(), old.ids.end(), fresh.ids.begin())) continue;
+        if (!imgs_match_prefix(old.imgs, fresh.imgs, (int64_t) old.ids.size())) continue;
+        fresh.hits = old.hits;
+    }
+}
+
 // A rewrite replaces only the same snapshot. Other checkpoint sets still serve older branches.
-void ConversationStore::drop_previous_locked(const Entry& fresh, bool keep_file) {
+void ConversationStore::drop_previous_locked(Entry& fresh, bool keep_file) {
+    inherit_prefix_hits_locked(fresh);
     for (size_t i = 0; i < entries_.size(); ++i) {
         const Entry& old = *entries_[i];
         if (&old != &fresh && old.mine && old.name == fresh.name) {
+            if (old.hits > fresh.hits) fresh.hits = old.hits;
             drop_locked(i, keep_file);
             return;
         }
@@ -139,6 +166,8 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
     if (!projected_budget_locked(bytes, counted)) return refuse_budget(counted);
     auto job = std::make_shared<Job>();
     auto fresh = entry_of(image_source(image), 0);
+    fresh->hits = image.hits;
+    inherit_prefix_hits_locked(*fresh);
     job->key = fresh->key;
     job->name = fresh->name;
     job->bytes = bytes;
@@ -200,7 +229,8 @@ bool ConversationStore::writing_here() const {
 }
 
 bool ConversationStore::write(const ConversationSource& src, std::string& error,
-                              const std::function<void()>& progress) try {
+                              const std::function<void()>& progress, DiskBlocks* blocks_out) try {
+    if (blocks_out) *blocks_out = {};
     if (!open_ || !src.ids || !src.imgs) { error = "conversation store: nothing to write"; return false; }
     // from its own progress it would wait for write_mu_, which it holds or will take next
     if (writing_here()) { error = "conversation store: a write is in progress on this thread"; return false; }
@@ -224,6 +254,8 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
         img.ids = &ids;
         img.imgs = &imgs;
         img.live = {};
+        const size_t max_blocks = end / (size_t) kBlockCells;
+        if (img.known_blocks.size() > max_blocks) img.known_blocks.resize(max_blocks);
     }
     Job job;
     job.key = key_of(*img.ids, *img.imgs, img.adapter);
@@ -355,6 +387,7 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
     }
     if (ok) {
         fresh->refs = std::move(job.held);
+        inherit_prefix_hits_locked(*fresh);
         Entry& e = *entries_.emplace_back(std::move(fresh));
         stamp_entry_locked(e);
         const uint64_t entry_id = e.id;
@@ -366,15 +399,25 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
         stats_.whole_bytes += whole;
         try {   // indexed: an allocation that fails from here leaves the rest to a later write's eviction
             drop_previous_locked(e, true);
-            evict_locked();
+            evict_locked(0, entry_id);
         } catch (const std::bad_alloc&) {
         }
         ok = std::any_of(entries_.begin(), entries_.end(), [&](const auto& k) { return k->id == entry_id; });
+        if (ok && blocks_out) {
+            try {
+                blocks_out->keys = e.blocks;
+                blocks_out->stored_tokens = (int64_t) img.ids->size();
+            } catch (const std::bad_alloc&) {
+                // The entry is already published. Only the next re-park loses its prefix shortcut.
+                *blocks_out = {};
+            }
+        }
         if (!ok) why = "the budget did not hold it: evicted as it was written";
     }
     if (!ok) error = "conversation store: " + why;
     return ok;
 } catch (const std::bad_alloc&) {
+    if (blocks_out) *blocks_out = {};
     error = "conversation store: allocation failed";
     return false;
 }
@@ -420,6 +463,7 @@ void ConversationStore::writer() {
         writing_bytes_ = 0;
         active_write_ = nullptr;
         stats_.written_bytes += wrote;
+        uint64_t published_id = 0;
         Entry* mine = nullptr;
         for (auto& e : entries_) if (e->job == job) mine = e.get();
         if (mine == nullptr) {
@@ -457,7 +501,10 @@ void ConversationStore::writer() {
             } catch (const std::bad_alloc&) {
                 indexed = false;
             }
-            if (indexed) drop_previous_locked(*mine, true);   // the replacement landed: the previous copy goes now
+            if (indexed) {
+                published_id = mine->id;
+                drop_previous_locked(*mine, true);   // the replacement landed: the previous copy goes now
+            }
             if (!indexed) {
                 for (size_t i = 0; i < entries_.size(); ++i)
                     if (entries_[i].get() == mine) { entries_.erase(entries_.begin() + (std::ptrdiff_t) i); break; }
@@ -471,7 +518,7 @@ void ConversationStore::writer() {
         lk.lock();
         try {
             if (queue_.empty()) gc_locked(0);   // between bursts: the files the writes left behind
-            evict_locked();
+            evict_locked(0, published_id);
             unlink_unread_locked();
         } catch (const std::bad_alloc&) {}
         basalt::platform::unlock_file(writer_lock_);
@@ -601,18 +648,27 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
         }
         key = content_key(table_of(srcs), hashes, h.prefix_key);
         const std::string name = part_name(identity_, kind, key);
+        const std::string path = dir_ + "/" + name, tmp = temp_path(path);
+        bool existing = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
             auto it = parts_.find(name);
             job.held.push_back(name);
-            if (it != parts_.end()) {   // there (or being written by this job): one more reference
+            if (it != parts_.end()) {   // there (or being written by this job): verify still on disk before reusing
+                uint64_t disk_bytes = 0;
+                if (it->second.bytes > 0 && basalt::platform::file_size(path, disk_bytes) &&
+                    disk_bytes == it->second.bytes) {
+                    ++it->second.refs;
+                    whole += it->second.bytes;
+                    return true;
+                }
                 ++it->second.refs;
-                whole += it->second.bytes;
-                return true;
+                existing = true;
+            } else {
+                PartFile& p = parts_[name];
+                p.refs = 1;
+                p.mtime = basalt::platform::file_time_now();
             }
-            PartFile& p = parts_[name];
-            p.refs = 1;
-            p.mtime = basalt::platform::file_time_now();
         }
         h.identity = identity_;
         h.key = key;
@@ -620,10 +676,13 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
         h.layer_lo = img.layer_lo;
         h.layer_hi = img.layer_hi;
         uint64_t file_bytes = 0;
-        const std::string path = dir_ + "/" + name, tmp = temp_path(path);
-        auto unnamed = [&] {   // not written: the name goes, or a later write takes the file for there
+        auto unnamed = [&] {   // not written: undo only this job's ref so other entries keep theirs
             std::lock_guard<std::mutex> lk(mu_);
-            parts_.erase(name);
+            if (existing) {
+                if (auto it = parts_.find(name); it != parts_.end() && it->second.refs > 0) --it->second.refs;
+            } else {
+                parts_.erase(name);
+            }
             job.held.pop_back();
         };
         bool placed = false;
@@ -640,7 +699,25 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
         wrote += file_bytes;
         whole += file_bytes;
         std::lock_guard<std::mutex> lk(mu_);
-        parts_[name].bytes = file_bytes;
+        PartFile& p = parts_[name];
+        p.bytes = file_bytes;
+        p.mtime = basalt::platform::file_time_now();
+        return true;
+    };
+    // Reuse an already-verified unchanged prefix block without reading or hashing its source bytes.
+    // Fail closed to part() whenever the file is missing or differs in expected container size.
+    auto reuse_block = [&](const Srcs& srcs, uint64_t known_key, uint64_t& key_out) -> bool {
+        const std::string name = part_name(identity_, 'b', known_key);
+        const uint64_t expect = container_bytes(srcs);
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = parts_.find(name);
+        if (it == parts_.end() || it->second.bytes != expect) return false;
+        uint64_t disk_bytes = 0;
+        if (!basalt::platform::file_size(dir_ + "/" + name, disk_bytes) || disk_bytes != expect) return false;
+        job.held.push_back(name);
+        ++it->second.refs;
+        whole += it->second.bytes;
+        key_out = known_key;
         return true;
     };
     // the K/V blocks below the tail
@@ -660,6 +737,13 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
                 add(srcs, kK + k, (uint32_t) i, n, kv.parts[(size_t) k], base);
             }
         }
+        uint64_t key = 0;
+        if ((size_t) b < img.known_blocks.size() && img.known_blocks[(size_t) b] != 0 &&
+            reuse_block(srcs, img.known_blocks[(size_t) b], key)) {
+            if (progress) progress();
+            job.blocks.push_back(key);
+            continue;
+        }
         Header h;
         std::memset(&h, 0, sizeof h);
         h.file_kind = kBlockFile;
@@ -667,7 +751,6 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
         h.n_kv = (int64_t) img.kv.size();
         h.block_cells = kBlockCells;
         h.position = b;
-        uint64_t key = 0;
         if (!part('b', srcs, h, key)) return false;
         job.blocks.push_back(key);
     }

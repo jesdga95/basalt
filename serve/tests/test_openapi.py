@@ -95,12 +95,59 @@ class Spec(unittest.TestCase):
                 self.assertEqual(tag.get("crossorigin"), "anonymous")
                 self.assertRegex(tag.get("integrity", ""), r"^sha384-[A-Za-z0-9+/]{64}$")
 
+    def test_chat_and_responses_explain_model_specific_effort(self):
+        schemas = openapi.spec()["components"]["schemas"]
+        chat = schemas["ChatRequest"]["properties"]["reasoning_effort"]
+        responses = schemas["ResponsesRequest"]["properties"]["reasoning"]["properties"]["effort"]
+        self.assertEqual(chat["description"], responses["description"])
+        self.assertIn("reasoning.supported_efforts", chat["description"])
+        self.assertIn("may still produce reasoning tokens", chat["description"])
+
     def test_chat_reasoning_budget_has_no_request_default(self):
         chat = openapi.spec()["components"]["schemas"]["ChatRequest"]
         budget = chat["properties"]["reasoning_budget_tokens"]
         self.assertEqual(budget["type"], "integer")
         self.assertNotIn("reasoning_budget_tokens", chat["required"])
         self.assertNotIn("default", budget)  # sending zero would opt out of the answer reserve
+
+    def test_raw_completion_advertises_only_its_own_stream_controls(self):
+        schemas = openapi.spec()["components"]["schemas"]
+        raw = schemas["CompletionRequest"]
+        chat = schemas["ChatRequest"]["properties"]
+        for key in ("logprobs", "top_logprobs", "stream_options"):
+            self.assertNotIn(key, raw["properties"])
+            self.assertIn(key, chat)
+        self.assertIn("usage", raw["properties"]["stream"]["description"])
+        self.assertTrue(raw["additionalProperties"])   # existing clients may still send extra fields
+
+    def test_response_timings_match_the_engine_fields(self):
+        from jsonschema import Draft202012Validator
+        from serve.service_core import request_timings
+
+        spec = openapi.spec()
+        response = spec["components"]["schemas"]["ResponseObject"]
+        self.assertNotIn("timings", response.get("required", []))
+        self.assertEqual(response["properties"]["timings"]["$ref"], "#/components/schemas/ResponseTimings")
+        field = spec["components"]["schemas"]["ResponseTimings"]
+        last = {"prompt_ms": 0, "reused": 8, "read_ms": 0, "drafts_offered": 3, "drafts_accepted": 2}
+        timing = request_timings(8, 0, last, windows=1, window_tokens=3)
+        self.assertEqual(set(field["properties"]), set(timing))
+        Draft202012Validator(field).validate(timing)
+        Draft202012Validator(field).validate(request_timings(8, 4, {"prompt_ms": 10, "decode_ms": 20}))
+        content = spec["paths"]["/v1/responses"]["post"]["responses"]["200"]["content"]
+        self.assertIn("beside `response`", content["text/event-stream"]["schema"]["description"])
+
+    def test_sleep_wait_is_for_the_whole_server(self):
+        spec = openapi.spec()
+        body = spec["paths"]["/sleep"]["post"]["requestBody"]["content"]["application/json"]["schema"]
+        schema = Draft202012Validator(spec["components"]["schemas"][body["$ref"].split("/")[-1]])
+        for req in ({}, {"model": "A"}, {"wait_s": 0}, {"wait_s": 0.25}, {"wait_s": 3600}):
+            schema.validate(req)
+        for req in ({"model": "A", "wait_s": 1}, {"wait_s": -1}, {"wait_s": 3601}, {"wait_s": True}, {"x": 1}):
+            self.assertFalse(schema.is_valid(req), req)
+        wake = spec["paths"]["/wake"]["post"]["requestBody"]["content"]["application/json"]["schema"]
+        wake_schema = Draft202012Validator(spec["components"]["schemas"][wake["$ref"].split("/")[-1]])
+        self.assertFalse(wake_schema.is_valid({"wait_s": 1}))
 
     def test_the_schemas_hold_what_the_server_accepts(self):
         # #2613's review: a text part matches two of ContentPart's branches, a completion names its prompt, and a
@@ -249,6 +296,62 @@ class OverHttp(unittest.TestCase):
         except urllib.error.HTTPError as e:
             e.close()
             self.assertEqual(e.code, 401)
+
+    def test_responses_tool_declarations_and_replay_match_the_served_schema(self):
+        spec = json.loads(self.get("/openapi.json")[1])
+        path = "/v1/responses"
+        schema = spec["paths"][path]["post"]["requestBody"]["content"]["application/json"]["schema"]
+        check = Draft202012Validator({**schema, "components": spec["components"]})
+        user = {"role": "user", "content": "Read the file."}
+        namespace = {"type": "namespace", "name": "files", "tools": [{"name": "read"}]}
+        search = {"type": "tool_search", "execution": "client"}
+        call = {"type": "tool_search_call", "call_id": "s", "execution": "client", "arguments": {"query": "read"}}
+        found = {"type": "tool_search_output", "call_id": "s", "execution": "client", "tools": [namespace]}
+        read = {"type": "function_call", "namespace": "files", "name": "read", "call_id": "r", "arguments": {}}
+        result = {"type": "function_call_output", "call_id": "r", "output": "done"}
+        for request in (
+                {"tools": [namespace], "input": [user, read, result]},
+                {"tools": [{"type": "custom", "name": "read_label"}], "input": [user]},
+                {"tools": [search], "input": [user, call, found]},
+                {"input": [{"type": "additional_tools", "tools": [namespace]}, user]}):
+            with self.subTest(request=request):
+                body = {"model": "mock", **request}
+                check.validate(body)
+                self.assertEqual(self.post(path, body)[0], 200)
+
+        def reject_name(body, param):
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                self.post(path, body)
+            with caught.exception as error:
+                self.assertEqual(error.code, 400)
+                self.assertEqual(json.load(error)["error"]["param"], param)
+            self.assertFalse(check.is_valid(body))
+
+        empty = {"model": "mock", "input": "hi", "tools": [{**namespace, "tools": [{"name": ""}]}]}
+        reject_name(empty, "tools[0].tools[0].name")
+        for kind, args in (("function_call", {"arguments": "{}"}), ("custom_tool_call", {"input": "x"})):
+            output = {"type": kind + "_output", "call_id": "c", "output": "done"}
+            for fields in ({"name": "read"}, {"name": ""}, {}):
+                with self.subTest(kind=kind, fields=fields):
+                    item = {"type": kind, "call_id": "c", **args, **fields}
+                    body = {"model": "mock", "input": [user, item, output]}
+                    if fields.get("name"):
+                        check.validate(body)
+                        self.assertEqual(self.post(path, body)[0], 200)
+                    else:
+                        reject_name(body, "input[1].name")
+        for tool in ({"type": "function"}, {"type": "custom"}, {**namespace, "tools": [search]},
+                     {**search, "name": "other"}):
+            with self.subTest(tool=tool):
+                self.assertFalse(check.is_valid({"input": "hi", "tools": [tool]}))
+
+    def test_incomplete_response_matches_the_served_schema(self):
+        spec = json.loads(self.get("/openapi.json")[1])
+        path = "/v1/responses"
+        schema = spec["paths"][path]["post"]["responses"]["200"]["content"]["application/json"]["schema"]
+        status, reply = self.post(path, {"model": "mock", "input": "Hi", "max_output_tokens": 1})
+        self.assertEqual((status, reply["status"]), (200, "incomplete"))
+        Draft202012Validator({**schema, "components": spec["components"]}).validate(reply)
 
     def test_documented_payloads_succeed_against_server(self):
         status, body = self.post("/v1/chat/completions", {

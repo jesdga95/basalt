@@ -58,7 +58,8 @@ From an NVFP4 checkpoint (--sections-from with --checkpoint)
                      pairs (decoded bit for bit), MXFP8 projections, F32 norm weights, and an NVFP4 n-gram table (E2M1
                      code x UE4M3 block scale x weight_scale_2 as Q8_0)
   --dense-q8-0       Q8_0 projections instead of Q6_K (the 8-bit dense variant)
-  The drafter and vision sections come from BASE byte for byte; BASE's vocabulary must be the checkpoint's.
+  The drafter and vision sections come from BASE byte for byte (an MTP layer that needs BASE's hc_fp8 is
+  left out); BASE's vocabulary must be the checkpoint's.
 
 From DeepSeek's DeepSeek-V4.1 release (tools/convert/checkpoint_deepseek41.py)
   --checkpoint DIR   config.json, model.safetensors.index.json, the shards, tokenizer.json, tokenizer_config.json and
@@ -465,10 +466,9 @@ def convert(a) -> None:
                 if dry:
                     job.chunks("mtp/experts", iter(()), mtp.expert_bytes)
                 else:
-                    import multiprocessing
                     workers = max(1, min(getattr(a, "workers", 16), S.MTP_NE))
                     if workers > 1:
-                        with multiprocessing.Pool(workers) as pool:
+                        with S.worker_pool(workers) as pool:
                             job.chunks("mtp/experts", mtp.expert_chunks(pool), mtp.expert_bytes)
                     else:
                         job.chunks("mtp/experts", mtp.expert_chunks(), mtp.expert_bytes)
@@ -583,6 +583,9 @@ def main():
     global _PART_CUT
     ap, a = parse_args(__doc__)
     _PART_CUT = (a.out, int(a.max_part_gb * 1e9)) if a.out and not (a.into or a.dry_run or a.verify) else None
+    if a.ple is not None:
+        splice_ple(a)
+        return
     if a.mtp:
         if not a.splice or not a.checkpoint or not a.out or a.one_copy or a.ple_q or a.head_i8 or a.hc_fp8 or a.drafter \
                 or a.dense_i8 or a.into or a.undo_dir or a.roll_back or a.dspark or a.dfly or a.gguf or a.sections_from:

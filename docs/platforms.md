@@ -125,9 +125,12 @@ OS code lives only behind the platform layer: [platform code](architecture/platf
 ## FFmpeg for video
 
 Video input loads FFmpeg's shared libraries at run time (libavformat, libavcodec, libavutil and libswscale of release 6, 7, 8 or 9;
-the release archives do not include them). Linux: the distribution's runtime packages (`libavformat62` and its siblings on Ubuntu 26.04, `libavformat60`
+the release archives do not include them). It never runs `ffmpeg`, so an `ffmpeg` executable on `PATH` does not enable video. Linux: the distribution's runtime packages (`libavformat62` and its siblings on Ubuntu 26.04, `libavformat60`
 on 24.04), found by the system loader. Windows: a shared FFmpeg build (`avformat-62.dll` for 8, `avformat-63.dll` for 9, and the rest, from gyan.dev or BtbN) beside
-`basalt.exe` or in a `PATH` directory; the current directory is never searched. Without them video is off and the server says why.
+`basalt.exe` or in a `PATH` directory; the current directory is never searched. The gyan.dev essentials and full zips ship a static
+`ffmpeg.exe` with no DLLs, so `ffmpeg -version` works while `basalt doctor` still reports no FFmpeg libraries found; an installer
+that puts only the executables on `PATH` has the same effect. Use the shared zip instead, keep its DLLs together, and open a fresh
+terminal after adding the folder to `PATH`. Without them video is off and the server says why.
 `basalt doctor` prints `video input: <release> from <path>` when they load, or a warning with the reason when they do not.
 GPU decoding needs an FFmpeg build with NVDEC (the distribution packages and the gyan.dev and BtbN builds have it); without it
 frames decode on the CPU.
@@ -182,10 +185,10 @@ export LD_LIBRARY_PATH="$(dirname "$(ls /usr/lib/wsl/drivers/nv_dispi.inf_amd64_
   what filled it. Below the RAM reserve the engine parks no conversations in RAM and says `commit charge low`. It stops with
   `commit charge used up` only when under 64 MiB are left and Windows refuses to commit more (a system-managed page file
   grows first).
-- A layer split's stage or a tier with peer cards whose RAM tier is sized automatically refills file experts around the
-  file cache, so the cache does not grow into the RAM reserve between requests (NTFS runs those reads one at a time,
-  since the pack is also mapped). A failed direct read falls back to the file cache. With `--resident-budget-gib` the
-  refills stay cached and concurrent: leave room for the file cache when choosing the budget.
+- The shared expert tier and the prompt paths beside it read file experts around the file cache unless the free RAM can
+  cache every one of them, so the cache does not grow into the RAM reserve. NTFS runs such reads one at a time, since the
+  pack is also mapped, so each takes up to several MiB. A failed direct read falls back to the file cache. Where they all
+  fit, the reads stay cached, except beside an automatically sized tier of a layer split's stage or with peer cards.
 - Large pages need "Lock pages in memory" (Administrators). Without it the engine uses 4 KiB pages and says so at start.
 - No shared arena files and no cgroup limits. `--ple-io direct` reads through the file cache.
 - `basalt serve` runs the Python server as a child.

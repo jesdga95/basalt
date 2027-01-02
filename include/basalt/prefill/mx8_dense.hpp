@@ -58,4 +58,16 @@ bool dense_relu2_fits(int64_t cols, const void* w, int64_t rows, const void* out
 void dense_relu2_mxfp8(const void* w, int64_t rows, int64_t cols, const void* act, int64_t tokens,
                        float cap, void* out_mxfp8, void* stream);
 
+/// Whether `dense_swiglu_mxfp8` takes a product of this shape: cols a multiple of 512, n_ff a multiple of 128, and
+/// 16-byte-aligned `w_gate_up` and `out_mxfp8`.
+bool dense_swiglu_fits(int64_t cols, const void* w_gate_up, int64_t n_ff, const void* out_mxfp8);
+
+/// A dense FFN's gate and up in one product, fused with the SwiGLU and the MXFP8 activation quantization: the
+/// [2 n_ff][cols] block_mxfp8 weight (rows 0 .. n_ff - 1 the gate, n_ff .. 2 n_ff - 1 the up) times the MXFP8 planes
+/// `act` of `tokens` rows; h[t][r] = silu(g) u, rounded once to FP16 (as the FP16 rows moe_mxfp8::run writes with
+/// `swiglu` and `dst_f16`), into the planes `out_mxfp8` quantize_f16 gives (E4M3 codes [tokens][n_ff], UE8M0 scales at
+/// scale_off(tokens, n_ff)), the same bits. tokens < 2^24.
+void dense_swiglu_mxfp8(const void* w_gate_up, int64_t n_ff, int64_t cols, const void* act, int64_t tokens,
+                        void* out_mxfp8, void* stream);
+
 }  // namespace basalt::prefill::mxfp8
