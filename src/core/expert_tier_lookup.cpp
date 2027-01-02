@@ -21,6 +21,11 @@ namespace basalt::core {
 const uint8_t* ExpertTier::blob_of(int layer, int e) const {
     const int32_t r = ram_idx_[(size_t) layer * n_expert_ + e];
     if (r >= 0) return ram_ptr(layer, e);
+    if (ahead_promoted_ >= 0 && ahead_[ahead_promoted_].layer == layer) {
+        const AheadBatch& ab = ahead_[ahead_promoted_];
+        for (int a = 0; a < ab.count; ++a)
+            if (ab.matched[a] && ab.experts[a] == e && ab.stage_ptr[a]) return ab.stage_ptr[a];
+    }
     return file_.data() + blob_off_at(layer, e);
 }
 

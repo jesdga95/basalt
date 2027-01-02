@@ -73,7 +73,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     }
     core::ExpertTier::Lookup lk;
     if (!tier_->lookup(tl, uniq, nu, lk, err)) return false;
-    if (n_ahead > 0 && !tier_->prefetch_ahead(tl + 1, h_ids_ + T * K, n_ahead, err)) return false;
+    if (n_ahead > 0 && !tier_->prefetch_ahead(tl + 1, h_ids_ + T * K, T, n_ahead / T, err)) return false;
     const int n_fetched = tier_->fetch_rows(tl, lk, start);
     bool cpu = false, reading = false, on_peer = false;
     for (int i = 0; i < nu; ++i) {
@@ -487,7 +487,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     else core::window_sync::host_sync(st);
     core::ExpertTier::Lookup lk;
     if (!tier_->lookup(tl, h_ids_, K, lk, err)) return false;
-    if (n_ahead > 0 && !tier_->prefetch_ahead(tl + 1, h_ids_ + K, n_ahead, err)) return false;
+    if (n_ahead > 0 && !tier_->prefetch_ahead(tl + 1, h_ids_ + K, 1, n_ahead, err)) return false;
     const int n_fetched = tier_->fetch(tl, lk);
     bool cpu = false, reading = false, on_peer = false;
     for (int k = 0; k < K; ++k) {

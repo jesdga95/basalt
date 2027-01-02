@@ -175,6 +175,7 @@ private:
     bool finish_reads(std::string& err);
     void cancel_ahead();
     void cancel_ahead_slot(int& slot_idx);
+    bool ensure_ahead_stage();
     const uint8_t* blob_of(int layer, int e) const;
     const uint8_t* slot_ptr(int32_t slot) const;
     uint64_t slot_total() const { return (uint64_t) (base_slots() + ext_slots()); }   ///< slot numbers in use
@@ -402,12 +403,15 @@ private:
         uint64_t gen = 0;
         int32_t experts[kMaxAhead] = {};
         int32_t slots[kMaxAhead] = {};
+        uint8_t* stage_ptr[kMaxAhead] = {};
         bool matched[kMaxAhead] = {};
         FileReads::ReadState states[kMaxAhead] = {};
         std::atomic<bool> cancel[kMaxAhead] = {};
     };
     AheadBatch ahead_[2];
     int ahead_cur_ = -1, ahead_promoted_ = -1;
+    uint8_t* ahead_stage_buf_ = nullptr;
+    size_t ahead_stage_stride_ = 0;
     std::vector<std::vector<int32_t>> vacant_ram_; ///< failed reads' RAM places, available for another demand read
     bool visit_reads_ = false;              ///< visit, not lookup, reads the file experts
     uint64_t visits_ = 0;                   ///< the visits so far, visited_'s clock (stamp_ follows a window later)

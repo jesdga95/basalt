@@ -172,19 +172,30 @@ void ExpertTier::finish_cpu() {
     }
 }
 
+bool ExpertTier::ensure_ahead_stage() {
+    if (ahead_stage_buf_) return true;
+    uint64_t max_bytes = 0;
+    for (int l = 0; l < n_layers_; ++l) {
+        if (!has_file_experts(l)) continue;
+        for (int e = 0; e < n_expert_; ++e) max_bytes = std::max(max_bytes, blob_bytes_at(l, e));
+    }
+    if (max_bytes == 0) return false;
+    const size_t align = std::max<size_t>(4096, platform::DirectFile::alignment());
+    const size_t stride = ((size_t) max_bytes + align - 1) / align * align;
+    ahead_stage_buf_ = (uint8_t*) platform::alloc_aligned((size_t) (2 * kMaxAhead) * stride, align);
+    if (!ahead_stage_buf_) return false;
+    ahead_stage_stride_ = stride;
+    return true;
+}
+
 void ExpertTier::cancel_ahead_slot(int& slot_idx) {
     if (slot_idx < 0) return;
     AheadBatch& ab = ahead_[slot_idx];
     for (int a = 0; a < ab.count; ++a) ab.cancel[a].store(true, std::memory_order_release);
     reads_.wait_prefetch(ab.gen);
-    if (ab.layer >= 0 && ab.layer < n_layers_) {
-        if (vacant_ram_.empty()) vacant_ram_.resize((size_t) n_layers_);
-        for (int a = 0; a < ab.count; ++a) {
-            if (ab.slots[a] >= 0) {
-                vacant_ram_[(size_t) ab.layer].push_back(ab.slots[a]);
-                ab.slots[a] = -1;
-            }
-        }
+    for (int a = 0; a < ab.count; ++a) {
+        ab.slots[a] = -1;
+        ab.stage_ptr[a] = nullptr;
     }
     ab.layer = -1;
     ab.count = 0;
@@ -200,85 +211,51 @@ void ExpertTier::cancel_ahead() {
     }
 }
 
-bool ExpertTier::prefetch_ahead(int next_layer, const int32_t* ahead_ids, int k, std::string& err) {
+bool ExpertTier::prefetch_ahead(int next_layer, const int32_t* ahead_ids, int n_tokens, int k_ahead,
+                                std::string& err) {
     (void) err;
-    if (!has_file_experts(next_layer) || ahead_ids == nullptr || k <= 0) return true;
+    if (!has_file_experts(next_layer) || ahead_ids == nullptr || n_tokens <= 0 || k_ahead <= 0) return true;
     if (ahead_cur_ >= 0) cancel_ahead_slot(ahead_cur_);
+    if (!ensure_ahead_stage()) return true;
     const int b_idx = ahead_promoted_ == 0 ? 1 : 0;
     AheadBatch& ab = ahead_[b_idx];
     const size_t base = (size_t) next_layer * (size_t) n_expert_;
-    const std::vector<uint64_t>& used = stamp_;
-    const uint16_t* looks = ram_looks(base);
-    const uint64_t recent_span = core::policy::recent_look_span(n_layers_);
     int32_t cand[kMaxAhead];
     int n_cand = 0;
-    for (int i = 0; i < k && n_cand < kMaxAhead; ++i) {
-        const int e = ahead_ids[i];
-        if (e < 0 || e >= n_expert_ || res_[base + e] >= 0 || pinned(next_layer, e) ||
-            (!peers_.empty() && peer_blob(next_layer, e)))
-            continue;
-        if (std::find(cand, cand + n_cand, e) != cand + n_cand) continue;
-        if (ahead_promoted_ >= 0 && ahead_[ahead_promoted_].layer == next_layer) {
-            const AheadBatch& pr = ahead_[ahead_promoted_];
-            bool dup = false;
-            for (int a = 0; a < pr.count; ++a)
-                if (pr.experts[a] == e) dup = true;
-            if (dup) continue;
+    // Emit rank-major so highest-confidence ranks across all window tokens enter the NVMe queue first.
+    for (int r = 0; r < k_ahead && n_cand < kMaxAhead; ++r) {
+        for (int t = 0; t < n_tokens && n_cand < kMaxAhead; ++t) {
+            const int e = ahead_ids[(size_t) t * k_ahead + r];
+            if (e < 0 || e >= n_expert_ || res_[base + e] >= 0 || pinned(next_layer, e) ||
+                (!peers_.empty() && peer_blob(next_layer, e)))
+                continue;
+            if (std::find(cand, cand + n_cand, e) != cand + n_cand) continue;
+            if (ahead_promoted_ >= 0 && ahead_[ahead_promoted_].layer == next_layer) {
+                const AheadBatch& pr = ahead_[ahead_promoted_];
+                bool dup = false;
+                for (int a = 0; a < pr.count; ++a)
+                    if (pr.experts[a] == e) dup = true;
+                if (dup) continue;
+            }
+            cand[n_cand++] = e;
         }
-        cand[n_cand++] = e;
     }
     if (n_cand == 0) return true;
-    const auto evictable = [&](int v) {
-        if (ram_in_flight(next_layer, v)) return false;
-        for (int i = 0; i < k; ++i)
-            if (ahead_ids[i] == v) return false;
-        return true;
-    };
-    const auto alloc_place = [&](int e) -> int32_t {
-        if (tiered_ram(next_layer)) {
-            const uint64_t need = blob_bytes_at(next_layer, e);
-            const auto cap_of = [&](int32_t s) { return place_cap(next_layer, s); };
-            const auto take = [&](std::vector<int32_t>& places) -> int32_t {
-                const size_t idx = core::policy::pick_tightest_place(places, need, cap_of);
-                if (idx == places.size()) return -1;
-                const int32_t s = places[idx];
-                places.erase(places.begin() + (ptrdiff_t) idx);
-                return s;
-            };
-            int32_t s = (size_t) next_layer < vacant_ram_.size() ? take(vacant_ram_[(size_t) next_layer]) : -1;
-            if (s < 0 && free_places_[(size_t) next_layer].size() > 1) s = take(free_places_[(size_t) next_layer]);
-            if (s >= 0) return s;
-            const int v = core::policy::pick_fitting_victim_by_use(
-                &ram_idx_[base], &used[base], looks, n_expert_, tick_, recent_span, need, cap_of, evictable);
-            return v >= 0 ? std::exchange(ram_idx_[base + v], -1) : -1;
-        }
-        if ((size_t) next_layer < vacant_ram_.size() && !vacant_ram_[(size_t) next_layer].empty()) {
-            const int32_t s = vacant_ram_[(size_t) next_layer].back();
-            vacant_ram_[(size_t) next_layer].pop_back();
-            return s;
-        }
-        const int v = core::policy::pick_fitting_victim_by_use(
-            &ram_idx_[base], &used[base], looks, n_expert_, tick_, recent_span, 0,
-            [](int32_t) { return uint64_t{0}; }, evictable);
-        return v >= 0 ? std::exchange(ram_idx_[base + v], -1) : -1;
-    };
     std::vector<FileReads::Blob> pblobs;
     pblobs.reserve((size_t) n_cand);
     ab.count = 0;
     for (int i = 0; i < n_cand; ++i) {
         const int e = cand[i];
-        const int32_t slot = alloc_place(e);
-        if (slot < 0) continue;
         const int a = ab.count++;
+        uint8_t* dst = ahead_stage_buf_ + ((size_t) b_idx * kMaxAhead + (size_t) a) * ahead_stage_stride_;
         ab.experts[a] = e;
-        ab.slots[a] = slot;
+        ab.slots[a] = -1;
+        ab.stage_ptr[a] = dst;
         ab.matched[a] = false;
         ab.cancel[a].store(false, std::memory_order_relaxed);
         ab.states[a].store(FileReads::State::Pending, std::memory_order_relaxed);
-        pblobs.push_back({blob_off_at(next_layer, e), blob_bytes_at(next_layer, e), place_ptr(next_layer, slot),
-                          &ab.states[a], &ab.cancel[a]});
+        pblobs.push_back({blob_off_at(next_layer, e), blob_bytes_at(next_layer, e), dst, &ab.states[a], &ab.cancel[a]});
     }
-    if (ab.count == 0) return true;
     ab.layer = next_layer;
     ab.gen = reads_.start_prefetch(pblobs);
     ahead_cur_ = b_idx;
@@ -296,58 +273,6 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
     }
     if (!finish_reads(err)) return false;
     const size_t base = (size_t) layer * n_expert_;
-    if (ahead_cur_ >= 0) {
-        if (ahead_[ahead_cur_].layer != layer) {
-            cancel_ahead_slot(ahead_cur_);
-        } else {
-            const int cur_idx = std::exchange(ahead_cur_, -1);
-            AheadBatch& ab = ahead_[cur_idx];
-            bool has_inflight = false;
-            for (int a = 0; a < ab.count; ++a) {
-                const int e = ab.experts[a];
-                bool want = false;
-                if (e >= 0 && e < n_expert_ && res_[base + e] < 0 && !pinned(layer, e) &&
-                    (peers_.empty() || !peer_blob(layer, e))) {
-                    for (int i = 0; i < k; ++i)
-                        if (ids[i] == e) { want = true; break; }
-                }
-                if (!want) {
-                    ab.matched[a] = false;
-                    ab.cancel[a].store(true, std::memory_order_release);
-                    continue;
-                }
-                const FileReads::State st = ab.states[a].load(std::memory_order_acquire);
-                if (st == FileReads::State::Ready) {
-                    ram_idx_[base + e] = ab.slots[a];
-                    ab.slots[a] = -1;
-                    ab.matched[a] = true;
-                    ++ahead_hits_;
-                } else if (st == FileReads::State::Pending) {
-                    ram_idx_[base + e] = ab.slots[a];
-                    ab.matched[a] = true;
-                    has_inflight = true;
-                    ++ahead_inflight_hits_;
-                } else {
-                    ab.matched[a] = false;
-                }
-            }
-            if (!has_inflight && reads_.prefetch_done(ab.gen)) {
-                if (vacant_ram_.empty()) vacant_ram_.resize((size_t) n_layers_);
-                for (int a = 0; a < ab.count; ++a) {
-                    if (ab.slots[a] >= 0) {
-                        vacant_ram_[(size_t) layer].push_back(ab.slots[a]);
-                        ab.slots[a] = -1;
-                    }
-                }
-                ab.layer = -1;
-                ab.count = 0;
-                ab.gen = 0;
-            } else {
-                ahead_promoted_ = cur_idx;
-                if (has_inflight) reads_.promote_prefetch(ab.gen);
-            }
-        }
-    }
     const std::vector<uint64_t>& used = visit_reads_ ? visited_ : stamp_;
     const uint16_t* looks = ram_looks(base);
     const uint64_t recent_span = core::policy::recent_look_span(n_layers_);
@@ -373,6 +298,73 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
             : core::policy::pick_fitting_victim(&ram_idx_[base], &used[base], n_expert_, ids, k, need, cap_of);
         return v >= 0 ? std::exchange(ram_idx_[base + v], -1) : take(free);
     };
+    const auto alloc_ram_slot = [&](int e) -> int32_t {
+        if (tiered_ram(layer)) return class_place(e);
+        if (!vacant_ram_.empty() && !vacant_ram_[(size_t) layer].empty()) {
+            const int32_t slot = vacant_ram_[(size_t) layer].back();
+            vacant_ram_[(size_t) layer].pop_back();
+            return slot;
+        }
+        const int v = looks
+            ? core::policy::pick_victim_by_use(&ram_idx_[base], &used[base], looks, n_expert_, ids, k, tick_, recent_span)
+            : core::policy::pick_victim(&ram_idx_[base], &used[base], n_expert_, ids, k);
+        if (v < 0) return -1;
+        return std::exchange(ram_idx_[base + v], -1);
+    };
+    if (ahead_cur_ >= 0) {
+        if (ahead_[ahead_cur_].layer != layer) {
+            cancel_ahead_slot(ahead_cur_);
+        } else {
+            const int cur_idx = std::exchange(ahead_cur_, -1);
+            AheadBatch& ab = ahead_[cur_idx];
+            bool has_inflight = false, keep_stage = false;
+            for (int a = 0; a < ab.count; ++a) {
+                const int e = ab.experts[a];
+                bool want = false;
+                if (e >= 0 && e < n_expert_ && res_[base + e] < 0 && !pinned(layer, e) &&
+                    (peers_.empty() || !peer_blob(layer, e))) {
+                    for (int i = 0; i < k; ++i)
+                        if (ids[i] == e) { want = true; break; }
+                }
+                if (!want) {
+                    ab.matched[a] = false;
+                    ab.slots[a] = -1;
+                    ab.cancel[a].store(true, std::memory_order_release);
+                    continue;
+                }
+                const FileReads::State st = ab.states[a].load(std::memory_order_acquire);
+                if (st == FileReads::State::Ready) {
+                    const int32_t slot = alloc_ram_slot(e);
+                    if (slot >= 0) {
+                        std::memcpy(place_ptr(layer, slot), ab.stage_ptr[a], blob_bytes_at(layer, e));
+                        ram_idx_[base + e] = slot;
+                    } else {
+                        keep_stage = true;
+                    }
+                    ab.slots[a] = -1;
+                    ab.matched[a] = true;
+                    ++ahead_hits_;
+                } else if (st == FileReads::State::Pending) {
+                    ab.slots[a] = alloc_ram_slot(e);
+                    ab.matched[a] = true;
+                    has_inflight = true;
+                    ++ahead_inflight_hits_;
+                } else {
+                    ab.matched[a] = false;
+                    ab.slots[a] = -1;
+                }
+            }
+            if (!has_inflight && !keep_stage && reads_.prefetch_done(ab.gen)) {
+                for (int a = 0; a < ab.count; ++a) ab.stage_ptr[a] = nullptr;
+                ab.layer = -1;
+                ab.count = 0;
+                ab.gen = 0;
+            } else {
+                ahead_promoted_ = cur_idx;
+                if (has_inflight) reads_.promote_prefetch(ab.gen);
+            }
+        }
+    }
     read_layer_ = layer;
     blobs_.clear();
     for (int i = 0; i < k; ++i) {
@@ -383,10 +375,15 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
             const AheadBatch& ab = ahead_[ahead_promoted_];
             bool attached = false;
             for (int a = 0; a < ab.count; ++a) {
-                if (ab.matched[a] && ab.slots[a] >= 0 && ab.experts[a] == e) {
+                if (!ab.matched[a] || ab.experts[a] != e) continue;
+                if (ab.states[a].load(std::memory_order_acquire) == FileReads::State::Pending || ab.slots[a] >= 0) {
                     reading[i] = true;
                     read_ptrs_[i] = &ab.states[a];
                     attached = true;
+                    break;
+                }
+                if (ram_idx_[base + e] < 0) {
+                    attached = true;   // Ready in staging buffer (keep_stage); blob_of() serves stage_ptr directly
                     break;
                 }
             }
@@ -402,21 +399,8 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
             }
             continue;
         }
-        int32_t slot;
-        if (tiered_ram(layer)) {
-            slot = class_place(e);
-            if (slot < 0) continue;
-        } else if (!vacant_ram_.empty() && !vacant_ram_[(size_t) layer].empty()) {
-            slot = vacant_ram_[(size_t) layer].back();
-            vacant_ram_[(size_t) layer].pop_back();
-        } else {
-            const int v = looks
-                ? core::policy::pick_victim_by_use(&ram_idx_[base], &used[base], looks, n_expert_, ids, k, tick_, recent_span)
-                : core::policy::pick_victim(&ram_idx_[base], &used[base], n_expert_, ids, k);
-            if (v < 0) continue;   // every place holds one of `ids`: the CPU reads this one from the mapped file
-            slot = ram_idx_[base + v];
-            ram_idx_[base + v] = -1;
-        }
+        const int32_t slot = alloc_ram_slot(e);
+        if (slot < 0) continue;
         ram_idx_[base + e] = slot;
         const auto read = (int) blobs_.size();
         read_index_[i] = read;
@@ -454,23 +438,23 @@ bool ExpertTier::finish_reads(std::string& err) {
         reads_.wait_prefetch(ab.gen);
         if (vacant_ram_.empty()) vacant_ram_.resize((size_t) n_layers_);
         for (int a = 0; a < ab.count; ++a) {
-            if (ab.slots[a] < 0) continue;
             if (ab.matched[a]) {
-                if (ab.states[a].load(std::memory_order_acquire) != FileReads::State::Ready) {
-                    int32_t& slot = ram_idx_[(size_t) ab.layer * n_expert_ + ab.experts[a]];
-                    if (slot >= 0) {
-                        vacant_ram_[(size_t) ab.layer].push_back(slot);
-                        slot = -1;
+                const int e = ab.experts[a];
+                if (ab.states[a].load(std::memory_order_acquire) == FileReads::State::Ready) {
+                    if (ab.slots[a] >= 0 && ab.stage_ptr[a]) {
+                        std::memcpy(place_ptr(ab.layer, ab.slots[a]), ab.stage_ptr[a], blob_bytes_at(ab.layer, e));
+                        ram_idx_[(size_t) ab.layer * n_expert_ + e] = ab.slots[a];
                     }
+                } else {
+                    if (ab.slots[a] >= 0) vacant_ram_[(size_t) ab.layer].push_back(ab.slots[a]);
                     if (success) {
                         err = "cannot read an expert from the pack";
                         success = false;
                     }
                 }
-            } else {
-                vacant_ram_[(size_t) ab.layer].push_back(ab.slots[a]);
             }
             ab.slots[a] = -1;
+            ab.stage_ptr[a] = nullptr;
         }
         ab.layer = -1;
         ab.count = 0;

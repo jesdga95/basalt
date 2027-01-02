@@ -213,7 +213,7 @@ public:
     }
     /// Speculatively prefetches disk-only experts of `next_layer` into RAM places at lower priority than demand reads.
     /// Instant no-op when `!has_file_experts(next_layer)`.
-    bool prefetch_ahead(int next_layer, const int32_t* ahead_ids, int k, std::string& err);
+    bool prefetch_ahead(int next_layer, const int32_t* ahead_ids, int n_tokens, int k_ahead, std::string& err);
     /// Whether `visit`, not `lookup`, reads the file experts: ExpertTierSpec::visit_reads, where it applies.
     bool visit_reads() const { return visit_reads_; }
     /// The CPU worker owns the layer's RAM places from launch to merge, then lookup owns them until launch.

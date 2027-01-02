@@ -50,6 +50,8 @@ ExpertTier::~ExpertTier() {
     cancel_ahead();
     std::string read_err;
     finish_reads(read_err);   // the reads write into the RAM tier or staging ring freed below
+    platform::free_aligned(ahead_stage_buf_);
+    ahead_stage_buf_ = nullptr;
     wait_stage_all();
     finish_deferred_restore(/*cancel_queued=*/true);
     if (file_.data() != nullptr) platform::ram_guard_reclaim_view(nullptr, 0);   // before the view is unmapped

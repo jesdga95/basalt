@@ -211,11 +211,11 @@ static int check_spill(const std::string& path, int fd, const std::vector<uint8_
         CHECK(!full_p->has_file_reads());
         CHECK(!full_p->has_file_experts(0));
         const int32_t dummy_ids[] = {kSlots, kSlots + 1};
-        CHECK(full_p->prefetch_ahead(1, dummy_ids, 2, err));
+        CHECK(full_p->prefetch_ahead(1, dummy_ids, 1, 2, err));
         CHECK(full_p->ahead_issued() == 0);
     }
     {
-        // 2. file_frac > 0: prefetch hit, in-flight promotion, stale cancel, and teardown while active.
+        // 2. file_frac > 0: prefetch hit, in-flight promotion, zero-eviction on miss, rank auto-pruning, and teardown.
         core::ExpertTierSpec spec;
         spec.area = "basalt test";
         spec.name = "test";
@@ -239,9 +239,9 @@ static int check_spill(const std::string& path, int fd, const std::vector<uint8_
         CHECK(tier.open({}, nullptr, plan, err) && loader.run(plan, err) && tier.attach(err));
         CHECK(tier.has_file_reads() && tier.has_file_experts(1));
 
-        // 2a. Prefetch layer 1 disk expert and let it land before lookup -> instant RAM hit (lk.reading[0] == false).
+        // 2a. Prefetch layer 1 disk expert and let it land before lookup -> instant RAM hit.
         const int32_t e_ready = kExperts - 1;
-        CHECK(tier.prefetch_ahead(1, &e_ready, 1, err));
+        CHECK(tier.prefetch_ahead(1, &e_ready, 1, 1, err));
         CHECK(tier.ahead_issued() == 1);
         for (int spin = 0; spin < 200; ++spin) std::this_thread::yield();
         tier.begin_token(1);
@@ -253,7 +253,7 @@ static int check_spill(const std::string& path, int fd, const std::vector<uint8_
 
         // 2b. Immediate lookup after prefetch_ahead with 1 matched + 1 unmatched -> promoted or hit, unmatched canceled.
         const int32_t pair_ahead[] = {kExperts - 2, kExperts - 3};
-        CHECK(tier.prefetch_ahead(1, pair_ahead, 2, err));
+        CHECK(tier.prefetch_ahead(1, pair_ahead, 1, 2, err));
         tier.begin_token(1);
         const int32_t want_one = kExperts - 2;
         CHECK(tier.lookup(1, &want_one, 1, lk, err));
@@ -261,18 +261,45 @@ static int check_spill(const std::string& path, int fd, const std::vector<uint8_
         CHECK(tier.await_reads(err));
         CHECK(lk.host[0] && std::memcmp(lk.host[0], data.data() + ((size_t) 1 * kExperts + want_one) * blob, blob) == 0);
 
-        // 2c. Stale cancellation: prefetch layer 2, then lookup layer 1 -> layer 2 prefetch cleanly canceled & reclaimed.
+        // 2c. Zero speculative RAM eviction: a mispredicted prefetch never evicts resident RAM experts.
+        int pinned_before = 0;
+        for (int e = 0; e < kExperts; ++e)
+            if (tier.locate(2, e).pinned) ++pinned_before;
+        const int32_t miss_ahead[] = {kExperts - 1, kExperts - 2, kExperts - 3, kExperts - 4};
+        CHECK(tier.prefetch_ahead(2, miss_ahead, 1, 4, err));
+        tier.begin_token(1);
+        const int32_t l2_hit = 0;
+        CHECK(tier.lookup(2, &l2_hit, 1, lk, err));
+        CHECK(tier.await_reads(err));
+        int pinned_after = 0;
+        for (int e = 0; e < kExperts; ++e)
+            if (tier.locate(2, e).pinned) ++pinned_after;
+        CHECK(pinned_after == pinned_before);
+
+        // 2d. Stale cancellation: prefetch layer 2, then lookup layer 1 -> layer 2 prefetch cleanly canceled.
         const int32_t e_stale = kExperts - 4;
-        CHECK(tier.prefetch_ahead(2, &e_stale, 1, err));
+        CHECK(tier.prefetch_ahead(2, &e_stale, 1, 1, err));
         tier.begin_token(1);
         const int32_t l1_hit = 0;
         CHECK(tier.lookup(1, &l1_hit, 1, lk, err));
         CHECK(lk.dev[0] != nullptr);
         tier.settle();
 
-        // 2d. Active prefetch at destructor time drains cleanly without race/crash.
+        // 2e. Rank-major ordering across multi-token windows (T=2, k_ahead=2): rank 0 of both tokens issued & matched.
+        const int32_t win_ahead[] = {kExperts - 6, kExperts - 7, kExperts - 8, kExperts - 9};
+        const int64_t hits_before = tier.ahead_hits() + tier.ahead_inflight_hits();
+        CHECK(tier.prefetch_ahead(2, win_ahead, 2, 2, err));
+        tier.begin_token(2);
+        const int32_t want_r0[] = {kExperts - 6, kExperts - 8};
+        CHECK(tier.lookup(2, want_r0, 2, lk, err));
+        CHECK(tier.ahead_hits() + tier.ahead_inflight_hits() == hits_before + 2);
+        CHECK(tier.await_reads(err));
+        CHECK(lk.host[0] && std::memcmp(lk.host[0], data.data() + ((size_t) 2 * kExperts + want_r0[0]) * blob, blob) == 0);
+        CHECK(lk.host[1] && std::memcmp(lk.host[1], data.data() + ((size_t) 2 * kExperts + want_r0[1]) * blob, blob) == 0);
+
+        // 2f. Active prefetch at destructor time drains cleanly without race/crash.
         const int32_t e_dtor = kExperts - 5;
-        CHECK(tier.prefetch_ahead(2, &e_dtor, 1, err));
+        CHECK(tier.prefetch_ahead(2, &e_dtor, 1, 1, err));
     }
     return 0;
 }
