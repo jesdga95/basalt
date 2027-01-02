@@ -7,6 +7,7 @@ none of that runs: SIGKILL, a crash, a closed console, also while the model is s
   not to the process, so every start is made by one long-lived anchor thread; a request thread that starts an engine
   and then finishes would otherwise take the engine down with it.
 * Windows: the child joins a job object that kills its members when the last handle closes; the only handle is ours.
+  It shares the server's console while there is one, and gets a hidden one of its own once that console is gone.
 * Everywhere: the child gets its own process group, so a terminal Ctrl+C reaches the server only, which then ends
   the engine the clean way.
 """
@@ -23,6 +24,7 @@ import threading
 WINDOWS = os.name == "nt"
 LINUX = sys.platform.startswith("linux")
 NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
 _prctl = None
 if LINUX:
@@ -161,10 +163,25 @@ def _remember(child: subprocess.Popen) -> subprocess.Popen:
     return child
 
 
+def console_flags() -> int:
+    """Creation flags for a child on Windows: a hidden console of its own when this process has no live one, else 0.
+
+    A child joins its parent's console. The server can outlive that console's host process (a wrapper's process tree
+    killed after a shell started the server), and every child that joins it then dies in its own start-up, before main.
+    A live console stays shared: closing its window has to reach the engine, which releases the GPU's waits."""
+    if not WINDOWS:
+        return 0
+    try:
+        import ctypes
+        return 0 if ctypes.WinDLL("kernel32").GetConsoleCP() else NO_WINDOW
+    except (AttributeError, OSError):
+        return 0
+
+
 def popen(args, **kw) -> subprocess.Popen:
     """``subprocess.Popen(args, **kw)`` for a process that must not outlive the server."""
     if WINDOWS:
-        kw["creationflags"] = kw.get("creationflags", 0) | NEW_PROCESS_GROUP
+        kw["creationflags"] = kw.get("creationflags", 0) | NEW_PROCESS_GROUP | console_flags()
         child = subprocess.Popen(args, **kw)
         _contain(child)
         return _remember(child)
