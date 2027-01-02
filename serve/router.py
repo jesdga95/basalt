@@ -524,16 +524,22 @@ class Router(RouterQueue, RouterStatus):
             self._pause_generation += 1
             self.cv.notify_all()
             # Already admitted turns can load a model after the active set is sampled, even when it is empty.
-            if unload and (self.queue or self.swap or self._unloading or self._sleep_control or any(self.busy.values())):
+            if not unload:
+                return "paused"
+            if self.stopping or self.queue or self.swap or self._unloading or self._sleep_control or any(self.busy.values()):
                 return "busy"
-        if not unload:
-            return "paused"
+            self._sleep_control = True  # bar wake between individual unloads
         results = []
-        for svc in self.loaded_models():
-            try:
-                results.append(self.unload(svc))
-            except (EngineDied, EngineStuck):        # the unload failed: the pause stands, a later one retries it
-                results.append("busy")
+        try:
+            for svc in self.loaded_models():
+                try:
+                    results.append(self.unload(svc))
+                except (EngineDied, EngineStuck):    # the unload failed: the pause stands, a later one retries it
+                    results.append("busy")
+        finally:
+            with self.cv:
+                self._sleep_control = False
+                self.cv.notify_all()
         if "busy" in results:
             return "busy"
         return "unloaded" if "unloaded" in results else "not loaded"
