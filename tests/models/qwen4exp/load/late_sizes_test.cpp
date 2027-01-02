@@ -3,6 +3,8 @@
 // conversation_checkpoint_bytes): each equals what the allocator it stands for lays out (host only, no pack file).
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/ram_load.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/models/qwen4exp/options.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
@@ -153,6 +155,67 @@ int main() {
     la.serve = true;
     la.slot0_is_solo = true;
     la.prompt_reads = true;
+    {
+        kernels::cpu::NativeFmt f;
+        std::string err;
+        check(kernels::cpu::native_fmt(GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, g.n_embd, g.n_ff, f, err), "NVFP4 expert layout");
+        kernels::cpu::ExpertLayout layout;
+        layout.native = true;
+        layout.n_layers = g.n_layers;
+        layout.n_expert = g.n_expert;
+        layout.max_blob = f.bytes;
+        layout.fmt.assign((size_t) g.n_layers, f);
+        Options o;
+        o.serve = true;
+        o.batch = 1;
+        auto solo = la;
+        solo.solo = generate::solo_verify(o);
+        o.kv_resident = 4096;
+        check(!generate::solo_verify(o), "streamed windows keep host storage");
+        o.kv_resident = 0;
+        o.batch = 2;
+        check(!generate::solo_verify(o), "multiple slots keep host storage");
+        o.batch = 1;
+        o.gpus.mode = program::GpuMode::Peer;
+        check(!generate::solo_verify(o), "peer windows keep host storage");
+        const auto bytes = [&](int rows) {
+            return core::Verifier::arena_bytes(g, nullptr, la.n_vocab, la.k, la.max_cells, rows, true);
+        };
+        {
+            kernels::cpu::ExpertLayoutScope scope(layout);
+            for (int rows : {2, 8, 32, 33, 256}) {
+                const uint64_t saved = rows <= 32 ? ((48 * f.bytes + 255) & ~255ull) + rows * la.k * g.n_embd * 4 : 0;
+                check(generate::window_bytes(la, rows) == bytes(rows) + saved && bytes(rows) % 256 == 0 &&
+                          generate::late_bytes(solo, rows, 0, false).windows == bytes(rows),
+                      "only a complete device window drops staging and hit rows");
+            }
+            check(!generate::late_bytes(solo, 0, 0, false).windows, "no arena for zero rows");
+            o.gpus.mode = program::GpuMode::One;
+            o.expert_cache = -1;
+            check(generate::dflash_series(o, g, 8), "automatic single-slot DFlash can take a full series");
+            o.spec_given = true;
+            check(!generate::dflash_series(o, g, 8), "explicit width is respected");
+            o.spec_given = false;
+            o.expert_cache = 6000;
+            check(!generate::dflash_series(o, g, 8), "fixed cache keeps its original arena");
+            o.expert_cache = -1;
+            solo.window_slots = 1;
+            const auto narrow = generate::late_bytes(solo, 8, 0, false);
+            solo.series_bytes = generate::series_bytes(solo, 8);
+            const auto wide = generate::late_bytes(solo, generate::kDflashSeriesRows, 0, false);
+            check(wide.windows > narrow.windows && wide.held() == narrow.held() &&
+                      wide.solo_graphs >= models::qwen4exp::serve::kSoloGraphBytes + core::Verifier::kBatchGraphBytes,
+                  "series preserves the cache budget and leaves room for the new graph");
+            check(!generate::series_bytes(solo, 4), "other draft widths stay narrow");
+            check(core::Verifier::arena_bytes(g, nullptr, la.n_vocab, 9, la.max_cells, 29, true) ==
+                      core::Verifier::arena_bytes(g, nullptr, la.n_vocab, 9, la.max_cells, 29),
+                  "a window over the device plan entry limit keeps host storage");
+        }
+        layout.fmt.back().d_type = GGML_TYPE_Q5_K;
+        kernels::cpu::ExpertLayoutScope mixed(layout);
+        check(generate::window_bytes(la, 8) == bytes(8), "one non-NVFP4 layer keeps the host path");
+        check(!generate::dflash_series(o, g, 8), "mixed layouts keep ordinary windows");
+    }
     la.window_slots = 4;
     la.checkpoint_layers = g.n_layers;
     la.draft_bind = 3ull << 20;

@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -49,6 +50,13 @@ CommunityRow odd_row() {
     for (CommunityTest& t : r.tests) t = CommunityTest();   // no per-test figures, no engine arguments
     r.engine_args.clear();
     r.notes = "line\nbreak \xE2\x82\xAC \x01\x7f";
+    return r;
+}
+
+// the same run with some routed experts only on the file: an SSD row's placement fields
+CommunityRow ssd_row() {
+    CommunityRow r = plain_row();
+    r.ssd_reported = true; r.ssd_experts = 5; r.ssd_experts_gib = 12.5;
     return r;
 }
 
@@ -100,7 +108,9 @@ int main(int argc, char** argv) {
     }
     if ((argc == 4 || argc == 5) && std::strcmp(argv[1], "--apply") == 0) {
         std::string err;
-        CommunityRow r = std::strcmp(argv[3], "odd") == 0 ? odd_row() : plain_row();
+        CommunityRow r = std::strcmp(argv[3], "odd") == 0   ? odd_row()
+                         : std::strcmp(argv[3], "ssd") == 0 ? ssd_row()
+                                                            : plain_row();
         if (argc == 5) r.engine_args = argv[4];
         CommunityEdit edit;
         if (!community_write_run(argv[2], r, err, &edit)) {
@@ -146,6 +156,22 @@ int main(int argc, char** argv) {
                   row.find("\"mem_mhz\": 14001") != std::string::npos && row.find("\"sm_mhz\": 2572") != std::string::npos,
               "unobserved GPU clocks omitted independently", row);
         check(community_run_id(r) == community_run_id(plain_row()), "the id ignores clock figures");
+    }
+    {
+        CommunityRow r = plain_row();
+        r.ple_io = "direct";
+        const std::string row = community_row_text(r);
+        check(row.find("  \"kv\": \"int8\",\n  \"ple_io\": \"direct\",\n  \"prefill_16k_tps\":") != std::string::npos,
+              "ple_io is written right after kv when set", row);
+        CommunityRow parsed;
+        std::string perr;
+        check(community_parse_row(row, parsed, perr) && parsed.ple_io == "direct", "ple_io parses back from house form", perr);
+        check(community_run_id(r) == community_run_id(plain_row()) && community_same_setup(r, plain_row()),
+              "ple_io does not alter the setup id");
+        r.ple_io = "ram";
+        check(community_row_text(r).find("  \"ple_io\": \"ram\",\n") != std::string::npos &&
+                  community_run_id(r) == community_run_id(plain_row()),
+              "ple_io ram serializes cleanly without altering the setup id");
     }
 
     check(sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" &&
@@ -307,6 +333,65 @@ int main(int argc, char** argv) {
         check(community_same_setup(old, plain_row()) && community_same_setup(plain_row(), old), "same_setup: a missing cpu matches");
         old.os = "WSL2";
         check(!community_same_setup(old, plain_row()), "same_setup: another system does not match");
+    }
+
+    // the expert placement: what community_placement_fields derives from one session's INFO words, what the writer
+    // emits and how it reads back, and that placement is no part of a row's id or setup — an SSD row replaces the
+    // resident row of its setup
+    {
+        const long long gib = 1073741824;
+        auto derived = [](const std::map<std::string, std::string>& words) {
+            CommunityRow r;
+            community_placement_fields(words, r);
+            return r;
+        };
+        // a tiered model with some experts on the file: the tier words give the SSD count and its GiB
+        const std::map<std::string, std::string> spills = {{"expert_slots", "95"}, {"spill_experts", "8"},
+                                                           {"spill_total", "100"}, {"spill_bytes", std::to_string(8 * gib)}};
+        CommunityRow spill = derived(spills);
+        check(spill.ssd_reported && spill.ssd_experts == 8 && spill.ssd_experts_gib == 8.0, "the tier words give the SSD count and its GiB");
+        // the same model with nothing on the file; zeroed spill words a dense model emits without tier words
+        const std::map<std::string, std::string> fits = {{"expert_slots", "100"}, {"spill_experts", "0"},
+                                                         {"spill_total", "100"}, {"spill_bytes", "0"}};
+        CommunityRow resident = derived(fits);
+        check(resident.ssd_reported && resident.ssd_experts == 0 && resident.ssd_experts_gib == 0.0, "a resident run reports zero on the file");
+        const std::map<std::string, std::string> dense = {{"spill_experts", "0"}, {"spill_bytes", "0"}};
+        check(!derived(dense).ssd_reported, "zeroed spill words without tiers stay unreported");
+        const std::map<std::string, std::string> unrelated = {{"unrelated", "1"}};
+        check(!derived(unrelated).ssd_reported, "words that never appeared report nothing");
+
+        CommunityRow r = ssd_row();
+        const std::string text = community_row_text(r);
+        const std::string block = ",\n  \"ssd_experts\": 5,\n  \"ssd_experts_gib\": 12.5";
+        check(text.find(block) != std::string::npos && text.find(block) > text.find("\"draft_len_struct\": 4.1") &&
+                  text.find("\"engine_args\"") > text.find(block),
+              "the placement block follows the draft figures and precedes engine_args", text);
+        CommunityRow back;
+        check(community_parse_row(text, back, err) && back.ssd_experts == 5 && back.ssd_reported && back.ssd_experts_gib == 12.5 &&
+                  community_run_id(back) == community_run_id(plain_row()) && community_same_setup(back, plain_row()),
+              "an SSD row reads back and takes its setup's row", err);
+        CommunityRow quiet = plain_row();   // resident: ssd_experts is still emitted, the gib is not
+        quiet.ssd_reported = true;
+        const std::string qtext = community_row_text(quiet);
+        check(qtext.find("\"ssd_experts\": 0,\n  \"engine_args\"") != std::string::npos && qtext.find("ssd_experts_gib") == std::string::npos &&
+                  community_run_id(quiet) == community_run_id(plain_row()),
+              "a resident row says ssd_experts without gib and keeps the plain id", qtext);
+        CommunityRow other = ssd_row();   // placement is no part of the id: one setup, one file, whatever the count
+        other.ssd_experts = 80; other.ssd_experts_gib = 96.0;
+        check(community_run_id(other) == community_run_id(r) && community_run_id(other) == community_run_id(plain_row()) &&
+                  community_same_setup(other, r), "rows of one setup share an id whatever their spill counts");
+        // a small spill keeps three decimals: one decimal would round 16 MiB to 0.0 and the checker refuses a
+        // positive expert count without a positive GiB figure — the row must never round a real spill into silence
+        CommunityRow small_spill = ssd_row();
+        small_spill.ssd_experts = 1;
+        small_spill.ssd_experts_gib = 16.0 / 1024.0;
+        const std::string stext = community_row_text(small_spill);
+        check(stext.find("\"ssd_experts_gib\": 0.016") != std::string::npos,
+              "a sub-GiB spill is emitted with three decimals, never as 0.0", stext);
+        CommunityRow sback;
+        check(community_parse_row(stext, sback, err) && sback.ssd_experts == 1 && sback.ssd_experts_gib > 0.0 &&
+                  std::abs(sback.ssd_experts_gib - 16.0 / 1024.0) < 1e-3,
+              "a small spill reads back positive", err);
     }
 
     std::string missing;

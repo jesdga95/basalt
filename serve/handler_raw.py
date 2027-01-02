@@ -15,43 +15,54 @@ from serve.frontend import anthropic_to_messages, media_of
 from serve.api.openai import checked_n, finish_reason
 from serve.api.structured import anthropic_format, check_format
 from serve.prompt import CTX_SLACK, PromptText, primed, replace_surrogates
-from serve.protocol import StreamingInput
+from serve.protocol import StreamingInput, validate_multi_modal_data
 from serve.util.text import stop_strings
-from serve.handler_body import BodyInputStream, _checked_max_tokens
+from serve.handler_body import (BodyInputStream, JSON_MAX_DEPTH, _checked_max_tokens, _finite_float,
+                                _json_depth, _reject_constant)
 
 
 def stream_request(handler):
     """POST /v1/completions/stream's first NDJSON line as the request object, and the generator of the lines
     after it: the session (Service's run_stream) reads them as it runs, so the body is not read whole. BadBody
-    for a body that cannot be read; ValueError for a first line that is not a JSON object."""
+    for a body that cannot be read; ValueError for a first line that is not a JSON object, or one the walkers
+    that read it could not survive."""
     lines = handler._body_lines()
     first = next(lines, None)
     if first is None:
         raise ValueError("the request object is the body's first line")
     try:
-        req = json.loads(first)
+        req = json.loads(first, parse_float=_finite_float, parse_constant=_reject_constant)
     except ValueError:
         raise ValueError("the request line is not valid JSON") from None
+    except RecursionError:
+        raise ValueError("the request line nests too deeply") from None
     if not isinstance(req, dict):
         raise ValueError("send a JSON object")
+    if _json_depth(req) > JSON_MAX_DEPTH:
+        raise ValueError(f"the request line nests more than {JSON_MAX_DEPTH} levels deep")
     return req, lines
 
 
 def _chunks_of(lines):
     """The body's lines after the request's as StreamingInputs: blank lines skipped, each one a {"prompt":
     text} or {"prompt_tokens": [ids]} object, with its optional "sampling" overrides and "max_tokens" cap
-    (0 or -1: the rest of the context). ValueError for a line that is not one; the pump carries it to the
-    session, which ends with it."""
+    (0 or -1: the rest of the context). An ids chunk may also carry "multi_modal_data": {"image": "data:..."} -
+    one data-URI image, the caller's ids holding the vision wrapper with one pad and any dialect-required
+    closing marker. ValueError for a line that is not one; the pump carries it to the session, which ends with it."""
     for line in lines:
         line = line.strip()
         if not line:
             continue
         try:
-            obj = json.loads(line)
+            obj = json.loads(line, parse_float=_finite_float, parse_constant=_reject_constant)
         except ValueError:
             raise ValueError("an input line is not valid JSON") from None
+        except RecursionError:
+            raise ValueError("an input line nests too deeply") from None
         if not isinstance(obj, dict):
             raise ValueError("an input line is a JSON object")
+        if _json_depth(obj) > JSON_MAX_DEPTH:
+            raise ValueError(f"an input line nests more than {JSON_MAX_DEPTH} levels deep")
         has_text, has_ids = "prompt" in obj, "prompt_tokens" in obj
         if has_text == has_ids:
             raise ValueError('an input line carries "prompt" (text) or "prompt_tokens" (ids), exactly one')
@@ -61,6 +72,11 @@ def _chunks_of(lines):
                 raise ValueError("prompt: a string")
         elif not isinstance(prompt, list) or not all(isinstance(t, int) and not isinstance(t, bool) for t in prompt):
             raise ValueError("prompt_tokens: a list of token ids")
+        mm = obj.get("multi_modal_data")
+        if mm is not None:
+            if has_text:
+                raise ValueError("multi_modal_data: an image rides a token-id chunk; text and images meet on the chat route")
+            validate_multi_modal_data(mm)
         sampling = obj.get("sampling")
         if sampling is not None and not isinstance(sampling, dict):
             raise ValueError("sampling: a JSON object")
@@ -72,7 +88,7 @@ def _chunks_of(lines):
                 _checked_max_tokens(own, "max_new")
             except ValueError:
                 raise ValueError("sampling.max_new: expected an integer >= -1") from None
-        yield StreamingInput(prompt, own)
+        yield StreamingInput(prompt, own, mm)
 
 
 class RawRoutes:
@@ -97,8 +113,10 @@ class RawRoutes:
         if isinstance(schema, str):
             try:
                 schema = json.loads(schema)
-            except ValueError:
+            except (ValueError, RecursionError):    # a string nested deep enough overflows the decoder itself
                 raise ValueError("grammar_schema: a JSON object, or a string holding one") from None
+            if _json_depth(schema) > JSON_MAX_DEPTH:
+                raise ValueError(f"grammar_schema nests more than {JSON_MAX_DEPTH} levels deep")
         if not isinstance(schema, dict):
             raise ValueError("grammar_schema: a JSON object, or a string holding one")
         return {"kind": "json_schema", "schema": schema}
@@ -205,58 +223,39 @@ class RawRoutes:
         cancel = self._client_cancel()
         stream = bool(req.get("stream"))
 
-        def pieces():
+        def chunk(text, done=None):
+            choice = {"index": 0, "text": text, "finish_reason": None}
+            out = {"id": self.live.id, "object": "text_completion.chunk" if stream else "text_completion",
+                   "created": int(time.time()), "model": self.svc.model, "choices": [choice]}
+            if done is not None:
+                choice.update(finish_reason=finish_reason(done["finish"]), stop_reason=done.get("stop_sequence"))
+                out["usage"] = {"prompt_tokens": done["prompt_tokens"], "completion_tokens": done["completion_tokens"],
+                                "total_tokens": done["prompt_tokens"] + done["completion_tokens"]}
+            return out
+
+        raw_gen = self.svc.run_raw(prompt_text, max_new, sampling, cancel, session=self._session_id(req),
+                                   live=self.live, pin_session=self._pin_session())
+        if not stream:
             text = []
-            with closing(self.svc.run_raw(prompt_text, max_new, sampling, cancel, session=self._session_id(req),
-                                          live=self.live, pin_session=self._pin_session())) as inference:
-                for kind, x in inference:
+            with closing(raw_gen):
+                for kind, x in raw_gen:
                     if kind == "piece":
                         text.append(x)
-                        yield x, None
-                    elif kind == "ping":
-                        yield None, None
                     elif kind == "done":
-                        yield None, (x, "".join(text))
-
-        def chunk(text_piece, finish=None):
-            return {"id": self.live.id, "object": "text_completion.chunk", "created": int(time.time()),
-                    "model": self.svc.model,
-                    "choices": [{"index": 0, "text": text_piece or "", "finish_reason": finish}]}
-
-        if not stream:
-            text, tail = [], None
-            for piece, done in pieces():
-                if piece:
-                    text.append(piece)
-                elif done is not None:
-                    tail = done
-            d, full = tail
-            stop_hit = d.get("stop_sequence")
-            body_text = prompt_text.body + full + prompt_text.tail if echo else full
-            out = {"id": self.live.id, "object": "text_completion", "created": int(time.time()),
-                   "model": self.svc.model,
-                   "choices": [{"index": 0, "text": body_text, "finish_reason": finish_reason(d["finish"]),
-                                "stop_reason": stop_hit}],
-                   "usage": {"prompt_tokens": d["prompt_tokens"], "completion_tokens": d["completion_tokens"],
-                             "total_tokens": d["prompt_tokens"] + d["completion_tokens"]}}
-            return self._json(200, out)
-        raw_gen = pieces()
+                        done = x
+            full = "".join(text)
+            return self._json(200, chunk(prompt_text.body + full + prompt_text.tail if echo else full, done))
         stream_gen = primed(raw_gen, prompt_text)
         head = prompt_text.body if echo else ""        # with echo the prompt leads the stream and the suffix closes it
         tail = prompt_text.tail if echo else ""
         try:
             self._sse()
-            for piece, done in stream_gen:
-                if piece:
-                    self.wfile.write(b"data: " + json.dumps(chunk(head + piece)).encode() + b"\n\n")
+            for kind, x in stream_gen:
+                if kind == "piece":
+                    self.wfile.write(b"data: " + json.dumps(chunk(head + x)).encode() + b"\n\n")
                     head = ""
-                elif done is not None:
-                    d, full = done
-                    last = chunk(head + tail, finish=finish_reason(d["finish"]))
-                    last["choices"][0]["stop_reason"] = d.get("stop_sequence")
-                    last["usage"] = {"prompt_tokens": d["prompt_tokens"], "completion_tokens": d["completion_tokens"],
-                                     "total_tokens": d["prompt_tokens"] + d["completion_tokens"]}
-                    self.wfile.write(b"data: " + json.dumps(last).encode() + b"\n\n")
+                elif kind == "done":
+                    self.wfile.write(b"data: " + json.dumps(chunk(head + tail, x)).encode() + b"\n\n")
                     self.wfile.write(b"data: [DONE]\n\n")
                 else:
                     self.wfile.write(b": keep-alive\n\n")
@@ -302,6 +301,7 @@ class RawRoutes:
                 raise ValueError(f"{where}: invalid or disabled sampler in input chunk") from None
 
         inp = BodyInputStream(lambda line: next(_chunks_of((line,))))
+        gen = None
         try:
             self._start_body_feed(inp, (line for line in lines if line and not line.isspace()))
             gen = self.svc.run_stream(inp, max_new, sampling, cancel, session=self._session_id(req),
@@ -313,9 +313,14 @@ class RawRoutes:
                 self._json(200, self._session_answer(gen))
         finally:
             try:
-                self._stop_body_feed()
+                close = getattr(gen, "close", None)       # also release session-owned media on disconnect
+                if close is not None:
+                    close()
             finally:
-                inp.cancel()                              # discard and close the pending input spool
+                try:
+                    self._stop_body_feed()
+                finally:
+                    inp.cancel()                          # discard and close the pending input spool
 
     def _stream_session(self, gen, cancel):
         """The session as SSE: {"chunk": i, "text": ...} per piece, {"chunk": i, "done": ...} at each chunk's
@@ -482,6 +487,7 @@ class RawRoutes:
     def _count_tokens(self, req):
         """Anthropic's token count: include visual rows without generating a reply."""
         messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked, self.svc.dialect.late_system)
+        self._route_chat(messages)
         tools, _, force = self.svc.chat_tools(req.get("tool_choice"), tools, req.get("tools"))
         stop_strings(req)                                 # same 400 as the request itself
         kw.update(self.svc.dialect.format_kwargs(anthropic_format(req)))   # a schema the prompt states is counted

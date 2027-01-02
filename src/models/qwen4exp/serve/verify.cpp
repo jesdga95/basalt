@@ -6,6 +6,7 @@
 #include "engine.hpp"
 #include "pool_floor_room.hpp"
 #include "../cli/kv_batch.hpp"
+#include "../load/late_bytes.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/process.hpp"
@@ -217,7 +218,7 @@ int Engine::init_verify() {
         (o.gpus.mode == GpuMode::One || o.gpus.mode == GpuMode::Peer) && o.kv_disk.empty() && !o.kv_resident)
         ver.enable_series();
     if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, basalt::models::qwen4exp::window_rows(o),
-                  err, segment, single, df_on ? &dflash2 : nullptr) ||
+                  err, segment, single, df_on ? &dflash2 : nullptr, generate::solo_verify(o)) ||
         (mtp_on && !mtp.bind(wt, multi_gpu ? &mtp_head : &native_head, ver.final_R_all(), err)) ||
         (df_on && !dflash2.bind(multi_gpu ? &mtp_head : &native_head, n_vocab, err)) ||
         (dm_on && !dmtp.bind(&native_head, n_vocab, err))) {
@@ -234,6 +235,7 @@ int Engine::init_verify() {
         basalt::log::info("basalt serve", "TP=2 verifiers ready on CUDA0 + CUDA%d (zero-doorbell=%d/%d)",
                           tp.dev, (int) ver.zero_doorbell(), (int) tp.ver.zero_doorbell());
     }
+    if (df_on && o.batch == 1 && o.window_rows > o.spec) ver.enable_dflash_series();
     if (df_on && ver.max_t() > dflash2.tap_rows(0)) {
         basalt::log::error("basalt serve", "dflash2: windows of %d rows, the drafter's taps hold %d", ver.max_t(),
                            dflash2.tap_rows(0));
@@ -316,6 +318,7 @@ int Engine::init_verify() {
             return 1;
         }
         slot_adapter.assign((size_t) o.batch, -1);
+        peer_adapted_ = models::qwen4exp::touches_peer(*g.adapters, g.n_layers);
     }
     if (turns && o.batch >= 2)
         basalt::log::warn("basalt serve", "--kv %s with %d slots: the slots take turns (no batch kernels for this K/V)",
@@ -381,9 +384,12 @@ int Engine::init_verify() {
     // pointers into stage_evicted, so it is sized here before the lambdas can call it
     stage_evicted.assign(stages.size(), {});
     for (int st = 1; st < n_stages; ++st) {
-        const int side = st;
+        const int side = split_same ? 0 : st;   // (one card: both stages in its cache)
         stage_ver(st).graph_room = [this, side](uint64_t bytes, std::string& e) { return graph_room_side(kv_side(side), bytes, e); };
-        stage_verb(st).graph_room = [this, side](uint64_t bytes, std::string& e) { return graph_room_side(kv_side(side), bytes, e); };
+        if (pipe_batch_on)
+            stage_verb(st).graph_room = [this, side](uint64_t bytes, std::string& e) {
+                return graph_room_side(kv_side(side), bytes, e, "batch window graphs", nullptr, 0, -1, false);
+            };
     }
     // the pool the verify windows call: with a layer split, the wrapper that routes each layer to its stage
     win_pool_fn = n_stages > 1 ? &drive_pool_split : &drive_pool_multi;
@@ -394,9 +400,13 @@ int Engine::init_verify() {
 int Engine::capture_windows() {
 
     ver.graph_room = [this](uint64_t bytes, std::string& e) { return graph_room(bytes, e); };
-    ver_b.graph_room = [this](uint64_t bytes, std::string& e) { return graph_room(bytes, e); };
-    // every solo window width's graph is captured before READY, not by the first request that needs it
-    if (o.serve && stages.empty() && !ver.warm_graphs(err)) {
+    ver_b.graph_room = [this](uint64_t bytes, std::string& e) {
+        return graph_room(bytes, e, "batch window graphs", nullptr, false);
+    };
+    // A single DFlash series slot always runs on its bound view (solo_enter) or a batch
+    // window, never on the home session. warm_solo_graphs captures that view before READY.
+    const bool bound_only = df_on && o.batch == 1 && !solo() && o.window_rows > o.spec;
+    if (o.serve && stages.empty() && !bound_only && !ver.warm_graphs(err)) {
         basalt::log::error("basalt serve", "capturing the verify windows failed: %s", err.c_str());
         return 1;
     }

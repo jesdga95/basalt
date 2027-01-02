@@ -113,6 +113,7 @@ if(BASALT_PEER_ARCH_FLAGS)
     src/kernels/cuda/exl3_pair_rates.cu
     src/kernels/cuda/exl3_pair_w4.cu
     src/kernels/cuda/exl3_pair_w5.cu
+    src/kernels/cuda/exl3_pair_w6.cu
     src/kernels/cuda/exl3_pair_w8.cu
     src/kernels/cuda/quantize_act.cu
     src/kernels/cuda/wait_abort.cu
@@ -164,6 +165,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/exl3_pair_rates.cu
                         src/kernels/cuda/exl3_pair_w4.cu
                         src/kernels/cuda/exl3_pair_w5.cu
+                        src/kernels/cuda/exl3_pair_w6.cu
                         src/kernels/cuda/exl3_pair_w8.cu
                         src/kernels/cuda/tp_allreduce.cu
                         src/kernels/cuda/tp_allreduce_fp8.cu
@@ -269,7 +271,7 @@ target_include_directories(tiers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(tiers PUBLIC core kernels kernels_cpu ${_gpu_runtime_target})
 # the routed-expert tier: slots, per-layer LRU, RAM tier with CPU compute, file reads, second cards
 add_library(expert_tier STATIC src/core/expert_tier.cpp src/core/expert_tier_direct.cpp src/core/expert_tier_ext.cpp src/core/expert_tier_fetch.cpp
-  src/core/expert_tier_lend.cpp src/core/expert_tier_lookup.cpp src/core/expert_tier_peer.cpp
+  src/core/expert_tier_lend.cpp src/core/expert_tier_lookup.cpp src/core/expert_tier_cpu.cpp src/core/ready_experts.cpp src/core/expert_tier_peer.cpp
   src/core/expert_tier_places.cpp src/core/expert_tier_plan.cpp src/core/expert_tier_promo_stage.cpp
   src/core/expert_tier_ram.cpp src/core/expert_tier_restore.cpp src/core/expert_tier_share.cpp
   src/core/expert_tier_shared_ram.cpp src/core/expert_tier_split.cpp src/core/ram_classes.cpp
@@ -305,6 +307,12 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME arena_opening_layout_test COMMAND arena_opening_layout_test)
   set_tests_properties(arena_opening_layout_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   endif()
+
+  add_executable(peer_mapped_input_test tests/core/peer_mapped_input_test.cpp)
+  target_link_libraries(peer_mapped_input_test PRIVATE tiers)
+  basalt_embed_manifest(peer_mapped_input_test)
+  basalt_gpu_test(NAME peer_mapped_input_test COMMAND peer_mapped_input_test)
+  set_tests_properties(peer_mapped_input_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 
   add_executable(peer_adapters_test tests/core/peer_adapters_test.cpp)
   target_link_libraries(peer_adapters_test PRIVATE tiers)
@@ -367,12 +375,16 @@ if(BUILD_TESTING)
     tests/core/conversation_cache_slots_test.cpp
     tests/core/host_vmm_limit_test.cpp
     tests/core/cell_copy_layout_test.cpp
-    tests/core/resident_pack_room_test.cpp)
+    tests/core/resident_pack_room_test.cpp
+    tests/core/route_ssd_tail_test.cpp)
   target_link_libraries(core_header_tests PRIVATE core_host)
   basalt_cpu_test(NAME core_header_tests COMMAND core_header_tests)
   add_executable(conversation_memory_test tests/core/conversation_memory_test.cpp)
   target_link_libraries(conversation_memory_test PRIVATE core_host)
   basalt_cpu_test(NAME conversation_memory_test COMMAND conversation_memory_test)
+  add_executable(checkpoint_pool_states_test tests/core/checkpoint_pool_states_test.cpp)
+  target_link_libraries(checkpoint_pool_states_test PRIVATE core_host warnings)
+  basalt_cpu_test(NAME checkpoint_pool_states_test COMMAND checkpoint_pool_states_test)
   add_executable(checkpoint_transfer_test tests/core/checkpoint_transfer_test.cpp)
   target_link_libraries(checkpoint_transfer_test PRIVATE core)
   basalt_gpu_test(NAME checkpoint_transfer_test COMMAND checkpoint_transfer_test)

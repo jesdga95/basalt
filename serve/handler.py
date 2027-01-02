@@ -9,7 +9,7 @@ import time
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlsplit
-from serve.adapted import base_of, on_replica
+from serve.adapted import AdaptedService, base_of, on_replica, route_chat
 from serve.api.logs import stream_logs
 from serve.api.responses import error_body as responses_error_body
 from serve import web_files
@@ -26,6 +26,7 @@ from serve.session_dates import session_date_kw
 from serve.startup import RETRY_AFTER_S
 from serve.service_core import QUEUE_BEAT_S
 from serve.service import Service
+from serve.util.console import tagged
 from serve.util.ui_state import stream_state
 from serve.handler_body import HTTP_HEAD_S, BadBody, _json_object, body_reading
 from serve.handler_chat import ChatRoutes, json_bytes
@@ -36,121 +37,11 @@ from serve.api.openapi import docs_page, spec as openapi_spec
 from serve.image_ids import owner as image_owner
 
 
-# Routes that answer only a POST. A GET on one is a client that probed the address (a connectivity check from an
-# editor or an HTTP tool) rather than a path that does not exist, so it is told the method, not "not found" (#1220).
-POST_ONLY_PATHS = frozenset({
-    "/v1/chat/completions", "/v1/completions", "/v1/completions/stream", "/v1/messages", "/v1/messages/count_tokens",
-    "/v1/responses", "/tokenize", "/detokenize", "/api/v1/generate", "/api/extra/generate/stream",
-    "/api/extra/tokencount",
-})
-# OpenAI families this server has no route of at all: any path in one - the family or anything under it - is refused
-# as not implemented (501), the same way, rather than as an unknown URL. A family it partly serves is not here
-# (/v1/chat/completions, /v1/completions, /v1/responses, /v1/messages, /v1/models); their unserved subpaths, like
-# stored chat completions, stay unknown URLs.
-NOT_IMPLEMENTED_FAMILIES = (
-    "/v1/assistants", "/v1/audio", "/v1/batches", "/v1/chatkit", "/v1/containers", "/v1/conversations",
-    "/v1/embeddings", "/v1/evals", "/v1/files", "/v1/fine-tunes", "/v1/fine_tuning", "/v1/images",
-    "/v1/moderations", "/v1/organization", "/v1/realtime", "/v1/skills", "/v1/threads", "/v1/uploads",
-    "/v1/vector_stores", "/v1/videos", "/v1/webhooks",
+from serve.handler_routes import (
+    BOTH_PATHS, DRAIN_BODY_S, HTTP_BODY_S, KEEP_ALIVE_S, MODEL_PATHS, NOT_IMPLEMENTED_FAMILIES, OWN_PAGE_ROUTES,
+    POST_ONLY_PATHS, TURN_POLL_S, V1_V1_ALIASES, WEB_PATHS, WEB_PREFIXES, _CORS_HEADER_RE, _serves,
+    api_origin_script, request_path, starting_guard, unimplemented_family,
 )
-
-
-def unimplemented_family(path: str) -> str | None:
-    """The OpenAI family `path` belongs to that this server does not implement, or None.  Segment-wise: `/v1/files`
-    answers for `/v1/files/file-1/content` and not for `/v1/filestore`."""
-    return next((f for f in NOT_IMPLEMENTED_FAMILIES if path == f or path.startswith(f + "/")), None)
-# The model's routes outside /v1/: like /v1/*, a foreign page's POST to one is refused when the server has no API key
-MODEL_PATHS = frozenset({
-    "/tokenize", "/detokenize", "/apply-template", "/api/v1/generate", "/api/extra/generate/stream",
-    "/api/extra/tokencount",
-})
-# Routes that mutate server/model state: require JSON + same-origin (or trusted origin) before reading any body
-OWN_PAGE_ROUTES = {
-    "/api/monitor/clear": "the request monitor can be cleared",
-    "/sleep": "the model can be put to sleep or woken",
-    "/wake": "the model can be put to sleep or woken",
-    "/pause": "the server can be paused and resumed",
-    "/unload": "the model can be loaded or unloaded",
-    "/load": "the model can be loaded or unloaded",
-    "/v1/load": "the model can be loaded or unloaded",
-    "/v1/unload": "the model can be loaded or unloaded",
-    "/models/load": "the model can be loaded or unloaded",
-    "/models/unload": "the model can be loaded or unloaded",
-    "/api/pricing": "pricing can be changed",
-    "/api/totals-reset": "totals can be reset",
-    "/v1/vram": "the VRAM reserve can be changed",
-    "/v1/trace": "a trace dump can be written",
-    "/v1/cache/clear": "the conversation cache can be emptied",
-    "/api/salty/propose": "a config change can be proposed",
-    "/api/salty/save": "the config can be changed",
-    **CONFIG_ROUTES,
-}
-_CORS_HEADER_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z, ]+")
-TURN_POLL_S = 0.5                           # how soon a request waiting for its turn notices its client left
-# The longest a connection may stay silent before its handler thread gives it up. Without one, a client whose
-# connection died without a close (a laptop sleeping, a link dropping mid-body) left the thread blocked in
-# rfile.read() for the life of the server: the request never reached the engine and the thread was lost. It is a
-# per-read deadline, not a total one - a slow client that keeps sending bytes is never cut off. A header read that
-# expires is ended by handle_one_request itself; a body that stops arriving is the 408 in _body. The request line and
-# headers, which come before any authentication, also have a total deadline (handler_body.HTTP_HEAD_S).
-HTTP_BODY_S = 60.0
-# A static answer (a page, a web file, a font) keeps its connection for the next request, which may come this long later.
-KEEP_ALIVE_S = 5.0
-# A refusal's drain holds the connection this long for a body that stops arriving, as _control_body does.
-DRAIN_BODY_S = 2.0
-# Anthropic clients add /v1/messages to their base URL themselves, so a base URL that already ends in /v1 makes them
-# post /v1/v1/messages. These two paths mean the same as the real ones; nothing else is aliased.
-V1_V1_ALIASES = {"/v1/v1/messages": "/v1/messages", "/v1/v1/messages/count_tokens": "/v1/messages/count_tokens"}
-# The page and its own data: with --web-port split from --port, these routes live on the web listener and the API
-# listener answers 404 for them (a client with the key through a tunnel must not open the monitor), while the web
-# listener answers 404 for the client APIs. The model controls (/load, /v1/load, /sleep, /wake, ...) belong to the
-# page: they stay on the web listener, and the page reaches the client APIs on the API origin it is given. The health
-# checks answer on both: a proxy in front of the API reads them as much as a watcher of the page does.
-WEB_PATHS = frozenset({
-    "", "/api-monitor", "/status",
-    "/api/state/stream", "/api/logs", "/api/logs/stream", "/api/monitor", "/api/monitor/clear",
-    "/api/pricing", "/api/totals-reset", "/api/docs/search", "/api/docs/read", "/api/salty/config",
-    "/api/salty/propose", "/api/salty/save", *CONFIG_ROUTES,
-    "/load", "/unload", "/sleep", "/wake", "/pause", "/models/load", "/models/unload",
-    "/v1/load", "/v1/unload", "/v1/vram", "/v1/trace", "/v1/cache/clear",
-})
-WEB_PREFIXES = ("/web/", "/fonts/")
-BOTH_PATHS = frozenset({"/health", "/api/health", "/openapi.json", "/docs", "/redoc"})
-
-
-def _serves(path: str, surface) -> bool:
-    """Whether this listener answers `path`: one socket (surface None) answers everything; split, the page's own
-    routes answer on the web listener and the client APIs on the API listener, each 404ing the other's."""
-    if (path == "/api/config" or path.startswith("/api/config/")) and path not in CONFIG_ROUTES:
-        return False
-    if surface is None or path in BOTH_PATHS:
-        return True
-    web = path in WEB_PATHS or path.startswith(WEB_PREFIXES)
-    return web if surface == "web" else not web
-
-
-def request_path(target: str) -> str:
-    """The route of a request target: no query, no trailing slash, and a doubled /v1 of the two Anthropic paths undone."""
-    path = target.split("?")[0].rstrip("/")
-    return V1_V1_ALIASES.get(path, path)
-
-
-def starting_guard(method):
-    """A route that needs a model the server has not registered yet answers 503 with Retry-After."""
-    def guarded(self):
-        try:
-            return method(self)
-        except ServerStarting as e:
-            self._starting(e)
-    return guarded
-
-
-def api_origin_script(api_host: str | None, api_port: int) -> bytes:
-    """The script that tells a page on the web listener where the client APIs are: the host the browser used for the
-    page (a LAN address, a host name, localhost), or `api_host` when the API listens on an address of its own."""
-    host = json.dumps(api_host).replace("<", "\\u003c")
-    return (f'<script>window.BT_API_ORIGIN = location.protocol + "//" + ({host} || location.hostname) + ":{api_port}/";'
-            f'</script>\n').encode()
 
 
 def make_handler(target: Service | Router, surface=None, web_port=None, api_script=b""):
@@ -177,6 +68,9 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
         # not here: x-client-request-id, which identifies one request and would give every turn a session of its own.
         SESSION_HEADERS = ("x-opencode-session-id", "x-opencode-session", "x-llm-flow-id", "x-claude-code-session-id",
                            "x-session-id", "x-session-affinity", "x-grok-conv-id", "x-grok-session-id")
+        # Codex names its conversations with these; they are generic names, so anything above wins.  The thread is
+        # one agent of a session, so it comes first
+        CODEX_SESSION_HEADERS = ("thread-id", "session-id")
 
         def _session_id(self, req) -> str | None:
             """The conversation this request belongs to, or None when it names no session (admission is prompt-only)."""
@@ -187,7 +81,13 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 if v:
                     return v
             v = req.get("session_id") if isinstance(req, dict) else None
-            return v if isinstance(v, str) and v else None
+            if isinstance(v, str) and v:
+                return v
+            for h in self.CODEX_SESSION_HEADERS:
+                v = (self.headers.get(h) or "").strip()
+                if v:
+                    return v
+            return None
 
         def _pin_session(self) -> bool:
             """Per-request opt-in (`x-session-conversations: 1`): keep this session pinned to a single slot."""
@@ -204,6 +104,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             """A chat response names its request id."""
             if self.live is not None:
                 self.send_header("X-Request-Id", self.live.id)
+                if isinstance(self.svc, AdaptedService) and self.svc.adapter:
+                    self.send_header("X-Basalt-Adapter", self.svc.adapter)
             if getattr(self, "_image_session", None):
                 self.send_header("X-Basalt-Image-Session", self._image_session)
             super().end_headers()
@@ -297,15 +199,45 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 return True
             return False
 
+        def _foreign_stream(self) -> bool:
+            """Refuse cross-site SSE reads before opening the stream."""
+            get_all = getattr(self.headers, "get_all", None)
+            raw_sfs = get_all("Sec-Fetch-Site") if get_all is not None else [self.headers.get("Sec-Fetch-Site")]
+            for value in raw_sfs or ():
+                if value and any(part.strip().lower() == "cross-site" for part in value.split(",")):
+                    self._json(403, {"error": {"type": "forbidden", "message": "cross-site stream refused"}})
+                    return True
+            raw_origins = get_all("Origin") if get_all is not None else [self.headers.get("Origin")]
+            for value in raw_origins or ():
+                origin = (value or "").strip()
+                if not origin:
+                    continue
+                if not origin_allowed(origin, self.headers.get("Host"), shared.host_names,
+                                      shared.trusted_origins) and not self._split_page(origin):
+                    self._json(403, {"error": {"type": "forbidden",
+                                               "message": f"cross-origin stream refused for {origin}"}})
+                    return True
+            return False
+
         def _image_access(self):
             """What this request may name as an image, from its own connection."""
             why = "remote-only" if shared.image_sources.remote_only else remote_reason(self.client_address, self.headers)
             return replace(shared.image_sources, local=not why, why=why, peer=peer_of(self.client_address))
 
+        def _route_chat(self, messages):
+            if self.headers.get("X-Basalt-Auto-Adapter", "").lower() != "off":
+                selected = route_chat(self.svc, messages)
+                if selected is not self.svc:
+                    if self.live is not None:
+                        print(tagged("adapter", f"auto {selected.adapter or '[BASE]'}"), flush=True)
+                    self.svc = selected
+
         def _take_turn(self, stream: bool = False, *, messages=None, prompt: str = "", forced: bool = False) -> None:
             """Wait for this request's model to be loaded and its turn to come, which may take a swap. A stream gets
             its headers and keep-alives while it waits; a client that leaves gives its place up (ClientGone)."""
             live = self.live
+            if messages:
+                self._route_chat(messages)
             prefix = ""
             if live is not None and not live.session and base_of(self.svc) in router.pools:
                 if messages is None:
@@ -404,11 +336,19 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             self._json(503, {"error": {"type": "server_error", "message": str(e)}}, {"Retry-After": str(RETRY_AFTER_S)})
 
         def _json(self, code, obj, headers=None):
+            raw = body = None
+            if not self.sse_open:
+                try:
+                    raw = json.dumps(obj, ensure_ascii=False, allow_nan=False)
+                except (TypeError, ValueError):
+                    if getattr(self, "svc", None) is not None:
+                        self.svc.monitor.json(code, obj)
+                    raise
+                body = raw.encode("utf-8", errors="backslashreplace")
             if getattr(self, "svc", None) is not None:
-                self.svc.monitor.json(code, obj)
+                self.svc.monitor.json(code, obj, encoded=raw)
             if self.sse_open:
                 return self._stream_error(obj)
-            body = json_bytes(obj)
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self._cors()
@@ -428,7 +368,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             owed to it; a body above the cap is left unread rather than held. A body already read is not read
             again, and a body that stops arriving, or drips, holds the refusal for the control-body deadline in all,
             not the socket's."""
-            if getattr(self, "_body_read", False):
+            if getattr(self, "_body_read", False) or self._awaits_continue():     # the refusal tells it to keep its body
                 return
             timeout = self.connection.gettimeout()
             self.connection.settimeout(DRAIN_BODY_S)
@@ -541,10 +481,10 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 if self._authorized():
                     self._logs()
             elif path == "/api/logs/stream":
-                if self._authorized():
+                if self._authorized() and not self._foreign_stream():
                     stream_logs(self, shared.logs)
             elif path == "/api/state/stream":
-                if self._authorized():
+                if self._authorized() and not self._foreign_stream():
                     stream_state(self, self.server.ui_state,
                                  may_edit(self.client_address, self.headers, shared.api_key, shared.host_names))
             elif path in ("/health", "/api/health"):
@@ -637,17 +577,23 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 if path in CONFIG_ROUTES:
                     return self._config_text(path.rpartition("/")[2], req)
                 if path in ("/sleep", "/wake"):
-                    if req and set(req) != {"model"}:
-                        raise ValueError('send an empty JSON object, or {"model": NAME}')
-                    if req:                                     # one model, as idle-sleep: its next request wakes it
+                    if set(req) == {"model"}:                   # one model, as idle-sleep: its next request wakes it
                         router.await_model(req["model"])
                         target = router.service_for(req["model"])
                         if target is None:
                             self._json(404, {"error": {"message": "model not found"}})
                             return
                         result = router.sleep_model(target, wake=path == "/wake")
-                    else:                                       # every loaded model, held until POST /wake
+                    elif path == "/sleep" and set(req) == {"wait_s"}:
+                        seconds = req["wait_s"]
+                        if type(seconds) not in (int, float) or not 0 <= seconds <= 3600:
+                            raise ValueError("wait_s must be a number of seconds from 0 to 3600")
+                        result = router.sleep_control(wait_s=seconds)
+                    elif not req:                               # every loaded model, held until POST /wake
                         result = router.sleep_control(wake=path == "/wake")
+                    else:
+                        extra = ', {"wait_s": SECONDS}' if path == "/sleep" else ""
+                        raise ValueError('send an empty JSON object' + extra + ', or {"model": NAME}')
                     code = (200 if result in ("asleep", "awake") else 409 if result == "busy"
                             else 501 if result == "unsupported" else 503)
                     body = {"status": str(result)}

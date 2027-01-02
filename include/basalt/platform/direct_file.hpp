@@ -40,6 +40,10 @@ enum class FileCache : uint8_t {
     Use,             ///< through it on every platform
 };
 
+/// Submission policy for asynchronous reads. InlineOnPhysical keeps unbuffered reads on a directly attached
+/// block device on the caller's Linux io_uring. Other backends use their default scheduling.
+enum class ReadScheduling : uint8_t { Automatic, InlineOnPhysical };
+
 class DirectFile {
 public:
     DirectFile();
@@ -53,7 +57,7 @@ public:
     /// `needs_alignment()` says whether the alignment contract still holds for the async reads. With a `backing_fd`,
     /// open the file it already refers to and use `path` for diagnostics.
     bool open(const std::string& path, std::string& err, int workers = 0, FileCache cache = FileCache::Bypass,
-              int backing_fd = -1);
+              int backing_fd = -1, ReadScheduling scheduling = ReadScheduling::Automatic);
     /// Creates or truncates a read-write backing file for aligned async reads (`submit`/`wait`) and aligned
     /// synchronous positional I/O (`read_all`/`write_all`). Uses direct I/O when supported, falling back to buffered
     /// I/O (`bypasses_cache() == false`) if the filesystem rejects it.  The file is marked sparse where the platform

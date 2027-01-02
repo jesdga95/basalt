@@ -187,10 +187,8 @@ void silu_inplace(float* x, int64_t n, void* stream) {
     sync_if_needed(stream, "silu_inplace");
 }
 
-__global__ void doorbell_wait_kernel(const volatile uint32_t* flag, const volatile uint32_t* seq) {
-    const uint32_t want = *seq;
-    while (*flag != want) spin_pause();
-    __threadfence_system();
+__global__ void doorbell_wait_kernel(const uint32_t* flag, const uint32_t* seq) {
+    doorbell_spin(flag, doorbell_load_relaxed(seq), nullptr, 1);
 }
 
 void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, void* stream) {
@@ -200,7 +198,7 @@ void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, void* stream) 
 }
 
 __global__ void doorbell_abort_wait_kernel(const uint32_t* flag, const uint32_t* seq, const uint32_t* abort) {
-    doorbell_spin(flag, *seq, abort, 1);
+    doorbell_spin(flag, doorbell_load_relaxed(seq), abort, 1);
 }
 
 void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, const uint32_t* d_abort, void* stream) {
@@ -219,9 +217,9 @@ void wait_word(const uint32_t* word, uint32_t value, void* stream) {
 }
 
 __global__ void wait_flag_ge_kernel(const volatile uint32_t* flag, uint32_t value, unsigned long long* abort) {
-    if (abort != nullptr) host_wait([&] { return *flag >= value; }, abort, 1u);
-    else while (*flag < value) spin_pause();
-    __threadfence_system();
+    if (abort != nullptr) host_wait([&] { return doorbell_load_relaxed(flag) >= value; }, abort, 1u);
+    else while (doorbell_load_relaxed(flag) < value) spin_pause();
+    fence_acquire_system();
 }
 
 void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream, unsigned long long* abort) {
@@ -229,10 +227,8 @@ void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream, unsigned l
     check_launch("wait_flag_ge");
 }
 
-__global__ void signal_flag_kernel(volatile uint32_t* flag, uint32_t value) {
-    __threadfence_system();
-    *flag = value;
-    __threadfence_system();
+__global__ void signal_flag_kernel(uint32_t* flag, uint32_t value) {
+    doorbell_store_release(flag, value);
 }
 
 void signal_flag(uint32_t* flag, uint32_t value, void* stream) {
@@ -461,7 +457,7 @@ __global__ void doorbell_publish_kernel(const float* __restrict__ x, const int32
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) {
-        *(volatile uint32_t*) seq = *(volatile uint32_t*) seq + 1u;
+        doorbell_store_release(seq, doorbell_load_relaxed(seq) + 1u);
     }
 }
 
@@ -482,7 +478,7 @@ __global__ void doorbell_publish_res_kernel(const float* __restrict__ x, const i
     }
     __syncthreads();
     if (threadIdx.x == 0) {
-        *(volatile uint32_t*) seq = *(volatile uint32_t*) seq + 1u;
+        doorbell_store_release(seq, doorbell_load_relaxed(seq) + 1u);
     }
 }
 

@@ -207,6 +207,23 @@ size_t CheckpointPool::reserved_bytes() {
     return n;
 }
 
+bool CheckpointPool::is_reserved(const void* ptr) {
+    Pool& p = pool();
+    std::lock_guard<std::mutex> lk(p.mu);
+    return in(p.reserved, ptr) != nullptr;
+}
+
+size_t CheckpointPool::reserved_states(size_t bytes) {
+    if (bytes == 0) return 0;
+    Pool& p = pool();
+    std::lock_guard<std::mutex> lk(p.mu);
+    size_t n = 0;
+    for (const Block& b : p.blocks) {
+        if (in(p.reserved, b.ptr) != nullptr) n += states_in_piece(b.bytes, bytes);
+    }
+    return n;
+}
+
 size_t CheckpointPool::locked_bytes() {
     Pool& p = pool();
     std::lock_guard<std::mutex> lk(p.mu);

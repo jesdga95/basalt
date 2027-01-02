@@ -1,6 +1,7 @@
 // src/models/museglimmer/session_prompt.cpp - a Muse Glimmer session's prompt: the chunks of the canonical grid.
 #include "models/museglimmer/session_internal.hpp"
 
+#include "basalt/core/cuda_error.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/progress.hpp"
@@ -54,12 +55,16 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "museglimmer: the prompt runs past the context"};
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
     mirrored_ = std::min<int64_t>(mirrored_, r.pos);
+    cells_valid_ = std::min(cells_valid_, r.pos);
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     stale_ = true;   // until the rows are in (an error or an exception leaves it set)
     if (ds_) ds_->rewind(r.pos);   // even an interrupted read supersedes the last offer
     std::string err;
     const cudaStream_t ps = r.beside ? sh_->prompt.beside_stream() : stream_;
-    if (r.beside) cudaStreamSynchronize(stream_);   // after the session's own work
+    if (r.beside) {   // after the session's own work
+        if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess)
+            return {model::Status::Error, core::cuda_error_message("museglimmer", "the session stream failed", e)};
+    }
     // the next chunk may start on the first card while this one runs on the second: always where this one leaves no taps,
     // else where the second card has room to hold them
     const bool pipeline = !r.beside && !r.between && split_ahead(m_.pack(), m_.cut(), false);
@@ -67,7 +72,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     bool staged = false;
     const int64_t end = r.pos + r.n_tokens + std::max<int64_t>(r.rows_after, 0);   // the read's stop
     int windows = 0;
-    const int grid = prompt_grid(m_.flags().prompt_cache_every);
+    const int grid = prompt_grid(m_.pack(), m_.cut(), m_.flags().prompt_cache_every);
     if (r.n_images > 0) {
         m_.encoder().release();   // the prompt path's buffers back, should a request read rows without images_done
         m_.pair_encoder().release();
@@ -102,10 +107,12 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                 return {model::Status::Error, std::string("museglimmer: the prompt: ") + e.what()};
             }
             if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
-            if (cudaStreamSynchronize(ps) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
+            if (const cudaError_t e = cudaStreamSynchronize(ps); e != cudaSuccess)
+                return {model::Status::Error, core::cuda_error_message("museglimmer", "the prompt failed", e)};
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
             for (const PromptPath::PictureRows& p : pics) std::fill_n(hist_.end() - n + p.at, p.n, g_.image_token);
             head_rows_ = 0;     // no logits for these rows
+            batch_logits_ = nullptr;
         } else if (r.beside) {   // the side scratch, launched direct (a graph holds the scratch it was captured on)
             if (!sh_->side) return {model::Status::Error, "museglimmer: a chunk beside the windows of a start without them"};
             x_ = sh_->side.get();
@@ -113,7 +120,9 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             body(n, 0, logits_);
             draft_commit(x_->draft.dacc, n, at, stream_);
             x_ = sh_.get();
-            if (!check(err) || cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
+            if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
+            if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess)
+                return {model::Status::Error, core::cuda_error_message("museglimmer", "the prompt failed", e)};
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         } else {
             if (!forward(r.tokens + t0, n, at, 0, err)) return {model::Status::Error, "museglimmer: " + err};
@@ -122,13 +131,17 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             ++windows;
         }
         t0 += n;
+        cells_valid_ = r.pos + t0;
         if (r.progress && (n > kRows || windows % 64 == 0 || t0 == r.n_tokens)) {
-            cudaStreamSynchronize(stream_);
+            if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess)
+                return {model::Status::Error,
+                        core::cuda_error_message("museglimmer", "the prompt failed before reporting progress", e)};
             r.progress(t0);
         }
         if (stop) break;
     }
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
+    if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess)
+        return {model::Status::Error, core::cuda_error_message("museglimmer", "the prompt failed at the final sync", e)};
     if (m_.kv_host_vmm()) sh_->prompt.free_kv_prefetch();
     stale_ = false;
     return {};
@@ -140,7 +153,8 @@ model::Result Session::lend_encoder() {
     vision::ImageEncoder& enc = m_.encoder();
     if (!enc.staged()) return {model::Status::NotImplemented, "museglimmer: started without --vision"};
     // ENC runs between calls. Drain prompt and decode streams before reusing their shared staging planes.
-    if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "museglimmer: the session streams failed"};
+    if (const cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess)
+        return {model::Status::Error, core::cuda_error_message("museglimmer", "the session streams failed", e)};
     Shared* sh = sh_.get();
     const uint64_t spare = m_.card_spare();
     const bool drop_graphs = m_.kv_host_vmm() && m_.kv_alias_prompt() && alone();
@@ -433,7 +447,8 @@ model::Result Session::encode_images(const std::vector<std::vector<uint8_t>>& fi
         const model::Result paired = encode_large_image_pair(files[i], files[i + 1], patches[i], patches[i + 1], first, second);
         if (paired.status == model::Status::NotImplemented) return batch(i, files.size());
         if (!paired.ok()) return paired;
-        if (!done(i, std::move(first)) || !done(i + 1, std::move(second)))
+        const bool on = done(i, std::move(first));
+        if (!done(i + 1, std::move(second)) || !on)
             return {model::Status::Error, "museglimmer: a picture's rows could not be written"};
         begin = i + 2;
     }
@@ -442,8 +457,8 @@ model::Result Session::encode_images(const std::vector<std::vector<uint8_t>>& fi
 
 // A video as MuseGlimmerVideoProcessor reads it: frames sampled at `fps` (at most max_frames, an even count), each resized
 // to the video plan as it is decoded, each pair encoded as one group; a group's time is its first frame's.
-model::Result Session::encode_video(const std::string& path, double fps, int max_frames,
-                                    const std::function<bool(const std::vector<float>& rows, int n)>& group, int& groups,
+model::Result Session::encode_video(const std::string& path, double fps, int max_frames, int from,
+                                    const std::function<VideoNext(const std::vector<float>& rows, int n)>& group, int& groups,
                                     model::ImageGrid& grid, std::vector<double>& times) {
     if (model::Result r = lend_encoder(); !r.ok()) return r;
     vision::ImageEncoder& enc = m_.encoder();
@@ -452,8 +467,10 @@ model::Result Session::encode_video(const std::string& path, double fps, int max
     const int most = std::min(max_frames, vg.video_max_frames);
     const double rate = vision::sample_rate(fps, vg);
     const int cell = vg.video_cell();
-    vo.sample = [&](int64_t total, double src_fps) { return vision::sample_frames(total, src_fps, rate, most); };
-    vo.canvas = [&](int w, int h) {
+    vo.fps = rate;
+    vo.max_frames = most;
+    vo.sample = [&vg, rate, most](int64_t total, double src_fps) { return vision::sample_frames(total, src_fps, rate, most); };
+    vo.canvas = [&vg, cell](int w, int h) {
         const vision::ImagePlan p = vision::plan_video(w, h, vg);
         return basalt::vision::Size{p.w(cell), p.h(cell)};
     };
@@ -462,17 +479,51 @@ model::Result Session::encode_video(const std::string& path, double fps, int max
         return basalt::vision::Image{r.w, r.h, std::move(r.px)};
     };
     vo.max_held_pixels = 1ll << 30;   // twice what 600 frames of the plan's largest size hold
-    basalt::vision::Video v;
+    std::unique_ptr<HeldVideo> held = std::move(sh_->video);
+    if (!held || held->path != path) {
+        held = std::make_unique<HeldVideo>();
+        held->path = path;
+        held->reading = std::async(std::launch::async, [h = held.get(), vo] { return basalt::vision::read_video(h->path, vo, h->v, h->err); });
+    }
+    const basalt::vision::Video& v = held->v;
     std::string err;
-    if (!basalt::vision::read_video(path, vo, v, err)) return {model::Status::Error, "museglimmer: " + err};
+    VideoNext next = VideoNext::Go;
+    const auto put = [&](const std::vector<float>& rows, int n) {
+        next = std::max(next, group(rows, n));   // the groups encoded together are all given: a later Go changes nothing
+        return next == VideoNext::Go;
+    };
+    if (held->reading.valid()) {   // the frames are decoded and resized on the CPU: the windows go on meanwhile
+        while (held->reading.wait_for(std::chrono::milliseconds(1)) != std::future_status::ready) {
+            if (encode_turn_ && !encode_turn_()) return {model::Status::Error, "museglimmer: stopped"};
+            if (!put({}, 0)) {
+                if (next == VideoNext::Pause) sh_->video = std::move(held);
+                return {model::Status::Error, "museglimmer: stopped"};
+            }
+        }
+        if (!held->reading.get()) return {model::Status::Error, "museglimmer: " + held->err};
+    }
     const int n = (int) v.indices.size();
     int per = 0;
-    if (!enc.encode_frames(v.frames, n, v.canvas.w, v.canvas.h, group, per, err)) return {model::Status::Error, "museglimmer: " + err};
+    if (!enc.encode_frames(v.frames, n, v.canvas.w, v.canvas.h, from, put, per, err)) {
+        if (next == VideoNext::Pause) sh_->video = std::move(held);
+        return {model::Status::Error, "museglimmer: " + err};
+    }
     groups = (n + 1) / 2;
     grid = {v.canvas.w / cell, v.canvas.h / cell};
     times.clear();
     for (int g = 0; g < groups; ++g) times.push_back((double) v.indices[(size_t) (2 * g)] / (v.fps > 0 ? v.fps : 24.0));
     return {};
+}
+
+// The encoder holds the prompt path's buffers. A window uses those only when it stages keys and values from host memory.
+model::ModelSession::EncodeTurns Session::encode_turns() const {
+    const bool apart = m_.sessions() > 1 && !m_.kv_host_vmm() && !m_.cut().split();
+    return apart ? EncodeTurns::InsideImage : EncodeTurns::None;
+}
+
+void Session::set_encode_turn(std::function<bool()> turn) {
+    encode_turn_ = std::move(turn);
+    m_.encoder().set_turn(encode_turn_);
 }
 
 void Session::images_done() {
@@ -490,12 +541,13 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     m_.encoder().release();   // the prompt path's buffers back, should a request read rows without images_done
     m_.pair_encoder().release();
     mirrored_ = std::min<int64_t>(mirrored_, pos);
+    cells_valid_ = std::min(cells_valid_, pos);
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
     stale_ = true;   // until the rows are in
     if (ds_) ds_->rewind(pos);   // discard the previous offer but keep live rows before the picture
     std::string err;
     const int E = g_.n_embd;
-    const int grid = prompt_grid(m_.flags().prompt_cache_every);
+    const int grid = prompt_grid(m_.flags().prompt_cache_every, g_.chunk);
     for (int t0 = 0; t0 < n_rows;) {   // pieces of the canonical grid, as prefill_chunk reads a prompt
         const int64_t at = pos + t0;
         const int n = (int) std::min<int64_t>(n_rows - t0, (at / grid + 1) * grid - at);
@@ -510,8 +562,10 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
         hist_.insert(hist_.end(), (size_t) n, g_.image_token);
         t0 += n;
+        cells_valid_ = pos + t0;
     }
     head_rows_ = 0;   // no logits for these rows
+    batch_logits_ = nullptr;
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the picture failed"};
     stale_ = false;
     return {};

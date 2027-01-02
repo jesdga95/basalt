@@ -55,8 +55,8 @@ static int check_spill(const std::string& path, int fd, const std::vector<uint8_
         }
         tier.settle();
         if (mode == 1) {
-            // Spill hits stream through scratch without evicting permanent slots on cold misses, and still graduate
-            // into permanent VRAM slots after kPromoteUses hits under the adaptive PCIe/CPU split.
+            // Without copy slots, spill hits stream through scratch without evicting permanent homes on cold misses,
+            // and still graduate into permanent VRAM homes after kPromoteUses hits under the adaptive PCIe/CPU split.
             int32_t e = kSlots + 1;
             while (e < kExperts && !tier.locate(0, e).pinned) ++e;
             int32_t e2 = e + 1;
@@ -82,6 +82,156 @@ static int check_spill(const std::string& path, int fd, const std::vector<uint8_
                 CHECK(cudaMemcpy(back.data(), hot.dev, blob, cudaMemcpyDeviceToHost) == cudaSuccess);
                 CHECK(std::memcmp(back.data(), data.data() + (size_t) e * blob, blob) == 0);
             }
+        }
+    }
+    // Spilling tier with replaceable copy slots (homes_.main == 0, admit_uses == 0):
+    // 1) A short window (T <= 3) with >= 2 RAM misses claims a copy slot directly in one PCIe transfer on the first miss.
+    // 2) Once the learned bus share allows lone fetches, a single RAM miss (np == 1, nf == 0, T <= 3) still streams
+    //    through fetch_scratch on its first miss and claims a copy slot directly on a repeat miss.
+    // 3) A wide window (T >= 4) respects admit_margin and streams cold misses through fetch_scratch without evicting
+    //    warm copy slots.
+    {
+        core::ExpertTierSpec spec;
+        spec.area = "basalt test";
+        spec.name = "test-spill-copies";
+        spec.n_layers = kLayers;
+        spec.n_expert = kExperts;
+        spec.top_k = 3;
+        spec.n_embd = kDim;
+        spec.n_ff = kDim;
+        for (int l = 0; l < kLayers; ++l) spec.layers.push_back({kQ4K, kQ4K, (uint64_t) l * kExperts * blob, blob, 0.f});
+        spec.path = path;
+        spec.fd = fd;
+        spec.range = core::FileRange(path, 0, data.size());
+        spec.diag_tier_ram = 16;
+        spec.diag_tier_vram = kSlots;
+        spec.fetch_scratch = 4;
+        spec.fetch_spill_hits = true;
+        spec.admit_margin = 2;
+        spec.victim_half_life = 64;
+        auto tier_p = std::make_unique<core::ExpertTier>(spec);
+        auto& tier = *tier_p;
+        core::LoadPlan plan;
+        std::string err;
+        core::Loader loader;
+        if (!tier.open(copies_only(), nullptr, plan, err) || !loader.run(plan, err) || !tier.attach(err)) {
+            std::fprintf(stderr, "spill copy-slot test setup: %s\n", err.c_str());
+            return 1;
+        }
+        CHECK(tier.main_card_homes() == 0 && tier.slots() == kLayers * kSlots);
+        CHECK(tier.spill().experts == kLayers * (kExperts - 16));
+        std::vector<uint8_t> back(blob);
+        auto pick_ram_misses = [&](int layer, int want, const std::vector<int32_t>& exclude) {
+            std::vector<int32_t> out;
+            for (int32_t e = 0; e < kExperts && (int) out.size() < want; ++e) {
+                if (std::find(exclude.begin(), exclude.end(), e) != exclude.end()) continue;
+                const auto loc = tier.locate(layer, e);
+                if (!loc.dev && loc.pinned) out.push_back(e);
+            }
+            return out;
+        };
+
+        // 1) Two ready RAM misses in a short window (T == 1): first miss claims a copy slot directly.
+        const std::vector<int32_t> pair = pick_ram_misses(0, 2, {});
+        CHECK(pair.size() == 2);
+        if (pair.size() == 2) {
+            const int start[] = {0, 2, 3};
+            tier.begin_token(1);
+            core::ExpertTier::Lookup lk;
+            CHECK(tier.lookup(0, pair.data(), 2, lk, err));
+            CHECK(tier.fetch_rows(0, lk, start) == 1);
+            CHECK(lk.fetched[0] && !lk.fetched[1] && lk.dev[0]);
+            CHECK(tier.await_fetch(nullptr, err));
+            tier.release_fetch(nullptr);
+            tier.settle();
+            const auto hot = tier.locate(0, pair[0]);
+            CHECK(hot.dev && hot.dev == lk.dev[0]);
+            if (hot.dev) {
+                CHECK(cudaMemcpy(back.data(), hot.dev, blob, cudaMemcpyDeviceToHost) == cudaSuccess);
+                CHECK(std::memcmp(back.data(), data.data() + (size_t) pair[0] * blob, blob) == 0);
+            }
+            CHECK(!tier.locate(0, pair[1]).dev);
+        }
+
+        // 2) Ramp the small-window bus share above kBusShareSingle on layer 1 so a lone miss is fetched,
+        //    then verify single_miss_scratch on layer 0 (first miss -> scratch, repeat miss -> copy slot).
+        std::vector<float> x((size_t) kDim, 0.f);
+        std::vector<float> cpu_rows((size_t) 3 * kDim, 0.f);
+        for (int step = 0; step < 13; ++step) {
+            const std::vector<int32_t> tri = pick_ram_misses(1, 3, {});
+            CHECK(tri.size() == 3);
+            if (tri.size() != 3) break;
+            tier.begin_token(1);
+            core::ExpertTier::Lookup lk;
+            CHECK(tier.lookup(1, tri.data(), 3, lk, err));
+            const int fetched = tier.fetch(1, lk);
+            CHECK(fetched >= 1 && fetched < 3);
+            tier.start_cpu(1, x.data(), lk, cpu_rows.data());
+            CHECK(tier.await_fetch(nullptr, err));
+            CHECK(cudaStreamSynchronize(nullptr) == cudaSuccess);
+            tier.finish_cpu();
+            tier.release_fetch(nullptr);
+            tier.settle();
+        }
+        const std::vector<int32_t> lone = pick_ram_misses(0, 1, pair);
+        CHECK(lone.size() == 1);
+        if (lone.size() == 1) {
+            const int32_t e = lone[0];
+            tier.begin_token(1);
+            core::ExpertTier::Lookup lk;
+            CHECK(tier.lookup(0, &e, 1, lk, err));
+            CHECK(!lk.again[0]);
+            CHECK(tier.fetch(0, lk) == 1 && lk.fetched[0] && lk.dev[0]);
+            CHECK(tier.await_fetch(nullptr, err));
+            CHECK(cudaMemcpy(back.data(), lk.dev[0], blob, cudaMemcpyDeviceToHost) == cudaSuccess);
+            CHECK(std::memcmp(back.data(), data.data() + (size_t) e * blob, blob) == 0);
+            tier.release_fetch(nullptr);
+            tier.settle();
+            CHECK(!tier.locate(0, e).dev);
+
+            tier.begin_token(1);
+            core::ExpertTier::Lookup lk2;
+            CHECK(tier.lookup(0, &e, 1, lk2, err));
+            CHECK(lk2.again[0]);
+            CHECK(tier.fetch(0, lk2) == 1 && lk2.fetched[0] && lk2.dev[0]);
+            CHECK(tier.await_fetch(nullptr, err));
+            tier.release_fetch(nullptr);
+            tier.settle();
+            const auto admitted = tier.locate(0, e);
+            CHECK(admitted.dev && admitted.dev == lk2.dev[0]);
+            if (admitted.dev) {
+                CHECK(cudaMemcpy(back.data(), admitted.dev, blob, cudaMemcpyDeviceToHost) == cudaSuccess);
+                CHECK(std::memcmp(back.data(), data.data() + (size_t) e * blob, blob) == 0);
+            }
+        }
+
+        // 3) Wide window (T == 4) with all copy slots warmed: cold misses stay in scratch via earns_slot().
+        std::vector<int32_t> resident;
+        for (int32_t e = 0; e < kExperts; ++e)
+            if (tier.locate(0, e).dev) resident.push_back(e);
+        CHECK((int) resident.size() == kSlots);
+        tier.begin_token(1);
+        for (int32_t e : resident) {
+            core::ExpertTier::Lookup lk;
+            CHECK(tier.lookup(0, &e, 1, lk, err));
+            CHECK(lk.dev[0] != nullptr);
+        }
+        std::vector<int32_t> used = pair;
+        used.insert(used.end(), lone.begin(), lone.end());
+        const std::vector<int32_t> wide = pick_ram_misses(0, 2, used);
+        CHECK(wide.size() == 2);
+        if (wide.size() == 2) {
+            const int start[] = {0, 2, 3};
+            tier.begin_token(4);
+            core::ExpertTier::Lookup lk;
+            CHECK(tier.lookup(0, wide.data(), 2, lk, err));
+            CHECK(tier.fetch_rows(0, lk, start) >= 1 && lk.fetched[0] && lk.dev[0]);
+            CHECK(tier.await_fetch(nullptr, err));
+            CHECK(cudaMemcpy(back.data(), lk.dev[0], blob, cudaMemcpyDeviceToHost) == cudaSuccess);
+            CHECK(std::memcmp(back.data(), data.data() + (size_t) wide[0] * blob, blob) == 0);
+            tier.release_fetch(nullptr);
+            tier.settle();
+            CHECK(!tier.locate(0, wide[0]).dev);
         }
     }
     // Mixed per-expert blob sizes (as in STQ v8 packs): ready pinned RAM hit stages its exact blob size through

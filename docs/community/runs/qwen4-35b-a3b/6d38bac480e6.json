@@ -1,0 +1,47 @@
+{
+  "submitter": "pefman",
+  "date": "2026-12-30",
+  "commit": "09a63c2896",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5080",
+      "vram_gib": 16,
+      "power_w": 360,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 36.0,
+      "sm_mhz": 2872,
+      "mem_mhz": 14801
+    },
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "4.0 x4",
+      "h2d_gbps": 4.9,
+      "sm_mhz": 2827,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 63,
+  "cpu": "Intel Core i7-14700K, 20 cores",
+  "ram_gbps": 40.1,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 16081.0,
+  "prefill_64k_tps": 19599.0,
+  "decode_tps": 484.9,
+  "decode_conv_tps": 300.4,
+  "decode_struct_tps": 633.7,
+  "decode_prose_tps": 257.3,
+  "accept_conv_pct": 59.9,
+  "accept_struct_pct": 93.6,
+  "accept_prose_pct": 50.0,
+  "draft_len_conv": 2.7,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.1,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 66661 --kv int8"
+}
