@@ -70,6 +70,75 @@ def write_checkpoint(ck: Path, geometry: dict) -> int:
     return len(tensors)
 
 
+# Gate/up and down in half-bits per weight. Each routed layer has a different expert size.
+EXL3_RATES = ((4, 7), (5, 6))
+EXL3_TEMPLATE = "{{ 'custom-glm5next-template' }}\n"
+
+
+def build_exl3(base: Path, td_p: Path) -> Path:
+    """Convert a nonzero mixed-rate checkpoint for the tiny pack and the grouped forward test."""
+    import exl3 as X
+
+    geo = json.loads(ModelFile(str(base)).read("meta"))["geometry"]
+    embd, ff = geo["embedding_length"], geo["expert_feed_forward_length"]
+    layers = range(geo["leading_dense_block_count"], geo["block_count"] - geo["nextn_predict_layers"])
+    if len(layers) != len(EXL3_RATES):
+        raise ValueError("the tiny pack needs one EXL3 bitrate pair per routed layer")
+    ck = td_p / "exl3"
+    ck.mkdir()
+    shard = ck / "model-00001-of-00001.safetensors"
+    tensors, blobs, off = {}, [], 0
+
+    def add(name: str, arr: np.ndarray, dtype: str) -> None:
+        nonlocal off
+        raw = arr.tobytes()
+        blobs.append(raw)
+        tensors[name] = {"dtype": dtype, "shape": list(arr.shape), "data_offsets": [off, off + len(raw)]}
+        off += len(raw)
+
+    rng = np.random.default_rng(SEED)
+    for layer, (gu, down) in zip(layers, EXL3_RATES):
+        for e in range(geo["expert_count"]):
+            for role, k, n, rate in (("gate_proj", embd, ff, gu), ("up_proj", embd, ff, gu), ("down_proj", ff, embd, down)):
+                p = f"model.language_model.layers.{layer}.mlp.experts.{e}.{role}."
+                shape = (k // 16, n // 16, 8 * rate)
+                add(p + "trellis", rng.integers(1, 65536, shape, dtype="<u2"), "I16")
+                # Exercise both signs of the Hadamard vectors and scale by inverse sqrt(fan-in).
+                su = rng.choice([-1., 1.], k) * rng.uniform(0.8, 1.2, k)
+                sv = rng.choice([-1., 1.], n) * rng.uniform(0.8, 1.2, n)
+                add(p + "suh", su.astype("<f2"), "F16")
+                add(p + "svh", (sv / np.sqrt(k)).astype("<f2"), "F16")
+                add(p + "mul1", np.array(X.MUL1_MULT, dtype="<u4"), "I32")
+    hdr = json.dumps(tensors).encode()
+    pad = (-len(hdr)) % 8
+    with shard.open("wb") as f:
+        f.write(struct.pack("<Q", len(hdr) + pad))
+        f.write(hdr + b" " * pad)
+        for raw in blobs:
+            f.write(raw)
+    (ck / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {"total_size": off}, "weight_map": {k: shard.name for k in tensors}}))
+    tpl_path = td_p / "custom.jinja"
+    tpl_path.write_text(EXL3_TEMPLATE, encoding="utf-8")
+    out = td_p / "exl3.basalt"
+    subprocess.run([sys.executable, str(HERE / "convert.py"), "--sections-from", str(base), "--exl3", str(ck),
+                    "--chat-template", str(tpl_path), "--out", str(out)], cwd=ROOT, check=True)
+    return out
+
+
+def checkpoint_reader(path: Path):
+    shard = path.read_bytes()
+    hlen = int.from_bytes(shard[:8], "little")
+    header = json.loads(shard[8:8 + hlen].rstrip())
+    data = 8 + hlen
+
+    def tensor(name, dtype, shape=None):
+        o0, o1 = header[name]["data_offsets"]
+        return np.frombuffer(shard[data + o0:data + o1], dtype=dtype).reshape(shape or header[name]["shape"])
+
+    return tensor
+
+
 class Glm5NextNvfp4CheckpointTest(unittest.TestCase):
     """The builder's output, measured against the checkpoint it was given."""
 
@@ -109,14 +178,7 @@ class Glm5NextNvfp4CheckpointTest(unittest.TestCase):
         """The blob the checkpoint describes: gate, up and down rows packed by the shared NVFP4 row writer, then the
         FP32 scale tail."""
         p = f"model.language_model.layers.{layer}.mlp.experts.{e}"
-        shard = (self.ck / "model00001-of-00001.safetensors").read_bytes()
-        hlen = int.from_bytes(shard[:8], "little")
-        header = json.loads(shard[8:8 + hlen].rstrip())
-        data = 8 + hlen
-
-        def tensor(name: str, dtype, shape):
-            o0, o1 = header[name]["data_offsets"]
-            return np.frombuffer(shard[data + o0:data + o1], dtype=dtype).reshape(shape)
+        tensor = checkpoint_reader(self.ck / "model00001-of-00001.safetensors")
 
         parts, tail = [], []
         for role, (rows, cols) in {"gate_proj": (self.n_ff, self.n_embd), "up_proj": (self.n_ff, self.n_embd),
@@ -306,57 +368,37 @@ class Glm5NextNvfp4CheckpointTest(unittest.TestCase):
             self.assertIn("weight_global_scale", str(got.exception))
         self.assertEqual(len(G._layer_entries(tmap_with(()), 0, 1, self.n_embd, self.n_ff)), 1)
 
-    def test_exl3_chat_template_override(self):
-        import exl3 as X
-        with tempfile.TemporaryDirectory(prefix="basalt-glm5next-exl3-tpl-") as td:
-            td_p = Path(td)
-            ck = td_p / "exl3"
-            ck.mkdir()
-            shard = ck / "model-00001-of-00001.safetensors"
-            tensors, blobs, off = {}, [], 0
-
-            def add(name: str, arr: np.ndarray, dtype: str) -> None:
-                nonlocal off
-                raw = arr.tobytes()
-                blobs.append(raw)
-                tensors[name] = {"dtype": dtype, "shape": list(arr.shape), "data_offsets": [off, off + len(raw)]}
-                off += len(raw)
-
-            dims = {"gate_proj": (self.n_embd, self.n_ff), "up_proj": (self.n_embd, self.n_ff),
-                    "down_proj": (self.n_ff, self.n_embd)}
-            k_bits = 2
-            for layer in self.layers:
-                for e in range(self.n_exp):
-                    for role, (k, n) in dims.items():
-                        p = f"model.language_model.layers.{layer}.mlp.experts.{e}.{role}."
-                        add(p + "trellis", np.zeros((k // 16, n // 16, 16 * k_bits), dtype="<i2"), "I16")
-                        add(p + "suh", np.ones((k,), dtype="<f2"), "F16")
-                        add(p + "svh", np.ones((n,), dtype="<f2"), "F16")
-                        add(p + "mul1", np.array(X.MUL1_MULT, dtype="<u4"), "I32")
-            hdr = json.dumps(tensors).encode()
-            pad = (-len(hdr)) % 8
-            with shard.open("wb") as f:
-                f.write(struct.pack("<Q", len(hdr) + pad))
-                f.write(hdr + b" " * pad)
-                for raw in blobs:
-                    f.write(raw)
-            (ck / "model.safetensors.index.json").write_text(
-                json.dumps({"metadata": {"total_size": off}, "weight_map": {k: shard.name for k in tensors}}))
-            tpl_path = td_p / "custom.jinja"
-            tpl_text = "{{ 'custom-glm5next-template' }}\n"
-            tpl_path.write_text(tpl_text, encoding="utf-8")
-            out = td_p / "exl3.basalt"
-            ran = subprocess.run(
-                [sys.executable, str(ROOT / "tools" / "convert" / "convert.py"),
-                 "--sections-from", str(self.base), "--exl3", str(ck),
-                 "--chat-template", str(tpl_path), "--out", str(out)],
-                cwd=ROOT, capture_output=True, text=True)
-            self.assertEqual(ran.returncode, 0, ran.stderr[-800:])
-            mf = ModelFile(str(out))
-            self.assertEqual(mf.read("tokenizer/chat_template.jinja").decode("utf-8"), tpl_text)
+    def test_exl3_mixed_rate_layout_and_chat_template_override(self):
+        with tempfile.TemporaryDirectory(prefix="basalt-glm5next-exl3-") as td:
+            mf = ModelFile(str(build_exl3(self.base, Path(td))))
+            self.assertEqual(mf.read("tokenizer/chat_template.jinja").decode("utf-8"), EXL3_TEMPLATE)
             meta = json.loads(mf.read("meta"))
-            self.assertEqual(meta["gguf_kv"]["tokenizer.chat_template"], tpl_text)
+            self.assertEqual(meta["gguf_kv"]["tokenizer.chat_template"], EXL3_TEMPLATE)
             self.assertEqual(meta["chat_template"]["from"], "custom.jinja")
+            tensor = checkpoint_reader(Path(td) / "exl3" / "model-00001-of-00001.safetensors")
+            raw = mf.read("experts")
+            layout, offset = [], 0
+            for layer, (gu, down) in zip(self.layers, EXL3_RATES):
+                for e in range(self.n_exp):
+                    tiles, vectors = [], []
+                    for role in ("gate_proj", "up_proj", "down_proj"):
+                        p = f"model.language_model.layers.{layer}.mlp.experts.{e}.{role}."
+                        words = tensor(p + "trellis", "<u2")
+                        # Each output tile owns all its input tiles, with words in checkpoint order.
+                        tiles.extend(words[:, j, :].tobytes() for j in range(words.shape[1]))
+                        vectors.extend(tensor(p + part, "<f2").tobytes() for part in ("suh", "svh"))
+                    payload, tail = b"".join(tiles), b"".join(vectors)
+                    if e == 0:
+                        layout.append((layer, 160 + gu, 160 + down, offset, len(payload) + len(tail)))
+                    with self.subTest(layer=layer, expert=e):
+                        end = offset + len(payload)
+                        self.assertEqual(raw[offset:end], payload, "output-major gate, up and down trellises")
+                        self.assertEqual(raw[end:end + len(tail)], tail, "six fp16 vectors in projection order")
+                    offset += len(payload) + len(tail)
+            lines = mf.read("experts.layout").decode().splitlines()
+            self.assertIn(f"n_expert {self.n_exp}, total {offset}", lines[0])
+            self.assertEqual([tuple(map(int, line.split())) for line in lines[1:]], layout)
+            self.assertEqual(len(raw), offset)
 
 
 if __name__ == "__main__":

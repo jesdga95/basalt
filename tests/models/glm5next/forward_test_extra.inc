@@ -139,7 +139,9 @@
                     sd += d * d;
                     sq += (double) a[i] * (double) a[i];
                 }
-                return std::sqrt(sd / std::max(sq, 1e-30)) < 1e-5 && argmax(a) == argmax(b);
+                const double relative = std::sqrt(sd / std::max(sq, 1e-30));
+                std::printf("  grouped prefill: relative L2 %.8g, top tokens %d and %d\n", relative, argmax(a), argmax(b));
+                return relative < 1e-5 && argmax(a) == argmax(b);
             };
             check(agree(st_vram, st_mix, !grouped), "short prompt agrees across placements");
             check(agree(rg_vram, rg_mix, !grouped), "long prompt agrees across placements");
