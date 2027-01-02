@@ -74,6 +74,8 @@ const char* name_of(int t) {
         case 42: return "Q2_0";
         case 40: return "NVFP4";
         case 39: return "MXFP4";
+        case 10: return "Q2_K";
+        case 11: return "Q3_K";
         case 12: return "Q4_K";
         case 13: return "Q5_K";
         case 7: return "Q5_1";
@@ -136,6 +138,13 @@ std::vector<uint8_t> random_rows(int t, int64_t rows, int64_t n, std::mt19937& r
             for (int j = 0; j < 2; ++j) {
                 const uint16_t h = (uint16_t) ((sgn(rng) == 0 ? 0x8000 : 0) | ((2 + byte(rng) % 4) << 10) | man(rng));
                 std::memcpy(&w[o + 2 * j], &h, 2);
+            }
+        } else if (t == 10 || t == 11) {
+            // Q2_K / Q3_K: {d, dmin} / {d} end the block (offset 80 / 108), as small as the K-quants'
+            const size_t at = t == 10 ? 80 : 108;
+            for (int j = 0; j < (t == 10 ? 2 : 1); ++j) {
+                const uint16_t h = (uint16_t) ((sgn(rng) == 0 ? 0x8000 : 0) | ((2 + byte(rng) % 4) << 10) | man(rng));
+                std::memcpy(&w[o + at + 2 * j], &h, 2);
             }
         } else {
             const uint16_t h = (uint16_t) ((sgn(rng) == 0 ? 0x8000 : 0) | (ex(rng) << 10) | man(rng));   // 2^-13 .. 2^-6
@@ -623,6 +632,13 @@ int main(int argc, char** argv) {
         check_grouped(gu, dt, 2560, 640, s, rng);
         check_grouped(gu, dt, 1024, 512, s, rng);
     }
+    // the GSQ-RCO Q3_K file's pairs: Q2_0 / Q2_K / Q3_K gate/up with Q2_K / Q3_K / Q2_0 down, and Q5_K with Q2_K.
+    // Q2_K / Q3_K down needs n_ff % 256 == 0 like the Q4_K_XL pairs', so they run at 1024 x 512; at 2560 x 640 only
+    // the Q2_0 down fits, on the down grid's 16-row branch at n_ff 640 (the legacy kernels and other widths: 8 rows)
+    for (auto [gu, dt] : {std::pair<int, int>{42, 11}, {42, 10}, {10, 10}, {10, 11}, {11, 10}, {11, 11}, {11, 42},
+                          {13, 10}})
+        check_grouped(gu, dt, 1024, 512, s, rng);
+    check_grouped(11, 42, 2560, 640, s, rng);
     check_grouped(40, 40, 2560, 640, s, rng);                               // NVFP4: its own pair, with the scale tail
     check_grouped(40, 40, 1024, 512, s, rng);
     for (int gu : {16, 18}) check_grouped(gu, 39, 2560, 640, s, rng);       // MXFP4 down at the small n_ff

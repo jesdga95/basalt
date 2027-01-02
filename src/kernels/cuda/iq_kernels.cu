@@ -436,6 +436,12 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
         iq_files::grouped_down(grid, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, dep, g_old_kernels, g_grouped_v1);
 }
 
+// Grouped v1 still uses the multi-row kernel at width 640. Only the old kernel always takes eight rows.
+int down_block_rows(const NativeExpertLayout& L) {
+    if (g_old_kernels || L.n_ff != 640) return 8;
+    return kDown40Type(L.d_type) ? 32 : (L.d_type == 42 ? 16 : 8);
+}
+
 enum class Act { Plain, Clamp, Softcap, Gelu, Relu2 };
 
 // native_expert_grouped's body; ACT selects the activation at compile time, so the plain instantiation is the original
@@ -612,7 +618,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
         check("native_expert_grouped/sectors");
         return;
     }
-    const int d_rows = (!g_old_kernels && L.n_ff == 640) ? (kDown40Type(L.d_type) ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
+    const int d_rows = down_block_rows(L);
     const dim3 gd((unsigned) ((L.n_embd + d_rows - 1) / d_rows), (unsigned) gy);
     // The streamed NVFP4 down kernel uses a different reduction order. Mixed experts keep the per-entry order.
     if (sparse_dn) {
@@ -670,7 +676,7 @@ void native_expert_act_down(const NativeExpertLayout& L, const unsigned long lon
     launch_dependent(swiglu_q8_1_entries_pdl_kernel, dim3((unsigned) ((nh + 255) / 256)), s, gate, up, grp_start, n_groups,
                      (int) L.n_ff, (block_q8_1*) hq);
     check("native_expert_act_down/swiglu");
-    const int d_rows = kDown40Type(L.d_type) ? 32 : (L.d_type == 42 ? 16 : 8);
+    const int d_rows = down_block_rows(L);
     const dim3 gd((unsigned) ((L.n_embd + d_rows - 1) / d_rows), (unsigned) std::min<int64_t>(cap_entries, g_dec_gy));
     launch_down(gd, s, grp_ptr, grp_start, n_groups, ent_dst, (const block_q8_1*) hq, L, out, true, false);
     check("native_expert_act_down/down");

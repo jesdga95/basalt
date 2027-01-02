@@ -1,6 +1,7 @@
 // tests/models/qwen4exp/kernels/native_grouped_parity.cpp - native_expert_grouped's group stride (grid_groups) and its fused SwiGLU +
 // q8_1 pass, against the launches before them (native_grouped_set_v1: a block row per possible group, SwiGLU and the
-// q8_1 quantization as two kernels over all cap_entries).  Synthetic blobs, no model.
+// q8_1 quantization as two kernels over all cap_entries), and native_expert_act_down's down grid at non-640 and legacy
+// launches.  Synthetic blobs, no model.
 //
 //     build/native_grouped_parity           the checks (a ctest; needs the GPU)
 //     build/native_grouped_parity --bench   the checks, then v1/new timings of 48 calls in a graph (a window's layers)
@@ -305,6 +306,54 @@ void check_hidden(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt
     g_fail += !ok;
     cudaFree(hq);
     cudaFree(y);
+}
+
+// native_expert_act_down's down grid, the second half of the glue call: the same gate/up and q8_1 rows, its down
+// launch against native_expert_grouped's own down; legacy 1/2 sets the old kernels / grouped v1 flags.
+void check_act_down_grid(int gu, int dt, int64_t H, int64_t FF, int legacy, cudaStream_t s, std::mt19937& rng) {
+    constexpr int kT = 3, kK = 10, kBlobs = 22;
+    Setup S(gu, dt, H, FF, kT, kK, kBlobs, rng, s);
+    const int ng = S.plan(16, 0, rng);
+    const int phase_prev = k::native_expert_phase();
+    const bool old_prev = k::iq_old_kernels(), v1_prev = k::native_grouped_v1();
+    k::iq_set_old_kernels(false);
+    k::native_grouped_set_v1(false);
+    k::native_expert_set_mode(-1, 1);
+    S.call(0, s);
+    ck(cudaStreamSynchronize(s), "act_down gate/up");
+    const size_t f = (size_t) S.cap * (size_t) FF * sizeof(float);
+    const size_t fa = (f + 255) & ~(size_t) 255;
+    auto* gate = (float*) S.scr;
+    auto* up = (float*) ((uint8_t*) S.scr + fa);
+    void* hq = (uint8_t*) S.scr + 3 * fa;
+    k::native_expert_set_mode(-1, 2);
+    k::iq_set_old_kernels(legacy == 1);
+    k::native_grouped_set_v1(legacy == 2);
+    ck(cudaMemset(S.out, 0xFF, S.out_floats * 4), "memset");
+    S.call(0, s);
+    ck(cudaStreamSynchronize(s), "act_down ref");
+    std::vector<uint32_t> ref(S.out_floats);
+    ck(cudaMemcpy(ref.data(), S.out, ref.size() * 4, cudaMemcpyDeviceToHost), "ref");
+    ck(cudaMemset(S.out, 0xFF, S.out_floats * 4), "memset");
+    k::native_expert_act_down(S.L, S.ptr, S.start, S.n, S.dst, S.cap, gate, up, hq, S.out, s);
+    ck(cudaStreamSynchronize(s), "act_down");
+    std::vector<uint32_t> got(S.out_floats);
+    ck(cudaMemcpy(got.data(), S.out, got.size() * 4, cudaMemcpyDeviceToHost), "got");
+    size_t diff = 0, written = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        diff += ref[i] != got[i];
+        written += got[i] != 0xFFFFFFFFu;
+    }
+    int32_t entries = 0;
+    ck(cudaMemcpy(&entries, S.start + ng, sizeof(entries), cudaMemcpyDeviceToHost), "active entries");
+    const bool ok = diff == 0 && entries > 0 && written == (size_t) entries * (size_t) H;
+    std::printf("act_down %-7s/%-7s %5lld x %4lld legacy %d (%d groups, cap %d): %s (%zu differ, %zu written)\n",
+                name_of(gu), name_of(dt), (long long) H, (long long) FF, legacy, ng, S.cap,
+                ok ? "bitwise equal" : "FAIL", diff, written);
+    g_fail += !ok;
+    k::iq_set_old_kernels(old_prev);
+    k::native_grouped_set_v1(v1_prev);
+    k::native_expert_set_mode(-1, phase_prev);
 }
 
 // the largest |got - ref| / |ref| over the floats both have finite (ref != 0), to tell rounding from a wrong result
@@ -876,6 +925,14 @@ int main(int argc, char** argv) {
             check(22, 20, 2560, 512, s, rng, 3);
         }
     }
+    // native_expert_act_down's down grid: non-640 (the Q2_0 down's 8-row launch) and the old-kernel / v1 branches at 640
+    check_act_down_grid(42, 42, 1024, 512, 0, s, rng);
+    check_act_down_grid(42, 10, 1024, 512, 0, s, rng);   // GSQ-RCO Q2_0 gate/up with Q2_K down
+    check_act_down_grid(42, 42, 2560, 640, 1, s, rng);   // old kernels
+    check_act_down_grid(42, 42, 2560, 640, 2, s, rng);   // grouped v1
+    check_act_down_grid(21, 20, 2560, 512, 0, s, rng);
+    check_act_down_grid(21, 20, 2560, 640, 1, s, rng);
+    check_act_down_grid(21, 20, 2560, 640, 2, s, rng);
     if (do_bench) bench(s, rng, bo);
     std::printf("native_grouped_parity: %d failures\n", g_fail);
     cudaStreamDestroy(s);
