@@ -20,6 +20,12 @@ bool enable_peer_access_pair(int from, int to);
 /// pair, enables and verifies it once via `enable_peer_access_pair(from, to)`.
 bool can_access_peer(int from, int to);
 
+/// Verify that a kernel on `from` can store into `to`'s memory without reading peer memory. The source is local to
+/// `from`; the destination reads its own buffer back to check the bytes. This is for write-only exchanges and does not
+/// enable any path that reads peer memory or uses peer DMA. A failed full link probe does not prevent this check, and
+/// read-dependent paths stay on host memory.
+bool peer_write_verified(int from, int to);
+
 /// Opts every ordered pair of devices [0, n) into verified peer access, once per process; a pair the driver refuses
 /// or that fails the integrity probe is left disabled and its copies go through page-locked host memory. Returns the
 /// pairs enabled; `tried` gets the pairs the driver reported as peer-capable.

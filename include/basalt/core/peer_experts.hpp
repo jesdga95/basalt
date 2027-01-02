@@ -92,10 +92,11 @@ public:
     /// waited for (finish, close).
     /// Sets the target peer expert share used to size armed grouped-kernel grid width (0 keeps legacy `2 * T + 1`).
     void set_group_share(double share) { group_share_ = share; }
-    /// open_plain: when peer access from this card to `dst_device` is available, scatter expert outputs directly into
-    /// `dst_rows` on `dst_device` instead of mapped host rows, and (when `dst_join` is non-null) write the nonzero
-    /// `signal_val` passed to `raise()` into `dst_join` once all rows for the share have landed.  Returns true if
-    /// direct P2P output was enabled; leaves the mapped host fallback active otherwise.
+    /// open_plain: when verified peer writes from this card to `dst_device` are available, scatter expert outputs directly
+    /// into `dst_rows` on `dst_device` instead of mapped host rows, and (when `dst_join` is non-null) write the nonzero
+    /// `signal_val` passed to `raise()` into `dst_join` once all rows for the share have landed.  This path only writes
+    /// to the primary card, so it does not require peer reads.  Returns true if direct P2P output was enabled; leaves the
+    /// mapped host fallback active otherwise.
     bool enable_p2p_output(int dst_device, float* dst_rows, uint32_t* dst_join = nullptr);
     bool p2p_output() const { return p2p_rows_ != nullptr; }
     bool p2p_signal() const { return p2p_rows_ != nullptr && p2p_join_ != nullptr; }

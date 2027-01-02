@@ -394,24 +394,33 @@ std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Geome
             for (int l = 0; l < p.n_moe; ++l) s.layers[(size_t) l] = l;
         }
     }
+    // With one peer every buffer in the exchange has a single owner: the main card writes ids and latent rows into
+    // the peer, and the peer writes result rows and completion flags into the main card. Both polling sides read only
+    // their own flags, so verified kernel stores in each direction are enough when the full link fails. Shared-layer
+    // and multi-peer layouts keep the full check.
+    const bool write_only = peers.size() == 1 && !tier.peer_split().on();
     for (Impl::Side& s : p.sides) {
-        if (!core::enable_peer_access_pair(p.main_dev, s.dev) ||
-            !core::enable_peer_access_pair(s.dev, p.main_dev)) {
+        if (core::enable_peer_access_pair(p.main_dev, s.dev) &&
+            core::enable_peer_access_pair(s.dev, p.main_dev)) {
+            // The batched copy in the probe cannot run on the legacy null stream.
+            bool link_ok = false;
+            {
+                core::OnDevice on(p.main_dev);
+                link_ok = core::peer_copy_verified(s.dev, cudaStreamPerThread);
+            }
+            if (link_ok) {
+                core::OnDevice on(s.dev);
+                link_ok = core::peer_copy_verified(p.main_dev, cudaStreamPerThread);
+            }
+            if (!link_ok) {
+                why = "peer copy check failed between cards " + std::to_string(p.main_dev) + " and " + std::to_string(s.dev);
+                return nullptr;
+            }
+            continue;
+        }
+        if (!write_only || !core::peer_write_verified(p.main_dev, s.dev) ||
+            !core::peer_write_verified(s.dev, p.main_dev)) {
             why = "cards " + std::to_string(p.main_dev) + " and " + std::to_string(s.dev) + " cannot reach each other";
-            return nullptr;
-        }
-        // The batched copy in the probe cannot run on the legacy null stream.
-        bool link_ok = false;
-        {
-            core::OnDevice on(p.main_dev);
-            link_ok = core::peer_copy_verified(s.dev, cudaStreamPerThread);
-        }
-        if (link_ok) {
-            core::OnDevice on(s.dev);
-            link_ok = core::peer_copy_verified(p.main_dev, cudaStreamPerThread);
-        }
-        if (!link_ok) {
-            why = "peer copy check failed between cards " + std::to_string(p.main_dev) + " and " + std::to_string(s.dev);
             return nullptr;
         }
     }

@@ -31,8 +31,14 @@ enum class PairState : uint8_t {
     Corrupt,
 };
 
+enum class WriteState : uint8_t {
+    Verified,
+    Unavailable,
+};
+
 std::mutex g_p2p_mu;
 std::map<std::pair<int, int>, PairState> g_pair_state;
+std::map<std::pair<int, int>, WriteState> g_write_state;
 
 uint32_t probe_word(uint32_t i, uint32_t seed) {
     uint32_t x = (i + 1u) * 2654435761u ^ seed;
@@ -237,7 +243,70 @@ bool verify_peer_link(int a, int b, std::string& reason) {
     return true;
 }
 
+// Verify only a kernel store from `a` into `b`'s memory. The source is local to `a` and the result is read back on
+// `b`; no peer load or peer DMA copy is part of this check.
+bool verify_peer_write(int a, int b, std::string& reason) {
+    constexpr size_t kProbeWords = 16384;   // 64 KiB
+    constexpr size_t kProbeBytes = kProbeWords * sizeof(uint32_t);
+    constexpr uint32_t kWriteMask = 0xA5A5A5A5u;
+
+    uint32_t* d_a = nullptr;
+    uint32_t* d_b = nullptr;
+    auto cleanup = [&]() {
+        if (d_a != nullptr) {
+            const OnDevice on_a(a);
+            (void) cudaFree(d_a);
+            d_a = nullptr;
+        }
+        if (d_b != nullptr) {
+            const OnDevice on_b(b);
+            (void) cudaFree(d_b);
+            d_b = nullptr;
+        }
+        (void) cudaGetLastError();
+    };
+    auto fail_cuda = [&](const char* stage, cudaError_t err) -> bool {
+        reason = std::string(stage) + ": " + cudaGetErrorString(err);
+        cleanup();
+        return false;
+    };
+
+    std::vector<uint32_t> h_src(kProbeWords), h_chk(kProbeWords);
+    const uint32_t pair_tag = ((uint32_t) (a & 0xff) << 8) | (uint32_t) (b & 0xff);
+    fill_probe_pattern(h_src, 0x44440004u ^ pair_tag);
+    {
+        const OnDevice on_a(a);
+        cudaError_t e = cudaMalloc(&d_a, kProbeBytes);
+        if (e != cudaSuccess) return fail_cuda("cudaMalloc(src)", e);
+        e = cudaMemcpy(d_a, h_src.data(), kProbeBytes, cudaMemcpyHostToDevice);
+        if (e != cudaSuccess) return fail_cuda("H2D(uva_write)", e);
+    }
+    {
+        const OnDevice on_b(b);
+        cudaError_t e = cudaMalloc(&d_b, kProbeBytes);
+        if (e != cudaSuccess) return fail_cuda("cudaMalloc(dst)", e);
+        e = cudaMemset(d_b, 0xCD, kProbeBytes);
+        if (e != cudaSuccess) return fail_cuda("memset(uva_write)", e);
+    }
+    {
+        const OnDevice on_a(a);
+        cudaError_t e = detail::launch_peer_uva_copy_xor(d_b, d_a, kProbeWords, kWriteMask, nullptr);
+        if (e == cudaSuccess) e = cudaDeviceSynchronize();
+        if (e != cudaSuccess) return fail_cuda("kernel UVA peer write", e);
+    }
+    {
+        const OnDevice on_b(b);
+        const cudaError_t e = cudaMemcpy(h_chk.data(), d_b, kProbeBytes, cudaMemcpyDeviceToHost);
+        if (e != cudaSuccess) return fail_cuda("D2H(uva_write)", e);
+    }
+    const bool ok = check_probe_words(h_chk, h_src, kWriteMask, "kernel UVA peer write", reason);
+    cleanup();
+    return ok;
+}
+
 void disable_pair_both_ways_locked(int a, int b) {
+    g_write_state.erase({a, b});
+    g_write_state.erase({b, a});
     {
         const OnDevice on_a(a);
         (void) cudaDeviceDisablePeerAccess(b);
@@ -295,8 +364,8 @@ bool enable_pair_locked(int from, int to, bool* driver_can) {
                                ? "the kernel option iommu=pt can fix the link"
                                : "in a virtual machine, the host must map each card's memory for the other";
         basalt::log::warn("basalt",
-                          "GPU %d <-> GPU %d: the direct link failed its data check (%s); this pair copies through "
-                          "host memory (%s)",
+                          "GPU %d <-> GPU %d: the direct link failed its data check (%s); read/DMA paths use host "
+                          "memory (%s)",
                           from, to, reason.c_str(), hint);
         return false;
     }
@@ -315,6 +384,48 @@ bool enable_peer_access_pair(int from, int to) {
 
 bool can_access_peer(int from, int to) {
     return enable_peer_access_pair(from, to);
+}
+
+bool peer_write_verified(int from, int to) {
+    if (from < 0 || to < 0 || from == to) return false;
+    std::lock_guard<std::mutex> lk(g_p2p_mu);
+
+    const auto full = g_pair_state.find({from, to});
+    if (full != g_pair_state.end() && full->second == PairState::Verified) return true;
+    const auto cached = g_write_state.find({from, to});
+    if (cached != g_write_state.end()) return cached->second == WriteState::Verified;
+    if (full != g_pair_state.end() && full->second == PairState::Unavailable) {
+        g_write_state[{from, to}] = WriteState::Unavailable;
+        return false;
+    }
+
+    int can = 0;
+    if (cudaDeviceCanAccessPeer(&can, from, to) != cudaSuccess || !can) {
+        (void) cudaGetLastError();
+        g_write_state[{from, to}] = WriteState::Unavailable;
+        return false;
+    }
+    {
+        const OnDevice on_from(from);
+        const cudaError_t e = cudaDeviceEnablePeerAccess(to, 0);
+        if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) {
+            (void) cudaGetLastError();
+            g_write_state[{from, to}] = WriteState::Unavailable;
+            return false;
+        }
+        if (e != cudaSuccess) (void) cudaGetLastError();
+    }
+
+    std::string reason;
+    if (!verify_peer_write(from, to, reason)) {
+        disable_pair_both_ways_locked(from, to);
+        g_write_state[{from, to}] = WriteState::Unavailable;
+        return false;
+    }
+    g_write_state[{from, to}] = WriteState::Verified;
+    if (full != g_pair_state.end() && full->second == PairState::Corrupt)
+        basalt::log::info("basalt", "GPU %d -> GPU %d: kernel peer write verified; read paths remain disabled", from, to);
+    return true;
 }
 
 int enable_peer_access(int n, int& tried) {
@@ -340,17 +451,21 @@ namespace detail {
 void reject_peer_pair_for_test(int a, int b) {
     if (a < 0 || b < 0 || a == b) return;
     std::lock_guard<std::mutex> lk(g_p2p_mu);
-    auto disable_if_verified = [](int from, int to) {
+    auto reject = [](int from, int to) {
         const auto it = g_pair_state.find({from, to});
-        if (it != g_pair_state.end() && it->second == PairState::Verified) {
+        const auto wt = g_write_state.find({from, to});
+        const bool access_on = (it != g_pair_state.end() && it->second == PairState::Verified) ||
+                               (wt != g_write_state.end() && wt->second == WriteState::Verified);
+        if (access_on) {
             const OnDevice on_from(from);
             (void) cudaDeviceDisablePeerAccess(to);
             (void) cudaGetLastError();
         }
         g_pair_state[{from, to}] = PairState::Corrupt;
+        g_write_state[{from, to}] = WriteState::Unavailable;
     };
-    disable_if_verified(a, b);
-    disable_if_verified(b, a);
+    reject(a, b);
+    reject(b, a);
 }
 }  // namespace detail
 

@@ -147,7 +147,9 @@ modes it runs.
 
 - **Peer:** each card after the main one holds the second-card experts of one contiguous block of layers, the blocks sized to each
   card's free memory (or by `gpu-share`) so that every layer keeps the same number of peer slots. A peer that would hold nothing is
-  refused. The peer computes its experts in every decode window and its share of each prompt chunk. An sm_89 peer is taken in a
+  refused. The peer computes its experts in every decode window and its share of each prompt chunk. Peer expert outputs and
+  their completion word are written directly into the main card when verified kernel peer writes are available, even if the
+  full link probe fails; read-dependent handoffs stay on host memory. An sm_89 peer is taken in a
   `-DPEER_ADA=ON` build, and an sm_86 or sm_80 peer in a `-DPEER_AMPERE=ON` build ([older peer card](../configuration/gpus.md#an-older-peer-card)). Best for strongly asymmetric pairs (such as a large main card with a smaller/slower peer) or
   three to nine cards.
 - **Split:** a two-card layer split: the first card runs embeddings, vision, and layers `0..cut-1`, the second runs layers `cut..39`

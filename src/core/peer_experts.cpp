@@ -276,7 +276,8 @@ bool PeerExperts::enable_p2p_output(int dst_device, float* dst_rows, uint32_t* d
         return false;
     if (((uintptr_t) dst_rows & 15) != 0 || (dst_join != nullptr && ((uintptr_t) dst_join & 3) != 0))
         return false;
-    if (!can_access_peer(device_, dst_device)) return false;
+    // Output scatter and its completion signal only store into the primary card; no kernel reads its memory.
+    if (!peer_write_verified(device_, dst_device)) return false;
     On on(device_);
     std::string e;
     if (queued_ && !idle(e)) return false;
