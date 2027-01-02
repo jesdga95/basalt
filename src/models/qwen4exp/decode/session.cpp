@@ -107,13 +107,15 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 
     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
     // Disk-backed KV streaming (when --kv-disk is set and slots < total logical pages): one shared backing store for
-    // all QSA layers and all concurrent batch slots on this device. INT8 (codes + scales) or FP16 (unquantized K/V).
+    // all QSA layers and all concurrent batch slots on this device. INT8, FP16 or NVFP4.
     if (!qsa_kv_disk_dir().empty() && g.n_qsa_layers() > 0 && qsa_kv_resident() > 0) {
         const QsaShapes shapes = qsa_shapes(g);
         const int n_shared = std::max(qsa_kv_shared_slots(), 1);
         const int64_t pages = (max_cells + shapes.page_size - 1) / shapes.page_size;
         const int64_t slots = (std::max(qsa_kv_resident(), qsa_kv_resident_min()) + shapes.page_size - 1) / shapes.page_size;
-        if (slots < pages * (int64_t) n_shared) {
+        const int fmt = qsa_kv_int8() ? basalt::kernels::kKvInt8
+                                      : (qsa_kv_fp4() ? basalt::kernels::kKvQ4 : basalt::kernels::kKvF16);
+        if (slots < pages * (int64_t) n_shared && basalt::kernels::kv_disk_format(fmt)) {
             s.kv_disk = new basalt::kernels::KvDiskBacking();
             s.owns_kv_disk = true;
             s.kv_disk_slot = 0;
@@ -121,8 +123,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
             // staging holds one verify window's misses: the run's window rows x 514 blocks (kv_stream.hpp)
             if (!s.kv_disk->init(qsa_kv_disk_dir(), (int) s.qsa_alloc, pages, shapes, kerr,
                                  basalt::kernels::kKvDiskDefaultRingBlocks,
-                                 basalt::kernels::kv_disk_staging_blocks(shapes, qsa_kv_window_rows()),
-                                 qsa_kv_int8() ? basalt::kernels::kKvInt8 : basalt::kernels::kKvF16, n_shared)) {
+                                 basalt::kernels::kv_disk_staging_blocks(shapes, qsa_kv_window_rows()), fmt, n_shared)) {
                 basalt::log::error("basalt", "kv_disk: init failed: %s", kerr.c_str());
                 delete s.kv_disk;
                 s.kv_disk = nullptr;

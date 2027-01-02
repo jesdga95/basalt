@@ -383,7 +383,10 @@ wait for it, so steady traffic cannot hold it off. A later POST replaces a queue
 `400`. While the model sleeps, the reserve is kept and applied at the wake (`200 {"status": "asleep"}`), as when it is not loaded.
 `GET /v1/status` shows `vram.pending` (the queued reserve, or `null`), `vram.applied` and `vram.error` (the engine refused
 the queued one). With [several models loaded](configuration/models.md#several-models-loaded-at-once), every loaded model applies
-the reserve and the answer lists each one's in `models`.
+the reserve and the answer lists each one's in `models`. For a replica pool, the answer lists each GPU in `replicas`
+and returns `202` while any replica is pending. If a queued resize fails, the server cancels unstarted work for that
+pool and tries to restore the last reserves accepted by the whole pool. A newer accepted POST takes precedence.
+Check `vram.error` on the shown model for a refusal, including one on a secondary GPU.
 
 ## Flight recorder: `POST /v1/trace`
 
@@ -458,14 +461,21 @@ Basalt refuses settings that would leave the machine without memory, and never s
 - The automatic RAM copy leaves the adaptive swaps' free places room beside the experts, so they need no setting of
   their own. An explicit `--resident-budget-gib` within the places' own size of the RAM room gives back the coldest
   experts for them: an evicted expert with nowhere to go is not evicted at all, and the tier moves nothing.
+- With `--peer-exclusive`, the peer gets its experts before the RAM copy is built. For portable host registration,
+  the peer leaves room for page tables covering the copy, including page padding, prompt loans and swap places.
+  This estimate can be high because it counts the experts the peer will take before their placement is known.
 - On Windows and WSL2, a page-locked RAM copy plans against what the machine will pin, not only the free RAM: the automatic
   copy (no `--resident-budget-gib`) also caps its whole arena (the experts, the adaptive swaps' free places and the prompt
   path's lend region) at 45% of the machine's total RAM. When the cap holds the whole expert set and the places, the
-  lend region stays in what the cap leaves, on a single card only (with `--gpu-mode peer` or another card's experts the
-  complement and the places are pinned alone under the cap, no lend region); otherwise the hottest experts are kept up to the cap, the rest are read
+  lend region stays in what the cap leaves (for both single-card and peer starts); otherwise the hottest experts are kept up to the cap, the rest are read
   from the mapped files and there is no lend region. The start log names the bound (`page-locked complement bounded
   to ... GiB`). An explicit `--resident-budget-gib` is not lowered by that roof; it is still bounded by the free RAM
   above the reserve.
+- On a single-slot Qwen4 read whose borrowed cache slots are returning asynchronously, the next request's KV backing or
+  prompt read stops the return after the batches its worker has recorded, publishes that prefix and lends the remaining
+  mapped slots straight to the new prompt. Slots past the cache's live count after a KV shrink are dropped from the kept
+  loan, an owed loan with no read open is returned before a decode window backs its cells, and multi-slot barriers,
+  cache release or regrow and failure cleanup still wait for the whole return.
 
 ## Vision: `--vision`
 

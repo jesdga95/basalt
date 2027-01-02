@@ -461,7 +461,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                          ((uintptr_t) w_gi->data & 3u) == 0 && w_sg && w_su && w_sd &&
                          !(n == 1 && native_shexp_q6k_ok(w_sg->native_type, w_su->native_type, w_sd->native_type,
                                                          (int) N, (int) g.ffn_width()));
-    const bool dm_pair = dm && pk_ring && !glue_on && sh_pair && v_.dm_->pdev < 0 && v_.dm_->xp.empty() &&
+    const bool dm_pair = dm && pk_ring && !glue_on && sh_pair && v_.dm_->xp.empty() &&
                          v_.route_prior_ == 0.0f && v_.route_tail_skip_ == 0 && v_.hits_.routing == nullptr &&
                          v_.tile_type(l) != 0 && v_.route_done_ != nullptr &&
                          native_router_pair_plan_supported((int) N, (int) NE, (int) K, n);
@@ -483,6 +483,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                  native_router_pair_plan_supported((int) N, (int) NE, (int) K, n)) || dm_pair) {
                 if (dm_pair) {
                     pa.res = v_.dm_->res0 + l * g.n_expert; pa.n_expert = (int) g.n_expert;
+                    pa.res1 = v_.dm_->pdev >= 0 ? v_.dm_->res1 + l * g.n_expert : nullptr;
                     pa.cache_base = v_.hits_.cache_base; pa.slot_off = v_.dm_->slot_off;
                     pa.blob = (long long) v_.hits_.blob;
                     pa.dm_plan = v_.dm_->plan;

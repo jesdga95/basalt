@@ -1,0 +1,39 @@
+{
+  "submitter": "xuekaiyou3-web",
+  "date": "2026-12-28",
+  "commit": "39a0600ebc",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5070 Ti Laptop GPU",
+      "vram_gib": 12,
+      "power_w": 105,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 28.9,
+      "sm_mhz": 2625,
+      "mem_mhz": 11001
+    }
+  ],
+  "ram_gib": 31,
+  "cpu": "AMD Ryzen 9 9955HX3D, 16 cores",
+  "ram_gbps": 61.7,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 6842.8,
+  "prefill_64k_tps": 8277.5,
+  "decode_tps": 386.1,
+  "decode_conv_tps": 221.9,
+  "decode_struct_tps": 503.4,
+  "decode_prose_tps": 204.7,
+  "accept_conv_pct": 63.1,
+  "accept_struct_pct": 93.2,
+  "accept_prose_pct": 50.5,
+  "draft_len_conv": 3.0,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.4,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "Windows 11, 32GB DDR5, NVMe PLE direct I/O"
+}

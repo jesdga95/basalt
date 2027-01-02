@@ -1,5 +1,5 @@
 // tests/models/qwen4exp/kernels/kv_stream_shared_parity.cpp - GPU parity tests for cross-slot shared VRAM KV pool
-// (RAM-streamed & disk-backed INT8/FP16: hot-slot protection, single-slot eviction, solo cross-slot eviction,
+// (RAM-streamed & disk-backed INT8/FP16/NVFP4: hot-slot protection, single-slot eviction, solo cross-slot eviction,
 // padded segments, and multi-slot rewind/reset isolation).
 #include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
@@ -33,7 +33,13 @@ void fill_owner_pool(kvtest::Pools& hp, int owner, int64_t n_blocks, const k::Qs
     const size_t scales = elems / (size_t) k::KV_Q8_GROUP;
     for (int64_t b = 0; b < n_blocks; ++b) {
         const uint32_t seed = (uint32_t) (owner * 100003 + b * 97 + 17);
-        if (fmt == k::kKvInt8) {
+        if (fmt == k::kKvQ4) {
+            const size_t bytes = hp.block_plane_bytes(s);
+            for (size_t i = 0; i < bytes; ++i) {
+                hp.h_kq[(size_t) b * bytes + i] = (int8_t) ((seed + i * 7) & 255);
+                hp.h_vq[(size_t) b * bytes + i] = (int8_t) ((seed + i * 13 + 31) & 255);
+            }
+        } else if (fmt == k::kKvInt8) {
             for (size_t i = 0; i < elems; ++i) {
                 hp.h_kq[(size_t) b * elems + i] = (int8_t) (((seed + i * 7) & 0x7f) - 64);
                 hp.h_vq[(size_t) b * elems + i] = (int8_t) (((seed + i * 13 + 31) & 0x7f) - 64);
@@ -60,6 +66,11 @@ bool verify_block_in_vram(const kvtest::Pools& vram, int32_t phys_slot, const kv
         kvtest::ck(cudaMemcpy(buf.data(), d, n, cudaMemcpyDeviceToHost), w);
         return std::memcmp(buf.data(), h, n) == 0;
     };
+    if (fmt == k::kKvQ4) {
+        const size_t bytes = ref.block_plane_bytes(s);
+        return eq(vram.k_bytes() + (size_t) phys_slot * bytes, ref.h_kq + (size_t) blk * bytes, bytes, "k_q4") &&
+               eq(vram.v_bytes() + (size_t) phys_slot * bytes, ref.h_vq + (size_t) blk * bytes, bytes, "v_q4");
+    }
     if (fmt == k::kKvInt8) {
         return eq(vram.dev.k_q + (size_t) phys_slot * elems, ref.h_kq + (size_t) blk * elems, elems, "k_q") &&
                eq(vram.dev.v_q + (size_t) phys_slot * elems, ref.h_vq + (size_t) blk * elems, elems, "v_q") &&
@@ -105,6 +116,8 @@ struct SharedEnv {
             expect(k::kv_shared_bind_owner(m, o, d_pts[(size_t) o]), "bind owner");
             k::QsaSegSlot& sl = h_slots[(size_t) o];
             sl.k_pool = vram.dev.k_pool; sl.v_pool = vram.dev.v_pool;
+            sl.k_q4 = vram.dev.k_q4; sl.v_q4 = vram.dev.v_q4;
+            sl.kv_fp4 = fmt == k::kKvQ4;
             sl.k_q = vram.dev.k_q; sl.v_q = vram.dev.v_q;
             sl.k_scale = vram.dev.k_scale; sl.v_scale = vram.dev.v_scale;
             sl.page_table = d_pts[(size_t) o];
@@ -232,7 +245,11 @@ void copy_block_to_ring(kvtest::Pools& ring, int64_t rslot, const kvtest::Pools&
                         const k::QsaShapes& s, int fmt) {
     const size_t elems = (size_t) s.n_head_kv * (size_t) s.page_size * (size_t) s.head_dim;
     const size_t scales = elems / (size_t) k::KV_Q8_GROUP;
-    if (fmt == k::kKvInt8) {
+    if (fmt == k::kKvQ4) {
+        const size_t bytes = truth.block_plane_bytes(s);
+        std::memcpy(ring.h_kq + (size_t) rslot * bytes, truth.h_kq + (size_t) blk * bytes, bytes);
+        std::memcpy(ring.h_vq + (size_t) rslot * bytes, truth.h_vq + (size_t) blk * bytes, bytes);
+    } else if (fmt == k::kKvInt8) {
         std::memcpy(ring.h_kq + (size_t) rslot * elems, truth.h_kq + (size_t) blk * elems, elems);
         std::memcpy(ring.h_vq + (size_t) rslot * elems, truth.h_vq + (size_t) blk * elems, elems);
         std::memcpy(ring.h_ks + (size_t) rslot * scales, truth.h_ks + (size_t) blk * scales, scales * 2);
@@ -262,8 +279,7 @@ void test_disk_shared(int fmt, const char* label) {
     std::vector<kvtest::Pools> truth(kOwners), rings(kOwners), rings_l0(kOwners);
     const int64_t flushed[kOwners] = {192, 128, 0, 160}, valid[kOwners] = {212, 144, 36, 160};
     auto reg_ring = [&](int sid, kvtest::Pools& r, const char* w) {
-        if (fmt == k::kKvInt8) expect(disk.register_layer(sid, r.h_kq, r.h_vq, r.h_ks, r.h_vs, err), w);
-        else expect(disk.register_layer(sid, reinterpret_cast<int8_t*>(r.h_kp), reinterpret_cast<int8_t*>(r.h_vp), nullptr, nullptr, err), w);
+        expect(r.register_layer(disk, sid, err), w);
     };
     for (int o = 0; o < kOwners; ++o) {
         truth[(size_t) o].alloc(kBlocks, s, true, 0, fmt);
@@ -346,6 +362,8 @@ int main() {
     test_ram_shared(k::kKvF16, "fp16");
     test_disk_shared(k::kKvInt8, "int8");
     test_disk_shared(k::kKvF16, "fp16");
+    test_ram_shared(k::kKvQ4, "nvfp4");
+    test_disk_shared(k::kKvQ4, "nvfp4");
     if (g_fail != 0) { std::fprintf(stderr, "kv_stream_shared_parity: %d failure(s)\n", g_fail); return 1; }
     std::printf("kv_stream_shared_parity: ALL PASS\n");
     return 0;

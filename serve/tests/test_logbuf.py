@@ -173,6 +173,21 @@ class Tee(unittest.TestCase):
         self.assertFalse(tee.closed)                                                  # the stream's own attributes
 
 
+    def test_a_lost_terminal_keeps_the_lines_and_never_raises(self):
+        class Gone(io.StringIO):
+            def write(self, text):
+                raise OSError(22, "Invalid argument")
+
+            def flush(self):
+                raise OSError(22, "Invalid argument")
+
+        for stream in (Gone(), ColorStream(Gone())):
+            with self.subTest(stream=type(stream).__name__):
+                b = LogBuffer()
+                print("[server] loading the model again", file=TeeStream(stream, b, "srv"), flush=True)
+                self.assertEqual([x["msg"] for x in b.since(0)[0]], ["loading the model again"])
+
+
 class Tail(unittest.TestCase):
     def wait_for(self, b, count, timeout=5):
         end = time.time() + timeout

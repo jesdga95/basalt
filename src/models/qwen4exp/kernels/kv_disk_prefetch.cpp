@@ -27,6 +27,10 @@ inline uint32_t pf_tag_run(uint64_t tag) { return static_cast<uint32_t>(tag & 0x
 }  // namespace
 
 bool KvDiskBacking::init_prefetch(std::string& err) {
+    if (fmt_ == kKvQ4) {   // NVFP4 carries its scales inline: no INT8 key cache, no prefetch pipeline
+        pf_cap_ = 0;
+        return true;
+    }
     pf_cap_ = std::min<int64_t>(staging_blocks_, kKvDiskMaxPrefetchBlocks);
     const size_t pf_blk_bytes = (size_t) pf_cap_ * sizeof(int32_t);
     {
