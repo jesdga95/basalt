@@ -473,6 +473,8 @@ void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::
 uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter, int rows = kRows,
                       bool kv_host_vmm = false, int kv_stage_slots = -1,
                       bool text_split = false, bool split = false);
+/// Device-staged batch segment descriptor bytes allocated on single-GPU multi-slot starts.
+uint64_t batch_dev_bytes(const Geometry& g, bool drafter, int sessions = basalt::kernels::kWindowSegsMax);
 /// A session's fixed region of the pool, mapped while it holds a conversation: its logits and the head's padded rows, then
 /// with the drafter (`drafter`) its rings (pool_draft_rings).
 uint64_t pool_fixed_bytes(const Geometry& g, bool drafter, int rows = kRows);

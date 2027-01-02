@@ -219,6 +219,46 @@ int main(int argc, char** argv) {
             next[i] = rows[i][last], next[j] = rows[j][last];
         }
     }
+    // Single-GPU graph reuse: keep total rows (24, spanning row 16) and group widths (rg_win=4, rg_glob=4) fixed
+    // across 8 stages (> kStage=4, wrapping the pinned staging ring twice) while shifting both slot membership/order
+    // and the segment boundary across row 16 on the same captured graph.
+    if (!split) {
+        struct Stage { int slots[3]; int lens[3]; };
+        const Stage stages[8] = {
+            // Each first chunk needs five groups, keeping both group-count buckets at eight.
+            {{0, 1, 2}, {10, 10, 4}}, {{1, 2, 3}, {11, 6, 7}},
+            {{2, 3, 0}, {9, 8, 7}},   {{3, 0, 1}, {11, 8, 5}},
+            {{0, 2, 3}, {9, 10, 5}},  {{3, 1, 0}, {6, 12, 6}},
+            {{1, 3, 2}, {10, 9, 5}},  {{2, 0, 1}, {7, 11, 6}},
+        };
+        bool all_match = true;
+        for (int st = 0; st < 8; ++st) {
+            model::ModelSession* sub[3] = {};
+            model::DecodeRequest req_b[3] = {}, req_t[3] = {};
+            int32_t tok[3][16] = {}, out_b[3][16] = {}, out_t[3][16] = {};
+            for (int k = 0; k < 3; ++k) {
+                const int sl = stages[st].slots[k], len = stages[st].lens[k];
+                sub[k] = s[(size_t) sl];
+                tok[k][0] = next[sl];
+                for (int r = 1; r < len; ++r) tok[k][r] = (r & 1) ? 323 : 290;
+                req_b[k].tokens = tok[k], req_b[k].n_tokens = len, req_b[k].pos = pos[sl], req_b[k].row_tokens = out_b[k];
+                req_t[k].tokens = tok[k], req_t[k].n_tokens = len, req_t[k].pos = pos[kSlots + sl], req_t[k].row_tokens = out_t[k];
+            }
+            need(sub[0]->decode_batch(sub, req_b, 3), "reused-graph row-16 stage");
+            for (int k = 0; k < 3; ++k) {
+                const int sl = stages[st].slots[k], tw = kSlots + sl, len = stages[st].lens[k], last = len - 1;
+                need(s[(size_t) tw]->decode_window(req_t[k]), "reused-graph twin");
+                all_match = all_match && std::memcmp(out_b[k], out_t[k], (size_t) len * sizeof(int32_t)) == 0;
+                float lp_b[kernels::kLogprobStride] = {}, lp_t[kernels::kLogprobStride] = {};
+                need(s[(size_t) sl]->row_logprobs(last, 1, out_b[k] + last, 0, lp_b), "reused-graph logprob");
+                need(s[(size_t) tw]->row_logprobs(last, 1, out_t[k] + last, 0, lp_t), "reused-graph twin logprob");
+                all_match = all_match && lp_b[0] == lp_t[0];
+                next[sl] = out_b[k][last], next[tw] = out_t[k][last];
+                pos[sl] += len, pos[tw] += len;
+            }
+        }
+        check(all_match, "reused 24-row graph matches solo twins across 8 ring-wrapping stages with shifting slots and row-16 boundaries");
+    }
     // Borrowed single-GPU batch logits lifetime: A+B lets A read copy_logits immediately, then staging B+C on the
     // same shared storage advances blog_gen so A's stale reads fail cleanly while B's stay exact.
     if (!split) {
