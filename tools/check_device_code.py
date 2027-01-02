@@ -3,6 +3,8 @@
 
     python3 tools/check_device_code.py BUILD_DIR [--list N]
 
+Each CUDA object must contain all native images requested by its own Ninja compile flags.
+
 A clean build waits for its CUDA files, and a CUDA file compiles for as long as it has machine code: about 15 CPU-seconds a
 megabyte, more for a kernel that is one large function. So the machine code is what this counts, from the finished objects:
 the same on every machine and with a compiler cache, which seconds are not. KERNEL_KB bounds one kernel, OBJECT_KB one
@@ -112,14 +114,38 @@ def over_limits(code):
     return bad
 
 
+def cuda_targets(ninja):
+    """Native images requested by each CUDA compilation edge, including source-specific peer flags."""
+    targets = {}
+    for obj, block in re.findall(r"^build (\S+\.cu\.(?:o|obj)):[^\n]*((?:\n  [^\n]*)*)", ninja, re.M):
+        if "/tests/" in obj:
+            continue
+        flags = re.search(r"^  FLAGS = (.*)$", block, re.M)
+        # CMake emits code=[compute_N,sm_N] or code=[sm_Na]. Peer images use code=sm_N.
+        codes = re.findall(r"\bcode=(\[[^]]+\]|sm_\w+)", flags[1] if flags else "")
+        targets[obj] = {arch for code in codes for arch in re.findall(r"\bsm_\w+", code)}
+    return targets
+
+
+def coverage_error(obj, expected, actual):
+    if not actual:   # cuobjdump explicitly identified a host-only input
+        return None
+    if not expected:
+        return f"{obj}: no native CUDA target found in Ninja FLAGS"
+    missing = expected - actual
+    if missing:
+        return f"{obj}: missing native images {', '.join(sorted(missing))} (found {', '.join(sorted(actual))})"
+    return None
+
+
 def main():
     args = sys.argv[1:]
     show = int(args[args.index("--list") + 1]) if "--list" in args else 0
     build = pathlib.Path(args[0]).resolve()
     ninja = (build / "build.ninja").read_text(errors="replace")
-    # the default build's objects: the tests' own kernels are not in it
-    objs = sorted({m for m in re.findall(r"^build (\S+\.cu\.(?:o|obj)):", ninja, re.M)
-                   if "/tests/" not in m and (build / m).exists()})
+    expected = cuda_targets(ninja)
+    objs = sorted(obj for obj in expected if (build / obj).exists())
+    errors = []
     cuobjdump = shutil.which("cuobjdump")
     if not cuobjdump or not objs:
         sys.exit("no cuobjdump on PATH" if not cuobjdump else f"no CUDA objects in {build}")
@@ -127,9 +153,14 @@ def main():
         results = pool.map(lambda o: device_code(cuobjdump, build / o), objs)
         code, archs = {}, set()
         for obj, (kernels, targets) in zip(objs, results):
+            error = coverage_error(obj, expected[obj], targets)
+            if error:
+                errors.append(error)
             code[obj] = kernels
             archs.update(targets)
     total = sum(sum(k.values()) for k in code.values())
+    if errors:
+        sys.exit("\n".join(["CUDA architecture coverage failed:", *errors]))
     if not total:
         sys.exit(f"no machine code in {len(objs)} CUDA objects under {build}")
     if show:
