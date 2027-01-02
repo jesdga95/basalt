@@ -320,6 +320,11 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess)
         return {model::Status::Error, "mistral5: the prompt failed at the final sync: " + core::cuda_error_text(e)};
     if (m_.experts()->failed(err)) return {model::Status::Error, err};
+    constexpr int64_t kLongRead = 1024;
+    if (r.pos != read_end_) read_rows_ = 0;
+    if (read_rows_ < kLongRead && read_rows_ + done >= kLongRead) m_.note_long_read();
+    read_rows_ += done;
+    read_end_ = r.pos + done;
     if (done == r.n_tokens) {
         stale_ = false;
         cells_valid_ = r.pos + done;

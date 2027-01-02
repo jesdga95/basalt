@@ -8,6 +8,14 @@ namespace {
 constexpr uint64_t kModuleRoom = 256ull << 20;
 // The tier's admission constants and kLayerSlotWeights live in pack.hpp so ExpertTier and TpExpertStore share them.
 
+bool hot_swap() {
+    static const bool on = [] {
+        const char* value = std::getenv("BASALT_MISTRAL5_HOT_SWAP");
+        return !value || std::strcmp(value, "0") != 0;
+    }();
+    return on;
+}
+
 bool automatic_placement(const model::LoadRequest& req) {
     return automatic_vram_placement(req.expert_cache, req.diag_tier_frozen, req.diag_tier_vram, req.diag_tier_ram);
 }
@@ -31,6 +39,10 @@ bool vmm_lazy_ok(const model::LoadRequest& req) {
 }
 
 }  // namespace
+
+void Mistral5Model::note_long_read() {
+    if (hot_swap() && tier_) tier_->soften_use();
+}
 
 int verify_window_rows(const model::LoadRequest& req, int drafts) {
     // A single slot drafting kMaxDrafts verifies kSoloRows rows on one card, on a tensor pair and beside a peer alike.

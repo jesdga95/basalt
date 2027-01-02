@@ -589,6 +589,7 @@ private:
     float* lp_ = nullptr;
     float* tap_ = nullptr;                   // [w_.R][E] the last window's rows' final normed states
     float* h_last_ = nullptr;                // [E] the previous state, immediately before tap_
+    int64_t read_end_ = -1, read_rows_ = 0;  // where the last prompt piece ended and how many consecutive rows were read
     int64_t win_pos_ = 0;                    // the last window's first position and rows (0 rows: settled)
     int win_rows_ = 0;
     bool win_inplace_ = false;   // the window's one row updated the kept states in place: settle has nothing to copy

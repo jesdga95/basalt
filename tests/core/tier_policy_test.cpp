@@ -522,6 +522,52 @@ int main() {
         CHECK(!spill_uses_promote_gate(true, 0, 256, 2, true));
     }
 
+    // A sudden miss after a perfect hit rate must wait for enough nonempty windows, then subside.
+    {
+        MissDrift d;
+        for (int i = 0; i < MissDrift::kSettle - 2; ++i) d.observe(0, 20);
+        d.observe(1, 20);
+        CHECK(d.now > d.usual && !d.drifting());
+        d.observe(0, 0);
+        CHECK(!d.drifting());
+        d.observe(0, 20);
+        CHECK(d.drifting());
+        for (int i = 0; i < MissDrift::kSettle; ++i) d.observe(0, 20);
+        CHECK(!d.drifting());
+    }
+
+    // A layer's misses against its usual rate, including empty windows and a downward shift.
+    {
+        MissDrift d;
+        d.observe(0, 0);
+        CHECK(d.windows == 0 && d.now == 0.0f && d.usual == 0.0f);
+        for (int i = 0; i < MissDrift::kSettle - 1; ++i) {
+            d.observe(5, 20);
+            CHECK(!d.drifting());
+        }
+        CHECK(d.now == 0.25f && d.usual == 0.25f);
+        const MissDrift before = d;
+        d.observe(0, 0);
+        CHECK(d.windows == before.windows && d.now == before.now && d.usual == before.usual);
+        d.observe(5, 20);
+        CHECK(d.windows == MissDrift::kSettle);
+        CHECK(!d.drifting());
+        for (int i = 0; i < 1500; ++i) {
+            d.observe(5, 20);
+            CHECK(!d.drifting());
+        }
+        int up = 0;
+        for (int i = 0; i < 40; ++i) {
+            d.observe(10, 20);
+            up += d.drifting();
+        }
+        CHECK(up >= 35);
+        for (int i = 0; i < 2000; ++i) d.observe(10, 20);
+        CHECK(!d.drifting());
+        d.observe(2, 20);
+        CHECK(!d.drifting());
+    }
+
     // victims by use: the counts saturate and halve once per period however the tokens come in windows; fewer lookups give
     // way first, the one used longest ago among equals
     {

@@ -705,6 +705,8 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
         }
     }
     if (s_.admit_uses > 0) uses_.assign((size_t) n_layers_ * n_expert_, 0);
+    if (s_.adaptive_admission && s_.admit_uses > 0 && s_.admit_margin > 0 && !looks_.empty())
+        drift_.assign((size_t) n_layers_, {});
     if (!s_.shared_pool) {
         uint64_t resident_bytes = 0;
         for (int l = 0; l < n_layers_; ++l) resident_bytes += held_bytes(l);

@@ -38,6 +38,8 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <iterator>
 
 namespace basalt::models::mistral5 {
@@ -535,6 +537,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;
+    s.adaptive_admission = hot_swap();
     s.lead_copies = true;
     s.shared_ram_ok = true;  // pool replicas may share one canonical RAM expert region (ExpertTier gates it)
     if (layers == (int) std::size(kLayerSlotWeights) || layers == (int) std::size(kLayerSlotWeights) - 1)   // the drafter's block last

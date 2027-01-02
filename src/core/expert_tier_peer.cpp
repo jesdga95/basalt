@@ -236,8 +236,9 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
     const size_t base = (size_t) layer * n_expert_;
     // Fill dead startup peer slots (best_looks == 0) at normal admit_margin, but on compact peer tiers require
     // +1 extra look margin before evicting an already-warm peer home over a slower peer PCIe link.
-    const int peer_margin = s_.admit_margin + (exact_peer && best_looks > 0 ? 1 : 0);
-    if (s_.admit_margin > 0 && vram_by_use() && (int) looks_[base + e] < (int) best_looks + peer_margin)
+    const int margin = effective_admit_margin(layer);
+    const int peer_margin = margin + (exact_peer && best_looks > 0 ? 1 : 0);
+    if (margin > 0 && vram_by_use() && (int) looks_[base + e] < (int) best_looks + peer_margin)
         return false;
     uint64_t on_main = ~0ull;
     const int32_t main_slot = oldest_slot(layer, /*homes_too=*/true, on_main, need);
@@ -246,7 +247,7 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
     const int32_t main_owner = has_main ? owner_[(size_t) main_slot] : -1;
     const uint16_t main_looks = (main_owner >= 0 && vram_by_use()) ? looks_[base + main_owner] : 0;
     const bool main_can_admit =
-        has_main && !(s_.admit_margin > 0 && vram_by_use() && (int) looks_[base + e] < (int) main_looks + s_.admit_margin);
+        has_main && !(margin > 0 && vram_by_use() && (int) looks_[base + e] < (int) main_looks + margin);
     if (!exact_peer || main_can_admit) {
         // Keep hot experts on the faster main card (L1) unless bandwidth- and load-aware policy prefers the peer.
         // On compact peer tiers, when main cannot admit (main's victims are all too warm), still allow L2 overflow

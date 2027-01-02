@@ -200,6 +200,10 @@ void ExpertTier::forget_use() {
     peer_gate_.reset();
 }
 
+void ExpertTier::soften_use() {
+    for (uint16_t& u : looks_) u >>= 1;
+}
+
 bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err) {
     drain_direct_pending();
     if (k < 0 || k > kMaxK || (!logical_res_.empty() && k > kStageSlots + overflow_slots_)) {
@@ -213,6 +217,7 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
     if (reads_.is_open() && !direct_vram_ssd_ && !visit_reads_ && !read_misses(layer, ids, k, lk.reading, err)) return false;
     if (direct_vram_ssd_ || visit_reads_) std::fill(lk.reading, lk.reading + k, false);
     int n_main_hits = 0, n_peer_hits = 0;
+    int missed = 0, active = 0;
     for (int i = 0; i < k; ++i) {
         const int e = ids[i];
         lk.experts[i] = e;
@@ -228,6 +233,7 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
             return false;
         }
         const size_t idx = (size_t) layer * n_expert_ + e;
+        ++active;
         stamp_[idx] = now;
         map_.note(layer, e);
         if (!profile_looks_.empty()) ++profile_looks_[idx];
@@ -254,8 +260,10 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
             ++(file ? file_hits_ : ram_hits_);
             last_miss_[idx] = token_ + 1;
             ++cpu_;
+            ++missed;
         }
     }
+    if (!drift_.empty()) drift_[(size_t) layer].observe(missed, active);
     if (!ema_main_.empty()) {
         const uint32_t obs = ++ema_obs_[(size_t) layer];
         const float alpha = 1.0f / (float) std::min<uint32_t>(obs, 16u);

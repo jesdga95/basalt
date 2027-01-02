@@ -398,19 +398,21 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     const double link0 = (size_t) layer < rates_.size() ? rates_[(size_t) layer].link0 : 1.0;
     const double link1 = (size_t) layer < rates_.size() ? rates_[(size_t) layer].link1 : 1.0;
     int far = (pc && pc->armed()) ? std::min(core::policy::adaptive_peer_bus_count(left, link0, link1), pc->scratch_free()) : 0;
-    const auto earns_slot = [&](int i) -> bool {
-        if (s_.admit_uses > 0 && !lk.again[i]) return false;
-        if (s_.admit_margin > 0 && vram_by_use()) {
+    enum class Admission { earned, ineligible, below_margin };
+    const int margin = effective_admit_margin(layer);
+    const auto earns_slot = [&](int i) {
+        if (s_.admit_uses > 0 && !lk.again[i]) return Admission::ineligible;
+        if (margin > 0 && vram_by_use()) {
             uint64_t best = 0;
             const uint64_t need = blob_bytes_at(layer, lk.experts[i]);
             const int32_t vs = oldest_slot(layer, /*homes_too=*/false, best, need);
-            if (vs < 0 || best == tick_) return false;
+            if (vs < 0 || best == tick_) return Admission::ineligible;
             const int32_t vo = owner_[(size_t) vs];
             const int lv = vo >= 0 ? looks_[(size_t) layer * n_expert_ + vo] : 0;
             // Only protect warm slots (lv > 0): untouched slots after prompt/clear_looks() must warm immediately.
-            if (lv > 0 && (int) looks_[(size_t) layer * n_expert_ + lk.experts[i]] < lv + s_.admit_margin) return false;
+            if (lv > 0 && looks_[(size_t) layer * n_expert_ + lk.experts[i]] < lv + margin) return Admission::below_margin;
         }
-        return true;
+        return Admission::earned;
     };
     // Pick eligible RAM misses to fetch over PCIe. Prioritize experts shared by more tokens (one PCIe transfer serves
     // all of them on the GPU), then misses that earn a permanent VRAM slot; on mixed-rate v8 layers where CPU compute
@@ -432,7 +434,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         if (lk.dev[i] || lk.peer[i] || !eligible(i) || warmed(i)) continue;   // pinned sources only
         order[n_ord++] = i;
         if (per_exp) {
-            ord_earns[i] = use_scratch && protect_lru && !defer_home_promo && earns_slot(i);
+            ord_earns[i] = use_scratch && protect_lru && !defer_home_promo && earns_slot(i) == Admission::earned;
             ord_bytes[i] = blob_bytes_at(layer, lk.experts[i]);
         }
     }
@@ -468,17 +470,15 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         const int i = order[idx];
         --left;
         const uint64_t e_bytes = blob_bytes_at(layer, lk.experts[i]);
-        const bool admit = !use_scratch
-                               ? true
-                               : (defer_home_promo
-                                      ? false
-                                      : (single_miss_scratch ? (lk.again[i] && earns_slot(i))
-                                                             : (!protect_lru || earns_slot(i))));
+        const bool gate = use_scratch && !defer_home_promo;
+        const bool check_slot = gate && (single_miss_scratch ? lk.again[i] : protect_lru);
+        const Admission admission = check_slot ? earns_slot(i) : Admission::ineligible;
+        const bool admit = !use_scratch || (gate && (check_slot ? admission == Admission::earned : !single_miss_scratch));
         if (far > 0 && pc->scratch_fits(e_bytes)) {
             // A read-ahead miss can use peer scratch on its first visit. Only pay for a second transfer
             // to the main card after the expert has earned a slot.
             bool claimed = false;
-            if (admit && (!warm || earns_slot(i))) {
+            if (admit && (!warm || (check_slot ? admission : earns_slot(i)) == Admission::earned)) {
                 const int32_t slot = claim(layer, lk.experts[i], lk.host[i], copy_stream_, false, false, /*later=*/true);
                 if (slot < 0 && !use_scratch) continue;
                 claimed = slot >= 0;
@@ -501,7 +501,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                     const size_t base = (size_t) layer * n_expert_;
                     const int32_t vo = owner_[(size_t) vs];
                     const uint16_t lv = (vo >= 0 && vram_by_use()) ? looks_[base + vo] : 0;
-                    if (!(s_.admit_margin > 0 && vram_by_use() && (int) looks_[base + lk.experts[i]] < (int) lv + s_.admit_margin)) {
+                    if (!(margin > 0 && vram_by_use() && (int) looks_[base + lk.experts[i]] < (int) lv + margin)) {
                         slot = claim(layer, lk.experts[i], lk.host[i], fetch_stream_, /*homes_too=*/false, /*whole=*/true, /*later=*/false);
                         direct_ext = slot >= 0;
                     }
@@ -546,6 +546,9 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                 continue;
             }
         }
+        // Scratch served this miss and promote() will skip it. Keep its earned uses for the next miss.
+        if (!drift_.empty() && admission == Admission::below_margin)
+            uses_[(size_t) layer * n_expert_ + lk.experts[i]] = (uint16_t) s_.admit_uses;
         lk.fetched[i] = true;
         --cpu_;
         ++fetched_;

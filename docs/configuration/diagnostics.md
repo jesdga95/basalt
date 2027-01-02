@@ -243,6 +243,7 @@ Pass `--log-colors {auto,on,off}` (CLI or config) or set `BASALT_LOG_COLORS` (`a
 | `BASALT_I8_RASTER` | The int8 prompt GEMM's raster group in token tiles: `0` tokens fastest, N that many tiles a group. Unset: tokens fastest below 64 MB of L2, 4 tiles above. |
 | `BASALT_QSA_UNION_CAP` | Qwen4-35B-A3B and Flash-Next prompt reads: cap of the sparse-attention union kernel in blocks, 1 up to its limit. For sweeps; the output is deterministic for a cap. |
 | `BASALT_QSA_DUMP` | Path: append each prompt chunk's sparse-attention selection to this file, to compare with another implementation. |
+| `BASALT_MISTRAL5_HOT_SWAP` | `0`: keep Mistral 5's fixed expert admission. Unset: retry misses turned away by the margin, lower it by one while a layer misses more than usual, and halve lookup counts once per continuous read of at least 1,024 new tokens. |
 | `BASALT_EXP_DRAFT_COST` | `1`: batch rounds price their draft rows in the draft cost model. An experiment switch. |
 
 Build-time variables (`BASALT_MODELS` and the other CMake options) are in [building](../building.md).

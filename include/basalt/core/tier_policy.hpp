@@ -73,6 +73,25 @@ inline bool yields_before(uint16_t looks_a, uint64_t stamp_a, uint16_t looks_b, 
     return looks_a != looks_b ? looks_a < looks_b : stamp_a < stamp_b;
 }
 
+/// A layer's recent miss rate against its usual rate. A rise after settling calls for easier admission.
+struct MissDrift {
+    static constexpr int kSettle = 256;
+    float now = 0, usual = 0;
+    int windows = 0;
+    void observe(int misses, int lookups) {
+        if (lookups <= 0) return;
+        const float rate = (float) misses / (float) lookups;
+        if (windows == 0) {
+            now = usual = rate;
+        } else {
+            now += (rate - now) / 16.0f;
+            usual += (rate - usual) / 256.0f;
+        }
+        if (windows < kSettle) ++windows;
+    }
+    bool drifting() const { return windows >= kSettle && now > usual * 1.1f; }
+};
+
 /// `last` is the token + 1 of the previous miss of an expert (0 = never); true when it falls within `window` tokens.
 inline bool repeat_miss(uint64_t last, uint64_t token, int window) {
     return last != 0 && token + 1 - last <= (uint64_t) window;

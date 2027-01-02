@@ -194,6 +194,8 @@ public:
     void begin_token(int n_tokens = 1);
     /// At prompt start, reset lookup counts for both tiers while keeping placements and recency stamps.
     void forget_use();
+    /// Age the lookup counts after a long prompt so that the slots yield sooner to new experts.
+    void soften_use();
     /// Land queued copies, stamp and count picks, and start file reads unless visit_reads(). A dropped id
     /// (-1 with route_tail_skip) has no source or stamp and skips fetch, promotion and CPU work.
     bool lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err);
@@ -379,6 +381,7 @@ public:
     void note_resident_routes(const std::vector<uint32_t>& pairs) { map_.add(pairs); }
     /// The routed experts so far: hits of the main card's slots, those plus the CPU's, a bus copy's or the second card's.
     int64_t hits() const { return hits_; }
+    int64_t promoted() const { return promoted_; }
     int64_t lookups() const { return hits_ + cpu_; }
     int64_t offloaded() const { return fetched_ + peer_hits_; }
     /// Of `offloaded`, the lookups whose expert a second card held; the rest are bus copies.
