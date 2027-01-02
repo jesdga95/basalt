@@ -2,6 +2,7 @@
 // leaving a card go to.
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/ram_classes.hpp"
+#include "basalt/core/ram_pool.hpp"
 #include "basalt/log.hpp"
 
 #include <algorithm>
@@ -16,13 +17,19 @@ namespace basalt::core {
 // a place that changes experts has no state to update, and reads, copies and lookups all find an expert at one address.
 uint8_t* ExpertTier::place_ptr(int layer, int place, int e) const {
     const uint64_t slack = core::policy::place_slack(homes_);
-    uint64_t off = has_place_off(layer) ? place_off_[(size_t) layer][(size_t) place]
-                                        : (uint64_t) place * (s_.layers[(size_t) layer].blob_bytes + slack);
+    int span = layer;
+    if (ram_pool_.on()) {
+        span = ram_pool_.at(place).span;
+        place = ram_pool_.at(place).index;
+    }
+    uint64_t off = has_place_off(span) ? place_off_[(size_t) span][(size_t) place]
+                                       : (uint64_t) place * (s_.layers[(size_t) span].blob_bytes + slack);
     if (slack > 0 && e >= 0) off += core::policy::place_shift(blob_off_at(layer, e), off);
-    return ram_[(size_t) layer] + (size_t) off;
+    return ram_[(size_t) span] + (size_t) off;
 }
 
 uint64_t ExpertTier::place_cap(int layer, int place) const {
+    if (ram_pool_.on()) return ram_pool_.at(place).cap;
     if (!has_place_off(layer)) return s_.layers[(size_t) layer].blob_bytes;
     const std::vector<uint64_t>& off = place_off_[(size_t) layer];
     return off[(size_t) place + 1] - off[(size_t) place] - core::policy::place_slack(homes_);
@@ -75,7 +82,89 @@ int32_t ExpertTier::take_place(int layer, uint64_t bytes) {
     return p;
 }
 
+void ExpertTier::open_ram_pool() {
+    if (!s_.pool_ram || frozen() || homes_.file == 0 || cover_ <= 0 || !reads_.is_open() || direct_vram_ssd_ ||
+        visit_reads_ || shared_held_ || looks_.empty())
+        return;
+    std::vector<core::policy::RamPool::Place> places;
+    std::vector<int32_t> first((size_t) n_layers_);   // [layer] the number of its span's first place
+    for (int l = 0; l < n_layers_; ++l) {
+        first[(size_t) l] = (int32_t) places.size();
+        const int n = has_place_off(l) ? (int) place_off_[(size_t) l].size() - 1 : cover_ + (ram_moves() ? 1 : 0);
+        for (int i = 0; i < n; ++i) places.push_back({l, i, place_cap(l, i), cuda_pinned(l)});
+    }
+    basalt::log::info(s_.area.c_str(), "RAM expert tier: %d layers share %zu places", n_layers_, places.size());
+    ram_pool_.open(n_layers_, n_expert_, std::move(places));
+    for (int l = 0; l < n_layers_; ++l) {
+        for (int e = 0; e < n_expert_; ++e)
+            if (pinned(l, e)) set_ram(l, e, first[(size_t) l] + ram_idx_[(size_t) l * n_expert_ + e]);
+        for (int32_t& p : free_places_[(size_t) l]) p += first[(size_t) l];
+    }
+    ram_pool_.set_floors(s_.top_k);
+}
+
+void ExpertTier::set_ram(int layer, int e, int32_t place) {
+    ram_idx_[(size_t) layer * n_expert_ + e] = place;
+    if (ram_pool_.on()) ram_pool_.own(place, layer, e);
+}
+
+int32_t ExpertTier::drop_ram(int layer, int e) {
+    const int32_t place = std::exchange(ram_idx_[(size_t) layer * n_expert_ + e], -1);
+    if (ram_pool_.on() && place >= 0) ram_pool_.vacate(place);
+    return place;
+}
+
+int32_t ExpertTier::take_pool_place(int layer, uint64_t need) {
+    const int32_t place = ram_pool_.victim(layer, need, cuda_pinned(layer), stamp_.data(), looks_.data(), tick_,
+                                           core::policy::recent_look_span(n_layers_));
+    if (place < 0) return -1;
+    const int32_t out = ram_pool_.owner(place);
+    return drop_ram(out / n_expert_, out % n_expert_);
+}
+
+int32_t ExpertTier::hold_ram(int layer, int e) {
+    if (!ram_pool_.on()) return -1;
+    const int32_t place = ram_idx_[(size_t) layer * n_expert_ + e];
+    ram_pool_.hold(place);
+    return place;
+}
+
+void ExpertTier::hold_upload(int layer, int e, const core::PeerExperts* peer, cudaEvent_t done) {
+    if (const int32_t place = hold_ram(layer, e); place >= 0) uploads_.push_back({place, peer, done});
+}
+
+void ExpertTier::release_uploads() {
+    std::erase_if(uploads_, [&](const Upload& u) {
+        if (u.peer ? u.peer->fetch_busy() : cudaEventQuery(u.done) != cudaSuccess) return false;
+        ram_pool_.release(u.place);
+        return true;
+    });
+}
+
+void ExpertTier::init_shared_ram_classes() {
+    ram_class_caps_.clear();
+    std::vector<std::pair<uint64_t, uint64_t>> sizes;
+    for (int l = 0; l < n_layers_; ++l) {
+        const uint64_t blob = s_.layers[(size_t) l].blob_bytes;
+        if (!has_per_expert(l) || blob == 0) continue;
+        sizes.push_back({blob, 0});
+        for (int e = 0; e < n_expert_; ++e) sizes.push_back({blob_bytes_at(l, e), 1});
+    }
+    const std::vector<uint64_t> caps = core::policy::least_waste_classes(std::move(sizes), core::policy::kSpillRamClasses);
+    if (caps.size() < 2) return;
+    ram_class_caps_.assign((size_t) n_layers_, {});
+    for (int l = 0; l < n_layers_; ++l) {
+        const uint64_t blob = s_.layers[(size_t) l].blob_bytes;
+        if (!has_per_expert(l) || blob == 0) continue;
+        ram_class_caps_[(size_t) l].assign(caps.begin(), std::lower_bound(caps.begin(), caps.end(), blob) + 1);
+    }
+}
+
 void ExpertTier::init_ram_classes() {
+    if (s_.pool_ram && !frozen()) {
+        init_shared_ram_classes();
+        return;
+    }
     ram_class_caps_.assign((size_t) n_layers_, {});
     bool any = false;
     for (int l = 0; l < n_layers_; ++l) {
@@ -154,6 +243,7 @@ uint64_t ExpertTier::max_home_place_cap(int layer) const {
     for (const int32_t p : free_places_[(size_t) layer]) best = std::max(best, place_cap(layer, p));
     if ((size_t) layer < vacant_ram_.size())
         for (const int32_t p : vacant_ram_[(size_t) layer]) best = std::max(best, place_cap(layer, p));
+    if (ram_pool_.on()) return std::max(best, ram_pool_.widest(layer, cuda_pinned(layer)));
     const uint64_t widest = ram_class_caps_[(size_t) layer].back();
     for (int v = 0; v < n_expert_ && best < widest; ++v) {
         const int32_t p = ram_idx_[(size_t) layer * n_expert_ + v];
@@ -176,13 +266,19 @@ int32_t ExpertTier::take_home_place(int layer, int incoming_e, uint64_t need_byt
     if ((size_t) layer < vacant_ram_.size())
         if (const int32_t p = take(vacant_ram_[(size_t) layer]); p >= 0) return p;
     // The file still holds the victim. Protect the incoming copy and any other active readers.
+    if (ram_pool_.on()) {
+        const int32_t source = hold_ram(layer, incoming_e);
+        const int32_t place = take_pool_place(layer, need_bytes);
+        ram_pool_.release(source);
+        return place;
+    }
     const size_t base = (size_t) layer * n_expert_;
     const std::vector<uint64_t>& used = visit_reads_ ? visited_ : stamp_;
     const auto evictable = [&](int v) { return v != incoming_e && ram_evictable(layer, v); };
     const int best = core::policy::pick_fitting_victim_by_use(
         &ram_idx_[base], &used[base], ram_looks(base), n_expert_, tick_, core::policy::recent_look_span(n_layers_),
         need_bytes, cap_of, evictable);
-    return best < 0 ? -1 : std::exchange(ram_idx_[base + best], -1);
+    return best < 0 ? -1 : drop_ram(layer, best);
 }
 
 std::vector<uint64_t> ExpertTier::swap_sizes(int layer) const {

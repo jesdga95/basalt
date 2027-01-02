@@ -56,6 +56,8 @@ What it changes depends on the model:
   rate the driver reports instead of a probe, the prompt split's stage cut is not retuned, and the elastic KV plans from the
   free VRAM at startup.
 - Mistral 5 skips temporary decode copies because each layer becomes available when its transfers finish.
+- DeepSeek V4.1 with experts in the file: a read takes a RAM place from its own layer, not from any layer, because which
+  places are free to take depends on when copies finish.
 - Other models: no further effect.
 
 Limits:

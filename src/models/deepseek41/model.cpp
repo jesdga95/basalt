@@ -301,6 +301,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
         return layer.expert_gu_type.empty() && compact_iq(layer.gu_type) && compact_iq(layer.d_type);
     }));
     s.inline_file_reads = s.fetch_spill_hits && !all_stq && !core::current_device_integrated();
+    s.pool_ram = !tiers_.reproducible;   // which places are free to take depends on when copies finish
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;

@@ -131,20 +131,21 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
         std::memcpy(st, src, (size_t) bytes);
         dma_src = st;
     }
+    const int32_t held = need_stage ? -1 : hold_ram(layer, e);
     const int ev = free_events_.back();
     free_events_.pop_back();
     ++promoted_;
     if (home) ++promoted_home_;
     ++claims_;
     if (later) {
-        Queued q{{layer, e, slot, ev, home ? o : -1, place, stage}, dst, dma_src, home_to, bytes, home_bytes};
+        Queued q{{layer, e, slot, ev, home ? o : -1, place, stage, held}, dst, dma_src, home_to, bytes, home_bytes};
         queue_.push_back(q);
         return slot;
     }
     if (home) pieces(home_to, dst, home_bytes, cudaMemcpyDeviceToHost);   // first: the stream keeps the order
     pieces(dst, dma_src, bytes, cudaMemcpyHostToDevice);
     if (ce == cudaSuccess) ce = cudaEventRecord(events_[(size_t) ev], stream);
-    pending_.push_back({layer, e, slot, ev, home ? o : -1, place, stage});
+    pending_.push_back({layer, e, slot, ev, home ? o : -1, place, stage, held});
     if (ce == cudaSuccess) return slot;
     // Refused: the caller keeps the expert on the CPU, and land_all() frees the claim without publishing it.
     basalt::log::error(s_.area.c_str(), "tier claim layer %d expert %d: %s", layer, e, cudaGetErrorString(ce));
@@ -358,7 +359,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     // with the RAM tier caching the file the bus stays with the reads and the promotions unless fetch_spill_hits
     // can stage ready RAM hits into fetch scratch or copy slots
     if (spilling && (!s_.fetch_spill_hits || !use_scratch)) return 0;
-    int np = 0, nf = 0;
+    int np = 0, nf = 0, n_read = 0;   // of nf, n_read wait for the file
     // Without scratch a fetch needs a permanent slot. The read-ahead path chooses those fetches by use,
     // including first misses. With scratch even a miss that cannot take a slot can cross the bus.
     const auto warmed = [&](int i) {
@@ -369,8 +370,11 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         return !lk.dropped[i] && !lk.reading[i] && pinned(layer, lk.experts[i]) && cuda_pinned(layer) &&
                (warm || use_scratch || s_.admit_uses == 0 || lk.again[i]);
     };
-    for (int i = 0; i < lk.k; ++i)
-        if (!lk.dev[i] && !lk.peer[i] && !lk.dropped[i] && !warmed(i)) ++(eligible(i) ? np : nf);
+    for (int i = 0; i < lk.k; ++i) {
+        if (lk.dev[i] || lk.peer[i] || lk.dropped[i] || warmed(i)) continue;
+        ++(eligible(i) ? np : nf);
+        n_read += lk.reading[i];
+    }
     // Learn the PCIe-bus vs. CPU split dynamically in both single-link (one/split) and dual-link (peer) modes so the
     // machine's real PCIe bandwidth(s) and CPU memory throughput stay balanced across narrow and wide windows.
     const int win_tok = window_tokens_.load(std::memory_order_relaxed);
@@ -389,11 +393,16 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         const bool probe = np > 0 && np + nf >= 2 && (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & 7u) == 0;
         const auto split = core::policy::cold_bus_split(np, nf, share, probe);
         left = split.copies;
-        observe = split.observe;
+        observe = split.observe && (!spilling || nf == 0);
     } else {
         left = core::policy::adaptive_bus_count(np, nf, share);
         // An all-bus layer gives finish_cpu no observation. Occasionally leave one miss on the CPU.
         if (nf == 0 && np >= 2 && left >= np && (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & 31u) == 0) left = np - 1;
+        // Beside file reads the usual split leaves the CPU's first batch short. Occasionally measure the ready misses alone.
+        if (spilling && nf > 0) {
+            observe = np >= 2 && n_read == nf && (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & 7u) == 0;
+            if (observe) left = core::policy::ready_bus_count(np, share);
+        }
     }
     // A second card fetches a link-weighted share of the bus's misses over its own link into a scratch slot and computes
     // them there (half on symmetric links; proportionally less/more on asymmetric PCIe topologies). Their main card slots
@@ -489,6 +498,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
             }
             lk.peer[i] = pc->fetch(lk.experts[i], lk.host[i], e_bytes);
             if (!lk.peer[i]) continue;
+            hold_upload(layer, lk.experts[i], pc, nullptr);
             if (!claimed && (spilling || defer_home_promo)) promote_pinned(layer, lk, i);
             --far;
             ++far_started;
@@ -532,6 +542,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                 uint8_t* dst = fetch_scratch_ + (size_t) bank * (size_t) fetch_scratch_bank_bytes_ + (size_t) scratch_off;
                 if (refused("scratch copy", cudaMemcpyAsync(dst, lk.host[i], e_bytes, cudaMemcpyHostToDevice, fetch_stream_)))
                     continue;
+                hold_upload(layer, lk.experts[i], nullptr, fetch_ev_);
                 // Scratch fetches stream through temporary VRAM without evicting warm copy slots; pass them to the
                 // delayed promotion path (home or copy slot) before clearing the host source for this window.
                 if (spilling || defer_home_promo) {
@@ -561,7 +572,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         (void) cudaStreamQuery(fetch_stream_);   // submit the copies now: the driver can hold queued work until a query
         cudaStreamWaitEvent(copy_stream_, fetch_ev_, 0);   // keep background promotions behind this layer's critical-path fetch
     }
-    if (observe && (!spilling || nf == 0) && (started > 0 || far_started > 0)) {
+    if (observe && (started > 0 || far_started > 0)) {
         fetch_main_ = started > 0;
         fetch_peer_ = far_started > 0 ? pc : nullptr;
         fetch_active_.store(true, std::memory_order_release);   // finish_cpu weighs the fetch event(s) against the CPU share

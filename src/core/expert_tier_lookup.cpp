@@ -42,10 +42,10 @@ void ExpertTier::apply(const Pending& p) {
     busy_[(size_t) p.slot] = 0;
     free_events_.push_back(p.event);
     if (p.stage >= 0) free_stage_.push_back(p.stage);
+    ram_pool_.release(p.held);
     if (p.out >= 0) {   // the home that left has its RAM place, and the one that came gives its own up
-        ram_idx_[(size_t) p.layer * n_expert_ + p.out] = p.place;
-        if (ram_idx_[in] >= 0) free_places_[(size_t) p.layer].push_back(ram_idx_[in]);
-        ram_idx_[in] = -1;
+        set_ram(p.layer, p.out, p.place);
+        if (const int32_t own = drop_ram(p.layer, p.expert); own >= 0) free_places_[(size_t) p.layer].push_back(own);
     }
 }
 
@@ -54,10 +54,10 @@ void ExpertTier::apply(const PeerMove& m) {
     core::PeerExperts* p = peers_[(size_t) m.card].get();   // m.slot is that card's local slot
     p->admit(m.layer, m.out, -1);
     p->admit(m.layer, m.in, m.slot);
-    ram_idx_[base + m.out] = m.place;
+    ram_pool_.release(m.held);
+    set_ram(m.layer, m.out, m.place);
     if (m.upgrade_hint) last_miss_[base + m.out] = token_ + 1;
-    if (ram_idx_[base + m.in] >= 0) free_places_[(size_t) m.layer].push_back(ram_idx_[base + m.in]);
-    ram_idx_[base + m.in] = -1;
+    if (const int32_t own = drop_ram(m.layer, m.in); own >= 0) free_places_[(size_t) m.layer].push_back(own);
     // A rebalanced expert moving from a main-card copy into the peer clears its main copy once resident on the peer.
     const int32_t ms = res_[base + m.in];
     if (ms >= 0) {
@@ -132,17 +132,20 @@ void ExpertTier::land_all() {
             busy_[(size_t) p.slot] = 0;
             free_events_.push_back(p.event);
             if (p.stage >= 0) free_stage_.push_back(p.stage);
+            ram_pool_.release(p.held);
             if (p.out >= 0 && p.place >= 0) free_places_[(size_t) p.layer].push_back(p.place);
         }
         for (const Queued& q : queue_) {
             busy_[(size_t) q.p.slot] = 0;
             free_events_.push_back(q.p.event);
             if (q.p.stage >= 0) free_stage_.push_back(q.p.stage);
+            ram_pool_.release(q.p.held);
             if (q.p.out >= 0 && q.p.place >= 0) free_places_[(size_t) q.p.layer].push_back(q.p.place);
         }
         queue_.clear();
     }
     pending_.clear();
+    release_uploads();
     claims_ = 0;
     if (peer_moves_.empty()) return;
     bool peer_ok = true;
@@ -154,8 +157,9 @@ void ExpertTier::land_all() {
             peer_ok = false;
         }
     }
-    if (sync_ok && peer_ok) {
-        for (const PeerMove& m : peer_moves_) apply(m);
+    for (const PeerMove& m : peer_moves_) {
+        if (sync_ok && peer_ok) apply(m);
+        else ram_pool_.release(m.held);
     }
     peer_moves_.clear();
 }
@@ -187,6 +191,7 @@ void ExpertTier::begin_token(int n_tokens) {
     claims_ = 0;
     claim_cap_ = s_.claims_per_row > 0 ? s_.claims_per_row * std::max(n_tokens, 1) : (int) kMaxPending;
     peer_gate_.next_window();
+    ram_pool_.next_window();
     window_tokens_.store(std::max(n_tokens, 1), std::memory_order_relaxed);
 }
 
@@ -208,6 +213,7 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
     }
     land(layer);
     if (tier_failed_) { err = s_.name + ": the VRAM expert tier could not be restored safely"; return false; }
+    release_uploads();
     const uint64_t now = ++tick_;
     lk.k = k;
     if (reads_.is_open() && !direct_vram_ssd_ && !visit_reads_ && !read_misses(layer, ids, k, lk.reading, err)) return false;

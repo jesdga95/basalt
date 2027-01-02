@@ -12,7 +12,6 @@
 #include <cstring>
 #include <limits>
 #include <string>
-#include <utility>
 #include <vector>
 
 namespace basalt::core {
@@ -185,8 +184,11 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
     const std::vector<uint64_t>& used = visit_reads_ ? visited_ : stamp_;
     const uint16_t* looks = ram_looks(base);
     const uint64_t recent_span = core::policy::recent_look_span(n_layers_);
-    // With size classes: a place that holds the blob, from a failed read, from the free ones past the spare the homes
-    // leave to, from a fitting victim, or the spare itself. -1: the CPU reads the blob from the mapped file.
+    if (ram_pool_.on())
+        for (int i = 0; i < k; ++i)
+            if (ids[i] >= 0 && ids[i] < n_expert_ && pinned(layer, ids[i])) ram_pool_.use(ram_idx_[base + ids[i]]);
+    // With size classes or the pool: a place that holds the blob, from a failed read, from the free ones past the spare the
+    // homes leave to, from a fitting victim, or with classes the spare itself. -1: the CPU reads the blob from the mapped file.
     const auto class_place = [&](int e) -> int32_t {
         const uint64_t need = blob_bytes_at(layer, e);
         const auto cap_of = [&](int32_t s) { return place_cap(layer, s); };
@@ -201,11 +203,15 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
         int32_t s = (size_t) layer < vacant_ram_.size() ? take(vacant_ram_[(size_t) layer]) : -1;
         if (s < 0 && free.size() > 1) s = take(free);
         if (s >= 0) return s;
+        if (ram_pool_.on()) {
+            s = take_pool_place(layer, need);
+            return s < 0 && tiered_ram(layer) ? take(free) : s;
+        }
         const int v = looks
             ? core::policy::pick_fitting_victim_by_use(&ram_idx_[base], &used[base], looks, n_expert_, ids, k,
                                                        tick_, recent_span, need, cap_of)
             : core::policy::pick_fitting_victim(&ram_idx_[base], &used[base], n_expert_, ids, k, need, cap_of);
-        return v >= 0 ? std::exchange(ram_idx_[base + v], -1) : take(free);
+        return v >= 0 ? drop_ram(layer, v) : take(free);
     };
     read_layer_ = layer;
     blobs_.clear();
@@ -227,7 +233,7 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
             if (std::find(out.begin(), out.end(), e) != out.end()) continue;
         }
         int32_t slot;
-        if (tiered_ram(layer)) {
+        if (tiered_ram(layer) || ram_pool_.on()) {
             slot = class_place(e);
             if (slot < 0) continue;
         } else if (!vacant_ram_.empty() && !vacant_ram_[(size_t) layer].empty()) {
@@ -238,10 +244,10 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
                 ? core::policy::pick_victim_by_use(&ram_idx_[base], &used[base], looks, n_expert_, ids, k, tick_, recent_span)
                 : core::policy::pick_victim(&ram_idx_[base], &used[base], n_expert_, ids, k);
             if (v < 0) continue;   // every place holds one of `ids`: the CPU reads this one from the mapped file
-            slot = ram_idx_[base + v];
-            ram_idx_[base + v] = -1;
+            slot = drop_ram(layer, v);
         }
-        ram_idx_[base + e] = slot;
+        set_ram(layer, e, slot);
+        if (ram_pool_.on()) ram_pool_.use(slot);
         const auto read = (int) blobs_.size();
         read_index_[i] = read;
         read_experts_[read] = e;
@@ -278,9 +284,7 @@ bool ExpertTier::finish_reads(std::string& err) {
     if (vacant_ram_.empty()) vacant_ram_.resize((size_t) n_layers_);
     for (size_t i = 0; i < blobs_.size(); ++i) {
         if (read_states_[i].load(std::memory_order_acquire) == FileReads::State::Ready) continue;
-        int32_t& slot = ram_idx_[(size_t) read_layer_ * n_expert_ + read_experts_[i]];
-        vacant_ram_[(size_t) read_layer_].push_back(slot);
-        slot = -1;
+        vacant_ram_[(size_t) read_layer_].push_back(drop_ram(read_layer_, read_experts_[i]));
     }
     return false;
 }
@@ -353,6 +357,7 @@ bool ExpertTier::finish_reading_hybrid(int layer, const float* x, Lookup& lk, co
         }
         uint8_t* dst = fetch_scratch_ + (size_t) bank * (size_t) fetch_scratch_bank_bytes_ + (size_t) scratch_off;
         if (!cuda_ok("upload", cudaMemcpyAsync(dst, lk.host[i], bytes, cudaMemcpyHostToDevice, fetch_stream_))) return false;
+        hold_upload(layer, lk.experts[i], nullptr, landed_ev_);
         promote_pinned(layer, lk, i);   // counts toward a slot like a CPU use, while `lk` still has the host source
         scratch_off += aligned;
         lk.dev[i] = dst;
@@ -363,6 +368,7 @@ bool ExpertTier::finish_reading_hybrid(int layer, const float* x, Lookup& lk, co
         return true;
     };
 
+    const int regime = core::policy::bus_regime(window_tokens_.load(std::memory_order_relaxed));
     bool left[kMaxK], landed[kMaxK];
     std::copy(lk.reading, lk.reading + lk.k, left);
     bool ok = true, unread = false;
@@ -391,8 +397,10 @@ bool ExpertTier::finish_reading_hybrid(int layer, const float* x, Lookup& lk, co
             });
         progress_cpu(/*drain=*/false);   // the pool may have gone idle since
         const int n_elig = (int) std::count_if(cand, cand + nc, eligible);
-        const bool lone_big = nc == 1 && rows_of(cand[0]) == 1 && bytes_of(cand[0]) > core::policy::kSsdLoneBigBytes;
-        const int want_gpu = core::policy::ssd_gpu_want(nc, n_elig, cpu_batch_active_, lone_big);
+        const bool lone_cpu = nc == 1 && rows_of(cand[0]) == 1 &&
+                              !core::policy::lone_read_to_gpu(bytes_of(cand[0]), bus_share_[regime].load(std::memory_order_relaxed),
+                                                              bus_obs_[regime].load(std::memory_order_relaxed));
+        const int want_gpu = core::policy::ssd_gpu_want(nc, n_elig, cpu_batch_active_, lone_cpu);
         int gpu_idx[kMaxK], n_gpu = 0;
         for (int c = 0; ok && c < nc; ++c) {
             const int i = cand[c];
@@ -405,11 +413,11 @@ bool ExpertTier::finish_reading_hybrid(int layer, const float* x, Lookup& lk, co
             }
         }
         if (ok && n_gpu > 0) {
-            ok = cuda_ok("upload event", cudaEventRecord(fetch_ev_, fetch_stream_));
+            ok = cuda_ok("upload event", cudaEventRecord(landed_ev_, fetch_stream_));
             (void) cudaStreamQuery(fetch_stream_);   // submit the uploads now
             // background promotions stay behind the uploads this layer waits for
-            ok = ok && cuda_ok("promotion fence", cudaStreamWaitEvent(copy_stream_, fetch_ev_, 0)) &&
-                 dispatch_gpu(gpu_idx, n_gpu, fetch_ev_, err);
+            ok = ok && cuda_ok("promotion fence", cudaStreamWaitEvent(copy_stream_, landed_ev_, 0)) &&
+                 dispatch_gpu(gpu_idx, n_gpu, landed_ev_, err);
             (void) cudaStreamQuery(main);
         }
         if (ok) progress_cpu(/*drain=*/false);   // the CPU's part of this batch starts beside the uploads

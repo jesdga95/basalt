@@ -42,7 +42,7 @@ bool ExpertTier::bulk_place(int layer, int e, uint64_t stamp) {
     uint64_t best = ~0ull;
     const int32_t slot = oldest_slot(layer, /*homes_too=*/false, best, bytes);
     if (slot < 0 || owner_[(size_t) slot] >= 0) return false;
-    bulk_pending_.push_back({layer, e, slot});
+    bulk_pending_.push_back({layer, e, slot, hold_ram(layer, e)});
     owner_[(size_t) slot] = e;
     busy_[(size_t) slot] = 1;
     stamp_[(size_t) layer * n_expert_ + e] = at;
@@ -140,7 +140,7 @@ bool ExpertTier::place_with_reloc(int layer, int e, bool allow_base, uint64_t st
     }
     const int32_t dst_slot = slots[(size_t) cur];
     const uint64_t at = stamp ? stamp : ++tick_;
-    bulk_pending_.push_back({layer, e, dst_slot});
+    bulk_pending_.push_back({layer, e, dst_slot, hold_ram(layer, e)});
     owner_[(size_t) dst_slot] = e;
     busy_[(size_t) dst_slot] = 1;
     stamp_[(size_t) layer * n_expert_ + e] = at;
@@ -223,6 +223,7 @@ bool ExpertTier::finish_bulk() {
             tier_failed_ = true;
         }
     }
+    for (const BulkPending& b : bulk_pending_) ram_pool_.release(b.held);
     d2d_pending_.clear();
     bulk_pending_.clear();
     bulk_submit_failed_ = false;
