@@ -2,8 +2,8 @@
 parts become the text and image items every API's content is made of. A PDF gives its text layer page by page; a page
 with little or no text gives its main embedded image (a scan, a slide's picture) to the vision encoder too, what a form's
 fields are filled in with follows their page, and text typed onto a page is in its text. Plain-text documents give their
-text, and so do Anthropic `search_result` blocks. Reading the same bytes again is a cache hit, so a document resent on
-every turn of a conversation renders the same prompt and costs no second parse."""
+text, and so do Anthropic `search_result` blocks. The cache keeps PDF pages and short Office text across turns. Each request
+supplies its own document name and context."""
 from __future__ import annotations
 
 import base64
@@ -24,6 +24,7 @@ from xml.etree import ElementTree
 from serve.api._office_sheets import _numbers, _sheet
 from serve.api.pdf_fonts import add_character_maps
 from serve.api.pdf_png import stored_png
+from serve.api.symbol_fonts import named, signs, used, word_fonts
 from serve.api.word_numbers import write_numbers
 from serve.engine.image_source import _WS, IMAGE_MAX_BYTES, ImageRefused, ImageSources, load_image
 from serve.engine.vision import IMAGE_MAX_PIXELS
@@ -34,8 +35,8 @@ MAX_PAGES = 600                     # pages read from one PDF
 MIN_SCAN_PIXELS = 64 * 64           # a smaller image on a page without text is decoration, not the page
 SPARSE_TEXT = 200                   # a page with less text is read with its main image too (a stamped scan, a slide)
 MIN_PICTURE_PIXELS = 512 * 512      # the main image of a page that has some text must be this large
-MAX_PAGE_FIELDS = 4096              # annotations looked at on one page for its form fields
 _CACHE_ENTRIES = 32
+_OFFICE_CACHE_CHARS = 256 << 10     # at most 1 MiB of character data per entry, even with four-byte characters
 
 _cache: OrderedDict[str, tuple] = OrderedDict()
 _cache_lock = threading.Lock()
@@ -231,6 +232,22 @@ def _b64(value, what: str) -> bytes:
 
 
 # ------------------------------------------------------------------------------------------------ reading
+def _cache_get(key: str) -> tuple | None:
+    with _cache_lock:
+        hit = _cache.get(key)
+        if hit is not None:
+            _cache.move_to_end(key)
+        return hit
+
+
+def _cache_put(key: str, value: tuple) -> None:
+    with _cache_lock:
+        _cache[key] = value
+        _cache.move_to_end(key)
+        while len(_cache) > _CACHE_ENTRIES:
+            _cache.popitem(last=False)
+
+
 def _read(data: bytes, media: str, name: str, context: str | None, want=None) -> tuple:
     """A document's items; `want` (a Basalt extension: "1-5,8") names the PDF pages to read, None all of them."""
     if not isinstance(media, str):
@@ -241,25 +258,26 @@ def _read(data: bytes, media: str, name: str, context: str | None, want=None) ->
         if not pdf:
             raise ValueError(f"document {name!r} is not a PDF (it does not start with %PDF-)")
         key = f"pdf:{hashlib.sha256(data).hexdigest()}:{want!r}"
-        with _cache_lock:
-            hit = _cache.get(key)
-            if hit is not None:
-                _cache.move_to_end(key)
+        hit = _cache_get(key)
         if hit is None:
             with _parses:
                 hit = _read_pdf(data, name, want)
-            with _cache_lock:
-                _cache[key] = hit
-                while len(_cache) > _CACHE_ENTRIES:
-                    _cache.popitem(last=False)
+            _cache_put(key, hit)
         pages, read, items = hit
         return _framed(name, pages, read, context, items)
     if want is not None:
         raise ValueError(f"document {name!r}: pages are named in PDF documents only")
-    office = _office_kind(data) if media in _OFFICE_TYPES or media in ("", "application/octet-stream") else None
-    if office:
-        body, count = _read_office(data, name, *office)
-        return (_text_item(_wrap(name, None, context, body, count)),)
+    if (media in _OFFICE_TYPES or media in ("", "application/octet-stream")) and data.startswith(b"PK\x03\x04"):
+        key = (f"office:{hashlib.sha256(data).hexdigest()}:"
+               f"{MAX_PART_BYTES}:{MAX_OFFICE_BYTES}:{MAX_OFFICE_ENTRIES}:{MAX_OFFICE_PARTS}")
+        hit = _cache_get(key)
+        if hit is None and (office := _office_kind(data)):
+            hit = _read_office(data, name, *office)
+            if len(hit[0]) <= _OFFICE_CACHE_CHARS:
+                _cache_put(key, hit)
+        if hit is not None:
+            body, count = hit
+            return (_text_item(_wrap(name, None, context, body, count)),)
     if media in _OFFICE_TYPES:
         raise ValueError(f"document {name!r} is not a {_OFFICE_TYPES[media]} file")
     if media.startswith("text/") or media in _TEXT_TYPES or (media in ("", "application/octet-stream") and not pdf):
@@ -332,135 +350,9 @@ def _read_pdf(data: bytes, name: str, want) -> tuple[int, str | None, tuple]:
 
 
 # ------------------------------------------------------------------------------------------------ the fields of a PDF form
-def _entry(node, key: str, inherited: bool = False):
-    """A dictionary's entry, or the nearest parent's when `inherited`; None when there is none or it cannot be read."""
-    try:
-        value = node.get_inherited(key) if inherited else node[key] if key in node else None
-    except Exception:  # noqa: BLE001  a reference that does not resolve, a cycle of parents
-        return None
-    return None if type(value).__name__ == "NullObject" else value
-
-
-def _pdf_text(value) -> str:
-    """A text string, a name without its slash, or a text stream, as text."""
-    data = getattr(value, "get_data", None)
-    if callable(data):
-        try:
-            value = data()
-        except Exception:  # noqa: BLE001  a filter pypdf cannot decode
-            return ""
-    if isinstance(value, bytes):                        # text pypdf did not decode
-        code = "utf-16" if value[:2] in (b"\xfe\xff", b"\xff\xfe") else "utf-8-sig" if value[:3] == b"\xef\xbb\xbf" else "latin-1"
-        return value.decode(code, "replace")
-    if isinstance(value, str):
-        return value[1:] if type(value).__name__ == "NameObject" and value.startswith("/") else str(value)
-    return str(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else ""
-
-
-def _field_of(widget):
-    """The form field a widget shows: the widget itself, or the parent that names it."""
-    node = widget
-    for _ in range(32):
-        if _entry(node, "/T") is not None:
-            return node
-        node = _entry(node, "/Parent")
-        if not isinstance(node, dict):
-            return None
-    return None
-
-
-def _field_name(field) -> str:
-    """A field's label: its tooltip, the name a form gives a reader, else its own name under its parents'."""
-    label = _pdf_text(_entry(field, "/TU")).strip()
-    if label:
-        return label
-    parts, node = [], field
-    for _ in range(32):
-        if not isinstance(node, dict):
-            break
-        part = _pdf_text(_entry(node, "/T"))
-        if part:
-            parts.append(part)
-        node = _entry(node, "/Parent")
-    return ".".join(reversed(parts))
-
-
-def _field_value(field, widget) -> str:
-    """A form field's value as a reader of the page sees it; "" for one left empty and for a push button."""
-    kind, value = _entry(field, "/FT", True), _entry(field, "/V", True)
-    flags = _entry(field, "/Ff", True)
-    flags = int(flags) if isinstance(flags, (int, float)) else 0
-    if kind == "/Btn":
-        state = _pdf_text(value if value is not None else _entry(widget, "/AS"))
-        if state in ("", "Off") or flags & 0x10000:     # a push button
-            return ""
-        if not flags & 0x8000:                          # a check box
-            return "checked" if state.lower() in ("yes", "on", "1", "true", "x", "checked") else f"checked ({state})"
-        options = _entry(field, "/Opt", True)           # a radio group: the option chosen, which may be a place in this list
-        if state.isdigit() and isinstance(options, list) and int(state) < len(options):
-            return _pdf_text(options[int(state)].get_object())
-        return state
-    if kind == "/Sig":
-        if not isinstance(value, dict):
-            return ""
-        signer, when = _pdf_text(_entry(value, "/Name")).strip(), re.match(r"D:(\d{4})(\d\d)(\d\d)", _pdf_text(_entry(value, "/M")))
-        return "signed" + (f" by {signer}" if signer else "") + (" on " + "-".join(when.groups()) if when else "")
-    if kind == "/Ch":
-        shown = {}                                      # an option's export value -> the text the list shows
-        options = _entry(field, "/Opt", True)
-        for option in options if isinstance(options, list) else []:
-            option = option.get_object()
-            if isinstance(option, list) and len(option) == 2:
-                shown[_pdf_text(option[0].get_object())] = _pdf_text(option[1].get_object())
-        chosen = [_pdf_text(v.get_object()) for v in value] if isinstance(value, list) else [_pdf_text(value)]
-        return ", ".join(shown.get(c, c) for c in chosen if c)
-    text = _clean(_pdf_text(value))
-    return "(hidden)" if text and flags & 0x2000 else text   # a password field shows dots
-
-
-def _place(widget) -> tuple[float, float, float]:
-    """Where a widget sits on its page: (its top edge, its left edge, its height); zeros when it does not say."""
-    try:
-        x0, y0, x1, y1 = (float(v.get_object()) for v in _entry(widget, "/Rect"))
-    except (TypeError, ValueError):
-        return 0.0, 0.0, 0.0
-    return max(y0, y1), min(x0, x1), abs(y1 - y0)
-
-
-def _reading_order(placed: list) -> list[str]:
-    """Lines placed on a page as (top, left, height, line), in the order they are read: rows from the top of the page, a
-    row from its left. A line is in a row when its top is within half the height of the row's first."""
-    placed.sort(key=lambda p: -p[0])
-    out, row = [], []
-    for item in placed:
-        if row and row[0][0] - item[0] > max(row[0][2], 4.0) / 2:
-            out += [p[3] for p in sorted(row, key=lambda p: p[1])]
-            row = []
-        row.append(item)
-    return out + [p[3] for p in sorted(row, key=lambda p: p[1])]
-
-
-def _filled_fields(page) -> list[str]:
-    """The filled form fields of a page, a `name: value` line each in reading order. A viewer draws them over the page, so
-    its text layer has none of them. A field shown several times is read once; an empty one, a hidden one and a push
-    button are left out."""
-    annots = _entry(page, "/Annots")
-    placed, seen = [], set()
-    for ref in (annots if isinstance(annots, list) else [])[:MAX_PAGE_FIELDS]:
-        try:
-            widget = ref.get_object()
-            if not isinstance(widget, dict) or _entry(widget, "/Subtype") != "/Widget":
-                continue
-            field, flags = _field_of(widget), _entry(widget, "/F")
-            if field is None or id(field) in seen or (isinstance(flags, int) and flags & 0x22):   # hidden, or not on screen
-                continue
-            value = _field_value(field, widget)
-            if value:
-                seen.add(id(field))
-                placed.append((*_place(widget), f"{_field_name(field)}: {value}"))
-        except Exception:  # noqa: BLE001  a damaged field is left out; the page still reads
-            continue
-    return _reading_order(placed)
+from serve.api._pdf_fields import (  # noqa: E402, F401
+    MAX_PAGE_FIELDS, _clean, _entry, _filled_fields, _pdf_text, _reading_order,
+)
 
 
 def _page_list(want, n: int, name: str) -> tuple[list[int], str | None]:
@@ -570,12 +462,18 @@ def _scan_of(page, min_pixels: int) -> str | None:
         return None
     best, size, over = _largest(page, images)
     if over and size < MIN_PICTURE_PIXELS:
-        with contextlib.suppress(ImportError):         # the pypdf of an externally managed Python may lack the setting
-            from pypdf import apply_configuration
+        apply_configuration = None
+        if any(not isinstance(v, bytes) for v in over.values()):
+            with contextlib.suppress(ImportError):     # the pypdf of an externally managed Python may lack the setting
+                from pypdf import apply_configuration
+        if apply_configuration is not None:
             with apply_configuration(image_maximum_buffer_size=4 * IMAGE_MAX_PIXELS):    # 4 bytes for a colour pixel
                 large, pixels, _ = _largest(page, over, IMAGE_MAX_PIXELS)
-            if pixels > size:
-                best, size = large, pixels
+        else:
+            pngs = {k: v for k, v in over.items() if isinstance(v, bytes)}
+            large, pixels, _ = _largest(page, pngs, IMAGE_MAX_PIXELS) if pngs else (None, 0, {})
+        if pixels > size:
+            best, size = large, pixels
     if best is None or size < min_pixels:
         return None
     data, pil = best
@@ -625,8 +523,6 @@ def _names(z: zipfile.ZipFile) -> dict[str, str]:
 def _office_kind(data: bytes) -> tuple[str, str] | None:
     """An Office file's kind and its main part: the one its list of parts names, word/document2.xml in some files of Word for the web,
     or else the one with the usual name."""
-    if not data.startswith(b"PK\x03\x04"):
-        return None
     try:
         with _archive(data) as z:
             names, main = _names(z), ["word/document.xml", "ppt/presentation.xml", "xl/workbook.xml"]
@@ -738,8 +634,11 @@ def _xlsx_text(text: str) -> str:
 
 def _text_of_node(node, tag: str) -> str:
     """The text below `node`, without the phonetic readings Excel keeps beside words, such as the kana of a Japanese name."""
+    if len(node) == 1 and node[0].tag == tag:                          # most strings
+        return _xlsx_text(node[0].text or "")
     readings = {t for reading in node.iter(f"{_S}rPh") for t in reading.iter(tag)}
-    return "".join([_xlsx_text(t.text or "") for t in node.iter(tag) if t not in readings])
+    fonts = {t: font.get("val") for run in node.iter(f"{_S}r") if (font := run.find(f"{_S}rPr/{_S}rFont")) is not None for t in run.findall(tag)}
+    return "".join([signs(_xlsx_text(t.text or ""), *[fonts.get(t)] * 3) for t in node.iter(tag) if t not in readings])
 
 
 def _pptx(root) -> str:
@@ -764,8 +663,21 @@ def _pptx(root) -> str:
             if not within(copy, first):
                 forms[:] = [copy] if within(first, copy) else [first, copy]
 
+    symbols = used(font.get("typeface") for kind in ("latin", "sym") for font in root.iter(f"{_A}{kind}"))
+
     def words(p) -> str:
-        return "".join("\n" if n.tag == f"{_A}br" else n.text or "" for n in p.iter() if n.tag in (f"{_A}t", f"{_A}br"))
+        if not symbols:
+            return "".join("\n" if n.tag == f"{_A}br" else n.text or "" for n in p.iter() if n.tag in (f"{_A}t", f"{_A}br"))
+        out, fonts = [], (None, None, None)
+        for n in p.iter():
+            if n.tag in (f"{_A}r", f"{_A}fld"):
+                latin, sym = (font.get("typeface") if (font := n.find(f"{_A}rPr/{_A}{kind}")) is not None else None for kind in ("latin", "sym"))
+                fonts = latin, latin, sym or latin              # PowerPoint takes only the private characters from `sym`
+            elif n.tag == f"{_A}t":
+                out.append(signs(n.text or "", *fonts))
+            elif n.tag == f"{_A}br":
+                out.append("\n")
+        return "".join(out)
 
     def cell(tc) -> str:
         return " ".join(" ".join(map(words, tc.iter(f"{_A}p"))).split())
@@ -855,10 +767,13 @@ def _docx(root, notes: dict, counted: bool = True) -> str:
         number = f" {marks[mark.tag]}" if counted and not typed and kind != "comment" else ""
         return f" [{kind}{f' by {author}' if author else number}: {text}]" if text else ""
 
+    symbols = root is not None and used(name for font in root.iter(f"{_W}rFonts") for name in font.attrib.values())
+
     def words(node, out: list[str]) -> None:
+        low, high = word_fonts(node) if symbols and node.tag == f"{_W}r" else (None, None)
         for child in node:
             if child.tag == f"{_W}t":
-                out.append(child.text or "")
+                out.append(signs(child.text or "", low, high, high) if low or high else child.text or "")
             elif child.tag in (f"{_W}tab", f"{_W}ptab"):
                 out.append("\t")
             elif child.tag == f"{_W}noBreakHyphen":
@@ -867,6 +782,8 @@ def _docx(root, notes: dict, counted: bool = True) -> str:
                 out.append("\n")
             elif child.tag in marks:
                 out.append(note(child))
+            elif child.tag == f"{_W}sym":
+                out.append(named(child.get(f"{_W}char"), child.get(f"{_W}font")))
             elif child.tag == f"{_W}p":              # a text box's, anchored in the paragraph: lines of their own
                 if out and not out[-1].endswith("\n"):
                     out.append("\n")
@@ -894,12 +811,6 @@ def _docx(root, notes: dict, counted: bool = True) -> str:
 
 
 # ------------------------------------------------------------------------------------------------ text
-def _clean(text: str) -> str:
-    text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\0", "")
-    text = "\n".join(line.rstrip() for line in text.split("\n"))
-    return re.sub(r"\n{3,}", "\n\n", text).strip()
-
-
 def _quoted(name: str) -> str:
     """A client-given name as one quoted line."""
     return '"' + re.sub(r"[\x00-\x1f\x7f]+", " ", name).replace('"', "'") + '"'

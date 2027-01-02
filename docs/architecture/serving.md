@@ -193,6 +193,9 @@ Each command has the time limit of 300 s for itself. Before each one the server 
 Once they alone are more than the context, it refuses the request without encoding the others.
 `/v1/messages/count_tokens` encodes them all.
 
+A picture weighs the prompt tokens its size makes, by the model's `image_tokens` (`INFO image_tokens_mp` for a megapixel, at most
+`image_tokens_most`), or 2,048 where the size is not known. A video weighs 32,768.
+
 ### Image embedding handles
 
 The server's opt-in diagnostic `--media-cache` reuses immutable image embeddings with

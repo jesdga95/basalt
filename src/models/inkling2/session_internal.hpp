@@ -125,6 +125,7 @@ struct Scratch {
     const bk::WindowSegs* at_d_ = nullptr;
     static constexpr int kGuessExperts = 8;     // the experts a window's guess requests a visit (rows x kGuessExperts / rows)
     static constexpr int kGuessRows = 2;        // the widest window guessed (wider ones keep the read-ahead)
+    static constexpr int kOutFillRows = 3;      // the widest window whose output projection is filled ahead
 };
 
 // What the sessions of one model share: the forward scratch (with the layer split, the second card's too), the prompt path,
@@ -173,6 +174,7 @@ struct Lane {
     bool fl_on = false;
     bool fl_pending = false;   // a fill forked and its join not queued: a call's end waits for it (drain_fills)
     int fl_blocks = 0;
+    int out_blocks = 0;   // the output projection fill's blocks (0: it does not fit)
 };
 
 }  // namespace session_detail
@@ -379,8 +381,9 @@ private:
 
     // The bytes of a layer's input projection planes (codes, then scales).
     size_t proj_bytes() const { return (size_t) kProj * (size_t) (g_.n_embd / 32 * 34); }
+    size_t out_bytes() const { return (size_t) g_.n_embd * (size_t) (kOutRows / 32 * 34); }
     bool drain_fills() noexcept;
-    int fill_blocks(int device) const;
+    int fill_sms(int device, size_t bytes) const;
     static void join_sides(Lane& k);
     void cross(int from, const Segment& sg, int rows);
     void tap_across(int t, const float* rows_dev, int rows);
