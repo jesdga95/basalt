@@ -108,6 +108,8 @@ int main(int argc, char** argv) {
           "found by glm5-next, the adapter reports glm5next (the flag table's key)");
     check(model::find_flag("--spec", model::find_adapter("glm5-next")->arch()) != nullptr,
           "a glm5-next pack takes --spec (#2877)");
+    check(model::find_flag("--adapter", model::find_adapter("glm5-next")->arch()) != nullptr,
+          "a glm5-next pack takes --adapter");
     ++built;
 #else
     expect("glm5next", false);

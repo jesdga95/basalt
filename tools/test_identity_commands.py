@@ -29,18 +29,23 @@ def test_adapter_reads_top_probabilities(name, expected):
 
 
 @pytest.mark.parametrize("mode, status", [("same", 0), ("different", 1), ("error", 2)])
-def test_adapter_mixed_batch_verdict(monkeypatch, tmp_path, mode, status):
+@pytest.mark.parametrize("slots, slot_args", [(1, []), (2, ["--max-running", "2"])])
+def test_adapter_mixed_batch_verdict(monkeypatch, tmp_path, mode, status, slots, slot_args):
     monkeypatch.setattr(sys, "argv", ["check", "engine", "--model", "pack", "--adapter", "fine=file,scale=2",
-                                     "--slots", "2", "--tokens", "1", "--fixtures", str(tmp_path),
+                                     "--slots", str(slots), "--tokens", "1", "--fixtures", str(tmp_path),
                                      "--log", str(tmp_path / "log"), "--", "--kv", "fp8"])
     monkeypatch.setattr(adapter, "PROMPTS", ["prose"])
     monkeypatch.setattr(adapter, "fixture_ids", lambda directory, name: "1,2")
     engine = Mock()
-    engine.read.side_effect = ["P 1 0 1:0", "DONE"] * 8
+    lines = ["P 1 0 1:0", "DONE"] * 13
+    if slots == 1 and mode == "different":
+        lines[4] = "P 2 0 2:0"  # first plain replay after switching adapters
+    engine.read.side_effect = ["ERR failed"] if slots == 1 and mode == "error" else lines
     create = Mock(return_value=engine)
     monkeypatch.setattr(adapter, "Engine", create)
 
     def run(engine, requests, tokens):
+        assert slots > 1
         if mode == "error":
             raise RuntimeError("failed")
         assert tokens == 1
@@ -51,7 +56,7 @@ def test_adapter_mixed_batch_verdict(monkeypatch, tmp_path, mode, status):
 
     monkeypatch.setattr(adapter, "run_slots", run)
     assert adapter.main() == status
-    create.assert_called_once_with(["engine", "--model", "pack", "--serve", "--max-running", "2",
+    create.assert_called_once_with(["engine", "--model", "pack", "--serve", *slot_args,
                                     "--prompt-cache", "0", "--kv", "fp8", "--adapter", "file,scale=2,name=fine"],
                                    tmp_path / "log")
     engine.stop.assert_called_once_with()

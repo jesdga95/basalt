@@ -13,10 +13,12 @@
 #include "models/glm5next/forward.hpp"
 #include "models/glm5next/forward_scratch.hpp"
 
+#include "basalt/adapter/apply.hpp"
 #include "basalt/artifact/dequant.hpp"        // the host dequantizers for an embedding row the pack stores packed
 #include "basalt/artifact/gguf_reader.hpp"  // ggml_type_name, for the dense types a pack carries
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/window_sync.hpp"
+#include "basalt/kernels/adapter.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"   // add_inplace, the drafter block's residual adds
 #include "basalt/kernels/iq_kernels.hpp"
@@ -457,6 +459,13 @@ bool GlmForward::grow(int max_tokens, std::string& err) {
     good &= alloc_i(&s->cache_len, (size_t) T, "cache lengths");
     good &= alloc_i(&s->pool_idxs, (size_t) KP * n_pool_max, "pool members");
     good &= alloc_i(&s->tail_idxs, (size_t) std::max(1, KP - 1) * T, "tail cells");
+    if (geo_.adapter_rank > 0) {
+        const size_t ad_z_n = std::max(
+            kernels::adapter::scratch_floats(3, T, geo_.adapter_rank),
+            kernels::adapter::scratch_floats(1, (int64_t) T * kHcMult, geo_.adapter_rank));
+        good &= alloc(&s->ad_z, ad_z_n, "adapter scratch");
+        good &= alloc_i(&s->tok_ids, (size_t) T, "adapter token ids");
+    }
     // a prompt chunk's routed experts, batched per expert: a decode window never takes that path
     if (good && prompt_ && T > kExpertRows)
         good = prompt_->size(T, [&](void** p, uint64_t units) { return alloc(reinterpret_cast<float**>(p), units, "prompt experts"); });
@@ -543,6 +552,26 @@ bool GlmForward::restored(int64_t pos, const uint8_t* head, std::string& err) {
     return true;
 }
 
+void GlmForward::adapt(int layer, std::initializer_list<AdDest> dests, const float* x, int T) {
+    const adapter::Bank* bank = model_.adapters();
+    const int ad = session_.active_adapter();
+    if (!bank || ad < 0 || layer < 0 || layer >= geo_.n_model_layers()) return;
+    adapter::Step steps[kernels::adapter::kMaxDests];
+    int n = 0;
+    for (const AdDest& d : dests) steps[n++] = {place_of(layer, d.at), d.y, d.ld};
+    adapter::chunk(*bank, model_.device(), ad, {steps, (size_t) n}, x, adapter::Num::F32, adapter::Num::F32, T,
+                   s_->ad_z, session_.stream());
+}
+
+void GlmForward::adapt_place(int place, float* y, int64_t ld, const float* x, int64_t rows) {
+    const adapter::Bank* bank = model_.adapters();
+    const int ad = session_.active_adapter();
+    if (!bank || ad < 0) return;
+    const adapter::Step step{place, y, ld};
+    adapter::chunk(*bank, model_.device(), ad, {&step, 1}, x, adapter::Num::F32, adapter::Num::F32, rows,
+                   s_->ad_z, session_.stream());
+}
+
 bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, std::string& err, int logit_rows) {
     logit_rows_ = 1;
     if (!ok_) { err = "glm5next forward: this pack is not usable"; return false; }
@@ -586,7 +615,7 @@ bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, 
                             cudaMemcpyHostToDevice, session_.stream()), "cache lengths", err))
         return false;
 
-    if (!embed(tokens, n_tokens, s->normed, err)) return false;
+    if (!embed(tokens, n_tokens, s->normed, err, /*adapt_embed=*/true)) return false;
     // The embedding seeds every stream, so the head of layer 0 (stream 0 of the row) sees the embedding itself. The
     // streams are [T][4][E], so each stream i is one strided copy of the [T][E] embedding.
     for (int i = 0; i < kHcMult; ++i) {
@@ -635,6 +664,7 @@ bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, 
                                  session_.stream());
         if (!mlp(il, s->normed, n_tokens, err)) return false;
         kernels::hc_post(s->ffn_out, other, s->coef_f, kHcCoef, n_tokens, E, x, session_.stream());
+        adapt_place(place_of(il, At::Stream), x, E, x, (int64_t) n_tokens * kHcMult);
         // The block ends where it began: `x` holds the streams its FFN left, and the next block reads `x`. The two
         // hc_posts alternate inside the block - attention reads `x` and writes `other`, the FFN reads `other` and
         // writes `x` - so swapping buffers here would drop this block's FFN out of the residual stream.
@@ -650,8 +680,10 @@ bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, 
     // tier is told to leave for the pass.
     const int rows = std::min(std::max(logit_rows, 1), n_tokens);
     if (rows == 1) {
-        if (!proj(model_.tensor("output.weight"), s->normed + (size_t) (n_tokens - 1) * E, session_.logits(), 1,
+        const float* last = s->normed + (size_t) (n_tokens - 1) * E;
+        if (!proj(model_.tensor("output.weight"), last, session_.logits(), 1,
                   geo_.n_vocab, E, err)) return false;
+        adapt_place(head_place(geo_), session_.logits(), geo_.n_vocab, last, 1);
     } else {
         const uint64_t bytes = (uint64_t) rows * geo_.n_vocab * sizeof(float);
         if (bytes > row_bytes_) {
@@ -664,13 +696,15 @@ bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, 
             }
             row_bytes_ = bytes;
         }
-        if (!proj(model_.tensor("output.weight"), s->normed + (size_t) (n_tokens - rows) * E, row_rows_, rows,
+        const float* tail = s->normed + (size_t) (n_tokens - rows) * E;
+        if (!proj(model_.tensor("output.weight"), tail, row_rows_, rows,
                   geo_.n_vocab, E, err)) {
             cudaFree(row_rows_);
             row_rows_ = nullptr;
             row_bytes_ = 0;
             return false;
         }
+        adapt_place(head_place(geo_), row_rows_, geo_.n_vocab, tail, rows);
         logit_rows_ = rows;
     }
     // The drafter's cache rows this window completes. It runs inside the window's own pass because everything it

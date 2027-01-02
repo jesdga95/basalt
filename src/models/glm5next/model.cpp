@@ -5,6 +5,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/artifact/gguf_reader.hpp"   // ggml_type_name, for the expert types a pack carries
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/start_refusal.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 #include "models/glm5next/model.hpp"
@@ -54,9 +55,7 @@ GlmModel::~GlmModel() {
     if (read_fd_ >= 0) platform::close_fd(read_fd_);
 }
 
-bool GlmModel::load(const std::string& path, core::LoadPlan& plan, std::string& err) {
-    if (!open_pack(path, pack_, err)) return false;
-    path_ = path;
+bool GlmModel::load(core::LoadPlan& plan, std::string& err) {
     if (cudaGetDevice(&device_) != cudaSuccess) device_ = 0;
 
     const Geometry& g = pack_.geo;
@@ -74,9 +73,9 @@ bool GlmModel::load(const std::string& path, core::LoadPlan& plan, std::string& 
         desc_.expert_down_type.push_back(e.d_type);
     }
 
-    read_fd_ = platform::open_fd_utf8(path);
+    read_fd_ = platform::open_fd_utf8(path_);
     if (read_fd_ < 0) {
-        err = "cannot open " + path;
+        err = "cannot open " + path_;
         return false;
     }
 
@@ -285,7 +284,18 @@ model::Result GlmModel::plan(const model::LoadRequest& req, core::LoadPlan& read
                              std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     if (req.paths.empty()) return {model::Status::Error, "glm5next: no model path"};
     std::string err;
-    if (!load(req.paths.front(), reads, err)) return {model::Status::Error, "glm5next: " + err};
+    if (!open_pack(req.paths.front(), pack_, err)) return {model::Status::Error, "glm5next: " + err};
+    path_ = req.paths.front();
+    if (!req.adapters.empty()) {
+        if (!bank_.read(places(), req.adapters, err))
+            return {model::Status::Error, core::refuse_settings("--adapter: " + err)};
+        pack_.geo.adapter_rank = std::max(1, bank_.max_rank());
+    }
+    if (!load(reads, err)) return {model::Status::Error, "glm5next: " + err};
+    if (adapters() != nullptr) {
+        if (!bank_.upload(err) || !bank_.holds(0, pack_.geo.n_model_layers(), true, err))
+            return {model::Status::Error, "glm5next: " + err};
+    }
 
     // Size the three caches and one session from the pack geometry; the session owns its caches, stream and logits.
     const Geometry& g = geo();

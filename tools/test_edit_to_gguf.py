@@ -46,6 +46,17 @@ def test_npz_with_a_row_a_layer(tmp_path):
     np.testing.assert_allclose(change(got, "blk.1.ffn_down_shexp"), -2 * Q @ Q.T)
 
 
+def test_glm5next_dense_and_shared(tmp_path):
+    np.savez(tmp_path / "g.npz", Q=Q, scales=np.float32([[0.5, 1.0], [0, 2.0]]))
+    glm = {"arch": "glm5next", "geometry": {"block_count": 3, "nextn_predict_layers": 1,
+                                            "leading_dense_block_count": 1, "expert_shared_count": 1}}
+    assert edit_to_gguf.convert(tmp_path / "g.npz", glm, tmp_path / "g.gguf") == 3
+    got = steps(tmp_path / "g.gguf")
+    assert {n.split(".output")[0] for n in got} == {"blk.0.attn_output", "blk.0.ffn_down", "blk.1.ffn_down_shexp"}
+    np.testing.assert_allclose(change(got, "blk.0.ffn_down"), -1.0 * Q @ Q.T)
+    np.testing.assert_allclose(change(got, "blk.1.ffn_down_shexp"), -2.0 * Q @ Q.T)
+
+
 def test_safetensors_by_layer(tmp_path):
     parts = {"B.1": Q, "s.1": np.float32([1, 2])}
     head, body = {}, b""

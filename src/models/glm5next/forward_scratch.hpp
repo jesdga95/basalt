@@ -81,6 +81,8 @@ struct GlmForward::Scratch {
     int32_t *cache_len = nullptr;  // [T]
     int32_t *pool_idxs = nullptr;  // [kpool][n_pool] each pool's member cells
     int32_t *tail_idxs = nullptr;  // [kpool-1][T]
+    float *ad_z = nullptr;         // adapter intermediate scratch (when geo_.adapter_rank > 0)
+    int32_t *tok_ids = nullptr;    // [T] device token ids for embedding LoRA (when geo_.adapter_rank > 0)
 };
 
 /// The mmvq product takes one to eight columns; the q8_1 block holds that many rows plus slack the kernels may read

@@ -41,6 +41,14 @@ def writers(meta: dict) -> tuple[str, list[dict[str, list[str]]]]:
         n_dense = int(meta["geometry"].get("leading_dense_block_count", 0))
         return "hy4flash", [{"mix": ["attn_output"], "ffn": ["ffn_down"] if l < n_dense else ["ffn_down_shexp", "ffn_routed_up"]}
                             for l in range(n_layers)]
+    if meta["arch"] == "glm5next":
+        g = meta["geometry"]
+        n = int(g["block_count"]) - int(g.get("nextn_predict_layers", 0))
+        dense = int(g.get("leading_dense_block_count", 0))
+        shared = int(g.get("expert_shared_count", 0))
+        return "glm5-next", [{"mix": ["attn_output"],
+                              "ffn": ["ffn_down"] if l < dense else (["ffn_down_shexp"] if shared > 0 else [])}
+                             for l in range(n)]
     raise SystemExit(f"{meta['arch']}: this model takes no such edit")
 
 

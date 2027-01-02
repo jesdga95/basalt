@@ -28,6 +28,19 @@ constexpr uint64_t kMargin = 1ull << 26;   // slack beside a chunk for what the 
                                            // mmq activation rows and cudaMalloc rounding; the sparse attention's
                                            // workspace is no longer among them - check_fits carries it per token)
 
+/// The 4-byte units of device scratch an adapter takes for a window of `tokens`: the intermediate rank buffer
+/// (max of 3 projections over T rows and the 4-stream residual over 4*T rows, capped at the kernel's 4096-row slab)
+/// plus the device token-id row for embedding LoRA, and cudaMalloc rounding for those two blocks.
+inline uint64_t adapter_units(const Geometry& g, int tokens) {
+    if (g.adapter_rank <= 0 || tokens <= 0) return 0;
+    constexpr uint64_t kSlab = 4096;
+    const uint64_t T = (uint64_t) tokens;
+    const uint64_t pr = ((uint64_t) g.adapter_rank + 7) / 8 * 8;
+    const uint64_t r3 = 3ull * (T < kSlab ? T : kSlab);
+    const uint64_t r4 = (4ull * T < kSlab ? 4ull * T : kSlab);
+    return (r3 > r4 ? r3 : r4) * pr + T + 2 * 64;
+}
+
 /// The 4-byte units of device scratch the forward pass allocates for a window of `tokens` over a `context`-token
 /// sequence: the per-token rows, the per-token hyper-connection coefficients and mix workspace, and the per-window
 /// pieces - of which the score row and the pool member table grow with the context.
@@ -95,7 +108,7 @@ inline uint64_t window_units(const Geometry& g, uint64_t context, int tokens) {
     const uint64_t context_rows = n_pool * (T + (uint64_t) g.kpool);
     // cudaMalloc's per-block rounding, counted for every block grow() asks for.
     const uint64_t rounding = (T + 1 + (g.nextn > 0 ? 2 : 0)) * 64;
-    return T * per_token + context_rows + per_window + rounding;
+    return T * per_token + context_rows + per_window + rounding + adapter_units(g, tokens);
 }
 
 /// The 4-byte units a window of `tokens` takes for its KDA runs: kKdaRows tokens' conv rows and fronts at most, and

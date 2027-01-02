@@ -95,6 +95,10 @@ public:
     /// A read of a few thousand tokens streams every expert over the bus, as on deepseek41, so a conversation that long
     /// is worth keeping on disk.
     int64_t disk_min_tokens() const override { return 2048; }
+    uint64_t adapter_id(const std::string& name, bool& known) const override;
+    bool adapter_decode_only(uint64_t id) const override;
+    void set_adapter(uint64_t id) override;
+    int active_adapter() const { return adapter_; }
 
 private:
     /// How many tokens a window can carry in the device memory free right now: the plan's chunk for that much memory,
@@ -132,6 +136,7 @@ private:
     float draft_conf_ = 0.f;  ///< ... and its probability under the drafter's head
     bool draft_ready_ = false;
     bool lent_ = false;       ///< a window made the expert tier give up card copies, which end_prompt takes back
+    int adapter_ = -1;        ///< active adapter index in model_.adapters() (-1: base model)
 };
 
 /// Factory mirroring ds41's `make_session_impl`: builds one ready session, or null with `err` set.

@@ -12,12 +12,14 @@
 #pragma once
 
 #include <cstdint>
+#include <initializer_list>
 #include <string>
 #include <vector>
 
 #include <cuda_runtime.h>
 
 #include "models/glm5next/pack.hpp"
+#include "models/glm5next/places.hpp"
 #include "basalt/core/checkpoint_regions.hpp"
 
 namespace basalt::prefill::mmq {
@@ -141,7 +143,14 @@ private:
     /// Sizes the wide window's activation and row-map block for `rows` tokens, outside the window's scratch budget.
     bool grow_mmq(int rows, std::string& err);
 
-    bool embed(const int32_t* tokens, int T, float* out, std::string& err);
+    bool embed(const int32_t* tokens, int T, float* out, std::string& err, bool adapt_embed = false);
+    struct AdDest {
+        At at;
+        float* y;
+        int64_t ld;
+    };
+    void adapt(int layer, std::initializer_list<AdDest> dests, const float* x, int T);
+    void adapt_place(int place, float* y, int64_t ld, const float* x, int64_t rows);
     bool kda_attention(int layer, int kda_layer, float* normed, int T, std::string& err);
     bool mla_attention(int layer, int mla_layer, float* normed, int T, int64_t pos, std::string& err);
     /// The indexer's pools and the cell list a window attends; 0 when the caches hold nothing scoreable yet.

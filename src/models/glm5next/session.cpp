@@ -7,6 +7,7 @@
 #include "models/glm5next/kernels/mla_sparse.hpp"
 #include "models/glm5next/session.hpp"
 
+#include "basalt/adapter/apply.hpp"
 #include "basalt/log.hpp"
 #include "basalt/core/expert_tier.hpp"          // lend(), the card room a window borrows back from the tier's copies
 #include "basalt/core/tier_reports.hpp"
@@ -736,6 +737,18 @@ void GlmSession::end_prompt() {
         lent_ = false;
     }
     t->grow();
+}
+
+uint64_t GlmSession::adapter_id(const std::string& name, bool& known) const {
+    return adapter::id_of(model_.adapters(), name, known);
+}
+
+bool GlmSession::adapter_decode_only(uint64_t id) const {
+    return adapter::decode_only_of(model_.adapters(), id);
+}
+
+void GlmSession::set_adapter(uint64_t id) {
+    adapter_ = model_.adapters() ? model_.adapters()->by_id(id) : adapter::Bank::kBase;
 }
 
 std::unique_ptr<model::ModelSession> make_session_impl(GlmModel& model, const CacheDims& dims,

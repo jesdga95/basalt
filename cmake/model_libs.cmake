@@ -627,6 +627,7 @@ if(BASALT_MODEL_GLM5NEXT)
 # GLM-5.3-Flash (glm5next): the model directory, ported bottom-up. The registry answers the architecture: the adapter
 # validates and describes the file and loads it into a GlmModel; the experts are resident, so the model runs on one card.
 add_library(model_glm5next STATIC src/models/glm5next/adapter.cpp src/models/glm5next/pack.cpp
+                                  src/models/glm5next/places.cpp
                                   src/models/glm5next/model.cpp src/models/glm5next/cache.cpp
                                   src/models/glm5next/cache_buf.cpp
                                   src/models/glm5next/session.cpp
@@ -643,7 +644,7 @@ add_library(model_glm5next STATIC src/models/glm5next/adapter.cpp src/models/glm
                                   src/models/glm5next/kernels/head_transpose.cu
                                   src/models/glm5next/kernels/expert_sum.cu)
 target_include_directories(model_glm5next PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
-target_link_libraries(model_glm5next PUBLIC model tokenizer core kernels expert_tier ${_gpu_runtime_target} warnings)
+target_link_libraries(model_glm5next PUBLIC model tokenizer core kernels expert_tier adapter_bank ${_gpu_runtime_target} warnings)
 if(BUILD_TESTING)
   # the recurrent KDA step against a CPU oracle at the model's head geometry (GPU)
   add_executable(kda_parity tests/models/glm5next/kernels/kda_parity.cpp)
@@ -752,6 +753,18 @@ if(BUILD_TESTING)
   target_include_directories(glm5next_adapter_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
   target_link_libraries(glm5next_adapter_test PRIVATE model_glm5next model_file grammar ${_gpu_runtime_target})
   basalt_cpu_test(NAME glm5next_adapter COMMAND glm5next_adapter_test)
+  # what a LoRA adapter or control vector may change in glm5next, and reading PEFT/GGUF files against it (no GPU)
+  add_executable(glm5next_places_test tests/models/glm5next/places_test.cpp)
+  target_include_directories(glm5next_places_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+  target_link_libraries(glm5next_places_test PRIVATE model_glm5next adapter_files ${_gpu_runtime_target} warnings)
+  basalt_cpu_test(NAME glm5next_places COMMAND glm5next_places_test)
+  # end-to-end LoRA, control vector and decode-only parity over the runnable tiny pack (needs a device)
+  add_executable(glm5next_lora_test tests/models/glm5next/lora_test.cpp)
+  target_include_directories(glm5next_lora_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+  target_link_libraries(glm5next_lora_test PRIVATE model_glm5next model_file ${_gpu_runtime_target} warnings)
+  target_compile_definitions(glm5next_lora_test PRIVATE GLM_SRC_DIR="${CMAKE_SOURCE_DIR}")
+  basalt_gpu_test(NAME glm5next_lora COMMAND glm5next_lora_test)
+  set_tests_properties(glm5next_lora PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 endif()
 

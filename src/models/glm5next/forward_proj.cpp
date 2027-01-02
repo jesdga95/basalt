@@ -2,6 +2,8 @@
 #include "models/glm5next/forward.hpp"
 #include "models/glm5next/forward_scratch.hpp"
 
+#include "basalt/kernels/adapter.hpp"
+
 #include "basalt/artifact/dequant.hpp"        // the host dequantizers for an embedding row the pack stores packed
 #include "basalt/artifact/gguf_reader.hpp"  // ggml_type_name, for the dense types a pack carries
 #include "basalt/core/expert_tier.hpp"
@@ -375,7 +377,7 @@ float* GlmForward::dequantized(const DevTensor& t, std::string& err, float* reus
 /// order puts dim 0 - the embedding width - first, so a token's row is one contiguous run of the type's blocks, and
 /// one read of that row is all it costs. The release pack does not store it in fp32, so the row comes out quantized
 /// and is dequantized here, into the [T][E] block the streams want: the same trade deepseek41's embedding makes.
-bool GlmForward::embed(const int32_t* tokens, int T, float* out, std::string& err) {
+bool GlmForward::embed(const int32_t* tokens, int T, float* out, std::string& err, bool adapt_embed) {
     const int E = geo_.n_embd;
     const TensorRef* te = model_.pack().find("token_embd.weight");
     if (!te || (int) te->shape[0] != E) {
@@ -429,8 +431,23 @@ bool GlmForward::embed(const int32_t* tokens, int T, float* out, std::string& er
         else if (te->type == kQ6_K)
             for (int b = 0; b < E / 256; ++b) dequantize_q6_K(p + b * 210, dst + b * 256);
     }
-    return ck(cudaMemcpyAsync(out, host.data(), host.size() * sizeof(float), cudaMemcpyHostToDevice,
-                              session_.stream()), "embedding", err);
+    if (!ck(cudaMemcpyAsync(out, host.data(), host.size() * sizeof(float), cudaMemcpyHostToDevice,
+                            session_.stream()), "embedding", err))
+        return false;
+    if (adapt_embed && model_.adapters() != nullptr && session_.active_adapter() >= 0) {
+        const int ep = embed_place(geo_);
+        const adapter::Bank& bank = *model_.adapters();
+        const int ad = session_.active_adapter();
+        if (bank.host(ep, ad) != nullptr) {
+            if (!ck(cudaMemcpyAsync(s_->tok_ids, tokens, (size_t) T * sizeof(int32_t),
+                                    cudaMemcpyHostToDevice, session_.stream()), "adapter token ids", err))
+                return false;
+            const kernels::adapter::Dest dst{
+                bank.slots(ep, model_.device()) + (size_t) ad * (size_t) bank.stride(), out, E, E};
+            kernels::adapter::embed_chunk(s_->tok_ids, geo_.n_vocab, dst, T, session_.stream());
+        }
+    }
+    return true;
 }
 
 bool GlmForward::layernorm_rows(const float* x, const float* w, const float* b, float* y, int T, int n, float eps,

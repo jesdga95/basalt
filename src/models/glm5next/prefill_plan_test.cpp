@@ -106,6 +106,21 @@ int main() {
     // attention's workspace priced per token still leaves a window. It refused every prompt before, at any length.
     check(max_chunk(r, 512, 1ull << 30, 1ull << 18) >= 1, "a gigabyte free carries a window at the real widths");
 
+    // adapter scratch: zero without adapters, positive with them, and max_chunk still obeys its own fit invariant
+    check(adapter_units(g, 8) == 0, "no adapter adds no scratch units");
+    Geometry ga = r;
+    ga.adapter_rank = 64;
+    check(adapter_units(ga, 0) == 0, "zero tokens take no adapter scratch");
+    check(adapter_units(ga, 8) > 0, "an adapter adds scratch units");
+    check(window_units(ga, 4096, 64) > window_units(r, 4096, 64), "adapter scratch joins window_units");
+    bool ad_fit = true;
+    for (uint64_t free_mb = 1024; free_mb <= 1ull << 14; free_mb *= 2) {
+        const uint64_t free = free_mb << 20;
+        const int cap = max_chunk(ga, 8192, free);
+        if (cap > 0 && window_bytes(ga, 8192, cap) > free - kMargin) ad_fit = false;
+    }
+    check(ad_fit, "max_chunk with an adapter fits in the memory it promises");
+
     if (g_failures != 0) {
         std::printf("PREFILL PLAN: %d FAILURES\n", g_failures);
         return 1;

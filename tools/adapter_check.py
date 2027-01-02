@@ -6,7 +6,8 @@
 
 One start of the engine with every adapter beside the plain model. At temperature 0, over the bench fixtures:
   alone   each prompt for the plain model and each adapter: how many of its replies are not the plain model's
-  mixed   the same prompts --slots at a time, the plain model and the adapters side by side, then the adapters without the plain
+  replay  with --slots 1, repeat requests in sequence, switching between the plain model and adapters
+  mixed   with more slots, the same prompts --slots at a time, the plain model and the adapters side by side, then without the plain
           model: every reply must be the one alone
   prompt  each reply is read back as a prompt, cut near its end, and the 20 likeliest next tokens are compared with those the decode
           windows had there (total variation). The plain model's own figure is the scale: the two paths round differently
@@ -63,7 +64,9 @@ def main() -> int:
     extra = argv[argv.index("--") + 1:] if "--" in argv else []
     a = ap.parse_args(argv[:argv.index("--")] if "--" in argv else argv)
     adapters = [x.split("=", 1) for x in a.adapter]
-    cmd = [a.engine, "--model", a.model, "--serve", "--max-running", str(a.slots), "--prompt-cache", "0", *extra]
+    # Single-slot models such as GLM reject --max-running even when set to one.
+    slots = [] if a.slots == 1 else ["--max-running", str(a.slots)]
+    cmd = [a.engine, "--model", a.model, "--serve", *slots, "--prompt-cache", "0", *extra]
     for name, spec in adapters:
         cmd += ["--adapter", f"{spec},name={name}"]
     names = ["", *(name for name, _ in adapters)]
@@ -71,9 +74,16 @@ def main() -> int:
     decode_only = {n for n, spec in adapters if {"decode-only=1", "decode-only=true"} & set(spec.split(","))}
     prompts = {p: fixture_ids(a.fixtures, p) for p in PROMPTS}
     eng = Engine(cmd, a.log)
+
+    def replies(group: list[tuple[str, str]]) -> dict[int, list[int]]:
+        if a.slots == 1:
+            n, p = group[0]
+            return {0: [token for token, _ in likeliest(eng, n, prompts[p], a.tokens)]}
+        return run_slots(eng, [(b, request(n, prompts[p])) for b, (n, p) in enumerate(group)], a.tokens)[0]
+
     differ = far = 0
     try:
-        alone = {(n, p): run_slots(eng, [(0, request(n, ids))], a.tokens)[0][0] for n in names for p, ids in prompts.items()}
+        alone = {(n, p): replies([(n, p)])[0] for n in names for p in prompts}
         for n in names[1:]:
             print(f"alone   {n}: {sum(alone[n, p] != alone['', p] for p in PROMPTS)} of {len(PROMPTS)} replies are not the plain model's")
         # The server reads plain and adapted requests in separate windows: the adapters go round once more without the
@@ -81,11 +91,12 @@ def main() -> int:
         for jobs in ([(n, p) for p in PROMPTS for n in names], [(n, p) for p in PROMPTS for n in names[1:]]):
             for i in range(0, len(jobs), a.slots):
                 group = jobs[i:i + a.slots]
-                got = run_slots(eng, [(b, request(n, prompts[p])) for b, (n, p) in enumerate(group)], a.tokens)[0]
+                got = replies(group)
                 for b, (n, p) in enumerate(group):
                     same = got[b] == alone[n, p]
                     differ += not same
-                    print(f"mixed   {n or '(plain)'} {p}: {'IDENTICAL' if same else 'DIFFERS'}")
+                    label = "replay" if a.slots == 1 else "mixed"
+                    print(f"{label:<8}{n or '(plain)'} {p}: {'IDENTICAL' if same else 'DIFFERS'}")
         for n in names:
             tv = []
             for ids in prompts.values():

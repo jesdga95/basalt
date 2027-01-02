@@ -2,9 +2,11 @@
 // shared expert tier (core/expert_tier.hpp). Loads through open_pack + the shared loader.
 #pragma once
 
+#include "basalt/adapter/bank.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/kernels/iq_kernels.hpp"   // NativeExpertLayout, the packed expert rows the card computes
 #include "models/glm5next/pack.hpp"
+#include "models/glm5next/places.hpp"
 
 #include <cstdint>
 #include <map>
@@ -97,10 +99,13 @@ public:
     bool wide_windows_asked() const { return req_.spec >= 2; }
     /// Whether the engine means to draft with the block's own experts: only then is it worth loading GiB of them.
     bool drafting_asked() const { return req_.draft; }
+    /// The adapters loaded beside this model; null when none were requested.
+    const adapter::Bank* adapters() const { return pack_.geo.adapter_rank > 0 ? &bank_ : nullptr; }
+    adapter::Places places() const { return adapter_places(pack_.geo); }
 
 private:
-    /// Opens the pack and allocates every dense tensor, their reads queued in `reads`.
-    bool load(const std::string& path, core::LoadPlan& reads, std::string& err);
+    /// Allocates every dense tensor on the device, their reads queued in `reads` (after `open_pack`).
+    bool load(core::LoadPlan& reads, std::string& err);
     /// What the tier needs to know about this pack and the start's flags (§ core/expert_tier.hpp).
     core::ExpertTierSpec tier_spec() const;
     /// The tier, opened while the start's plan is live so the reads of its places go into `reads`.
@@ -130,6 +135,7 @@ private:
     float* h_act_ = nullptr;   ///< pinned, portable: one expert block's activations, as a second card reads them
     std::vector<kernels::NativeExpertLayout> elayouts_;   ///< per routed layer, in pack_.experts' order
     kernels::NativeExpertLayout draft_elayout_{};         ///< the drafter block's own, empty when it cannot be used
+    adapter::Bank bank_;
 };
 
 }  // namespace basalt::models::glm5next
