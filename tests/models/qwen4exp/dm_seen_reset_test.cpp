@@ -56,7 +56,6 @@ struct VerifierDiskTestAccess {   // the verifier's test friend
 
         int32_t res[2] = {0, 0};   // matches shadow0: nothing moved
         Verifier v;
-        v.dm_ = &d;
         v.device_ = 0;
         v.hits_.h_res = res;
 
@@ -68,6 +67,9 @@ struct VerifierDiskTestAccess {   // the verifier's test friend
             return false;
         }
         v.cs_ = s;
+        // Attach dm_ only once the stream exists: if the branch above failed, v.dm_ stays null, so ~Verifier's
+        // dm_free() cannot double-free cseen / h_w or delete the stack object `d`, which this function owns.
+        v.dm_ = &d;
 
         unsigned int before = 1;
         const bool read_before = cudaMemcpy(&before, cseen, 4, cudaMemcpyDeviceToHost) == cudaSuccess;
