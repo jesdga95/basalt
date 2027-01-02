@@ -250,6 +250,7 @@ private:
     bool experts_all_resident() const;
     bool solo_win_ = false;   ///< the last window ran on the verifier's solo path
     float batch_scale_ = 1.0f;   ///< the factor on the slot's draft threshold in its last batch round
+    int64_t prior_rounds_ = 0;   ///< adaptive rankings before this slot started decoding
     bool reading_ = false;   ///< a prompt read of this slot is open (its parts after the first, end_prompt)
 };
 
