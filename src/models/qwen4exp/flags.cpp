@@ -107,6 +107,7 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     case Flag::stats: o.stats = true; break;
     case Flag::profile: diag.profile = true; break;
     case Flag::wait_stats: diag.wait_stats = true; break;
+    case Flag::send_stats: diag.send_stats = true; break;
     case Flag::force_zero_doorbell: diag.zero_doorbell = true; break;
     case Flag::decode_timing: diag.decode_timing = true; break;
     case Flag::exp: {

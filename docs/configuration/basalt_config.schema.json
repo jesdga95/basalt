@@ -241,6 +241,7 @@
     "stats": {"type": "boolean", "description": "Per-token wall time, host phases and the pool's breakdown."},
     "profile": {"type": "boolean", "description": "GPU stage times per request. Not for A/B timing."},
     "wait-stats": {"type": "boolean", "description": "Host wait times in the decode loop."},
+    "send-stats": {"type": "boolean", "description": "Send-side window timings: doorbell-feed latency, the window's GPU stream-span time (event-timed between the window's launch and its last queued work; it can include GPU idle and spin-wait periods, so it is not exclusive GPU compute time), and expert-send volume. Feed and volume are recorded for host-planned windows only; device-planned (ar_on) windows contribute their stream span and window count."},
     "gap-warnings": {"type": ["boolean", "string", "number"], "description": "A warning line per decode gap over N ms (default 50), naming its cause; `all` drops the per-slot limit; at most 1000 lines an hour, then one capped line. `basalt serve --debug` turns it on."},
     "trace-ring": {"type": ["boolean", "string", "number"], "description": "Flight recorder: keeps the last S s of trace events in RAM (default 10, at most 60), dumped to a JSON file by `POST /v1/trace`; the dumps open in [ui.perfetto.dev](https://ui.perfetto.dev). `basalt serve --debug` turns it on."},
     "trace-dir": {"type": ["string", "number"], "description": "Where the trace dumps go (default `basalt-traces`)."},
