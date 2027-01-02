@@ -26,7 +26,6 @@
 #include <execinfo.h>
 #include <fcntl.h>
 #include <poll.h>
-#include <pthread.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -727,14 +726,6 @@ void on_console_end(void (*fn)()) {
 #if defined(_WIN32)
     console_end_fn.store(fn);
     (void) SetConsoleCtrlHandler(console_end, TRUE);
-#else
-    (void) fn;
-#endif
-}
-
-void register_atfork_child(void (*fn)()) {
-#if !defined(_WIN32)
-    if (fn != nullptr) (void) pthread_atfork(nullptr, nullptr, fn);
 #else
     (void) fn;
 #endif
