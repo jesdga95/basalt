@@ -106,10 +106,21 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
             return;
         }
     }
-    if constexpr (TG == 40 || TG == 8 || TG == 46) {   // n_embd 2304 (NVFP4 rows of 144 calls, Q8_0 of 288): the unrolled row
+    if constexpr (TG == 40 || TG == 8 || TG == 46) {   // unroll established row widths to move the weight loads ahead of dots
         constexpr int kc = TG == 40 ? 144 : 288;
         if (!g_old_kernels && L.n_embd == 2304) {
             native_gu_multi_kernel<TG, false, kc><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            return;
+        }
+    }
+    if constexpr (TG == 40) {   // HY4.1 Flash: 1536 / 64 = 24 blocks, four calls each
+        if (!g_old_kernels && L.n_embd == 1536) {
+            if (rows2 && L.n_ff % 2 == 0) {   // GU96 paired rows; odd n_ff uses the multi-row fallback
+                const dim3 g2((unsigned) ((L.n_ff + GU_ROWS - 1) / GU_ROWS), grid.y);
+                native_gu_rows2_kernel<40, 96><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+                return;
+            }
+            native_gu_multi_kernel<40, false, 96><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
             return;
         }
     }
