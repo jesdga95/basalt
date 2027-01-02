@@ -6,6 +6,7 @@ import threading
 import time
 
 from serve.engine.errors import EngineDied, EngineError
+from serve.engine.id_text import write_ids
 from serve.prompt import PromptText
 from serve.engine.process_lines import request_err
 
@@ -464,7 +465,7 @@ class EngineSlots:
             payload = f"PROMPT {ids.nbytes}{ids.header_words()}\n{ids.text}"
         else:
             cached = getattr(ids, "geni_str", None)
-            id_text = cached if isinstance(cached, str) else ",".join(str(int(t)) for t in ids)
+            id_text = cached if isinstance(cached, str) else write_ids(ids)
             payload = "PROMPTI" + (" img" if embeddings else "") + " " + id_text + "\n"
         line, born = self._prompt_exchange(payload, expected_gen=expected_gen)
         f = line.split()

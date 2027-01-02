@@ -381,6 +381,8 @@ private:
     core::FileReads stq_reads_;
     // The other packs' experts that neither a card nor the RAM tier holds.
     prefillp::PromptFileReads<core::FileReads> blob_reads_;
+    platform::FileCache prompt_cache() const;
+    bool open_reads(core::FileReads& reads, std::string& err);
     bool read_blobs(const std::vector<core::FileReads::Blob>& blobs, std::string& err);
     // Demand reads follow launch order. Drain them before the layer releases the ring, even on an early return.
     struct LayerFiles {
