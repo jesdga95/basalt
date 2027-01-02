@@ -1,6 +1,7 @@
 // src/models/deepseek41/dspark_parity.cpp - parity of the DSpark drafter's kernels against plain CPU references, at the
 // drafter's geometry (5120 -> 2304 -> 5120 MXFP4 experts, 512-wide latents, a 129280-row rank-256 Markov table), with
 // a microbench line for the expert kernels; and a drafter that keeps some experts computes what the whole one does on them.
+#include "dspark_parity_load.hpp"
 #include "dspark_parity_util.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -102,6 +103,10 @@ void verdict(const char* what, const dstest::Err& e, double tol) {
 }  // namespace
 
 int main() {
+    parity_dspark_ids();
+    parity_dspark_validation();
+    parity_dspark_profiles();
+
     std::mt19937 rng(7);
     std::normal_distribution<float> nd(0.f, 1.f);
     cudaEvent_t e0, e1;

@@ -1,4 +1,5 @@
 """serve/engine/lifeline.py: the engine ends with the server, however the server ends."""
+import ctypes
 import json
 import os
 import signal
@@ -12,7 +13,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from serve.engine import lifeline
+from serve import config
+from serve.engine import lifeline, vision
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -33,6 +35,38 @@ SERVER = textwrap.dedent("""
 """)
 
 
+# A server with a hidden console of its own: it ends that console's host, then starts a child both ways.
+ORPHAN = textwrap.dedent("""
+    import ctypes, json, subprocess, sys
+    from ctypes import wintypes
+    sys.path.insert(0, {root!r})
+    from serve.engine import lifeline
+    k32, ntdll = ctypes.WinDLL("kernel32"), ctypes.WinDLL("ntdll")
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.TerminateProcess.argtypes = (wintypes.HANDLE, wintypes.UINT)
+    k32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    k32.SetErrorMode(3)    # no error dialog for the child that dies in its start-up
+    child = ["cmd.exe", "/c", "exit 7"]
+    before = lifeline.console_flags()
+    host = ctypes.c_size_t()
+    ntdll.NtQueryInformationProcess(wintypes.HANDLE(-1), 49, ctypes.byref(host), ctypes.sizeof(host), None)
+    handle = k32.OpenProcess(0x100001, False, host.value & ~3)
+    k32.TerminateProcess(handle, 1)
+    k32.WaitForSingleObject(handle, 5000)
+    joined = subprocess.run(child, creationflags=lifeline.NEW_PROCESS_GROUP, timeout=30).returncode & 0xFFFFFFFF
+    print(json.dumps({{"before": before, "joined": joined, "started": lifeline.popen(child).wait(30)}}))
+""")
+
+
+@unittest.skipUnless(lifeline.WINDOWS, "Windows console")
+class LostConsole(unittest.TestCase):
+    def test_a_child_starts_after_the_console_host_is_gone(self):
+        run = subprocess.run([sys.executable, "-c", ORPHAN.format(root=str(ROOT))], capture_output=True, text=True,
+                             stdin=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW, timeout=60)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(json.loads(run.stdout), {"before": 0, "joined": 0xC0000142, "started": 7})
+
+
 class Reap(unittest.TestCase):
     def test_reap_ends_a_child_that_ignores_terminate(self):
         stubborn = [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(600)"]
@@ -48,11 +82,33 @@ class Flags(unittest.TestCase):
 
     def test_windows_gets_a_process_group_and_a_job(self):
         with mock.patch.object(lifeline, "WINDOWS", True), mock.patch.object(lifeline, "_contain") as contain, \
+                mock.patch.object(lifeline, "console_flags", return_value=0), \
                 mock.patch.object(subprocess, "Popen") as popen:
             lifeline.popen(["x"], creationflags=0x8)
         self.assertEqual(popen.call_args.kwargs["creationflags"], 0x8 | lifeline.NEW_PROCESS_GROUP)
         self.assertNotIn("preexec_fn", popen.call_args.kwargs)
         contain.assert_called_once_with(popen.return_value)
+
+    def test_windows_hides_the_child_only_without_a_live_console(self):
+        for code_page, hidden in ((437, 0), (0, 0x08000000)):           # CREATE_NO_WINDOW
+            with self.subTest(code_page=code_page), mock.patch.object(lifeline, "WINDOWS", True), \
+                    mock.patch.object(ctypes, "WinDLL", create=True) as dll, mock.patch.object(lifeline, "_contain"), \
+                    mock.patch.object(subprocess, "Popen") as popen:
+                dll.return_value.GetConsoleCP.return_value = code_page
+                lifeline.popen(["x"])
+                self.assertEqual(popen.call_args.kwargs["creationflags"], lifeline.NEW_PROCESS_GROUP | hidden)
+        with mock.patch.object(lifeline, "WINDOWS", False):
+            self.assertEqual(lifeline.console_flags(), 0)
+
+    def test_the_engine_checks_start_with_the_console_flags(self):
+        done = subprocess.CompletedProcess([], 0, '--kv\n{"devices": "0"}\n', "")
+        for check, *args in ((config.engine_flags_of, "/e/basalt"), (config.engine_build_of, "/e/basalt"),
+                             (vision.model_plan, "/e/basalt", "/m.basalt", None, []),
+                             (vision.flag_refused, "/e/basalt", "/m.basalt", ["--kv"]), (vision.gpu_card_name, 0)):
+            with self.subTest(check=check.__name__), mock.patch.object(subprocess, "run", return_value=done) as run, \
+                    mock.patch.object(lifeline, "console_flags", return_value=mock.sentinel.flags):
+                check(*args)
+                self.assertIs(run.call_args.kwargs["creationflags"], mock.sentinel.flags)
 
     def test_posix_starts_from_the_anchor_thread_in_its_own_group_without_a_preexec_fn(self):
         seen = {}
@@ -181,7 +237,9 @@ class Flags(unittest.TestCase):
 
     @unittest.skipUnless(lifeline.LINUX and lifeline._prctl is not None, "needs PR_SET_PDEATHSIG")
     def test_a_parent_that_already_died_kills_the_child(self):
-        done = subprocess.run(lifeline._with_death_signal([sys.executable, "-c", "print('ran')"], 1),
+        # In a container the unittest process may itself be PID 1.
+        wrong_parent = 1 if os.getpid() != 1 else 2
+        done = subprocess.run(lifeline._with_death_signal([sys.executable, "-c", "print('ran')"], wrong_parent),
                               capture_output=True, text=True, timeout=30)
         self.assertEqual(done.returncode, -signal.SIGKILL)
         self.assertEqual(done.stdout, "")

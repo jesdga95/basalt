@@ -216,6 +216,9 @@ grammar; the release pack keeps the form by itself. The schema of a `json_schema
 writes it. Reasoning effort `low`, `medium`, `high` and `xhigh` (8, 32, 256 and 512 in the template); `max`
 is `xhigh`, `none` and `minimal` are `low`, and a number picks the nearest.
 
+Inside `to=self`, a recap can contain headers such as `assistant to=user<|message|>`. They stay in reasoning until
+`<|eom|>`, even with a new `<|start|>`. A header naming an offered tool can still start a call directly.
+
 The first `</atem:parameter>` ends a string value. Stray text before the next parameter or invoke close leaves the call
 incomplete. A streaming client may already have seen part of the arguments. Wait for a complete call before running the tool.
 

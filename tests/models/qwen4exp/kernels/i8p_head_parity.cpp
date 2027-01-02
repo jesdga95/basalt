@@ -119,6 +119,8 @@ void check_head(const Head& h, const float* x, const void* key, float* y, float*
         reference(h, key, T, yr, s);
         CK(cudaStreamSynchronize(s));
         const std::vector<float> ref = down(yr, (size_t) T * n);
+        // The verifier can leave attention partials in the logits before the exact pass.
+        CK(cudaMemsetAsync(y, 0xff, (size_t) T * n * sizeof(float), s));
         i8p_head(h.planes, K, n, key, T, y, s);
         CK(cudaStreamSynchronize(s));
         const size_t d = differ(down(y, (size_t) T * n), ref);

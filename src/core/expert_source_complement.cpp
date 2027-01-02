@@ -547,7 +547,7 @@ bool FileExpertSource::plan_cache_complement(
     }
     pending_complement_ = PendingComplement{0, false, note, pin_t0, alloc_s, read_bytes, lend, n_slots,
                                             lend_from_slot, additional_gpu_pairs.size(), arena != nullptr && pin,
-                                            register_arena, std::move(bounds)};
+                                            arena != nullptr && pin, register_arena, std::move(bounds)};
     load_plan.after_reads([this](std::string&) {
         if (complement_shared_.valid() && complement_shared_.is_owner()) complement_shared_.mark_ready();
         pin_landed_complement();
@@ -682,6 +682,15 @@ bool FileExpertSource::finish_complement(bool unbuffered, std::string& err) {
                  (double) resident_bytes() / 1073741824.0, (double) pinned_bytes() / 1073741824.0,
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - pc.pin_t0).count(),
                  note.empty() ? "" : "; ", note.c_str());
+    if (complement_bytes_ > 0 && !complement_pinned_) {
+        if (pc.pin_requested) {
+            basalt::log::warn("basalt",
+                              "FileExpertSource: PCIe expert fetch disabled for the cache complement (page-lock failed)");
+        } else {
+            basalt::log::info("basalt",
+                              "FileExpertSource: PCIe expert fetch disabled for the cache complement (unpinned RAM)");
+        }
+    }
     if (lend) {
         std::string why;
         if (complement_lent_slots_ < n_slots - lend_from_slot)

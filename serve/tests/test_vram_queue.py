@@ -45,6 +45,144 @@ class VramQueue(Slots):
         self.assertEqual(self.seen, [4096])
         self.assertIsNone(self.get("/v1/status")["vram"]["pending"])
 
+    def test_replaced_post_does_not_take_replacement_error(self):
+        apply = self.svc._apply_vram
+        entered, resume = threading.Event(), threading.Event()
+
+        def delay_second(wait, *args):
+            if threading.current_thread() is second:
+                entered.set()
+                resume.wait(5)
+            else:
+                second.start()
+                self.assertTrue(entered.wait(5))
+            return apply(wait, *args)
+
+        errors = []
+
+        def replace():
+            try:
+                self.svc.vram(0)
+            except ValueError as e:
+                errors.append(str(e))
+
+        second = threading.Thread(target=replace)
+        with mock.patch.object(self.svc, "_apply_vram", delay_second), \
+                mock.patch.object(self.engine, "vram", side_effect=ValueError("below floor")):
+            try:
+                first = self.svc.vram(512)
+            finally:
+                resume.set()
+                second.join(5)
+        self.assertEqual((first["status"], first["reserve_mib"]), ("pending", 512))
+        self.assertIsNone(self.svc.vram_worker)
+        self.assertEqual(errors, ["below floor"])
+
+    def test_completed_replacement_is_not_the_first_posts_result(self):
+        apply = self.svc._apply_vram
+
+        def replace(wait, job):
+            if job["reserve_mib"] == 512:
+                self.assertEqual(self.svc.vram(1024)["status"], "ok")
+            return apply(wait, job)
+
+        with mock.patch.object(self.svc, "_apply_vram", replace):
+            first = self.svc.vram(512)
+        self.assertEqual((first["status"], first["reserve_mib"]), ("pending", 512))
+        self.assertEqual(self.seen, [1024])
+        self.assertIsNone(self.svc.vram_worker)
+
+    def test_stopped_service_rejects_idle_and_busy_resizes(self):
+        self.svc.stop()
+        with self.assertRaises(EngineDied):
+            self.svc.vram(512)
+        with self.svc.fifo, self.assertRaises(EngineDied):
+            self.svc.vram(1024)
+        self.assertEqual(self.seen, [])
+        self.assertIsNone(self.svc.vram_state()["pending"])
+
+    def test_shutdown_during_busy_attempt_retires_job(self):
+        apply = self.svc._apply_vram
+
+        def stopping(wait, job):
+            result = apply(wait, job)
+            self.svc.stop()
+            return result
+
+        with self.svc.fifo, mock.patch.object(self.svc, "_apply_vram", stopping), self.assertRaises(EngineDied):
+            self.svc.vram(512)
+        self.assertIsNone(self.svc.vram_state()["pending"])
+        self.assertIsNone(self.svc.vram_worker)
+
+    def test_worker_drains_replacement_after_unexpected_engine_error(self):
+        resize = self.engine.vram
+        replies = []
+
+        def fail_first(reserve):
+            if reserve == 512:
+                replies.append(self.svc.vram(1024))
+                raise OSError("engine pipe closed")
+            return resize(reserve)
+
+        self.svc.vram_worker = threading.current_thread()
+        self.svc.vram_queued = {"reserve_mib": 512}
+        with mock.patch.object(self.engine, "vram", fail_first):
+            self.svc._vram_worker()
+        self.assertEqual(replies[0]["status"], "pending")
+        self.assertEqual(self.seen, [1024])
+        self.assertIsNone(self.svc.vram_state()["pending"])
+        self.assertIsNone(self.svc.vram_worker)
+
+    def test_exiting_worker_leaves_new_worker_in_place(self):
+        cv = self.svc.vram_cv
+        successor = threading.Thread()
+        self.svc.vram_worker = threading.current_thread()
+
+        def release(*args):
+            cv.release()
+            if guard.__exit__.call_count == 1:
+                with cv:
+                    self.svc.vram_worker = successor
+
+        with mock.patch.object(self.svc, "vram_cv", wraps=cv) as guard:
+            guard.__enter__.side_effect = cv.acquire
+            guard.__exit__.side_effect = release
+            self.svc._vram_worker()
+        self.assertIs(self.svc.vram_worker, successor)
+
+    def test_completed_job_is_gone_at_fifo_release(self):
+        fifo = self.svc.fifo
+        retried = False
+
+        def release():
+            nonlocal retried
+            fifo.release()
+            if not retried:
+                retried = True
+                self.svc._apply_vram(0.2)
+
+        with mock.patch.object(self.svc, "fifo", acquire=fifo.acquire, release=release):
+            self.svc.vram(512)
+        self.assertEqual(self.seen, [512])
+
+    def test_worker_exception_cannot_restore_an_old_error(self):
+        apply = self.svc._apply_vram
+
+        def race(wait, *args):
+            if not wait:
+                return apply(wait, *args)
+            try:
+                with mock.patch.object(self.engine, "vram", side_effect=ValueError("old")):
+                    apply(wait)
+            except ValueError:
+                self.svc.vram(512)
+                raise
+
+        self.svc.vram_queued = {"reserve_mib": 0}
+        with mock.patch.object(self.svc, "_apply_vram", race):
+            self.svc._vram_worker()
+        self.assertIsNone(self.svc.vram_state()["error"])
+
     def test_busy_is_queued_then_applied_at_the_gap(self):
         t = self.decoding()
         status, body = self.vram({"reserve_mib": 4096})
@@ -86,6 +224,46 @@ class VramQueue(Slots):
         self.assertLess(self.runs_at_apply, len(self.engine.requests))
         self.assertEqual(self.seen, [2048])
 
+    def test_cancelled_sleep_override_does_not_resize_on_wake(self):
+        self.engine.asleep, self.engine.restore_s = True, 0.0
+        self.engine.wake = lambda **kw: setattr(self.engine, "asleep", False)
+        self.svc.vram(1024)
+        self.svc.vram(None)
+        with self.svc.fifo:
+            self.assertTrue(self.svc._wake())
+        self.assertEqual(self.seen, [])
+
+    def test_failed_reset_reports_startup_reserve_and_retries(self):
+        self.svc.vram(3000)
+        self.engine.asleep, self.engine.restore_s = True, 0.0
+        self.engine.wake = lambda **kw: setattr(self.engine, "asleep", False)
+        for reserve in (None, 4000, None):
+            self.svc.vram(reserve)
+        with self.svc.fifo:
+            with mock.patch.object(self.engine, "vram", side_effect=ValueError("busy")), mock.patch("builtins.print") as log:
+                self.assertTrue(self.svc._wake())
+                self.assertIn("startup VRAM reserve", str(log.call_args))
+            self.engine.asleep = True
+            self.assertTrue(self.svc._wake())
+        self.assertEqual(self.seen, [3000, None])
+
+    def test_reset_while_asleep_restores_startup_reserve_once(self):
+        self.assertEqual(self.vram({"reserve_mib": 3000})[0], 200)
+        self.engine.asleep, self.engine.restore_s = True, 0.0
+
+        def wake(vram_check):
+            self.engine.asleep = False
+
+        self.engine.wake = wake
+        self.assertEqual(self.vram({"reserve_mib": None})[1]["status"], "asleep")
+        self.assertEqual(self.seen, [3000])
+        with self.svc.fifo:
+            self.assertTrue(self.svc._wake())
+            self.assertEqual(self.seen, [3000, None])
+            self.engine.asleep = True
+            self.assertTrue(self.svc._wake())
+        self.assertEqual(self.seen, [3000, None])
+
     def test_asleep_waits_for_the_wake(self):
         self.engine.asleep, self.engine.restore_s = True, 0.0
 
@@ -110,7 +288,7 @@ class VramQueue(Slots):
                 def fail_vram(_reserve_mib, exc=exc):
                     raise exc
 
-                def raced_apply(wait):
+                def raced_apply(wait, expected=None):
                     if wait == 0:
                         # Simulate _vram_worker winning the race and failing the queued job while vram() skipped it.
                         try:
@@ -131,7 +309,7 @@ class VramQueue(Slots):
         real_apply = self.svc._apply_vram
         self.engine.asleep = True
 
-        def raced_apply(wait):
+        def raced_apply(wait, expected=None):
             if wait == 0:
                 real_apply(0.1)
                 return None
