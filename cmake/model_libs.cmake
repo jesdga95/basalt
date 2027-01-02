@@ -47,6 +47,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/serve/batch.cpp
   src/models/qwen4exp/serve/commands.cpp
   src/models/qwen4exp/serve/kv.cpp
+  src/models/qwen4exp/serve/kv_budget.cpp
   src/models/qwen4exp/serve/kv_pool_floor.cpp
   src/models/qwen4exp/serve/loans.cpp
   src/models/qwen4exp/serve/loan_moves.cpp
@@ -271,9 +272,9 @@ if(BUILD_TESTING)
                  src/models/qwen4exp/decode/native_head.cpp)
   target_include_directories(qwen4exp_dmtp_forward_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(qwen4exp_dmtp_forward_test PRIVATE model_qwen4exp_kernels window_gemm core model ${_gpu_runtime_target})
-# per-phase sampling (thinking temperature until the closing token), host only
+  # Per-phase sampling and the verifier's choice of exact scores, host only
   add_executable(qwen4exp_phase_sampler_test tests/models/qwen4exp/phase_sampler_test.cpp)
-  target_include_directories(qwen4exp_phase_sampler_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_include_directories(qwen4exp_phase_sampler_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
   target_link_libraries(qwen4exp_phase_sampler_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen4exp_phase_sampler_test COMMAND qwen4exp_phase_sampler_test)
 # the vocabulary head split rows from the cards rates and the peer link rate (host only)
@@ -310,6 +311,11 @@ target_link_libraries(hy4flash_dfly_kernels PUBLIC $<LINK_ONLY:platform> ${_gpu_
 target_sources(model_hy4flash PRIVATE src/models/hy4flash/dfly.cpp src/models/hy4flash/dfly_meta.cpp)
 target_link_libraries(model_hy4flash PUBLIC hy4flash_dfly_kernels)
 if(BUILD_TESTING)
+  add_executable(hy4flash_handoff_test tests/models/hy4flash/handoff_test.cpp)
+  target_include_directories(hy4flash_handoff_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(hy4flash_handoff_test PRIVATE warnings ${_gpu_runtime_target})
+  basalt_gpu_test(NAME hy4flash_handoff_test COMMAND hy4flash_handoff_test)
+  set_tests_properties(hy4flash_handoff_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   add_executable(hy4flash_dfly_test src/models/hy4flash/dfly_test.cpp src/models/hy4flash/dfly_meta.cpp)
   target_include_directories(hy4flash_dfly_test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests/core)
@@ -538,7 +544,7 @@ add_library(model_deepseek41 STATIC src/models/deepseek41/adapter.cpp src/models
   src/models/deepseek41/model_split_plan.cpp src/models/deepseek41/memory_plan.cpp src/models/deepseek41/session.cpp src/models/deepseek41/session_batch.cpp src/models/deepseek41/session_decode.cpp src/models/deepseek41/session_prompt.cpp
   src/models/deepseek41/session_state.cpp src/models/deepseek41/session_step.cpp src/models/deepseek41/layer_ops.cpp
   src/models/deepseek41/ops_kernels.cpp src/models/deepseek41/ops_kernels_attn.cpp src/models/deepseek41/ops_kernels_routed.cpp src/models/deepseek41/prompt_host.cpp src/models/deepseek41/ops.cu
-  src/models/deepseek41/prefill.cpp src/models/deepseek41/prefill_ffn.cpp src/models/deepseek41/prefill_ffn_ahead.cpp src/models/deepseek41/prefill_ffn_dual.cpp src/models/deepseek41/prefill_ffn_cpu.cpp src/models/deepseek41/prefill_ffn_stq.cpp src/models/deepseek41/stq_peer_prefill.cpp src/models/deepseek41/prefill_ffn.cu src/models/deepseek41/attn_batch.cpp src/models/deepseek41/attn_dense.cu
+  src/models/deepseek41/prefill.cpp src/models/deepseek41/prefill_ffn.cpp src/models/deepseek41/prefill_ffn_ahead.cpp src/models/deepseek41/prefill_ffn_peer.cpp src/models/deepseek41/prefill_ffn_dual.cpp src/models/deepseek41/prefill_ffn_cpu.cpp src/models/deepseek41/prefill_ffn_stq.cpp src/models/deepseek41/stq_peer_prefill.cpp src/models/deepseek41/prefill_ffn.cu src/models/deepseek41/attn_batch.cpp src/models/deepseek41/attn_dense.cu
   src/models/deepseek41/dspark.cpp src/models/deepseek41/dspark_load.cpp src/models/deepseek41/dspark_run.cpp src/models/deepseek41/dspark_kernels.cu src/models/deepseek41/dspark_moe.cu src/models/deepseek41/dspark_markov.cu)
 target_include_directories(model_deepseek41 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_deepseek41 PUBLIC adapter_bank model tokenizer serve_shared deepseek41_kernels deepseek41_attn deepseek41_vision expert_tier tiers mmq prefill_iq prefill_stq peer_share session_core kernels core ${_gpu_runtime_target})

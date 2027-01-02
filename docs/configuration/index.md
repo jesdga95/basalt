@@ -50,7 +50,7 @@ always wins. It prints one `[server] auto` line, where `ram-experts` is the `res
 | Setting | Rule |
 | --- | --- |
 | `peer-exclusive` | Flash-Next only. On only with a peer card, when the full expert set does not fit in free RAM but the set without the peer's share does |
-| `resident` | Flash-Next only. Free RAM above the safety floor, capped at the experts the GPUs do not hold. On Windows and WSL2, when the copy is page-locked, its whole arena (the experts, the adaptive swaps' free places and the prompt path's lend region) is also capped at 45% of the machine's total RAM: the cap packs the hottest experts first, and keeps the lend region when the cap holds the whole set and the experts run on one card (a peer start pins the experts and places alone) |
+| `resident` | Flash-Next only. Free RAM above the safety floor, capped at the experts the GPUs do not hold. On Windows and WSL2, when the copy is page-locked, its whole arena (the experts, the adaptive swaps' free places and the prompt path's lend region) is also capped at 45% of the machine's total RAM: the cap packs the hottest experts first, and keeps the lend region in what the cap leaves when the cap holds the whole set |
 | `pool-affinity` | `auto` |
 | `pool-workers` | physical cores minus the host thread; on hybrid CPUs, P-cores minus one plus the E-cores (low-power E-cores take no worker where the Linux kernel lists them), less where an eighth of the logical CPUs (at least two) would not stay free; on non-hybrid SMT CPUs, physical worker cores plus half the SMT siblings (leaving at least two logical processors beside the host thread). The first decode windows measure that count against the smaller count (half the E-cores on hybrid, physical worker cores on SMT) and keep the faster of the two (one info line names it; Inkling 2 Mini runs the smaller count unmeasured) |
 
@@ -116,7 +116,7 @@ Command line `--name`; the Where column says which config block takes it.
 | `terse` | entry or engine | switch | off | Append the Qwen Sharp terse block to the prompt of a request that sets no `chat_template_kwargs.terse`; a request's own value wins. Qwen4 only. See [sampling](sampling.md). |
 | `reasoning-budget-tokens` | entry or engine | integer | `0` | Thinking budget for requests that name none. A request's own value wins. |
 | `reasoning-wrap-up` | entry or engine | `model` or `bare` | `model` | At the thinking budget, `bare` writes only the closing marker. `model` adds the model's wrap-up sentence if available and it fits. See [sampling](sampling.md#thinking). |
-| `thinking-loop-tokens` | entry or engine | integer | `256` | End thinking when one token repeats this many times in a row; `0` turns it off. |
+| `thinking-loop-tokens` | entry or engine | integer | `256` | End thinking when one token repeats this many times in a row, or a passage of up to 64 tokens repeats word for word over this many tokens, at least 8 times; `0` turns it off. |
 | `thinking-max-codeblocks` | entry or engine | integer | `0` | End thinking once it completes this many fenced code blocks (` ``` `); `0` turns it off (e.g. `6` to `8`). |
 | `answer-room` | entry or engine | `auto` or integer | `auto` | Output tokens kept for closing the thinking and the answer: `auto`, or a fixed number (`0`: none). See [sampling](sampling.md#thinking). |
 | `config` | command line | path | none | The config file. Command line only. |

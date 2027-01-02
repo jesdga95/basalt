@@ -490,6 +490,8 @@ void serving_session_edges() {
         check(fixture.runtime->restore_reserved == 0 && !fixture.runtime->checks_read,
               "the read's holds end with it");
         check(store.landed() > 0, "what the read brought in is counted as it lands");
+        const auto keys = fixture.runtime->known_disk_blocks(1, store.identity(), 0, {}, 0, 0, prefix, {}, 8192);
+        check(keys.size() == 2, "the concurrent restore retains both complete disk blocks for re-parking");
         fixture.finish();
     }
     {
@@ -535,6 +537,57 @@ void serving_session_edges() {
         check(basalt::model::beside_credit().load() == 0 && basalt::model::beside_need().load() == 0 &&
                   !basalt::model::beside_unpaced().load() && !basalt::model::batch_capture_held().load(),
               "mid-chunk drain leaves all shared pacing atomics cleanly reset");
+        fixture.finish();
+    }
+    {
+        // Resumed turn read beside active decode windows calls beside_begin(pos) on the serving thread before the worker runs.
+        Fixture fixture(true, 0, 2);
+        for (auto* s : fixture.sessions) {
+            s->window_rows_ = 2048;
+            s->step_tokens_ = 256;
+        }
+        const std::vector<int32_t> turn1(64, 11);
+        check(fixture.admit(1, fixture.hold(turn1), false, 4) == 0, "slot 1 completes turn 1");
+        fixture.finish();
+        const std::vector<int32_t> held = fixture.runtime->bs[1].ids;
+        check(held.size() > turn1.size(), "slot 1 retains its turn-1 prefix and reply");
+        std::vector<int32_t> turn2 = held;
+        turn2.insert(turn2.end(), 25, 12);
+        const std::vector<int32_t> other(64, 13);
+        check(fixture.admit(0, fixture.hold(other), false, 32) == 0, "slot 0 starts decoding before slot 1 resumes");
+        const auto serving_tid = std::this_thread::get_id();
+        const int64_t reused = fixture.admit(1, fixture.hold(turn2), false, 4);
+        check(reused == (int64_t) held.size(), "slot 1 resumes from its held prefix beside slot 0");
+        check(fixture.sessions[1]->beside_begin_calls.load() == 1, "beside_begin runs once for the resumed chunk");
+        check(fixture.sessions[1]->beside_begin_pos.load() == reused, "beside_begin receives the resumed chunk position");
+        check(fixture.sessions[1]->beside_begin_tid == serving_tid, "beside_begin runs on the serving thread");
+        check(fixture.sessions[1]->beside_worker_tid != serving_tid, "prefill_chunk runs on the worker thread");
+        check(fixture.sessions[1]->beside_settled_before_chunk.load(), "beside_begin completes before the worker reads");
+        fixture.finish();
+    }
+    {
+        // A failing beside_begin aborts read_beside before spawning the worker and leaves pacing atomics reset.
+        Fixture fixture(false, 0, 2);
+        for (auto* s : fixture.sessions) {
+            s->window_rows_ = 2048;
+            s->step_tokens_ = 256;
+        }
+        const std::vector<int32_t> short_prompt(64, 14);
+        const std::vector<int32_t> long_prompt(4097, 15);
+        check(fixture.admit(0, fixture.hold(short_prompt), false, 32) == 0, "slot 0 starts decoding");
+        fixture.sessions[1]->on_beside_begin = [](int64_t) { return Result{Status::Error, "beside settle failed"}; };
+        const auto h_err = fixture.hold(long_prompt);
+        {
+            std::lock_guard<std::mutex> lock(fixture.runtime->in_mu);
+            fixture.runtime->in_lines.push_back("BGEN 1 4 #" + std::to_string(h_err));
+        }
+        check(fixture.runtime->dispatch() == Flow::error, "failing beside_begin surfaces Flow::error");
+        check(!fixture.runtime->bs[1].active, "slot 1 is not activated when beside_begin fails");
+        check(fixture.sessions[1]->beside_begin_calls.load() == 1, "beside_begin was invoked");
+        check(fixture.sessions[1]->beside_calls.load() == 0, "worker prefill_chunk did not run after beside_begin failed");
+        check(basalt::model::beside_credit().load() == 0 && basalt::model::beside_need().load() == 0 &&
+                  !basalt::model::beside_unpaced().load() && !basalt::model::batch_capture_held().load(),
+              "failed beside_begin leaves pacing atomics cleanly reset");
         fixture.finish();
     }
     {

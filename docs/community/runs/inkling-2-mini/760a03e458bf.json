@@ -1,0 +1,39 @@
+{
+  "submitter": "nkomarov",
+  "date": "2026-12-28",
+  "commit": "14a54d7236",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Inkling-2-Mini",
+  "gpus": [
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "4.0 x8",
+      "h2d_gbps": 12.9,
+      "sm_mhz": 2835,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 32,
+  "cpu": "Intel Core i5-14600KF, 14 cores",
+  "ram_gbps": 42.5,
+  "os": "Windows",
+  "quant": "IQ3_S",
+  "kv": "int8",
+  "prefill_16k_tps": 3016.0,
+  "prefill_64k_tps": 2712.9,
+  "decode_tps": 173.5,
+  "decode_conv_tps": 116.0,
+  "decode_struct_tps": 210.8,
+  "decode_prose_tps": 94.9,
+  "accept_conv_pct": 56.5,
+  "accept_struct_pct": 89.8,
+  "accept_prose_pct": 43.8,
+  "draft_len_conv": 2.7,
+  "draft_len_struct": 6.7,
+  "draft_len_prose": 1.8,
+  "engine_args": "--gpu 0 --max-context 63233 --kv int8",
+  "notes": "Basalt 0.10.0 pack from ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf (SHA-256 8a3515...); mixed GSQ-RCO experts kept as-is; vision + DSpark from official NVFP4-MX8 pack."
+}
