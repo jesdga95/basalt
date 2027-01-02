@@ -37,6 +37,7 @@ model::Result Session::read_image_group(const model::PrefillImageSpan* images, i
     std::string err;
     stale_ = true;
     cells_valid_ = std::min(cells_valid_, images[0].pos);
+    keep_restored(images[0].pos);
     if (!settle(images[0].pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(images[0].pos, (int64_t) hist_.size()));
     prompt_->ride(0);
