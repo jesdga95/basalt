@@ -17,16 +17,21 @@ from serve.models import Dialect
 
 OFFICIAL_SUFFIX = ":opensource"
 SUFFIX = re.compile(r"""\{%-?\s*set\s+HYTK\s*=\s*(['"])(.*?)\1""")
+_JINJA_COMMENT = re.compile(r"\{#.*?#\}", re.S)
 MARK0 = 0xF2100                         # the marks of the dialect's own tokens while a message is rendered
 _JSON_ENCODE = json.JSONEncoder(ensure_ascii=False).encode
 
 
-def suffix_of(source: str) -> str:
-    """The token suffix a template names (its HYTK variable)."""
-    m = SUFFIX.search(source)
-    if m is None:
-        raise ValueError("this chat template has no HYTK token suffix: not a Hy4-flash template")
-    return m.group(2)
+def _match_suffix(source: str | None) -> re.Match[str] | None:
+    if not source:
+        return None
+    return SUFFIX.search(_JINJA_COMMENT.sub("", source))
+
+
+def suffix_of(source: str | None) -> str:
+    """The token suffix a template names (its HYTK variable); the official one when it names none."""
+    m = _match_suffix(source)
+    return m.group(2) if m else OFFICIAL_SUFFIX
 
 
 class Tags:
@@ -328,8 +333,12 @@ class Hy4Flash(Dialect):
         return out
 
     def template(self, source):
-        self.tags = Tags(suffix_of(source))
-        self._tokens()
+        # a template that names HYTK says which tokens the model writes; one that writes them as literals keeps the
+        # suffix the pack's template named
+        found = _match_suffix(source)
+        if found is not None:
+            self.tags = Tags(found.group(2))
+            self._tokens()
         template = frontend.ChatTemplate(source)
         try:
             template.render([{"role": "user", "content": "x"}], reasoning_effort="max")
