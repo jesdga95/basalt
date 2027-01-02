@@ -242,6 +242,8 @@ void parity_q8(int64_t rows, int64_t K) {
     cudaFree(d_blk); cudaFree(d_pl); cudaFree(d_x); cudaFree(act); cudaFree(d_y); cudaFree(d_y2);
 }
 
+#include "window_gemm_parity_mxfp8.inc"
+
 // q, k, v as one call: each matrix against the reference
 void parity_multi(wg::Format fmt) {
     const int64_t K = 5120;
@@ -652,6 +654,13 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
+    if (argc > 1 && std::strcmp(argv[1], "--bench-mxfp8") == 0) {
+        for (const auto& [rows, K] : {std::pair<int64_t, int64_t>{12288, 3072}, {3072, 12288}, {3072, 3072}, {1024, 3072}, {512, 3072}}) {
+            const std::string name = "MXFP8 " + std::to_string(rows) + "x" + std::to_string(K);
+            bench_call(name.c_str(), wg::Format::Mxfp8, rows, K, false, true, {1, 8, 16, 24, 32, 48, 64});
+        }
+        return 0;
+    }
     if (argc > 1 && std::strcmp(argv[1], "--bench-dflash2") == 0) {   // Qwen4 DFlash 2: width 2048, ff 6144, 5 taps
         const struct { const char* name; int64_t rows, K; } mats[] = {
             {"gate", 6144, 2048}, {"down", 2048, 6144}, {"q", 2048, 2048}, {"kv", 256, 2048}, {"conv", 512, 2048}, {"fc", 2048, 10240}};
@@ -672,6 +681,7 @@ int main(int argc, char** argv) {
         bench_call("FP4 head 248320x5120", wg::Format::Nvfp4, 248320, 5120, false);
         bench_call("F8 head 248320x5120", wg::Format::F8, 248320, 5120, false);
         bench_call("Q8 gate 17408x5120", wg::Format::Q8, 17408, 5120, false);
+        bench_call("MXFP8 gate 17408x5120", wg::Format::Mxfp8, 17408, 5120, false);
         return 0;
     }
     for (const Shape& sh : kShapes) parity(sh);
@@ -680,6 +690,14 @@ int main(int argc, char** argv) {
     parity_multi(wg::Format::F8);
     parity_row_scales(8192, 5120);
     parity_q8(5120, 5120);
+    parity_mxfp8(5120, 5120);
+    parity_mxfp8(9216, 3072);
+    parity_mxfp8(96, 3072);
+    parity_mxfp8(3072, 256);
+    parity_mxfp8(12288, 3072);
+    parity_mxfp8(3072, 3072);
+    parity_mxfp8(2336, 3072);   // rows that are not whole tiles
+    parity_mxfp8(608, 3072);
     parity_drafter_rounding(6144, 2048, "drafter gate 6144x2048");
     parity_drafter_rounding(2048, 6144, "drafter down 2048x6144");
     parity_drafter_ffn(2048, 6144);

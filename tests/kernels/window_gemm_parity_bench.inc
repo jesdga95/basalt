@@ -3,7 +3,7 @@
 void bench_call(const char* name, wg::Format fmt, int64_t rows, int64_t K, bool swiglu, bool random = false,
                 std::initializer_list<int> Ts = {1, 8, 16, 32, 48, 64}) {
     const size_t wb = fmt == wg::Format::F8 ? (size_t) rows * K : fmt == wg::Format::Bf16 ? (size_t) rows * K * 2
-                      : fmt == wg::Format::Q8 ? (size_t) rows * K / 32 * 34 : np::bytes(rows, K);
+                      : fmt == wg::Format::Q8 || fmt == wg::Format::Mxfp8 ? (size_t) rows * K / 32 * 34 : np::bytes(rows, K);
     const size_t per = swiglu ? 2 * wb : wb;
     const int copies = (int) std::max<size_t>(2, (512u << 20) / per + 1);
     std::vector<uint8_t*> d_w((size_t) copies * (swiglu ? 2 : 1));
@@ -13,6 +13,8 @@ void bench_call(const char* name, wg::Format fmt, int64_t rows, int64_t K, bool 
         for (auto& b : hw) b = (uint8_t) rng();
         if (fmt == wg::Format::Nvfp4)
             for (size_t i = (size_t) rows * K / 2; i < wb; ++i) hw[i] = (uint8_t) (0x30 + (hw[i] & 15));
+        if (fmt == wg::Format::Mxfp8)   // E4M3 codes without NaN, then scales of 1
+            for (size_t i = 0; i < wb; ++i) hw[i] = i < (size_t) rows * K ? (uint8_t) (hw[i] & 0xBF) : i & 1 ? 0x3F : 0x80;
     }
     for (auto& p : d_w) {
         cudaMalloc(&p, wb);
@@ -103,18 +105,33 @@ void hashes() {
                     {wg::Format::Nvfp4, 128, 2048, 1, wg::Epilogue::Store, "fp4 128 rows"},
                     {wg::Format::F8, 10240, 5120, 1, wg::Epilogue::Store, "f8 qkv"},
                     {wg::Format::Bf16, 256, 5120, 1, wg::Epilogue::Store, "bf16 selector"},
-                    {wg::Format::Q8, 6144, 2048, 1, wg::Epilogue::Store, "q8 gate"}};
+                    {wg::Format::Q8, 6144, 2048, 1, wg::Epilogue::Store, "q8 gate"},
+                    {wg::Format::Mxfp8, 12288, 3072, 1, wg::Epilogue::Store, "mxfp8 12288 rows"},
+                    {wg::Format::Mxfp8, 3072, 12288, 1, wg::Epilogue::Add, "mxfp8 add"},
+                    {wg::Format::Mxfp8, 5120, 6144, 1, wg::Epilogue::AddBf16, "mxfp8 addbf16"},
+                    {wg::Format::Mxfp8, 1024, 3072, 3, wg::Epilogue::Store, "mxfp8 three"},
+                    {wg::Format::Mxfp8, 608, 3072, 1, wg::Epilogue::Store, "mxfp8 608 rows"}};
     std::normal_distribution<float> nd(0.f, 1.f);
     for (const H& h : hs) {
         rng.seed(11);
         std::vector<Mat> mats;
         std::vector<uint8_t*> dw;
         for (int i = 0; i < h.n; ++i) {
-            mats.push_back(make_mat(h.fmt == wg::Format::Q8 ? wg::Format::F8 : h.fmt, h.rows, h.K));
+            mats.push_back(make_mat(h.fmt == wg::Format::Q8 || h.fmt == wg::Format::Mxfp8 ? wg::Format::F8 : h.fmt, h.rows, h.K));
             if (h.fmt == wg::Format::Q8) {   // Q8 planes: int8 codes, then fp16 scales per 32
                 Mat& m = mats.back();
                 m.bytes.resize((size_t) h.rows * h.K + (size_t) h.rows * (h.K / 32) * 2);
                 for (size_t j = (size_t) h.rows * h.K; j < m.bytes.size(); j += 2) { m.bytes[j] = (uint8_t) rng(); m.bytes[j + 1] = 0x20; }
+            }
+            if (h.fmt == wg::Format::Mxfp8) {   // MXFP8 planes: E4M3 codes (no NaN), then bf16 powers of two per 32
+                Mat& m = mats.back();
+                m.bytes.resize((size_t) h.rows * h.K + (size_t) h.rows * (h.K / 32) * 2);
+                for (size_t j = 0; j < (size_t) h.rows * h.K; ++j) m.bytes[j] = (uint8_t) (rng() & 0xBF);
+                for (size_t j = (size_t) h.rows * h.K; j < m.bytes.size(); j += 2) {
+                    const unsigned s = (120 + rng() % 10) << 7;
+                    m.bytes[j] = (uint8_t) s;
+                    m.bytes[j + 1] = (uint8_t) (s >> 8);
+                }
             }
             dw.push_back(up(mats.back().bytes));
         }
