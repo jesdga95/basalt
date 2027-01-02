@@ -77,8 +77,11 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
         }
     };
     if (homes_.main == 0 ||
-        (homes_too && (direct_vram_ssd_ || (tiered_ram(layer) ? max_out_cap > 0 : free_place(layer, need_bytes) >= 0))))
-        scan(base_lo_[(size_t) layer], live_n(layer), /*same_size=*/homes_.main > 0 && exact_places(layer));
+        (homes_too && (direct_vram_ssd_ || (tiered_ram(layer) ? max_out_cap > 0 : free_place(layer, need_bytes) >= 0)))) {
+        // A small expert may occupy a large slot needed by a lent home. Preserve the size mix until it returns.
+        const bool lent = !homes_out_.empty() && !homes_out_[(size_t) layer].empty();
+        scan(base_lo_[(size_t) layer], live_n(layer), /*same_size=*/homes_.main > 0 && (exact_places(layer) || lent));
+    }
     if (ext_per_layer_) scan(base_slots() + ext_lo(layer), ext_live_n(layer), /*same_size=*/false);
     if (slot < 0 && vram_by_use()) best = tick_;
     return slot;
@@ -103,6 +106,7 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
     const bool home = homes_.main > 0 && slot < base_slots();
     if (home && need_stage) return -1;   // pageable RAM has no pinned swap spare; homes stay pinned
     const int32_t o = owner_[(size_t) slot];
+    if (home && o < 0) return -1;   // an unfilled home has no outgoing expert to exchange
     const uint64_t home_bytes = o >= 0 ? blob_bytes_at(layer, o) : s_.layers[(size_t) layer].blob_bytes;
     const int32_t place = home ? take_home_place(layer, e, home_bytes) : -1;
     if (home && place < 0) return -1;   // nowhere for the home to go: it stays

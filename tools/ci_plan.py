@@ -463,7 +463,8 @@ def changed_files(base, head, root=ROOT):
 
 
 def gh_pull(repo, number):
-    out = subprocess.run(["gh", "api", f"repos/{repo}/pulls/{number}"], check=True, capture_output=True, text=True).stdout
+    out = subprocess.run(["gh", "api", f"repos/{repo}/pulls/{number}"], check=True, capture_output=True, text=True,
+                         encoding="utf-8", errors="replace").stdout
     pr = json.loads(out)
     return bool(pr["draft"]), {label["name"] for label in pr["labels"]}
 
