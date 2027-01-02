@@ -6,7 +6,8 @@ import re
 
 from serve.tool_calls import (CALL_END, CALL_START, FUNC_START, PARAM_END, THINK_END, THINK_QUOTE_WINDOW, Event,
                               ToolCall, _APOSTROPHE, _DQUOTE, _QUOTE_OPENERS, _decode_param, _may_reopen, _param_end_info,
-                              _tail, _text_kinds, _tool_properties, call_end, hold_back, parse_tool_call)
+                              _tail, _text_kinds, _tool_properties, call_end, hold_back,
+                              next_call_end, parse_tool_call)
 
 
 class JsonPrefix:
@@ -358,6 +359,8 @@ class OutputParser(CodeTracker):
 
     _call_parts: list[str] | None = None
     _call_has_end: bool = False
+    _call_opens: bool = False
+    _call_next: list | None = None
     _call_check: bool = False
     _call_tail: str = ""
     _call_open_tail: str = ""
@@ -400,6 +403,7 @@ class OutputParser(CodeTracker):
             self._call_parts.clear()
         if self.state == "call":
             self._call_has_end = self.call_close in value
+            self._call_opens, self._call_next = self.call_open in value, [0, [0, -1]]
             self._call_check = self._call_has_end
             self._call_tail = _tail(value, self.call_close)
             self._call_open_tail = _tail(value, self.call_open)
@@ -651,16 +655,24 @@ class OutputParser(CodeTracker):
         return hold_back(text, tags)
 
     def _call_end(self, final: bool) -> int:
-        """Where the open call's body ends in self.buf (at its close tag); -1: not yet."""
-        if self.by_id:
-            return self.buf.find(self.call_close)
-        return call_end(self.buf, final=final)
+        """Where the open call's body ends in self.buf (at its close tag, or before a next call when it has none);
+        -1: not yet."""
+        end = -1
+        if self._call_has_end and (final or self._call_check):
+            end = self.buf.find(self.call_close) if self.by_id else call_end(self.buf, final=final)
+        if self._call_opens:                    # a next call opened in this piece
+            self._call_opens = False
+            cut = next_call_end(self.buf, self.call_close, self.call_open, self._call_next)
+            if cut >= 0 and (end < 0 or cut < end):
+                return cut
+        return end
 
     def _open_call(self, i: int) -> None:
         """Enter the call whose opening tag is at self.buf[i]."""
         self.buf = self.buf[i + len(self.call_open):]
         self.state = "call"
         self._call_has_end = self.call_close in self._buf
+        self._call_opens, self._call_next = self.call_open in self._buf, [0, [0, -1]]
         self._call_check = self._call_has_end
         self._call_tail = _tail(self._buf, self.call_close)
         self._call_open_tail = _tail(self._buf, self.call_open)
@@ -677,8 +689,9 @@ class OutputParser(CodeTracker):
                 self._call_tail = _tail(chunk_end, self.call_close)
                 chunk_open = self._call_open_tail + delta
                 got_call_start = self.call_open in chunk_open
-                if self._call_has_end and got_call_start:
-                    self._call_check = True
+                if got_call_start:              # a next call ends one that lacks its close
+                    self._call_opens = True
+                    self._call_check = self._call_check or self._call_has_end
                 self._call_open_tail = _tail(chunk_open, self.call_open)
                 self._call_parts.append(delta)
                 if self.stream_tools:
@@ -696,9 +709,9 @@ class OutputParser(CodeTracker):
                             self._param_tail = pchunk[-(len(PARAM_END) - 1):]
                     elif self._scan_tail is not None:
                         self._scan_tail += delta
-                if not self.stream_tools and not final and not self._call_check:
+                if not (self.stream_tools or final or self._call_check or self._call_opens):
                     return []
-            elif not self.stream_tools and not final and not self._call_check:
+            elif not (self.stream_tools or final or self._call_check or self._call_opens):
                 return []
         else:
             if self._call_parts:
@@ -805,14 +818,14 @@ class OutputParser(CodeTracker):
                     out.append(Event("content", self._track(self.buf[:i].rstrip("\n") if self.trim_newlines else self.buf[:i])))
                 self._open_call(i)
             else:
-                i = self._call_end(final) if self._call_has_end and (final or self._call_check) else -1
+                i = self._call_end(final)
                 if i < 0 and not final:
                     self._call_check = False
                 if self.stream_tools:
                     if i >= 0:
                         # scan only the call, closed: its </tool_call> tells a quoted close inside a value
                         whole = self.buf
-                        self._buf = whole[:i + len(self.call_close)]
+                        self._buf = whole[:i] + self.call_close
                         self._scan_tail = None
                         self._param_has_end = True
                         self._param_wait_tags = False
@@ -824,7 +837,7 @@ class OutputParser(CodeTracker):
                 if i < 0:
                     return out
                 body = self.buf[:i]
-                self._buf = self._buf[i + len(self.call_close):]
+                self._buf = self._buf[i:].removeprefix(self.call_close)
                 name = body.strip()[len("<function="):].split(">", 1)[0]
                 try:
                     call = parse_tool_call(body, self.schemas.get(name), self.call_close, self.call_open)
@@ -844,6 +857,18 @@ class OutputParser(CodeTracker):
         unfinished with no "tool_call").  `capped`: the token cap ended the output, so an unterminated call is cut,
         not text, and is dropped as the other dialects' parsers drop one."""
         out = self.feed("", final=True)
+        if self.state == "call" and not self.stream_tools and not capped:
+            self._scan_tail, self._param_has_end, self._param_wait_tags = None, True, False
+            self._scan(final=True)
+            if self.ss == "done" and self.call_close.startswith(self.buf[self.sp:].strip()):
+                try:                            # nothing but (a part of) </tool_call> is missing: a call
+                    call = parse_tool_call(self.buf, self.schemas.get(self.scall.name), self.call_close, self.call_open)
+                except ValueError:
+                    pass
+                else:
+                    self.buf = ""
+                    self._reset_scan()
+                    return out + [Event("tool_call", call=call)]
         if self.state == "call" and self.stream_tools and self.scall is not None:
             if self.ss == "done":               # only </tool_call> is missing
                 try:
