@@ -117,6 +117,12 @@ inline int prompt_grid(const Pack& pack, const CardCut& cut, int64_t interval) {
     return split_ahead(pack, cut, false) ? kCheckpointGrid : prompt_grid(interval, pack.geo.chunk);
 }
 
+/// A text piece is a decode window only within the first kRows of one prompt chunk.
+inline bool prompt_fits_window(const Pack& pack, const CardCut& cut, int64_t interval, int64_t at, int64_t rows) {
+    const int grid = prompt_grid(pack, cut, interval);
+    return at >= 0 && rows > 0 && rows <= kRows - at % grid;
+}
+
 /// An NVFP4 matrix [rows][K] in planes (kernels/nvfp4_planes.hpp) and its device FP32 tensor scale; in an 8-bit pack an
 /// MXFP8 matrix (type 46 blocks, a row's K / 128 blocks of 132 bytes) with no tensor scale.
 struct Mat {
