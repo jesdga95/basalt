@@ -27,7 +27,7 @@ from exl3_ngram_fixture import NG_KV, NG_OFFSETS, NG_ROWS, NG_VOCAB, NG_WIDTH, m
 H, FF, NL, NE = 256, 128, 2, 3
 
 
-def make(d: Path, k2=(4, 3), drop=None, extra=None, mismatch=None):
+def make(d: Path, k2=(4, 3), drop=None, extra=None, mismatch=None, shards=2):
     """A checkpoint of NL layers of NE experts, layer l at k2[l] half-bits; returns name -> array."""
     rng = np.random.default_rng(7)
     cfg = {"text_config": {"num_hidden_layers": NL, "num_experts": NE, "hidden_size": H, "moe_intermediate_size": FF},
@@ -52,9 +52,9 @@ def make(d: Path, k2=(4, 3), drop=None, extra=None, mismatch=None):
         del t[k]
     t.update(extra or {})
     names = list(t)
-    half = len(names) // 2
-    write_safetensors(d / "model-00001-of-00002.safetensors", {k: t[k] for k in names[:half]})
-    write_safetensors(d / "model-00002-of-00002.safetensors", {k: t[k] for k in names[half:]})
+    for i in range(shards):
+        part = names[i * len(names) // shards:(i + 1) * len(names) // shards]
+        write_safetensors(d / f"model-{i + 1:05}-of-{shards:05}.safetensors", {k: t[k] for k in part})
     return arrays
 
 
@@ -411,6 +411,29 @@ class Exl3CheckpointTest(unittest.TestCase):
             (d / "config.json").write_text(json.dumps(cfg))
             with self.assertRaises(S.ConvertError):
                 E.Exl3Checkpoint(d)
+
+    def test_many_shards_bound_open_handles_and_preserve_expert_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            make(d, shards=E._MAX_OPEN_SHARDS + 4)
+            ex = E.Exl3Experts(E.Exl3Checkpoint(d))
+            entries = ex.entries[0] + ex.entries[1]
+            expected = E._expert_job(entries)
+            opened = []
+            real_open = open
+
+            def limited_open(*args, **kwargs):
+                self.assertLess(sum(not fh.closed for fh in opened), E._MAX_OPEN_SHARDS)
+                fh = real_open(*args, **kwargs)
+                opened.append(fh)
+                return fh
+
+            with mock.patch("builtins.open", side_effect=limited_open):
+                ex._check_range()
+                self.assertTrue(all(fh.closed for fh in opened))
+                # Revisit evicted shards at their original offsets.
+                self.assertEqual(E._expert_job(entries * 2), expected * 2)
+            self.assertTrue(all(fh.closed for fh in opened))
 
     def test_expert_job_opens_each_shard_once_and_closes_handles(self):
         with tempfile.TemporaryDirectory() as tmp:
