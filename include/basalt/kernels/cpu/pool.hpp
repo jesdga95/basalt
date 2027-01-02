@@ -49,6 +49,10 @@ struct ExpertJobMulti {
     const void* nact[MAXT] = {};
     /// optional per-job format override for v8 per-expert layers (falls back to batch format when null).
     const NativeFmt* fmt = nullptr;
+    /// optional bit planes of the expert (iq_planes.hpp), computed in place of the blob; `planes_fill`: written from the
+    /// blob while the rows are computed.
+    uint8_t* planes = nullptr;
+    bool planes_fill = false;
 };
 
 /// How worker threads are allocated across physical/logical CPU cores.  `All` uses every core and is the default; the
@@ -95,6 +99,7 @@ PoolCount start_pool_workers(int given, bool affinity_given, PoolAffinity affini
 
 class ExpertPool {
 public:
+    static int part_row_gran_split(int part, int parts, int rows, int gran, int tail);
     /// `n_workers` is the worker count (at least 1); the caller sizes it (see auto_pool_workers).  Workers are never
     /// pinned to single cores: on hybrid CPUs with `PCores`, each worker's processor mask is restricted to the
     /// performance cores while the OS places workers inside them (`Auto` and `All` stay unpinned); on multi-L3
@@ -142,8 +147,15 @@ public:
     /// finish_split_multi_native (false for n <= 0 or n > kMaxSplitMulti, where the gate is not held). `jobs` and their
     /// buffers stay untouched until finish returns. One driver holds the pool from start to finish; another driver's
     /// batch waits for finish.
-    bool start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n);
+    bool start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, const AfterDown* after = nullptr);
     void finish_split_multi_native();
+    /// True when no async split-multi batch is active, the pool has no worker threads (so the host must drain it),
+    /// or every task of the pending async batch has completed. It never blocks; only the driver whose start returned
+    /// true may ask, and it still calls finish_split_multi_native.
+    bool split_multi_done() const {
+        return !batch_held_.load(std::memory_order_acquire) || n_ <= 0 || pend_tasks_ <= 0 ||
+               done_.load(std::memory_order_acquire) >= (uint32_t) pend_tasks_;
+    }
 
     /// Runs `fn(ctx, i)` for `i` in `[0, n_tasks)` across the pool's active workers and the calling thread.
     /// Non-reentrant (holds the pool batch gate); `fn` must not throw or call back into the pool.
@@ -390,6 +402,7 @@ private:
     // a started batch: its epoch, tasks (0: none), experts, gate/up share and start
     uint32_t pend_epoch_ = 0;
     int pend_tasks_ = 0, pend_n_ = 0;
+    const AfterDown* pend_after_ = nullptr;
     double pend_gu_share_ = 0;
     std::chrono::steady_clock::time_point pend_t0_{};
     std::unique_ptr<sectors::Plan[]> sector_plans_;

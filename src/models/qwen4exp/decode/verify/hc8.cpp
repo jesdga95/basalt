@@ -66,7 +66,7 @@ bool fp8_read_into(const HcFp8Copy& c, uint8_t* at, LoadPlan& reads, std::string
         return false;
     }
     LoadItem it;
-    it.file = reads.file(c.path);
+    it.file = reads.file(c.path, c.file);
     it.off = c.codes;
     it.bytes = (uint64_t) c.rows * c.cols;
     it.dev = at;

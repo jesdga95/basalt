@@ -273,6 +273,20 @@ class Parts(unittest.TestCase):
         self.assertEqual(resplit.main([str(self.one), "--out", str(out2), "--max-part-gb", "0.0168"]), 0)
         self.assertEqual(sorted(p.name for p in out2.iterdir()), ["T-01.basalt", "T-02.basalt"])
 
+    def test_command_in_place_without_final_readback(self):
+        with mock.patch.object(M, "verify_all") as verify:
+            self.assertEqual(resplit.main([str(self.one), "--in-place", "--max-part-gb", "0.0168", "--no-verify"]), 0)
+            verify.assert_not_called()
+        self.assertEqual(sorted(p.name for p in self.one.parent.iterdir()), ["T-01.basalt", "T-02.basalt"])
+        self.check_sections(str(self.one.with_name("T-01.basalt")))
+
+    def test_command_requires_exactly_one_destination(self):
+        for args in ([], ["--in-place", "--out", str(self.dir)]):
+            with self.assertRaises(SystemExit) as err:
+                resplit.main([str(self.one), *args])
+            self.assertEqual(err.exception.code, 2)
+        self.check_sections(str(self.one))
+
     def test_converter_cuts_its_output_over_max_part_gb(self):
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         import convert

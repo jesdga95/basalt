@@ -13,251 +13,6 @@
 
 namespace basalt::program::serve {
 
-// A request's prompt and first window backed from the KV pool before anything moves for it. A batch admission the pool
-// cannot back (pool_admit) answers BWAIT while a slot runs: the server keeps the request queued until one ends.
-Flow SessionRequest::admit_room() {
-    const int b = runtime_.solo_slot >= 0 ? runtime_.solo_slot : runtime_.admit_slot >= 0 ? runtime_.admit_slot : 0;
-    const int cap = ppl != nullptr ? max_verify_window() : max_window();
-    const int64_t want = std::min<int64_t>(n + cap, runtime_.o.max_context);
-    const bool batch = runtime_.admit_slot >= 0;
-    int64_t prompt_tokens = 0;
-    if (!rt_.pool_idle(b, b != 0).empty()) {
-        int64_t reused = admit_reused_;
-        if (reused < 0) {
-            if (ids32.size() != ids.size()) ids32.assign(ids.begin(), ids.end());
-            const int active = rt_.active_slot();
-            rt_.set_active(b);
-            reused = held_tokens(&runtime_.park_keep);
-            rt_.set_active(active);
-        }
-        prompt_tokens = std::max<int64_t>(0, n - reused);
-    }
-    mark_first_phase(FirstTokenTiming::Other);
-    const basalt::model::Result r =
-        batch ? rt_.pool_admit(b, want, prompt_tokens) : rt_.pool_back(b, want, b != 0, false, prompt_tokens);
-    mark_first_phase(FirstTokenTiming::Kv);
-    if (r.ok()) {
-        runtime_.admit_backed = want;
-        return Flow::proceed;
-    }
-    if (r.status != basalt::model::Status::Refused) {
-        emit_engine_exit(r.message);
-        return Flow::error;
-    }
-    // nothing runs that could give room back, the idle conversations and the reads that gave way are out: the pool can
-    // never hold this prompt
-    if (batch && rt_.batch_running()) {
-        basalt::log::info("basalt serve", "KV pool: a request of %lld tokens waits for slot %d (%s)", (long long) n, b, r.message.c_str());
-        std::printf("BWAIT %d\n", b);
-        runtime_.admit_slot = -1;
-    } else {
-        // the request's own size against this start's memory: a coded ERR, which the server answers as a prompt over
-        // the context (a 400), with the pool's reason
-        basalt::protocol::emit_text(basalt::protocol::context_kv_room_line((long long) n, r.message));
-    }
-    return Flow::next;
-}
-
-// The most of this prompt that a conversation held here covers, as restore() will look for it: the session's own (or its
-// slot's) and its checkpoints, the other slots' where they can be copied, the parked ones and the stored ones. `source`
-// gets the slot it would be copied from (-1: none).
-int64_t SessionRequest::held_tokens(int* source) {
-    if (source != nullptr) *source = -1;
-    if (runtime_.o.prompt_cache <= 0) return 0;
-    const uint64_t adapter = adapter_wanted();
-    const int own = runtime_.solo_slot >= 0 ? runtime_.solo_slot : runtime_.admit_slot;
-    const bool in_own = runtime_.slot0_solo() && own > 0;
-    const bool copies = runtime_.slots_copy_checkpoints();
-    int64_t most = 0;
-    int from = -1;
-    HeldMeet spelled;   // the one respell_prompt() will take: the longest held, the first of equals in its order
-    int spelled_from = -1;
-    // `respells`: respell_prompt() looks at it, so it may also spell the prompt's start in other pieces
-    const auto offer = [&](std::span<const int32_t> held, const std::vector<ImgKey>& imgs, int copied_from, bool respells) {
-        const int64_t len = (int64_t) held.size();
-        if (len <= (respells ? spelled.held : most) || (copied_from >= 0 && !runtime_.slot_copy_possible(copied_from, len))) return;
-        if (!respells) {
-            if (starts_with(held, imgs)) {
-                most = len;
-                from = copied_from;
-            }
-            return;
-        }
-        int64_t shared;
-        const HeldMeet m = meets(held, imgs, shared);
-        if (m.held > spelled.held) {
-            spelled = m;
-            spelled_from = copied_from;
-        }
-    };
-    const auto chain = [&](const std::vector<ConvCheckpoint>& checks, int copied_from) {
-        for (const ConvCheckpoint& c : checks) offer(c.ids, c.imgs, copied_from, copied_from < 0);
-    };
-    const auto offer_parked = [&](std::span<const int32_t> held, const std::vector<ImgKey>& imgs) { offer(held, imgs, -1, true); };
-    if (runtime_.adapter_cached == adapter) {
-        if (!in_own && runtime_.live_ok) offer(runtime_.live, runtime_.live_imgs, -1, true);
-        if (!in_own || copies) chain(runtime_.checks, in_own ? 0 : -1);
-    }
-    for (int b = 0; b < (int) runtime_.bs.size(); ++b) {
-        const BSlot& sl = runtime_.bs[(size_t) b];
-        const bool mine = in_own ? b == own : runtime_.slot0_solo() && b == 0;
-        if (sl.adapter != adapter || !(mine ? sl.cached && !sl.active : copies && (sl.cached || sl.active))) continue;
-        if (mine || (!in_own && !sl.active && runtime_.slots_share_cells())) offer(sl.ids, sl.imgs, mine ? -1 : b, true);
-        chain(sl.checks, mine ? -1 : b);
-    }
-    int64_t tiers = 0;
-    if (runtime_.conversations) {
-        tiers = runtime_.conversations->best(ids32, runtime_.req_imgs, adapter).tokens;
-        runtime_.conversations->each_live(adapter, offer_parked);
-    }
-    if (runtime_.disk.enabled()) {
-        tiers = std::max(tiers, runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, adapter).tokens);
-        runtime_.disk.each_live(adapter, offer_parked);
-    }
-    if (runtime_.conversations) runtime_.conversations->each_checkpoint(adapter, offer_parked);
-    if (runtime_.disk.enabled()) runtime_.disk.each_checkpoint(adapter, offer_parked);
-    // The held ids replace the prompt's: what matched it by ids past them no longer does.
-    if (spelled.respelled()) {
-        if (source != nullptr) *source = spelled_from;
-        return spelled.resume;
-    }
-    int64_t live_best = most;
-    int live_from = from;
-    if (spelled.resume > live_best) {
-        live_best = spelled.resume;
-        live_from = spelled_from;
-    }
-    if (source != nullptr && tiers <= live_best) *source = live_from;   // restore() takes a slot's start before an equal parked one
-    return std::max(live_best, tiers);
-}
-
-// The refusal of a request that names pictures a read from `from` on needs the rows of: their places, for the server to
-// send them with their rows ("": it has them all). A read can start inside a picture.
-std::string SessionRequest::rows_needed(int64_t from) const {
-    std::string items;
-    int last = -1;
-    for (const Block& b : blocks_)
-        if (b.at + b.n_rows > from && !b.rows && b.item != last) {
-            items += (items.empty() ? "" : ",") + std::to_string(b.item);
-            last = b.item;
-        }
-    return items.empty() ? items : "media rows needed " + items;
-}
-
-// Each picture's (or video group's) rows from the request's embeddings file take `hdr[1]` pad tokens in the prompt;
-// models without an image-start marker may place adjacent pictures in one contiguous pad run.
-Flow SessionRequest::prepare_image() {
-    if (const Flow flow = begin_quality_gate(runtime_.o.ppl_base, runtime_.o.ppl_out, max_verify_window()); flow != Flow::proceed) return flow;
-    if (!geni) return Flow::proceed;
-    std::string bad;
-    if (n <= 0) bad = "empty prompt";
-    std::FILE* ef = bad.empty() ? basalt::platform::open_file_utf8(emb_path, "rb") : nullptr;
-    if (bad.empty() && ef == nullptr) bad = "cannot open " + emb_path;
-    bool manifest = false;
-    if (ef != nullptr) {
-        char magic[5] = {};
-        manifest = std::fread(magic, 1, 5, ef) == 5 && std::memcmp(magic, "SVM1\n", 5) == 0;
-        if (!manifest) std::rewind(ef);
-    }
-    const int64_t vpad = runtime_.o.video_pad_id;
-    const int64_t expected_embd = rt_.desc().n_embd;
-    const auto is_pad = [&](int64_t id) { return id == runtime_.o.image_pad_id || (vpad >= 0 && id == vpad); };
-    MediaHead head;   // of the picture or video the next record belongs to; a bare record has none
-    int part = 0, item = -1;
-    for (int64_t i = 0; bad.empty() && i < n;) {
-        if (!is_pad(ids[(size_t) i])) { ++i; continue; }
-        Block b;
-        bool retained = false;
-        int32_t hdr[5] = {};
-        if (manifest) {
-            std::string handle;
-            int c = EOF;
-            while ((c = std::fgetc(ef)) != EOF && c != '\n') {
-                if (handle.size() >= 256) { bad = "bad media manifest"; break; }
-                handle.push_back((char) c);
-            }
-            if (!bad.empty()) break;
-            if (c == EOF && handle.empty()) { bad = "the prompt and its images do not match"; break; }
-            if (!rt_.media_cache.get(handle, b)) { bad = "media cache miss"; break; }
-            if (b.n_rows < 1) { bad = "bad media manifest"; break; }
-            hdr[1] = b.n_rows;
-        } else {
-            if (part == head.parts) {
-                const size_t got = std::fread(hdr, sizeof(int32_t), 1, ef);
-                if (got == 0 && std::feof(ef)) { bad = "the prompt and its images do not match"; break; }
-                head = {};
-                part = 0;
-                ++item;
-                if (got == 1 && hdr[0] == kMediaHandle) {
-                    uint32_t length = 0;
-                    if (std::fread(&length, sizeof length, 1, ef) != 1 || length == 0 || length > 256) {
-                        bad = "bad media handle"; break;
-                    }
-                    std::string handle(length, '\0');
-                    if (std::fread(handle.data(), 1, length, ef) != length) { bad = "short media handle"; break; }
-                    if (!rt_.media_cache.get(handle, b)) { bad = "media rows needed " + std::to_string(item); break; }
-                    if (b.n_rows < 1) { bad = "bad media handle"; break; }
-                    retained = true;
-                    hdr[1] = b.n_rows;
-                } else if (got == 1 && hdr[0] == kMediaMagic) {
-                    if (std::fread((char*) &head + sizeof head.magic, sizeof head - sizeof head.magic, 1, ef) != 1 ||
-                        head.parts < 1 || head.rows < 0) {
-                        bad = "bad embeddings file"; break;
-                    }
-                    hdr[0] = 0;
-                }
-            }
-            b.item = item;
-            if (!retained && head.rows > 0) {
-                hdr[1] = head.rows;
-            } else if (!retained) {
-                const int had = hdr[0] != 0 ? 1 : 0;   // a bare record's magic is read already
-                if (std::fread(hdr + had, sizeof(int32_t), (size_t) (5 - had), ef) != (size_t) (5 - had) ||
-                    hdr[0] != kEmbeddingsMagic || hdr[1] < 1 || hdr[4] < 1 ||
-                    (expected_embd > 0 && (int64_t) hdr[4] != expected_embd)) { bad = "bad embeddings file"; break; }
-            }
-        }
-        int64_t run = 0;
-        while (i + run < n && run < hdr[1] && ids[(size_t) (i + run)] == ids[(size_t) i]) ++run;
-        if (hdr[1] != run) { bad = "the prompt and its images do not match"; break; }
-        b.at = i;
-        if (head.parts > 0) b.hash = fnv1a(&part, sizeof part, head.id);
-        if (!manifest) b.n_rows = hdr[1];
-        if (!manifest && !retained && head.rows == 0) {
-            if ((uint64_t) hdr[1] > (std::numeric_limits<size_t>::max)() / sizeof(float) / (uint64_t) hdr[4]) {
-                bad = "bad embeddings file"; break;
-            }
-            if (hdr[2] > 0 && hdr[3] > 0 && (int64_t) hdr[2] * hdr[3] == hdr[1]) b.grid = {hdr[2], hdr[3]};
-            auto rows = std::make_shared<std::vector<float>>((size_t) hdr[1] * (size_t) hdr[4]);
-            if (std::fread(rows->data(), sizeof(float), rows->size(), ef) != rows->size()) { bad = "short embeddings file"; break; }
-            if (head.parts == 0) {
-                const int64_t grid[3] = {hdr[1], hdr[2], hdr[3]};
-                b.hash = fnv1a(grid, sizeof grid);
-                b.hash = fnv1a(rows->data(), rows->size() * sizeof(float), b.hash);
-            }
-            b.rows = std::move(rows);
-        }
-        if (head.parts > 0) ++part;
-        runtime_.req_imgs.push_back({i, b.hash});
-        blocks_.push_back(std::move(b));
-        i += run;
-    }
-    if (bad.empty() && (part != head.parts || std::fgetc(ef) != EOF))
-        bad = manifest ? "extra media manifest records" : "the prompt and its images do not match";
-    if (ef != nullptr) std::fclose(ef);
-    if (bad.empty() && is_pad(ids[(size_t) (n - 1)])) bad = "the prompt must end with text";
-    if (bad.empty() && std::any_of(blocks_.begin(), blocks_.end(), [](const Block& b) { return !b.rows; })) {
-        ids32.assign(ids.begin(), ids.end());
-        bad = rows_needed(held_tokens());   // asked for now: a refusal after the restore would cost the conversation
-    }
-    if (!bad.empty()) {
-        std::printf("ERR %s\n", bad.c_str());
-        std::fflush(stdout);
-        return Flow::next;
-    }
-    return Flow::proceed;
-}
-
 // next_block_ past the pictures read before `at`: with `rows`, those whose last row is; else those that start before it.
 void SessionRequest::pass_blocks(bool rows) {
     while (next_block_ < blocks_.size() && blocks_[next_block_].at + (rows ? blocks_[next_block_].n_rows : 1) <= at) ++next_block_;
@@ -277,7 +32,14 @@ void SessionRequest::limit_parts() {
 // pictures as rows, then the checkpoint of a turn or root part.
 Flow SessionRequest::read_to(int64_t to) {
     const bool as_text = rt_.session().prefill_pictures_as_text();
-    if (at == read_from) rt_.prefault_during_prefill(n, rt_.active_slot());
+    if (at == read_from) {
+        // Snapshot the live reply before the first read advances the session, not inside a prefill.
+        if (user_at == at && !rt_.checkpoint_at(at, ConvCheckpoint::kTurnEnd, ids)) {
+            emit_engine_exit("saving a conversation checkpoint failed: " + runtime_.err);
+            return Flow::error;
+        }
+        rt_.prefault_during_prefill(n, rt_.active_slot());
+    }
     // The checkpoint this part ends with. A turn checkpoint the model may save behind its read end is read past to the
     // last prompt token: the cut would leave a short part of its own (with the model's own chunking, same rows, same bits).
     int64_t ck_to = part_checkpoint(to) ? to : -1;
@@ -286,7 +48,7 @@ Flow SessionRequest::read_to(int64_t to) {
         ck_to = turn_at;
         to = n - 1;
     }
-    rt_.session().prefill_from(at, !blocks_.empty());
+    rt_.session().prefill_from(at, to, !blocks_.empty());
     // A shorter admitted request can still owe its first windows. Give it a bounded turn before a parked read resumes,
     // or before a fresh multi-chunk between-rounds read would hold newly admitted slots behind chunk 1. A read also parks
     // at a chunk's end on a model that cannot yield inside one (yield_admission); it resumes on the terms of a fresh read.
@@ -357,7 +119,7 @@ Flow SessionRequest::read_to(int64_t to) {
         return prompt_yield_queue(runtime_.in_lines, yield_slot);
     };
     const auto park_prompt = [&](int64_t chunk_rows) {
-        rt_.ckd_finish();   // a turn checkpoint's state may still be on its way to the host; the copy below reads it
+        rt_.ckd_finish();   // a turn checkpoint's state may still be on its way to the host, and one that fails leaves the chain
         BSlot& sl = rt_.bs[(size_t) yield_slot];
         sl.ids.assign(ids32.begin(), ids32.begin() + at);
         sl.cached = true;
@@ -368,6 +130,7 @@ Flow SessionRequest::read_to(int64_t to) {
         sl.partial_imgs = runtime_.req_imgs;
         sl.partial_owner = held_handle;
         sl.idle_busy = runtime_.busy_now();
+        sl.idle_decode_busy = runtime_.decode_busy_s;
         sl.idle_wall = Clock::now();
         sl.adapter = runtime_.adapter_cached;
         sl.imgs = runtime_.imgs_below(runtime_.req_imgs, at);
@@ -397,7 +160,9 @@ Flow SessionRequest::read_to(int64_t to) {
                (rt_.batch_running() ? rt_.session().prefill_window_rows() > 0 : rt_.session().prefill_alone_rows() > 0);
     };
     const bool cap_span = can_yield || admission_yieldable() || blocks_.size() > 64;
-    const bool one_part = part_end - part_from < rt_.session().prefill_between_min_rows();
+    if (!rt_.batch_running()) runtime_.burst_held = 0;
+    const bool one_part = part_end - part_from < rt_.session().prefill_between_min_rows() ||
+                          prompt_burst_whole(rt_.bs, n - 1 - at, runtime_.burst_held, rt_.session().prefill_burst_rows());
     bool on_grid = false, between = false, ran = false;   // the last text chunk's
     Clock::time_point chunk_start{};
     while (at < to) {
@@ -424,6 +189,7 @@ Flow SessionRequest::read_to(int64_t to) {
             progress_line("PL", base + k);
         };
         pr.stop = [this] { return runtime_.halted(); };
+        pr.total_tokens = (int) (n - 1 - at);
         if (coalesce_mixed) {
             std::vector<basalt::model::PrefillImageSpan> spans;
             int64_t last_img_end = at;
@@ -452,7 +218,6 @@ Flow SessionRequest::read_to(int64_t to) {
             pr.tokens = ids32.data() + at;
             pr.n_tokens = (int) (end - at);
             pr.pos = at;
-            pr.total_tokens = (int) (n - 1 - at);
             pr.rows_after = to - end;
             pr.more = end < n - 1;
             pr.images = spans.data();
@@ -540,7 +305,6 @@ Flow SessionRequest::read_to(int64_t to) {
             pr.tokens = ids32.data() + at;
             pr.n_tokens = (int) (end - at);
             pr.pos = at;
-            pr.total_tokens = (int) (n - 1 - at);
             pr.rows_after = to - end;
             pr.more = end < n - 1;
             if (as_text || next_block_ >= blocks_.size()) pr.rows_after = part_end - end;   // a stride does not end the part
@@ -590,8 +354,8 @@ Flow SessionRequest::read_to(int64_t to) {
                         return true;   // the extra checkpoint is optional
                     }
                     pass->source = ConvCheckpoint::kPeriodic;
-                    std::copy(st.head.begin(), st.head.end(), pass->state_a.begin());
-                    return basalt::core::running_copy_out(st, pass->state_a.data(), error);
+                    std::copy(st.head.begin(), st.head.end(), pass->state_a.edit());
+                    return basalt::core::running_copy_out(st, pass->state_a.edit(), error);
                 };
             }
             bool failed = false;
@@ -603,12 +367,19 @@ Flow SessionRequest::read_to(int64_t to) {
             }
             if (failed) return Flow::error;
             if (pass && r.ok() && !runtime_.halted()) runtime_.keep_check(std::move(*pass));
+            if (r.ok() && give_way.tokens == 0 && !runtime_.halted() && user_at > at && user_at <= end &&
+                user_at != ck_to && end - user_at <= rt_.session().checkpoint_lag_rows() &&
+                !rt_.checkpoint_at(user_at, ConvCheckpoint::kTurnEnd, ids)) {
+                emit_engine_exit("saving a conversation checkpoint failed: " + runtime_.err);
+                return Flow::error;
+            }
             if (r.ok() && give_way.tokens > 0 && !runtime_.halted()) {
                 at = base + give_way.tokens;
                 return park_prompt(give_way.chunk_rows);
             }
             if (beside && r.ok()) progress_line("PP", end);
             if (!runtime_.halted()) {
+                runtime_.burst_held += end - at;
                 at = end;
                 if (as_text) pass_blocks(true);
                 resumed_chunk = 0;
@@ -695,10 +466,10 @@ Flow SessionRequest::read_to(int64_t to) {
             return Flow::error;
         }
     }
-    if (ck_to >= 0 &&
-        !rt_.checkpoint_at(ck_to, ck_to == root_at ? ConvCheckpoint::kRoot
-                                  : (ck_to == turn_at || ck_to == document_at || ck_to == media_at || ck_to == media_prefix_at)
-                                        ? ConvCheckpoint::kTurnEnd : ConvCheckpoint::kPeriodic, ids)) {
+    if (ck_to >= 0 && !rt_.checkpoint_at(ck_to,
+                                         checkpoint_source(ck_to, root_at, turn_at, user_at, document_at, media_at,
+                                                           media_prefix_at),
+                                         ids)) {
         emit_engine_exit("saving a conversation checkpoint failed: " + runtime_.err);
         return Flow::error;
     }
@@ -729,6 +500,7 @@ Flow SessionRequest::read_to(int64_t to) {
 // session, so every row's bits are those of the same work run alone. `failed`: a window failed (its ERR is out).
 basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest& pr, bool& failed) {
     basalt::model::ModelSession& ses = rt_.session();
+    if (const basalt::model::Result s = ses.beside_begin(pr.pos); !s.ok()) return s;
     basalt::model::PrefillRequest req = pr;
     std::atomic<int64_t> reached{-1};
     const int64_t base = pr.pos;
@@ -850,6 +622,7 @@ bool SessionRequest::yield_admission() {
     sb.partial_owner = held_handle;
     sb.checks = share_chain(runtime_.checks);
     sb.idle_busy = runtime_.busy_now();
+    sb.idle_decode_busy = runtime_.decode_busy_s;
     sb.idle_wall = Clock::now();
     if (b == 0 && runtime_.slot0_solo()) {
         runtime_.live = sb.ids;

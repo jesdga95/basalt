@@ -7,7 +7,7 @@ or modifies, the PR author and the list of changed files, so the same code runs 
 data: nothing in them is executed.
 
 Status: "pass" (every check holds and the row has comparable rows to be judged against), "fail" (a check failed, the
-reasons say which), "human" (every check holds but nothing comparable exists, e.g. a card with no earlier row, so only
+reasons say which), "human" (too little comparable data, e.g. a card with no earlier row, so only
 a person can judge the numbers).
 """
 import json
@@ -29,7 +29,7 @@ PRESET = "community-1"
 ENGINE_FLAGS = {**cb.GPU_FLAGS, "--max-context": re.compile(r"\d{4,7}").fullmatch,
                 "--kv": re.compile("|".join(re.escape(k) for k in cb.KV_FORMATS)).fullmatch}
 # Band: a new row's decode_tps and prefill_16k_tps must lie in [lowest/BAND, highest*BAND] of the earlier rows of the
-# same model, GPU name and GPU count (different quants of one card spread widely).
+# same model and GPU names in order (different quants of one card spread widely).
 BAND = 2.5
 # Hard ceilings, whatever the card: above the best rows of the table.
 CAP_DECODE, CAP_PREFILL = 2000, 40000
@@ -112,18 +112,27 @@ def plausible(row, earlier, label, gate):
     a, b = row.get("prefill_16k_tps"), row.get("prefill_64k_tps")
     if cb.is_pos(a) and cb.is_pos(b) and not RATIO_LOW <= b / a <= RATIO_HIGH:
         gate.fail(f"{label}: prefill_64k_tps / prefill_16k_tps is {b / a:.2f}, outside {RATIO_LOW} to {RATIO_HIGH}")
-    gpus = row.get("gpus")
-    if not isinstance(gpus, list) or not gpus or not isinstance(gpus[0], dict):
-        return
+    if cb.is_ssd(row):
+        note = f"{label}: the row records an SSD spill ({row['ssd_experts']} routed experts on disk"
+        if cb.is_pos(row.get("ssd_experts_gib")):
+            note += f", {row['ssd_experts_gib']} GiB read from the file"
+        gate.notes.append(note + ")")
+
     def key_of(r):
-        g = r.get("gpus")
-        return (r.get("model"), g[0].get("name"), len(g)) if isinstance(g, list) and g and isinstance(g[0], dict) else None
+        cards = r.get("gpus")
+        if not isinstance(cards, list) or not cards or not all(isinstance(c, dict) and cb.is_text(c.get("name")) for c in cards):
+            return None
+        return r.get("model"), tuple(c["name"] for c in cards)
+
     mine = key_of(row)
+    if mine is None:
+        return
+    model, names = mine
+    hardware = f"{len(names)}x {names[0]}" if len(set(names)) == 1 else " + ".join(names)
+    # Placement is engine output. Pool earlier runs on the same ordered cards whether or not they spilled to SSD.
     peers = [r for r in earlier if key_of(r) == mine]
     if not peers:
-        gate.reasons.append(f"{label}: no earlier row of {mine[0]} on {'x'.join([str(mine[2]), mine[1]])}; only a person can judge these numbers")
-        if gate.status == "pass":
-            gate.status = "human"
+        human(gate, f"{label}: no earlier row of {model} on {hardware}; only a person can judge these numbers")
         return
     for key in ("decode_tps", "prefill_16k_tps"):
         xs = [r[key] for r in peers if cb.is_pos(r.get(key))]
@@ -131,9 +140,13 @@ def plausible(row, earlier, label, gate):
         if xs and cb.is_pos(v):
             lo, hi = min(xs) / BAND, max(xs) * BAND
             if not lo <= v <= hi:
-                gate.fail(f"{label}: {key} {v} is outside {lo:.1f} to {hi:.1f}, the band around {len(xs)} earlier "
-                          f"row(s) of {mine[0]} on {mine[2]}x {mine[1]} ({min(xs)} to {max(xs)})")
-    gate.notes.append(f"{label}: compared with {len(peers)} earlier row(s) of the same model and card")
+                msg = (f"{label}: {key} {v} is outside {lo:.1f} to {hi:.1f}, the band around {len(xs)} earlier "
+                       f"row(s) of {model} on {hardware} ({min(xs)} to {max(xs)})")
+                if len(names) > 1 and len(xs) == 1:
+                    human(gate, f"{msg}; only one multi-GPU reference, please check the setup")
+                else:
+                    gate.fail(msg)
+    gate.notes.append(f"{label}: compared with {len(peers)} earlier row(s) of the same model and card layout ({hardware})")
 
 
 def parse_run(text):

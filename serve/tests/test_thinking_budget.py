@@ -22,7 +22,8 @@ from serve.tests.test_server import CTX, ANSWER, ROOT  # noqa: E402
 
 class ThinkingEngine(MockEngine):
     """Thinks THOUGHT, then answers; a prompt already ending its thinking gets the answer at once. Records prompts."""
-    THOUGHT = "Let me think step by step about two plus two. " * 4          # 184 reasoning tokens (one per byte)
+    # 184 reasoning tokens (one per byte); its 92 are more than the loop watch takes for a repeated passage
+    THOUGHT = "Let me think step by step about two plus two. Two and two are four, so the answer is clear. " * 2
     ANSWER = "The answer is 4."
     end_in_thought = False      # the turn ends inside the thinking (the end token right after THOUGHT)
 
@@ -280,6 +281,45 @@ class ThinkingBudget(unittest.TestCase):
         msg = b["choices"][0]["message"]
         self.assertEqual((msg["reasoning_content"], msg["content"]), (self.engine.THOUGHT, "0" * 600))
         self.assertEqual(len(self.engine.prompts), 1)
+
+    def test_a_few_words_over_and_over_end_the_thinking(self):
+        self.engine.THOUGHT = "Let me see. " + "run the tunnel " * 200
+        code, b = self.openai(max_tokens=3500)
+        self.assertEqual(code, 200, b)
+        msg = b["choices"][0]["message"]
+        self.assertEqual(msg["content"], ThinkingEngine.ANSWER)
+        self.assertLess(len(msg["reasoning_content"]), len(self.engine.THOUGHT) // 2)
+        self.assertEqual(len(self.engine.prompts), 2)
+
+    def test_the_watch_reads_exact_repeats_back_to_back_only(self):
+        from serve.service_think import ThinkWatch
+
+        def ends(tokens, limit=256):
+            w = ThinkWatch()
+            for i, t in enumerate(tokens, 1):
+                w.token(t, True)
+                if w.looping(limit):
+                    return i, w.looping(limit)
+            return None
+        self.assertEqual(ends([7] * 400), (256, "repeated one token 256 times"))
+        self.assertEqual(ends([1, 2, 3] * 200)[0], 256)
+        self.assertEqual(ends([9, 9, 8] + [1, 2, 3] * 200)[0], 259)
+        self.assertEqual(ends(list(range(64)) * 20)[0], 512)                             # eight times, not 256 tokens
+        self.assertIsNone(ends(list(range(65)) * 20))                                    # longer than the watch reads
+        self.assertIsNone(ends([1, 2, 3] * 80))
+        self.assertIsNone(ends([x for i in range(300) for x in (1, 2, 1000 + i)]))       # a list that counts on
+        self.assertIsNone(ends(([1, 2, 3] * 80 + [5]) * 4))                              # broken off in time
+        self.assertIsNone(ends([1, 2, 3] * 200, limit=0))
+
+    def test_the_watch_starts_anew_behind_the_thinking(self):
+        from serve.service_think import ThinkWatch
+        w = ThinkWatch()
+        for t in [1, 2, 3] * 80:
+            w.token(t, True)
+        w.token(4, False)
+        for t in [1, 2, 3] * 80:
+            w.token(t, True)
+        self.assertEqual(w.looping(256), "")
 
     def test_the_loop_safeguard_can_be_turned_off(self):
         self.svc.thinking_loop_tokens = 0

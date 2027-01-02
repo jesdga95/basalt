@@ -9,6 +9,7 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
@@ -25,6 +26,7 @@
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
+#include "basalt/prefill/moe_stq.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/log.hpp"
@@ -44,6 +46,44 @@ int64_t g_stream_all_min = Prefill::kStreamAllMinDefault;
 int g_ring_depth = kPrefillRingDeep;
 double g_pinned_share = 1.0;
 bool g_adapted_experts = false;
+
+// see layout.hpp: the dense STQ-Trellis tensors of this card's weight table, in this stage's layer range (a tensor
+// outside every layer at lb == 0, the card CUDA0 holds).  The gate/up rows (the fused prompt MLP's down input
+// width) come from the FFN gate projections (ffn_gate*.weight).
+StqBounds stq_scan(const core::WeightTable& wt, int64_t lb, int64_t le) {
+    StqBounds b;
+    for (const auto& [name, r] : wt.all()) {
+        if (!r.has_stq()) continue;
+        int64_t layer = -1;
+        if (name.rfind("blk.", 0) == 0) {
+            const size_t dot = name.find('.', 4);
+            layer = dot == std::string::npos ? -1 : std::strtoll(name.c_str() + 4, nullptr, 10);
+        }
+        if (layer < 0) {
+            if (lb != 0) continue;
+        } else if (layer < lb || layer >= le) continue;
+        b.any = true;
+        b.max_in = std::max(b.max_in, r.ne0);
+        b.max_out = std::max(b.max_out, r.ne1);
+        if (name.find("ffn_gate") != std::string::npos && name.size() >= 6 && name.ends_with("weight"))
+            b.max_ff = std::max(b.max_ff, r.ne1);
+    }
+    b.max_ff = std::max<int64_t>(b.max_ff, kStqPromptChunk);
+    return b;
+}
+StqBounds stq_bounds_from_geo(const core::ModelGeometry& g) {
+    StqBounds b;
+    if (!g.dense_stq) return b;
+    b.any = true;
+    b.max_in = g.dense_stq_max_in;
+    b.max_out = g.dense_stq_max_out;
+    b.max_ff = std::max<int64_t>(g.dense_stq_max_ff, kStqPromptChunk);
+    return b;
+}
+StqBounds resolve_stq_bounds(const core::ModelGeometry& g, const core::WeightTable* wt, int64_t lb, int64_t le) {
+    if (wt != nullptr) return stq_scan(*wt, lb, le < 0 ? g.n_layers : le);
+    return stq_bounds_from_geo(g);
+}
 // Whether the fused experts' buffers apply: a streamed chunk of a pack the fused kernels cover.
 bool fused_ring() {
     if (!fused::enabled() || g_adapted_experts) return false;   // (an adapted chunk's layers run MMQ: Experts::fused_nat)
@@ -190,6 +230,32 @@ const MmqPlan& mmq_plan() {
         for (int64_t l = 0; l < layers; ++l) {
             const int gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42, dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
             const int ut = lay.native ? lay.fmt[(size_t) l].up_type : 42;
+            // STQ-PAIR1 experts at N x FF (both tied and untied gate/up rates, all 36 PAIR1 formats): fused on-the-fly
+            // FP16->FP16 block-MMA kernels (expert_stq.cpp).
+            if (lay.native && lay.fmt[(size_t) l].n_embd == plan_n && lay.fmt[(size_t) l].n_ff == plan_ff &&
+                plan_n % 128 == 0 && plan_ff % 128 == 0) {
+                bool stq_ok = true;
+                if (lay.has_per_expert(l)) {
+                    for (int64_t e = 0; e < lay.n_expert; ++e) {
+                        if (!basalt::kernels::cpu::stq_pair_supported(lay.gu_type(l, e)) ||
+                            !basalt::kernels::cpu::stq_pair_supported(lay.up_type(l, e)) ||
+                            !basalt::kernels::cpu::stq_pair_supported(lay.d_type(l, e))) {
+                            stq_ok = false;
+                            break;
+                        }
+                    }
+                } else {
+                    stq_ok = basalt::kernels::cpu::stq_pair_supported(gt) &&
+                             basalt::kernels::cpu::stq_pair_supported(ut) &&
+                             basalt::kernels::cpu::stq_pair_supported(dt);
+                }
+                if (stq_ok) {
+                    if (p.stq.empty()) p.stq.assign(p.layer.size(), 0);
+                    p.stq[(size_t) l] = 1;
+                    p.stq_any = true;
+                    continue;
+                }
+            }
             // a tile on every GPU for these shapes (gate+up: 1280 rows, or 640 each when their types differ; down: N
             // rows), else the FP16 path
             if (lay.native && gt == 46 && ut == 46 && dt == 46 && lay.fmt[(size_t) l].n_embd == plan_n &&
@@ -336,11 +402,32 @@ Mx8Ptrs mx8_ptrs(void* xq, float* h, void* hq, void* gu, int64_t T) {
     p.grp = gu;
     return p;
 }
+// The fused STQ-PAIR1 path's share of the buffers (StqPtrs): bounded tile-major scratch in Xq, optional FP32 H for
+// routed adapters in H, and the GPU grouping tables in GU.
+MoeBufs stq_bufs(size_t T, int64_t n_expert) {
+    const size_t cap = std::min<size_t>(T * K, (size_t) stq::kCapRows);
+    return {(fused::group_bytes((int64_t) (T * K), (int) n_expert) + 3) / 4, g_adapted_experts ? T * K * FF : 0,
+            al256(stq::scratch_bytes((int64_t) cap, stq::kMaxGroup, N, FF)), 0};
+}
+StqPtrs stq_ptrs(void* xq, float* h, void* gu, int64_t T) {
+    StqPtrs p;
+    p.scratch = xq;
+    p.hf = h;
+    p.grp = gu;
+    p.cap_rows = std::min<int64_t>(T * K, stq::kCapRows);
+    return p;
+}
 MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
+    const MmqPlan& mp = mmq_plan();
+    if (mp.stq_any && !mp.any && !mp.fallback && !mp.mx8_any) return stq_bufs(T, n_expert);
     MoeBufs b = moe_bufs_mmq(T, n_expert, fused, fp4_fused);
-    if (mmq_plan().mx8_any) {
+    if (mp.mx8_any) {
         const MoeBufs x = mx8_bufs(T, n_expert);
         b = {std::max(b.gu, x.gu), std::max(b.h, x.h), std::max(b.xq, x.xq), std::max(b.hq, x.hq)};
+    }
+    if (mp.stq_any) {
+        const MoeBufs s = stq_bufs(T, n_expert);
+        b = {std::max(b.gu, s.gu), std::max(b.h, s.h), std::max(b.xq, s.xq), std::max(b.hq, s.hq)};
     }
     return b;
 }
@@ -383,7 +470,7 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
     if (mp.fallback) a.take<uint16_t>(T * K * FF, ok);
     a.take<float>(dm_floats(T, fp4_fused), ok); a.take<uint16_t>(T * SFF, ok);
     a.take<uint16_t>(T * SFF, ok); a.take<uint16_t>(T * N, ok); a.take<float>(T, ok);
-    if (mp.any || mp.mx8_any) {
+    if (mp.any || mp.mx8_any || mp.stq_any) {
         a.take<uint8_t>(mb.xq, ok);
         a.take<float>(mb.h, ok);
         a.take<uint8_t>(mb.hq, ok);
@@ -402,7 +489,7 @@ static size_t group_down_offset(const MmqPlan& mp) {
 static size_t output_bytes(size_t T, bool tp) {
     const size_t rows = T * N * sizeof(uint16_t);
     const MmqPlan& mp = mmq_plan();
-    if (!tp || !(mp.any || mp.mx8_any)) return rows;
+    if (!tp || !(mp.any || mp.mx8_any || mp.stq_any)) return rows;
     return std::max(rows, group_down_offset(mp) + MMQ_GROUP * mp.d_max + MMQ_TAIL + MMQ_SCALES);
 }
 
@@ -447,7 +534,7 @@ bool Prefill::carve(size_t T, void* alloc) {
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
     s.idx_dim = g.idx_key_dim;
     s.idx_top_k = g.idx_top_k; s.idx_block = g.idx_block; s.n_rot = g.n_rot;
-    m.cap = basalt::kernels::qsa_selection_width(basalt::kernels::kTopkMaxCells, s);
+    m.cap = basalt::kernels::qsa_selection_capacity(s);
     m.max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
     m.qsa_bf16 = qsa_bf16_layout(ss, s, m.cap);
     {
@@ -457,8 +544,9 @@ bool Prefill::carve(size_t T, void* alloc) {
         const MoeBufs mb = moe_bufs(T, m.g->n_expert, fz, fp4_fz);
         // the indexer's scores take as many queries a call as the region holds anyway (at least 256, at most 4096):
         // fuller grids for the scorer and the top-k, no extra memory; the ids do not depend on the batch
+        const bool need_yn = norm_rows(*m.g) || m.has_dense_stq;
         const uint64_t moe_bytes = moe_set_bytes(T, m.g->n_expert, fz, fp4_fz);
-        const uint64_t others = std::max({gdn_set_bytes(T, norm_rows(*m.g)), moe_bytes, hc_set_bytes(T, m.g->hc_bf16, moe_bytes)});
+        const uint64_t others = std::max({gdn_set_bytes(T, need_yn), moe_bytes, hc_set_bytes(T, m.g->hc_bf16, moe_bytes)});
         m.sel_batch = 256;
         while (m.sel_batch * 2 <= std::min<int64_t>(4096, ((int64_t) T + 255) / 256 * 256) &&
                qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch * 2, m.attn_batch, s, m.qsa_bf16) <= others)
@@ -489,7 +577,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.qkv = a.take<uint16_t>(T * C, ok); m.z = a.take<uint16_t>(T * ZV, ok); m.ab = a.take<float>(T * 2 * HV, ok);
         m.gate = a.take<float>(T * HV, ok); m.beta = a.take<float>(T * HV, ok); m.gdn_work = a.take<uint8_t>(gdn_work_bytes((int64_t) T, (int) HV), ok);
         m.y = a.take<uint16_t>(T * ZV, ok);
-        if (norm_rows(*m.g)) m.yn = a.take<uint16_t>(T * ZV, ok);
+        m.yn = need_yn ? a.take<uint16_t>(T * ZV, ok) : nullptr;
         Alloc b;
         b.base = base; b.cap = region; b.owned = &m.owned;
         if (m.qsa_bf16) {
@@ -520,22 +608,24 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.Dm = c.take<float>(dm_floats(T, fp4_fz), ok);
         m.sgate = c.take<uint16_t>(T * SFF, ok); m.sup = c.take<uint16_t>(T * SFF, ok);
         m.shared = c.take<uint16_t>(T * N, ok); m.sg = c.take<float>(T, ok);
-        if (mp.any || mp.mx8_any) {
+        if (mp.any || mp.mx8_any || mp.stq_any) {
             m.Xq = c.take<uint8_t>(mb.xq, ok);
             m.H = c.take<float>(mb.h, ok);
             m.Hq = c.take<uint8_t>(mb.hq, ok);
         }
         if (base == nullptr) ok = false;
     }
-    // Only the FP16 fallback dequantizes whole expert matrices.
-    if (m.tp_sync == nullptr || mmq_plan().fallback) {
+    // Only the FP16 fallback dequantizes whole expert matrices; pure STQ packs skip the dequant ring too.
+    const MmqPlan& mp_dq = mmq_plan();
+    const bool pure_stq = mp_dq.stq_any && !mp_dq.fallback && !mp_dq.any && !mp_dq.mx8_any;
+    if ((m.tp_sync == nullptr && !pure_stq) || mp_dq.fallback) {
         for (int i = 0; i < DQ; ++i) {
             m.dq_gu[i] = o.take<uint16_t>(2 * FF * N, ok);
             m.dq_d[i] = o.take<uint16_t>(N * FF, ok);
         }
     }
-    if (mmq_plan().any || mmq_plan().mx8_any) {
-        const MmqPlan& mp = mmq_plan();
+    if (mp_dq.any || mp_dq.mx8_any || mp_dq.stq_any) {
+        const MmqPlan& mp = mp_dq;
         m.ids_identity = o.take<int32_t>(T * K, ok);
         m.bounds_dev = o.take<int32_t>((size_t) (2 * (m.g->n_expert + m.g->n_expert / MMQ_GROUP + 2)), ok);
         if (m.tp_sync != nullptr) {
@@ -559,6 +649,20 @@ bool Prefill::carve(size_t T, void* alloc) {
     m.ple_emb = o.take<float>(T * N, ok);
     m.ple_norm = o.take<float>((size_t) basalt::kernels::ple_hc_dim(), ok);
     take_stage(o, ss, s, m.stage, ok);
+    if (m.has_dense_stq) {
+        m.stq_out = o.take<float>((size_t) kStqPromptChunk * (size_t) m.stq_bounds.max_out, ok);
+        m.stq_x = o.take<float>((size_t) kStqPromptChunk * (size_t) m.stq_bounds.max_in, ok);
+        const size_t sc_bytes = basalt::kernels::stq_prompt_scratch_bytes((int) kStqPromptChunk, m.stq_bounds.max_in,
+                                                                          m.stq_bounds.max_ff);
+        void* sc_base = o.take<uint8_t>(sc_bytes, ok);
+        if (ok && sc_base != nullptr)
+            basalt::kernels::stq_prompt_scratch_init(m.stq_scr, sc_base, (int) kStqPromptChunk, m.stq_bounds.max_in,
+                                                     m.stq_bounds.max_ff);
+    } else {
+        m.stq_out = nullptr;
+        m.stq_x = nullptr;
+        m.stq_scr = basalt::kernels::StqPromptScratch{};
+    }
     m.T = (int64_t) T;
     return ok;
 }
@@ -602,6 +706,7 @@ float* Prefill::Impl::mixed32(int64_t T, void* stream) {
 }
 
 void Prefill::set_stream_all_min(int64_t tokens) { g_stream_all_min = tokens; }
+int64_t Prefill::expert_chunk_floor() { return std::max(g_stream_all_min, FP4_MIN_TOKENS); }
 void Prefill::set_adapted_experts(bool on) { g_adapted_experts = on; }
 void Prefill::set_cpu_pool(kernels::cpu::ExpertPool* pool) { cpu_pool_ = pool; }
 void Prefill::set_cpu_share(double share) { impl_->cpu_share_now = std::max(0.0, std::min(share, 1.0)); }
@@ -613,10 +718,12 @@ double Prefill::pinned_share() { return g_pinned_share; }
 namespace { constexpr uint64_t kSizingSlack = 8u << 20; }   // alignment slack of a borrowed region
 
 uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
-                               bool tp) {
+                               bool tp, const core::WeightTable* wt, int64_t lb, int64_t le) {
     // the same allocation sequence as `init`, counted
     sync_dims(g);
     const size_t T = (size_t) chunk;
+    const StqBounds stq = resolve_stq_bounds(g, wt, lb, le);
+    const bool need_yn = norm_rows(g) || stq.any;
     bool ok = true;
     Alloc o;
     o.count_only = true;
@@ -638,15 +745,17 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
     s.idx_dim = g.idx_key_dim;
     s.idx_top_k = g.idx_top_k; s.idx_block = g.idx_block; s.n_rot = g.n_rot;
-    const int64_t cap = basalt::kernels::qsa_selection_width(basalt::kernels::kTopkMaxCells, s);
+    const int64_t cap = basalt::kernels::qsa_selection_capacity(s);
     const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
-    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T, norm_rows(g)), qsa_set_bytes(T, cap, max_blocks, 256, 32, s, qsa_bf16_layout(ss, s, cap)),
+    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T, need_yn), qsa_set_bytes(T, cap, max_blocks, 256, 32, s, qsa_bf16_layout(ss, s, cap)),
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)),
                                        hc_set_bytes(T, g.hc_bf16, moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)))}), ok);
-    if (!tp || mmq_plan().fallback)
+    const MmqPlan& mp_bn = mmq_plan();
+    const bool pure_stq_bn = mp_bn.stq_any && !mp_bn.fallback && !mp_bn.any && !mp_bn.mx8_any;
+    if ((!tp && !pure_stq_bn) || mp_bn.fallback)
         for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(2 * FF * N, ok); o.take<uint16_t>(N * FF, ok); }
-    if (mmq_plan().any || mmq_plan().mx8_any) {
-        const MmqPlan& mp = mmq_plan();
+    if (mp_bn.any || mp_bn.mx8_any || mp_bn.stq_any) {
+        const MmqPlan& mp = mp_bn;
         o.take<int32_t>(T * K, ok);
         o.take<int32_t>((size_t) (2 * (g.n_expert + g.n_expert / MMQ_GROUP + 2)), ok);
         if (!tp) {
@@ -660,11 +769,17 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     f((size_t) basalt::kernels::ple_hc_dim());
     basalt::kernels::KvHostPools stage;
     take_stage(o, ss, s, stage, ok);
+    if (stq.any) {
+        o.take<float>((size_t) kStqPromptChunk * (size_t) stq.max_out, ok);
+        o.take<float>((size_t) kStqPromptChunk * (size_t) stq.max_in, ok);
+        o.take<uint8_t>(basalt::kernels::stq_prompt_scratch_bytes((int) kStqPromptChunk, stq.max_in, stq.max_ff), ok);
+    }
     return o.used + kSizingSlack;
 }
 
 bool Prefill::layout_fits(const core::ModelGeometry& g, core::SessionState& ss, int64_t chunk, bool with_source,
-                          uint64_t* used, uint64_t* capacity, bool tp) {
+                          uint64_t* used, uint64_t* capacity, bool tp,
+                          const core::WeightTable* wt, int64_t lb, int64_t le) {
     sync_dims(g);
     kernels::TpSync sync;
     Prefill p;
@@ -673,7 +788,10 @@ bool Prefill::layout_fits(const core::ModelGeometry& g, core::SessionState& ss, 
     m.g = &g;
     m.ss = &ss;
     m.src = with_source ? reinterpret_cast<core::ExpertSource*>(alignof(std::max_align_t)) : nullptr;   // only tested for null
-    const uint64_t cap = bytes_needed(g, ss, chunk, tp) - kSizingSlack;   // the layout must fit the count itself
+    m.stq_bounds = resolve_stq_bounds(g, wt, lb, le);
+    m.has_dense_stq = m.stq_bounds.any;
+    m.stq_chunk = m.has_dense_stq ? kStqPromptChunk : 0;
+    const uint64_t cap = bytes_needed(g, ss, chunk, tp, wt, lb, le) - kSizingSlack;   // the layout must fit the count itself
     bool ok = true;
     Alloc o;
     o.base = reinterpret_cast<uint8_t*>(uint64_t{1} << 20);   // never dereferenced
@@ -682,6 +800,7 @@ bool Prefill::layout_fits(const core::ModelGeometry& g, core::SessionState& ss, 
     o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
     o.take<uint8_t>(GEMM_WS, ok);
     ok = p.carve((size_t) chunk, &o) && ok;
+    if (ok && m.has_dense_stq && (m.yn == nullptr || m.stq_out == nullptr || m.stq_x == nullptr)) ok = false;
     // the hc read that ends a MoE half sums the combine's inputs while it writes the row scales and the normed rows'
     // image: those must not alias them
     const size_t T = (size_t) chunk;
@@ -705,7 +824,7 @@ bool Prefill::layout_fits(const core::ModelGeometry& g, core::SessionState& ss, 
         if (mx.first != r.first + T * D * 2 || mx.second != bf.first || bf.second != h.first ||
             h.second != r.second || m.ring != 0) ok = false;
         const MmqPlan& mp = mmq_plan();
-        if (mp.any || mp.mx8_any) {
+        if (mp.any || mp.mx8_any || mp.stq_any) {
             const auto gu = span(m.grp_gu, MMQ_GROUP * mp.gu_max + MMQ_TAIL);
             const auto dn = span(m.grp_d, MMQ_GROUP * mp.d_max + MMQ_TAIL + MMQ_SCALES);
             const auto bo = span(m.bo, output_bytes(T, true));

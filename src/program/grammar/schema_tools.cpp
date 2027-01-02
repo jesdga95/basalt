@@ -140,7 +140,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                 }
                 const JsonValue* ty = ps && ps->is(Type::Object) ? ps->get("type") : nullptr;
                 const JsonValue* en = ps && ps->is(Type::Object) ? ps->get("enum") : nullptr;
-                bool raw = false, mixed_split = false;
+                bool raw = false, mixed_split = false, enum_allows_empty = false;
                 std::string value;
                 JsonValue json_rest;
                 const JsonValue* json_schema = ps;
@@ -153,7 +153,10 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                                                [](const JsonValue& v) { return v.is(Type::String); });
                     if (all_str) {
                         std::vector<std::string> vals;
-                        for (const JsonValue& v : en->items) vals.push_back(literal(v.s));
+                        for (const JsonValue& v : en->items) {
+                            if (v.s.empty()) enum_allows_empty = true;
+                            vals.push_back(literal(v.s));
+                        }
                         value = c.add_rule(fn_id + "-" + m.first + "-enum", "(" + join(vals, " | ") + ")");
                         raw = true;
                     }
@@ -214,14 +217,22 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                     return "";
                 }
                 const std::string& pclose = raw ? tclose : form.param_close;
-                const std::string item_rule =
+                // a model writes an empty text value with one newline as often as with two: without this branch its close
+                // is read as the value, and the next parameter's tag is masked into that text
+                const std::string empty_item =
+                    raw && (value == text_rule || enum_allows_empty) && !form.text_end.empty() && pclose == "\n" + form.text_end + "\n"
+                        ? literal(form.param_open + m.first + form.param_mid_text + form.text_end + "\n") : std::string();
+                const auto or_empty = [&](const std::string& rule) {
+                    return empty_item.empty() ? rule : "(" + empty_item + " | " + rule + ")";
+                };
+                const std::string item_rule = or_empty(
                     mixed_split
                         ? "(" + literal(form.param_open + m.first + form.param_mid_text) + " " +
                               (split_mids ? text_rule : object_text_rule) + " " + literal(tclose) +
                               " | " + literal(form.param_open + m.first + form.param_mid_value) + " " + value + " " +
                               literal(form.param_close) + ")"
                         : literal(form.param_open + m.first + (raw ? form.param_mid_text : form.param_mid_value)) + " " + value + " " +
-                              literal(pclose);
+                              literal(pclose));
                 const bool is_req = required.count(m.first) != 0;
                 if (is_req) {   // the same item with the strict text rule, used where more required parameters follow
                     std::string item_strict = item_rule;
@@ -236,7 +247,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                                   literal(form.param_close) + ")"
                             : literal(form.param_open + m.first + form.param_mid_text) + " " + strict_rule + " " + literal(pclose);
                     }
-                    req_items_strict.push_back(item_strict);
+                    req_items_strict.push_back(item_strict == item_rule ? item_strict : or_empty(item_strict));
                 }
                 (is_req ? req_items : opt_items).push_back(item_rule);
                 all_items.push_back({m.first, item_rule, is_req});

@@ -331,10 +331,19 @@ void test_stq_prompt_helpers() {
         gather_f32_to_f16(dx.ptr, dtok.ptr, ddst.ptr, R, N, nullptr);
         cast_f32_to_f16(dx.ptr, dxf16.ptr, (int64_t) T * N, nullptr);
         gather_f16(dxf16.ptr, dtok.ptr, ddst16.ptr, R, N, nullptr);
+        DevBuf<float> dxback((size_t) T * N);
+        cast_f16_to_f32(dxf16.ptr, dxback.ptr, (int64_t) T * N, nullptr);
         CUDA_CHECK(cudaDeviceSynchronize());
-        std::vector<uint16_t> hgot((size_t) R * N), hgot16((size_t) R * N);
+        std::vector<uint16_t> hgot((size_t) R * N), hgot16((size_t) R * N), hxf16((size_t) T * N);
+        std::vector<float> hxback((size_t) T * N);
         ddst.download(hgot);
         ddst16.download(hgot16);
+        dxf16.download(hxf16);
+        dxback.download(hxback);
+        int bad_back = 0;
+        for (size_t i = 0; i < hxback.size(); ++i)
+            if (hxback[i] != __half2float(__ushort_as_half(hxf16[i]))) ++bad_back;
+        check_tol("cast_f16_to_f32 bit-exact", (double) bad_back, 0.5);
         int bad = 0, bad16 = 0;
         for (int r = 0; r < R; ++r) {
             const int src = htok[(size_t) r];

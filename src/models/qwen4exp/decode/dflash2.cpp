@@ -21,6 +21,7 @@
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/platform/clock.hpp"
+#include "basalt/platform/system.hpp"
 
 #include <algorithm>
 #include <climits>
@@ -247,6 +248,17 @@ void Dflash2Drafter::post_attn(int l, cudaStream_t s) {
                                      last ? 1 : 0, s, &segs);
 }
 
+bool Dflash2Drafter::send_vocab(const int32_t* anchors, int n, cudaStream_t s, std::string& err) {
+    Dflash2CtxRows::Upload u;
+    if (!vocab_map_.send(anchors, n, s, "dflash2", err, &u)) return false;
+    if (ctx_ids_ != nullptr) {
+        for (int k = 0; k < u.spans; ++k)
+            kernels::stage_selector(vocab_map_.map() + listed_rows_, ctx_ids_, col_of_, listed_rows_, (int) u.first[k],
+                                    (int) u.n[k], c_.rank, pred_all_, succ_all_, pred_, succ_, s);
+    }
+    return true;
+}
+
 // rows 1 .. B - 1, normed by the last layer's post_attn: the head's candidates, the selector's projection, one path through them
 void Dflash2Drafter::head_pick(cudaStream_t s, const kernels::CandidateDraw* draw_in, const kernels::CandidateDraw* draw_dev) {
     const int D1 = c_.block - 1;
@@ -277,7 +289,7 @@ void Dflash2Drafter::head_pick(cudaStream_t s, const kernels::CandidateDraw* dra
         bind_draw_bank(draw, nullptr, 0, D1, c_.top_k, q_ids_, q_p_);
     }
     kernels::candidate_path(lp_, kernels::kLogprobStride, c_.top_k, selh_, pred_, succ_, c_.rank, tok_, D1, solo_ids_, conf_, draw, s,
-                            nullptr, nullptr, pairs_, {col_of_, pred_all_, succ_all_}, draw_dev);
+                            nullptr, pair_weight_, pairs_, {col_of_, pred_all_, succ_all_}, draw_dev);
 }
 
 // Part k of a draft between two attention calls: the anchor's embedding and layer 0 up to its attention (k = 0), else
@@ -345,7 +357,7 @@ bool Dflash2Drafter::draft_batch(const int* sess, const int32_t* anchor, const i
         err = "dflash2: waiting on lane-0 event failed";
         return false;
     }
-    if (vocab_map_.on() && !vocab_map_.send(anchor, count, s, "dflash2", err)) return false;   // every pass's anchors in one upload
+    if (vocab_map_.on() && !send_vocab(anchor, count, s, err)) return false;   // every pass's anchors in one upload
     blk_ = batch_block(count);
     const int pass = pass_slots(blk_);
     for (int i0 = 0; i0 < count; i0 += pass)
@@ -494,11 +506,12 @@ bool Dflash2Drafter::emit_draft_pass(const int* sess, const int64_t* pos, int co
 }
 
 // the card has room for another captured graph
-bool Dflash2Drafter::graph_room() {
+Dflash2Drafter::GraphRoom Dflash2Drafter::graph_room(bool solo) {
     size_t vfree = 0, vtot = 0;
-    const int64_t min_mb = (int64_t) basalt::core::exp_flag("df_graph_min_mb", 450);
-    return basalt::core::gpu_mem_info(&vfree, &vtot) == cudaSuccess &&
-           (min_mb <= 0 || vfree >= (size_t) min_mb * 1048576ull);
+    const int64_t min_mb = (int64_t) basalt::core::exp_flag(
+        "df_graph_min_mb", (double) graph_default_min_mib(solo, basalt::platform::gpu_memory_pages()));
+    const cudaError_t status = basalt::core::gpu_mem_info(&vfree, &vtot);
+    return graph_room_from(status, vfree, min_mb);
 }
 
 bool Dflash2Drafter::graph_position_ok(int sess, int64_t pos, int block) {
@@ -547,7 +560,7 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
             batch_warmed_ = true;
         } else if (bg != nullptr && !bg->tried) {
             bg->tried = true;
-            if (!graph_room()) {
+            if (!graph_room().ok) {
                 (void) cudaGetLastError();
             } else if (!draft_ok(cudaStreamSynchronize(s), err)) {
                 return false;
@@ -606,7 +619,7 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
     float* pass_conf = conf_ + (size_t) out0 * (size_t) D1;
     kernels::candidate_path_slots(lp_ + (size_t) kernels::kLogprobStride, kernels::kLogprobStride, c_.top_k, selh_ + (size_t) c_.rank,
                                   pred_, succ_, c_.rank, tok_, D1, pass_ids, pass_conf, count, (int64_t) B * kernels::kLogprobStride,
-                                  (int64_t) B * c_.rank, B, D1, s, {col_of_, pred_all_, succ_all_}, d_draws);
+                                  (int64_t) B * c_.rank, B, D1, s, {col_of_, pred_all_, succ_all_}, d_draws, pair_weight_);
     if (!draft_ok(cudaMemcpyAsync(h_ids_ + (size_t) out0 * D1, pass_ids, (size_t) count * D1 * 4, cudaMemcpyDeviceToHost, s), err) ||
         !draft_ok(cudaMemcpyAsync(h_conf_ + (size_t) out0 * D1, pass_conf, (size_t) count * D1 * 4, cudaMemcpyDeviceToHost, s), err)) return false;
     if (cudaGetLastError() != cudaSuccess) { err = "dflash2: batch draft failed on the device"; return false; }

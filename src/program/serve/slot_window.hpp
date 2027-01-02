@@ -40,6 +40,7 @@ struct SlotWin {
     bool emitted = false;    // the window's tokens are written (slot_window_emit)
     bool confident = false;   // a batch round's window of stated-chance drafts: the rows batch_confident_shares gave it
     bool cost_planned = false;   // a DraftCost-priced window: keep its share without own_window() shortening it
+    int packed_rows = 0;         // length of the neural offer only, not a limit on a competing history copy
     // the decode gap warnings: the window's Scope time and the model's parts over it
     double win_ms = 0;
     bool have_parts = false;

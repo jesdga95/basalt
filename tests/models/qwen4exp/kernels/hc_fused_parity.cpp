@@ -247,6 +247,61 @@ int main(int argc, char** argv) {
         return 7;
     };
 
+    // The same down and up matrices can accompany different injection weights.
+    {
+        constexpr int rows = 2;
+        std::vector<uint16_t> reversed(wi);
+        for (auto& x : reversed) x ^= 0x8000;
+        uint16_t* other_inject = nullptr;
+        std::array<uint16_t*, 2> fresh_down{};
+        if (cudaMalloc((void**) &other_inject, reversed.size() * 2) != cudaSuccess ||
+            cudaMemcpy(other_inject, reversed.data(), reversed.size() * 2, cudaMemcpyHostToDevice) != cudaSuccess) {
+            std::printf("hc_fused_parity: could not stage the alternate injection weights\n");
+            return 1;
+        }
+        K::hc8_prepare(other_inject, HC, D);
+        for (auto& down : fresh_down) {
+            if (cudaMalloc((void**) &down, wd.size() * 2) != cudaSuccess ||
+                cudaMemcpy(down, wd.data(), wd.size() * 2, cudaMemcpyHostToDevice) != cudaSuccess) {
+                std::printf("hc_fused_parity: could not stage the fresh down weights\n");
+                return 1;
+            }
+            K::hc8_prepare(down, LR, D);
+        }
+        wcur = (int) ws.size();
+        ws.push_back({dwd, dwu, dwi, dwr});
+        using Injection = std::array<float, rows * HC>;
+        auto read_injection = [&](uint16_t* down, uint16_t* inject, Injection& out) {
+            ws[wcur] = {down, dwu, inject, dwr};
+            reset(1);
+            run(1, rows, false, inject != nullptr, false);
+            return cudaStreamSynchronize(s) == cudaSuccess &&
+                   (inject == nullptr ||
+                    cudaMemcpy(out.data(), o[1].io, sizeof(out), cudaMemcpyDeviceToHost) == cudaSuccess);
+        };
+        Injection first{}, reused{}, fresh{};
+        if (!read_injection(dwd, dwi, first) || !read_injection(dwd, other_inject, reused) ||
+            !read_injection(fresh_down[0], other_inject, fresh)) {
+            std::printf("hc_fused_parity: tensor-map fixture could not read the injection\n");
+            return 1;
+        }
+        if (first == fresh || reused != fresh) {
+            std::printf("hc_fused_parity: stale injection map (first %g, reused %g, fresh %g)\n",
+                        first[0], reused[0], fresh[0]);
+            return 1;
+        }
+        Injection after_omitted{};
+        if (!read_injection(fresh_down[1], nullptr, after_omitted) ||
+            !read_injection(fresh_down[1], other_inject, after_omitted) || after_omitted != fresh) {
+            std::printf("hc_fused_parity: injection map after an omitted injection differs\n");
+            return 1;
+        }
+        ws.pop_back();
+        wcur = -1;
+        for (auto* down : fresh_down) cudaFree(down);
+        cudaFree(other_inject);
+        std::printf("hc_fused_parity: injection maps follow changed and omitted weights\n");
+    }
     int failures = 0;
     // --tol (a path that is not bitwise): per output the max |diff| against the plain kernels (and relative to the
     // largest |value|), routed experts that differ, and - bit for bit - each token's outputs against the same token in a

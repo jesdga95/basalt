@@ -16,6 +16,38 @@ int64_t Session::row_pos(int64_t pos0, int t) const {
     return sg.pos0 + (t - sg.row0);
 }
 
+uint8_t* Session::ensure_kv_stage(size_t bytes) {
+    CardState& cs = cs_[(size_t) card_];
+    if (bytes == 0) return nullptr;
+    if (cs.kv_stage && cs.kv_stage_cap >= bytes) return cs.kv_stage;
+    if (cs.kv_stage) {
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) return nullptr;
+        cudaFree(cs.kv_stage);
+        cs.kv_stage = nullptr;
+        cs.kv_stage_cap = 0;
+    }
+    size_t free_b = 0, total_b = 0;
+    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return nullptr;
+    const uint64_t keep = (tier_ ? tier_->free_floor() : (256ull << 20)) + (64ull << 20);
+    if (free_b <= keep || bytes > free_b - keep) return nullptr;
+    if (cudaMalloc(&cs.kv_stage, bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        cs.kv_stage = nullptr;
+        cs.kv_stage_cap = 0;
+        return nullptr;
+    }
+    cs.kv_stage_cap = bytes;
+    return cs.kv_stage;
+}
+
+void Session::release_kv_stage() {
+    CardState& cs = cs_[(size_t) card_];
+    if (!cs.kv_stage) return;
+    cudaFree(cs.kv_stage);
+    cs.kv_stage = nullptr;
+    cs.kv_stage_cap = 0;
+}
+
 // Attention of layer `l` over R rows at pos0.. of the normed input xn_; the post-normed result goes to attn_. Steps of arows_ rows run
 // one after the other (each writes its rows' cache cells before it attends, so a row sees the rows before it), over the streams
 // offset to the step. With `fuse_hc`, each step fuses post_attention_norm + hc_post directly from attn_raw_ into Xn_.
@@ -24,6 +56,23 @@ bool Session::attention(int l, int64_t pos0, int R, std::string& err, bool fuse_
     float *xn0 = xn_, *at0 = attn_;
     const int E = g_.n_embd;
     const int phases = fuse_hc ? (kAll | kRaw) : kAll;
+    // Under --kv-resident host, stage this sparse layer's latent KV rows [0, pos0 + R) into a prompt-only VRAM
+    // buffer so prefill mla_attend reads local VRAM instead of scattered PCIe host-VMM rows (freed in release_prompt_card).
+    uint8_t* const saved_cache = cache_[(size_t) l];
+    bool staged_kv = false;
+    if (m_.kv_host_vmm() && !g_.swa[(size_t) l] && !win(R) && big_.rows > 0 && bsegs_.empty() && pos0 + R > 0) {
+        const size_t rb = (size_t) sparse_row_bytes();
+        const size_t need = (size_t) (pos0 + R) * rb;
+        if (uint8_t* stage = ensure_kv_stage(need)) {
+            if (pos0 == 0 ||
+                cudaMemcpyAsync(stage, saved_cache, (size_t) pos0 * rb, cudaMemcpyDefault, stream_) == cudaSuccess) {
+                cache_[(size_t) l] = stage;
+                staged_kv = true;
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+    }
     bool ok = true;
     for (int off = 0; ok && off < R; off += arows_) {
         const int nb = std::min(arows_, R - off);
@@ -34,6 +83,15 @@ bool Session::attention(int l, int64_t pos0, int R, std::string& err, bool fuse_
             add_norm_hc_post(attn_raw_, nullptr, F(l, "post_attention_norm.weight"), g_.rms_eps,
                              X_ + (size_t) off * 4 * E, coef_ + (size_t) off * bk::kHcCoef, bk::kHcCoef,
                              nb, E, Xn_ + (size_t) off * 4 * E, stream_);
+    }
+    if (staged_kv) {
+        const size_t rb = (size_t) sparse_row_bytes();
+        if (ok && cudaMemcpyAsync(saved_cache + (size_t) pos0 * rb, cache_[(size_t) l] + (size_t) pos0 * rb,
+                                  (size_t) R * rb, cudaMemcpyDefault, stream_) != cudaSuccess) {
+            err = "copying staged latent KV rows to host failed";
+            ok = false;
+        }
+        cache_[(size_t) l] = saved_cache;
     }
     xn_ = xn0;
     attn_ = at0;
@@ -60,8 +118,10 @@ bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& 
                 gate_done = true;
             }
             q8p_mmvq_pair(wqa, wkv, xq_n_, qa_, g_.q_lora, kvraw_, rank + g_.rope_dim, E, R);
+            adapt(l, {{At::Qa, qa_}}, xn_, R);
             bk::rms_norm_rows(qa_, F(l, "attn_q_a_norm.weight"), qan_, R, g_.q_lora, g_.rms_eps, stream_);
             gemm(T(l, "attn_q_b.weight"), qan_, q_, g_.q_lora, H * g_.qk_dim, R);
+            adapt(l, {{At::Qb, q_}}, qan_, R);
         } else if (!win(R) && R <= arows_ && xq_xn_ && q8_ok(wqa, E, g_.q_lora, R) && q8_ok(wkv, E, rank + g_.rope_dim, R)) {
             namespace q8 = basalt::prefill::q8;
             q8::quantize(xn_, R, E, E, xq_xn_, stream_);
@@ -82,14 +142,19 @@ bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& 
                 };
                 q8::gemm_segmented(segs, 2, E, xq_xn_, R, q8::Epilogue::Store, stream_);
             }
+            adapt(l, {{At::Qa, qa_}}, xn_, R);
             bk::rms_norm_rows(qa_, F(l, "attn_q_a_norm.weight"), qan_, R, g_.q_lora, g_.rms_eps, stream_);
             gemm(T(l, "attn_q_b.weight"), qan_, q_, g_.q_lora, H * g_.qk_dim, R);
+            adapt(l, {{At::Qb, q_}}, qan_, R);
         } else {
             gemm_n(wqa, qa_, g_.q_lora, R);
+            adapt(l, {{At::Qa, qa_}}, xn_, R);
             bk::rms_norm_rows(qa_, F(l, "attn_q_a_norm.weight"), qan_, R, g_.q_lora, g_.rms_eps, stream_);
             gemm(T(l, "attn_q_b.weight"), qan_, q_, g_.q_lora, H * g_.qk_dim, R);
+            adapt(l, {{At::Qb, q_}}, qan_, R);
             gemm_n(wkv, kvraw_, rank + g_.rope_dim, R);
         }
+        adapt(l, {{At::Kv, kvraw_}}, xn_, R);
     }
     if (!(phases & (kCells | kOutput | kAttend))) return true;
     // the cells each row attends
@@ -224,17 +289,30 @@ bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& 
     heads_product(T(l, "attn_v_b.weight"), olat_, rank, H * rank, H, g_.v_dim, rank, R, vout_);
     if (diag(l)) dump("attn_kqv-" + std::to_string(l), vout_, (int64_t) R * H * g_.v_dim);
     if (!gate_done) gemm_n(T(l, "attn_gate.weight"), gate_, H * g_.v_dim, R);   // xn_ as the query phase quantized it
+    adapt(l, {{At::Gate, gate_}}, xn_, R);
     const DevTensor* wout = T(l, "attn_output.weight");
     if (!win(R) && !diag(l) && R <= arows_ && q8_ok(wout, H * g_.v_dim, E, R)) {
         namespace q8 = basalt::prefill::q8;
         mul_sigmoid_q8_planes(gate_, vout_, R, H * g_.v_dim, mmq_xq_, stream_);
         q8::gemm(static_cast<const int8_t*>(wout->ptr), q8_sc_get(wout, H * g_.v_dim, E),
                  E, H * g_.v_dim, mmq_xq_, R, attn_raw_, E, q8::Epilogue::Store, stream_);
+        if (adapts(l, At::Out)) {
+            mul_sigmoid(gate_, vout_, R * H * g_.v_dim, stream_);
+            adapt(l, {{At::Out, attn_raw_}}, vout_, R);
+        }
+    } else if (win(R) && !diag(l) && wout->q8_planes && !wout->q8_planes_total &&
+               try_output_q8(wout->ptr, gate_, vout_, q8_, attn_raw_, R, H * g_.v_dim, E, stream_)) {
+        if (adapts(l, At::Out)) {
+            mul_sigmoid(gate_, vout_, R * H * g_.v_dim, stream_);
+            adapt(l, {{At::Out, attn_raw_}}, vout_, R);
+        }
     } else {
         mul_sigmoid(gate_, vout_, R * H * g_.v_dim, stream_);
         if (diag(l)) dump("attn_gated-" + std::to_string(l), vout_, (int64_t) R * H * g_.v_dim);
         gemm(wout, vout_, attn_raw_, H * g_.v_dim, E, R);
+        adapt(l, {{At::Out, attn_raw_}}, vout_, R);
     }
+    adapt(l, {{At::OutAfter, attn_raw_}}, attn_raw_, R);
     if (phases & kRaw) return true;
     bk::rms_norm_rows(attn_raw_, F(l, "post_attention_norm.weight"), attn_, R, E, g_.rms_eps, stream_);
     if (diag(l)) dump("attn_out-" + std::to_string(l), attn_, (int64_t) R * E);

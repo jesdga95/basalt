@@ -186,6 +186,7 @@ class Tokens(unittest.TestCase):
             d.template(OFFICIAL.replace(OFFICIAL_SUFFIX, suffix))
             self.assertEqual(d.stop_texts, (f"<｜hy_end{suffix}｜>",))
             self.assertEqual(d.reasoning_close, f"</think{suffix}>")
+            self.assertRegex(d.reasoning_wrap_up, rf"\w\.</think{suffix}>$")    # a sentence, then the close
             self.assertEqual(d.image_pad, f"<｜hy_image▁pad{suffix}｜>")
             self.assertEqual(d.image_start, f"<｜hy_image▁start{suffix}｜>")
             self.assertEqual(d.forced_opening("f"), f"<tool_calls{suffix}><tool_call{suffix}>f")
@@ -460,6 +461,7 @@ class Served(unittest.TestCase):
         self.engine.reply.scripts = [tok.encode(reply, parse_special=True) + end]
         self.engine.reply.script = self.engine.reply.scripts[0]
         self.svc = Service(self.engine, tok, dialect.template(OFFICIAL), dialect=dialect, model_name="hy")
+        self.svc.answer_room = 0     # the mock engine replays its script from the start on a second pass
         self.httpd = serve(self.svc, port=0)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
         self.addCleanup(self.httpd.server_close)

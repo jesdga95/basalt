@@ -12,10 +12,9 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import checkpoint as C  # noqa: E402
 import model_sections as S  # noqa: E402
-import qwen4moe_spec as Q  # noqa: E402
 from model_file import ModelFile  # noqa: E402
 from test_checkpoint import bf16, needs_regex, write_safetensors  # noqa: E402
-from test_checkpoint_qwen4moe import FIXTURE, PREFIX, bf16_round, build, tokenizer_files  # noqa: E402
+from qwen4moe_fixture import FIXTURE, PREFIX, build, tokenizer_files  # noqa: E402
 
 
 class DenseInt8Test(unittest.TestCase):
@@ -211,6 +210,15 @@ class DenseInt8Test(unittest.TestCase):
                 b_, o_ = ModelFile(str(built)), ModelFile(str(other))
                 for name in b_.names():
                     self.assertEqual(o_.read(name), b_.read(name), (q, name))
+                # A pack donor must give the same tensor bytes as a fresh checkpoint conversion.
+                copied = Path(tmp) / f"{q}-copied.basalt"
+                subprocess.run([sys.executable, str(Path(__file__).with_name("convert.py")), "--splice", fresh,
+                                "--ple", built, "--out", copied], check=True, capture_output=True)
+                m = ModelFile(str(copied))
+                self.assertEqual(json.loads(m.read("meta"))["tensors"], json.loads(b_.read("meta"))["tensors"])
+                for name in b_.names():
+                    if name != "meta":
+                        self.assertEqual(m.read(name), b_.read(name), name)
 
     def test_rounding_against_the_stored_scale(self):
         x = np.zeros((2, 256), np.float32)

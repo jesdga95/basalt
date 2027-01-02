@@ -53,7 +53,8 @@ __device__ __forceinline__ void quantize_latent(const float* lat, Q81* q8, int i
 // Block 0 forms the stable on-card expert plan (9-bit ballot radix count); other blocks quantize latent rows to q8_1.
 __global__ void __launch_bounds__(64) plan_q8_kernel(const int32_t* ids, int pairs, const unsigned long long* tab,
                                                      const float* lat, Q81* q8, unsigned long long* ptr,
-                                                     int32_t* start, int32_t* ng, int32_t* dst, int32_t* tok) {
+                                                     int32_t* start, int32_t* ng, int32_t* dst, int32_t* tok,
+                                                     uint32_t* tally) {
     bk::pdl_launch_dependents();
     bk::pdl_wait();
     const int t = threadIdx.x;
@@ -108,6 +109,7 @@ __global__ void __launch_bounds__(64) plan_q8_kernel(const int32_t* ids, int pai
         }
         dst[first + rank] = t;
         tok[first + rank] = t / 10;
+        if (tally) atomicAdd(&tally[id], 1u);
     }
 }
 
@@ -116,7 +118,7 @@ template <int W>
 __global__ void __launch_bounds__(32 * W) plan_q8_wide_kernel(const int32_t* ids, int pairs,
                                                               const unsigned long long* tab, const float* lat, Q81* q8,
                                                               unsigned long long* ptr, int32_t* start, int32_t* ng,
-                                                              int32_t* dst, int32_t* tok) {
+                                                              int32_t* dst, int32_t* tok, uint32_t* tally) {
     bk::pdl_launch_dependents();
     bk::pdl_wait();
     const int t = threadIdx.x;
@@ -179,6 +181,7 @@ __global__ void __launch_bounds__(32 * W) plan_q8_wide_kernel(const int32_t* ids
         }
         dst[first + rank] = t;
         tok[first + rank] = t / 10;
+        if (tally) atomicAdd(&tally[id], 1u);
     }
 }
 
@@ -272,16 +275,119 @@ __global__ void __launch_bounds__(kRingThreads) moe_merge_kernel(const int32_t* 
     }
 }
 
+__device__ __forceinline__ float warp_sum_ring(float v) {
+#pragma unroll
+    for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+
+__device__ __forceinline__ float block_sum_ring(float v) {
+    __shared__ float part[kRingThreads / 32];
+    __shared__ float total;
+    v = warp_sum_ring(v);
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = v;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float s = 0.f;
+        for (int i = 0; i < kRingThreads / 32; ++i) s += part[i];
+        total = s;
+    }
+    __syncthreads();
+    return total;
+}
+
+// Single-card fused merge + latent_combine (k = 10, width = 768): blocks 0..rows-1 own one row each and spin on the
+// bell only when their row has an off-card pick; remaining blocks prefetch critical-path weight ranges into L2.
+__global__ void __launch_bounds__(kRingThreads)
+moe_merge_combine_kernel(const int32_t* __restrict__ ids, const float* __restrict__ weights, int rows,
+                         const unsigned long long* __restrict__ tab, const float* host_rows,
+                         const float* __restrict__ card_rows, const float* __restrict__ norm, float eps,
+                         float* __restrict__ out, MoeBell* bell, const uint32_t* seq, WarmRanges warm) {
+    constexpr int kK = 10;
+    constexpr int kWidth = 3 * kRingThreads;
+    const int r = (int) blockIdx.x;
+    if (r >= rows) {
+        const int n = rows * kK;
+        int off = 0;
+        for (int i = threadIdx.x; i < n; i += kRingThreads) {
+            const int e = ids[i];
+            off |= e >= 0 && !tab[e];
+        }
+        if (!__syncthreads_or(off)) return;
+        const int n_warmers = (int) gridDim.x - rows;
+        const int wb = r - rows;
+#pragma unroll
+        for (int ri = 0; ri < WarmRanges::kMax; ++ri) {
+            if (ri >= warm.count) break;
+            const char* base = static_cast<const char*>(warm.ptr[ri]);
+            const size_t lines = warm.bytes[ri] >> 7;
+            const size_t per = (lines + (size_t) n_warmers - 1) / (size_t) n_warmers;
+            const size_t l0 = (size_t) wb * per;
+            const size_t l1 = l0 + per < lines ? l0 + per : lines;
+            for (size_t l = l0 + threadIdx.x; l < l1; l += kRingThreads)
+                asm volatile("prefetch.global.L2 [%0];" ::"l"(base + (l << 7)));
+        }
+        return;
+    }
+
+    __shared__ float s_w[kK];
+    __shared__ uint32_t s_off_mask;
+    if (threadIdx.x == 0) {
+        uint32_t mask = 0;
+        for (int j = 0; j < kK; ++j) {
+            const int e = ids[(size_t) r * kK + j];
+            if (e >= 0 && !tab[e]) mask |= 1u << j;
+            s_w[j] = weights[(size_t) r * kK + j];
+        }
+        if (mask && !bk::doorbell_spin(&bell->done, *seq, &bell->abort, 8)) mask = 0;
+        s_off_mask = mask;
+    }
+    __syncthreads();
+    const uint32_t off_mask = s_off_mask;
+
+    float wj[kK];
+#pragma unroll
+    for (int j = 0; j < kK; ++j) wj[j] = s_w[j];
+
+    const int t = threadIdx.x;
+    float saved[3];
+    float ss = 0.f;
+#pragma unroll
+    for (int c = 0; c < 3; ++c) {
+        const int i = t + c * kRingThreads;
+        float ev[kK];
+#pragma unroll
+        for (int j = 0; j < kK; ++j) {
+            const size_t idx = ((size_t) r * kK + j) * kWidth + i;
+            ev[j] = (off_mask & (1u << j)) ? __ldcv(host_rows + idx) : card_rows[idx];
+        }
+        float v = 0.f;
+#pragma unroll
+        for (int j = 0; j < kK; ++j) v += wj[j] * ev[j];
+        saved[c] = v;
+        ss += v * v;
+    }
+    const float inv = 1.0f / sqrtf(block_sum_ring(ss) / (float) kWidth + eps);
+    bk::pdl_launch_dependents();
+    float* o = out + (size_t) r * kWidth;
+#pragma unroll
+    for (int c = 0; c < 3; ++c) {
+        const int i = t + c * kRingThreads;
+        o[i] = saved[c] * inv * norm[i];
+    }
+}
+
 }  // namespace
 
 void moe_plan_q8(const int32_t* ids, int rows, const unsigned long long* tab, const float* lat, void* q8,
-                 unsigned long long* ptr, int32_t* start, int32_t* ng, int32_t* dst, int32_t* tok, void* stream) {
+                 unsigned long long* ptr, int32_t* start, int32_t* ng, int32_t* dst, int32_t* tok, void* stream,
+                 uint32_t* tally) {
     if (rows <= 0) return;
     if (rows > 32) basalt::throw_runtime("mistral5 moe_plan_q8: rows > 32");
     const auto launch = [&](auto kernel, int warps) {
         const int blocks = 1 + (rows * 24 + warps - 1) / warps;
         bk::launch_pdl(kernel, dim3(blocks), dim3(32 * warps), 0, (cudaStream_t) stream, ids, rows * 10, tab, lat,
-                       static_cast<Q81*>(q8), ptr, start, ng, dst, tok);
+                       static_cast<Q81*>(q8), ptr, start, ng, dst, tok, tally);
     };
     if (rows <= 6) launch(plan_q8_kernel, 2);
     else if (rows <= 9) launch(plan_q8_wide_kernel<3>, 3);
@@ -312,6 +418,22 @@ void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* ta
     moe_merge_kernel<<<(unsigned) (n + warmers), kRingThreads, 0, (cudaStream_t) stream>>>(
         ids, tab, host_rows, out, width, bell, seq, n, static_cast<const char*>(warm), warm_bytes, link);
     check("moe_merge");
+}
+
+void moe_merge_combine(const int32_t* ids, const float* weights, int rows, const unsigned long long* tab,
+                       const float* host_rows, const float* card_rows, const float* norm, float eps, float* out,
+                       MoeBell* bell, const uint32_t* seq, void* stream, const WarmRanges& warm, int sm_count) {
+    if (rows <= 0) return;
+    if (rows > kBatchCap) basalt::throw_runtime("mistral5 moe_merge_combine: rows");
+    int warmers = 0;
+    if (warm.count > 0) {
+        const int cap = sm_count > rows ? sm_count - rows : kWarmBlocks;
+        warmers = cap < kWarmBlocks ? cap : kWarmBlocks;
+        if (warmers < 1) warmers = 1;
+    }
+    moe_merge_combine_kernel<<<(unsigned) (rows + warmers), kRingThreads, 0, (cudaStream_t) stream>>>(
+        ids, weights, rows, tab, host_rows, card_rows, norm, eps, out, bell, seq, warm);
+    check("moe_merge_combine");
 }
 
 }  // namespace basalt::models::mistral5

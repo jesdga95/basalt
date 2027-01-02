@@ -12,15 +12,20 @@
 #include "models/mistral5/tp_worker.hpp"
 
 #include "basalt/core/cell_copy.hpp"
+#include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
+#include <thread>
 
 namespace basalt::models::mistral5 {
 
@@ -28,9 +33,10 @@ namespace {
 constexpr int kCellFormat = 0x4d35;   // a conversation image of this model's cells: the range's bytes as they lie
 }
 
-bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
+bool Session::ensure(int64_t positions, bool& refused, std::string& err, bool* host_pressure) {
     if (m_.tp2()) return ensure_tp2(positions, refused, err);
     refused = false;
+    if (host_pressure) *host_pressure = false;
     if (positions <= backed_) return true;
     if (positions > m_.context()) {
         err = "position " + std::to_string(positions - 1) + " is past the context of " + std::to_string(m_.context());
@@ -43,6 +49,24 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             if (armed && s.backed_ == 0 && s.pk_.backed() > 0) s.pk_.trim(0, s.m_.kv_pool());
         }
     } idle_guard{*this, m_.claim_idle_kv(this)};
+    if (m_.kv_host_vmm()) {
+        const auto host_fits = [&] {
+            const uint64_t need = pk_.host_growth(positions);
+            if (need == 0) return true;
+            bool known = false;
+            const uint64_t avail = platform::ram_budget(&known, true);
+            return !known || need <= avail;
+        };
+        if (!host_fits()) {
+            m_.reclaim_idle_kv(this, UINT64_MAX, 0, 0, false);
+            if (!host_fits()) {
+                refused = true;
+                if (host_pressure) *host_pressure = true;
+                err = "--kv-resident host: not enough pinned RAM to back " + std::to_string(positions) + " positions";
+                return false;
+            }
+        }
+    }
     core::SharedKvPool& pool = m_.kv_pool();
     const auto pool_short_for = [&] {
         const std::lock_guard<std::mutex> lk(pool.mu);
@@ -82,6 +106,15 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             if (st.needs_restore() && !prompt_->restore_tier(stream_, err)) return false;
             refused = pool_short;
             err = "the caches cannot grow to " + std::to_string(positions) + " positions: " + e;
+            return false;
+        }
+        // Host RAM exhaustion cannot be relieved by shrinking/lending VRAM experts or swapping slots to RAM.
+        if (m_.kv_host_vmm() && pk_.host_out_of_memory()) {
+            if (m_.reclaim_idle_kv(this, UINT64_MAX, 0, 0, false)) continue;
+            if (st.needs_restore() && !prompt_->restore_tier(stream_, err)) return false;
+            refused = true;
+            if (host_pressure) *host_pressure = true;
+            err = "the caches cannot grow to " + std::to_string(positions) + " positions (host RAM full): " + e;
             return false;
         }
         // Reclaim empty idle-kept slot state first, then return optional decode copies before disturbing the tier.
@@ -135,10 +168,10 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
 }
 
 model::Result Session::ensured(int64_t positions) {
-    bool refused = false;
+    bool refused = false, host_pressure = false;
     std::string err;
-    if (ensure(positions, refused, err)) return {};
-    return {refused ? model::Status::Refused : model::Status::Error, "mistral5: " + err};
+    if (ensure(positions, refused, err, &host_pressure)) return {};
+    return {refused ? model::Status::Refused : model::Status::Error, "mistral5: " + err, host_pressure};
 }
 
 model::Result Session::kv_back(int64_t positions) { return ensured(positions); }
@@ -243,6 +276,7 @@ uint64_t Session::prompt_preempt_wanted(int64_t positions, int64_t prompt_tokens
 
 uint64_t Session::release_idle_kv_locked() {
     if (!idle_kept_) return 0;
+    keep_restored(0);
     const uint64_t had = pk_.backing();
     pk_.trim(0, m_.kv_pool());
     idle_kept_ = false;
@@ -253,6 +287,7 @@ uint64_t Session::release_idle_kv_locked() {
 }
 
 void Session::kv_trim(int64_t positions) {
+    keep_restored(positions);
     if (m_.tp2()) {
         kv_trim_tp2(positions);
         return;
@@ -474,6 +509,7 @@ model::Result Session::running_restored(int64_t pos, const uint8_t* head) {
     if (m_.tp2() && (!head || head[0] != 'T' || head[1] != 'P' || head[2] != '2' || head[3] != 1))
         return {model::Status::Error, "mistral5: the checkpoint is not a tensor pair's running state"};
     cells_valid_ = pos;
+    keep_restored(pos);
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
     win_pos_ = pos;
     win_rows_ = 0;
@@ -489,6 +525,65 @@ model::Result Session::running_restored(int64_t pos, const uint8_t* head) {
 bool Session::disk_identity_extra(std::string& out) const {
     out = std::string("kv ") + kv_name(m_.kv_fmt());
     return true;
+}
+
+int64_t Session::reusable_prefix(int64_t positions, const core::ConversationKvReuse& reuse) const {
+    if (stale_ || positions <= 0 || positions > m_.context() || restored_tokens_ <= 0 ||
+        reuse.unchanged_tokens <= 0 || reuse.unchanged_tokens > reuse.captured_tokens ||
+        reuse.captured_tokens > m_.context() || !reuse.stages.empty() || reuse.kv.empty() ||
+        restored_image_ != reinterpret_cast<uintptr_t>(reuse.kv.data()))
+        return 0;
+    const size_t n_kv = kv_layers_.size();
+    const size_t want_n = n_kv > 0 ? n_kv + (idx_cells_ ? 1 : 0) : 1;
+    if (reuse.kv.size() != want_n) return 0;
+    // Keep a 16-token overlap before the old tail (covers the MTP row rewritten at pos - 1).
+    const int64_t copy_from = std::min({positions, restored_tokens_, reuse.captured_tokens, reuse.unchanged_tokens}) - 16;
+    if (copy_from <= 0) return 0;
+    auto ok_one = [&](size_t idx, int64_t stride) {
+        const core::ConversationKv& k = reuse.kv[idx];
+        return stride > 0 && k.format == kCellFormat && k.page_size == 1 && k.cells == reuse.captured_tokens &&
+               k.heads == 0 && k.head_dim == stride &&
+               k.k.size() == (size_t) reuse.captured_tokens * (size_t) stride &&
+               k.v.empty() && k.k_scale.empty() && k.v_scale.empty() && k.pooled.empty();
+    };
+    if (n_kv > 0) {
+        for (size_t i = 0; i < n_kv; ++i)
+            if (!ok_one(i, kv_layer_cs_[i])) return 0;
+        if (idx_cells_ && !ok_one(n_kv, idx_cs_)) return 0;
+    } else if (!ok_one(0, cs_)) {
+        return 0;
+    }
+    return copy_from;
+}
+
+size_t Session::cells_capture_bytes(int64_t positions, const core::ConversationKvReuse* reuse) const {
+    if (positions < 0) return 0;
+    const size_t n_kv = kv_layers_.size();
+    const size_t want_n = n_kv > 0 ? n_kv + (idx_cells_ ? 1 : 0) : 1;
+    auto stride_of = [&](size_t i) -> int64_t {
+        if (n_kv > 0) return i < n_kv ? kv_layer_cs_[i] : idx_cs_;
+        return cs_;
+    };
+    if (!reuse) {
+        const core::ConversationBuffer empty;
+        size_t fresh = want_n * sizeof(core::ConversationKv);
+        for (size_t i = 0; i < want_n; ++i) {
+            const size_t b = empty.allocation_peak((size_t) positions * (size_t) stride_of(i), false);
+            if (b == SIZE_MAX || b > SIZE_MAX - fresh) return SIZE_MAX;
+            fresh += b;
+        }
+        return fresh;
+    }
+    if (!reusable_prefix(positions, *reuse)) return SIZE_MAX;
+    size_t peak = reuse->bytes();
+    for (size_t i = 0; i < reuse->kv.size(); ++i) {
+        const size_t new_bytes = (size_t) positions * (size_t) stride_of(i);
+        const core::ConversationBuffer& b = reuse->kv[i].k;
+        const size_t now = b.bytes(), next = b.allocation_peak(new_bytes, true);
+        if (next == SIZE_MAX || next < now || next - now > SIZE_MAX - peak) return SIZE_MAX;
+        peak += next - now;
+    }
+    return peak;
 }
 
 model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
@@ -511,33 +606,105 @@ std::vector<size_t> Session::park_prefault_sizes(int64_t positions) const {
     return sizes;
 }
 
-model::Result Session::save_park_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
-                                       core::ConversationSegmentPool* pool) {
+namespace {
+// fn(i) for every layer on up to `workers` threads, the caller's among them; fn must not throw.
+template <class Fn> bool each_layer(size_t n, size_t workers, const Fn& fn) {
+    std::atomic<size_t> next{0};
+    std::atomic<bool> ok{true};
+    const auto loop = [&] {
+        for (size_t i; (i = next.fetch_add(1)) < n;)
+            if (!fn(i)) ok = false;
+    };
+    std::vector<std::thread> pool;
+    try {
+        for (size_t t = 1; t < std::min(n, workers); ++t) pool.emplace_back(loop);
+    } catch (const std::exception&) {   // fewer threads: the caller's takes the rest
+    }
+    loop();
+    for (std::thread& t : pool) t.join();
+    return ok;
+}
+
+// Host-VMM rows copy on a few threads from 8192 positions; shorter rows and device copies stay on cudaMemcpy on the caller's thread.
+size_t copy_workers(bool host, int64_t positions) {
+    return host && positions >= 8192 ? std::clamp<size_t>(std::thread::hardware_concurrency(), 1, 8) : 1;
+}
+}  // namespace
+
+model::Result Session::save_cells_from(std::vector<core::ConversationKv>& kv, int64_t positions, int64_t copy_from,
+                                       core::ConversationSegmentPool* pool, size_t* reused_bytes) {
+    if (reused_bytes) *reused_bytes = 0;
     if (positions < 0 || positions > backed_) return {model::Status::Error, "mistral5: positions that were never run"};
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
-    kv.clear();
-    auto save_one = [&](uint8_t* ptr, int64_t stride, const char* what) -> model::Result {
-        core::ConversationKv k;
-        k.format = kCellFormat;
-        k.page_size = 1;
+    const bool reusing = copy_from > 0;
+    const size_t n_kv = kv_layers_.size();
+    if (!reusing) {
+        kv.clear();
+        kv.reserve(n_kv > 0 ? n_kv + (idx_cells_ ? 1 : 0) : 1);
+    }
+    size_t kept_total = 0;
+    const auto prepare = [&](size_t idx, int64_t stride) {   // on this thread: the segment pool is not thread-safe
+        core::ConversationKv& k = reusing ? kv[idx] : kv.emplace_back();
+        if (!reusing) {
+            k.format = kCellFormat;
+            k.page_size = 1;
+            k.head_dim = stride;
+        }
         k.cells = positions;
-        k.head_dim = stride;
-        k.k.resize_for_overwrite((size_t) positions * (size_t) stride, pool);
-        if (!k.k.visit(0, k.k.size(), [&](uint8_t* p, size_t n, size_t at) {
-                return core::device_copy(p, ptr + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
-            }))
-            return {model::Status::Error, std::string("mistral5: reading the ") + what + " failed"};
-        kv.push_back(std::move(k));
-        return {};
+        k.k.resize_for_overwrite((size_t) positions * (size_t) stride, reusing ? nullptr : pool, reusing);
+        if (reusing) kept_total += (size_t) copy_from * (size_t) stride;
     };
-    if (!kv_layers_.empty()) {
-        for (size_t i = 0; i < kv_layers_.size(); ++i)
-            if (model::Result r = save_one(kv_layers_[i], kv_layer_cs_[i], "cells"); !r.ok()) return r;
-        if (idx_cells_)
-            if (model::Result r = save_one(idx_cells_, idx_cs_, "indexer cells"); !r.ok()) return r;
+    const auto copy_layer = [&](size_t idx, const uint8_t* ptr, int64_t stride, bool host) {
+        const size_t offset = (size_t) copy_from * (size_t) stride;
+        return kv[idx].k.visit(offset, kv[idx].k.size() - offset, [&](uint8_t* p, size_t n, size_t at) {
+            if (host) return std::memcpy(p, ptr + at, n) != nullptr;
+            core::map_copy_target(p, n);
+            return core::device_copy(p, ptr + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
+        });
+    };
+    for (size_t i = 0; i < n_kv; ++i) prepare(i, kv_layer_cs_[i]);
+    // KV layers are registered in pk_ first, in order (see session.cpp).
+    const size_t workers = copy_workers(pk_.host_vmm(n_kv), positions - copy_from);
+    if (!each_layer(n_kv, workers, [&](size_t i) { return copy_layer(i, kv_layers_[i], kv_layer_cs_[i], workers > 1); }))
+        return {model::Status::Error, reusing ? "mistral5: reading the cells delta failed" : "mistral5: reading the cells failed"};
+    if (n_kv > 0 && !idx_cells_) {
+        if (reused_bytes) *reused_bytes = kept_total;
         return {};
     }
-    return save_one(cells_, cs_, "cells");
+    const int64_t tail_cs = n_kv > 0 ? idx_cs_ : cs_;
+    prepare(n_kv, tail_cs);
+    if (!copy_layer(n_kv, n_kv > 0 ? idx_cells_ : cells_, tail_cs, false))
+        return {model::Status::Error,
+                std::string("mistral5: reading the ") + (n_kv > 0 ? "indexer cells" : "cells") + (reusing ? " delta failed" : " failed")};
+    if (reused_bytes) *reused_bytes = kept_total;
+    return {};
+}
+
+model::Result Session::save_park_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
+                                       core::ConversationSegmentPool* pool) {
+    return save_cells_from(kv, positions, 0, pool, nullptr);
+}
+
+model::Result Session::save_reusing_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
+                                          core::ConversationKvReuse& reuse, size_t* reused_bytes) {
+    if (reused_bytes) *reused_bytes = 0;
+    if (stale_) return {model::Status::Error, "mistral5: the conversation has no state to save"};
+    if (positions < 0 || positions > backed_ || positions > cells_valid_)
+        return {model::Status::Error, "mistral5: positions that were never run"};
+    const int64_t copy_from = reusable_prefix(positions, reuse);
+    keep_restored(0);
+    if (!copy_from) {
+        if (&kv != &reuse.kv) reuse = {};
+        else {
+            reuse.captured_tokens = 0;
+            reuse.unchanged_tokens = 0;
+            reuse.stages.clear();
+        }
+        return save_cells_from(kv, positions, 0, nullptr, nullptr);
+    }
+    reuse.unchanged_tokens = copy_from;
+    if (&kv != &reuse.kv) kv = std::move(reuse.kv);
+    return save_cells_from(kv, positions, copy_from, nullptr, reused_bytes);
 }
 
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
@@ -564,27 +731,33 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
         if (!ok1) return {model::Status::Error, "mistral5: the second card's stream failed"};
     }
     cells_valid_ = 0;
-    auto load_one = [&](size_t idx, uint8_t* ptr, int64_t stride, const char* what) -> model::Result {
-        if (!kv[idx].k.visit(0, (size_t) positions * (size_t) stride, [&](const uint8_t* p, size_t n, size_t at) {
-                if (core::device_copy(ptr + at, p, n, cudaMemcpyHostToDevice) != cudaSuccess) return false;
-                if (!m_.tp2() || ptr != cells_) return true;
-                bool ok1 = false;
-                m_.tp_worker().run([&] { ok1 = core::device_copy(r1_.cells + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess; });
-                return ok1;
-            }))
-            return {model::Status::Error, std::string("mistral5: writing the ") + what + " back failed"};
-        return {};
+    keep_restored(0);
+    const size_t workers = copy_workers(pk_.host_vmm(kv_layers_.size()), positions);
+    auto load = [&](size_t idx, uint8_t* ptr, int64_t stride, bool host_rows) {
+        return kv[idx].k.visit(0, (size_t) positions * (size_t) stride, [&](const uint8_t* p, size_t n, size_t at) {
+            if (host_rows) return std::memcpy(ptr + at, p, n) != nullptr;
+            if (core::device_copy(ptr + at, p, n, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+            if (!m_.tp2() || ptr != cells_) return true;
+            bool ok1 = false;
+            m_.tp_worker().run([&] { ok1 = core::device_copy(r1_.cells + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess; });
+            return ok1;
+        });
     };
     if (!kv_layers_.empty()) {
-        for (size_t i = 0; i < kv_layers_.size(); ++i)
-            if (model::Result r = load_one(i, kv_layers_[i], kv_layer_cs_[i], "cells"); !r.ok()) return r;
-        if (idx_cells_)
-            if (model::Result r = load_one(kv_layers_.size(), idx_cells_, idx_cs_, "indexer cells"); !r.ok()) return r;
+        if (!each_layer(kv_layers_.size(), workers,
+                        [&](size_t i) { return load(i, kv_layers_[i], kv_layer_cs_[i], workers > 1); }))
+            return {model::Status::Error, "mistral5: writing the cells back failed"};
+        if (idx_cells_ && !load(kv_layers_.size(), idx_cells_, idx_cs_, false))
+            return {model::Status::Error, "mistral5: writing the indexer cells back failed"};
         cells_valid_ = positions;
+        restored_image_ = reinterpret_cast<uintptr_t>(kv.data());
+        restored_tokens_ = positions;
         return {};
     }
-    if (model::Result r = load_one(0, cells_, cs_, "cells"); !r.ok()) return r;
+    if (!load(0, cells_, cs_, false)) return {model::Status::Error, "mistral5: writing the cells back failed"};
     cells_valid_ = positions;
+    restored_image_ = reinterpret_cast<uintptr_t>(kv.data());
+    restored_tokens_ = positions;
     return {};
 }
 
@@ -614,10 +787,12 @@ model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positi
         plan.contiguous(cells_, src.cells_, (size_t) positions * (size_t) cs_, m_.device(), stream_, src.stream_);
     if (!plan.valid(err) || !plan.drain(err)) {
         cells_valid_ = 0;
+        keep_restored(0);
         return {model::Status::Error, "mistral5: " + err};
     }
     if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) return r;
     cells_valid_ = 0;
+    keep_restored(0);
     if (!plan.copy(err)) {
         stale_ = true;
         return {model::Status::Error, "mistral5: " + err};

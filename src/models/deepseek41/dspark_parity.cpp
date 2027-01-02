@@ -2,6 +2,7 @@
 // drafter's geometry (5120 -> 2304 -> 5120 MXFP4 or IQ2_XXS experts, 512-wide latents, a 129280-row rank-256 Markov table), with
 // a microbench line for the expert kernels; and a drafter that keeps some experts computes what the whole one does on them.
 #include "dspark_parity_util.hpp"
+#include "dspark_parity_routed.hpp"
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/loader.hpp"
@@ -89,77 +90,6 @@ namespace {
 void verdict(const char* what, const dstest::Err& e, double tol) {
     const bool ok = e.rms_rel < tol;
     std::printf("%-22s rms_rel %.2e max_abs %.2e  %s\n", what, e.rms_rel, e.max_abs, ok ? "ok" : "FAIL");
-    if (!ok) ++failures;
-}
-
-void parity_routed_validation() {
-    constexpr int all = kDsparkExperts;
-    bool ok = true;
-    std::string err;
-    std::map<std::string, basalt::TensorInfo> tensors;
-    const auto add = [&](const std::string& n, std::vector<uint64_t> shape, uint32_t type) -> basalt::TensorInfo& {
-        return tensors.emplace(n, basalt::TensorInfo{n, std::move(shape), type, 0}).first->second;
-    };
-    add("ffn_gate_exps.weight", {kIn, kFF, all}, GGML_TYPE_IQ2_XXS);
-    auto& up = add("ffn_up_exps.weight", {kIn, kFF, all}, GGML_TYPE_IQ2_XXS);
-    auto& down = add("ffn_down_exps.weight", {kFF, kIn, all}, GGML_TYPE_IQ2_XXS);
-    auto& router = add("ffn_gate_inp.weight", {kIn, all}, 0);
-    auto& bias = add("exp_probs_b.bias", {all}, 0);
-    const auto find = [&](const std::string& n) -> const basalt::TensorInfo* { return &tensors.at(n); };
-    const auto rejects = [&](const std::vector<int>& ids, const char* why) {
-        bool touched = false;
-        const auto alloc = [&](void**, size_t) { touched = true; return false; };
-        const auto queue = [&](uint64_t, size_t, void*) { touched = true; };
-        dspark_detail::RoutedWeights weights;
-        err.clear();
-        return !dspark_detail::dspark_place_routed(weights, "", ids, find, alloc, queue, err) && !touched &&
-               err.find(why) != std::string::npos;
-    };
-    up.type = GGML_TYPE_MXFP4;
-    ok = rejects({0, 7, 127}, "must be all") && ok;
-    up.type = GGML_TYPE_IQ2_XXS;
-    down.shape = {kIn, kFF, all};
-    ok = rejects({0, 7, 127}, "unexpected routed expert shape") && ok;
-    down.shape = {kFF, kIn, all};
-    router.shape = {all, kIn};
-    ok = rejects({0, 7, 127}, "ffn_gate_inp.weight") && ok;
-    router.shape = {kIn, all - 1};
-    ok = rejects({0, 7, 127}, "ffn_gate_inp.weight") && ok;
-    router.shape = {kIn, all};
-    router.type = GGML_TYPE_IQ2_XXS;
-    ok = rejects({0, 7, 127}, "ffn_gate_inp.weight") && ok;
-    router.type = 0;
-    bias.shape = {all - 1};
-    ok = rejects({0, 7, 127}, "exp_probs_b.bias") && ok;
-    bias.shape = {all};
-    for (const auto& ids : {std::vector<int>{}, {-1}, {all}, {0, 0}, {2, 1}})
-        ok = rejects(ids, "kept experts") && ok;
-
-    // Reserve address space for the loader's actual row offsets, without uploading or touching the rows.
-    for (const int count : {32, 64, 96, all}) {
-        std::vector<int> ids;
-        for (int i = 0; i < count; ++i) ids.push_back(i);
-        for (const auto type : {GGML_TYPE_MXFP4, GGML_TYPE_IQ2_XXS}) {
-            tensors.at("ffn_gate_exps.weight").type = up.type = down.type = type;
-            size_t requested = 0;
-            std::vector<std::unique_ptr<uint8_t[]>> storage;
-            const auto alloc = [&](void** dst, size_t bytes) {
-                storage.push_back(std::make_unique_for_overwrite<uint8_t[]>(bytes));
-                *dst = storage.back().get();
-                requested += bytes;
-                return true;
-            };
-            const auto queue = [](uint64_t, size_t, void*) {};
-            dspark_detail::RoutedWeights weights;
-            err.clear();
-            const size_t one = type == GGML_TYPE_MXFP4 ? kFF * mxfp4_row_bytes(kIn) : (size_t) kIn * kFF / 256 * 66;
-            const size_t pad = type == GGML_TYPE_MXFP4 ? kMxfp4Pad : 0;
-            const size_t expected = 3 * (count * one + pad) + count * (kIn + 1) * sizeof(float);
-            ok = dspark_detail::dspark_place_routed(weights, "", ids, find, alloc, queue, err) &&
-                 requested == expected && ok;
-        }
-    }
-    std::printf("%-22s %s\n", "DSpark routed validation", ok ? "ok" : "FAIL");
     if (!ok) ++failures;
 }
 
@@ -746,7 +676,7 @@ int main() {
 
     // ---- Markov bias and confidence
     constexpr int kV = 129280;
-    std::vector<uint16_t> w2((size_t) kV * 256), w1((size_t) 8 * 256);
+    std::vector<uint16_t> w2((size_t) kV * 256), w1((size_t) 2048 * 256);
     auto bf16 = [&](float f) { uint32_t b; std::memcpy(&b, &f, 4); return (uint16_t) (b >> 16); };
     auto unbf = [&](uint16_t h) { uint32_t b = (uint32_t) h << 16; float f; std::memcpy(&f, &b, 4); return f; };
     for (uint16_t& v : w2) v = bf16(0.1f * nd(rng));
@@ -779,7 +709,22 @@ int main() {
     for (int i = 0; i < 5120; ++i) s += (double) cw[i] * hh[i];
     for (int i = 0; i < 256; ++i) s += (double) cw[5120 + i] * p_ref[i];
     verdict("confidence", dstest::compare(dcf.down(), std::vector<float>{(float) (1.0 / (1.0 + std::exp(-s)))}, 1e-3), 1e-5);
-    {   // fused solo Markov + conf + argmax and bias_conf vs standalone kernels (including ties and odd vocab)
+    {   // fused solo Markov + conf + argmax and bias_conf (device & host-mapped w1, multi-step tail-prefetch, ties, odd vocab)
+        struct MappedU16 {
+            uint16_t* host = nullptr;
+            uint16_t* dev = nullptr;
+            explicit MappedU16(const std::vector<uint16_t>& src) {
+                check(cudaHostAlloc((void**) &host, src.size() * sizeof(uint16_t),
+                                    cudaHostAllocMapped | cudaHostAllocPortable),
+                      "w1 mapped alloc");
+                check(cudaHostGetDevicePointer((void**) &dev, host, 0), "w1 mapped devptr");
+                std::memcpy(host, src.data(), src.size() * sizeof(uint16_t));
+            }
+            ~MappedU16() {
+                if (host) cudaFreeHost(host);
+            }
+        } mw1(w1);
+
         Dev<float> dchp(256), dcol_f(kV), dcf_f(1), dcf_g(1);
         Dev<int32_t> dtok_ref(1), dtok_f(1);
         Dev<uint8_t> dam_ws(argmax_workspace_bytes()), dm_ws(dspark_markov_workspace_bytes());
@@ -787,29 +732,68 @@ int main() {
         check(cudaMemset(dm_ws.p, 0, dm_ws.n), "m_ws zero");
         argmax_index(dcol.p, kV, dtok_ref.p, dam_ws.p, qs);
         dspark_conf_h(dcw.p, dhh.p, 1, 1, 5120, 1, 1, dchp.p, qs);
-        dspark_markov_bias_conf(dw1.p, dw2.p, dlog.p, dcw.p + 5120, dchp.p, dtok.p, kV, dcol_f.p, dcf_f.p, qs);
-        dspark_markov_step_greedy(dw1.p, dw2.p, dlog.p, dcw.p + 5120, dchp.p, dtok.p, kV, dtok_f.p, dcf_g.p, dm_ws.p,
-                                  qs);
-        check(cudaStreamSynchronize(qs), "fused markov solo");
         const auto cf_ref = dcf.down();
-        bool fok = same_bits(dcol.down(), dcol_f.down()) && same_bits(cf_ref, dcf_f.down()) && same_bits(cf_ref, dcf_g.down()) &&
-                   dtok_ref.down() == dtok_f.down();
-        // non-multiple-of-4 vocab (1003) and tiny vocab (3) with exact ties
-        for (int tv : {1003, 3}) {
-            std::vector<float> tl((size_t) tv);
-            for (int v = 0; v < tv; ++v) tl[(size_t) v] = -1.0f;
-            tl[1] = 50.0f;
-            if (tv > 2) tl[(size_t) (tv - 1)] = 50.0f;
-            Dev<float> dtl(tl), dcl_r(tv), dcl_f(tv);
-            dspark_markov_bias(dw2.p, dp.p, dtl.p, tv, dcl_r.p, qs);
-            argmax_index(dcl_r.p, tv, dtok_ref.p, dam_ws.p, qs);
-            dspark_markov_bias_conf(dw1.p, dw2.p, dtl.p, dcw.p + 5120, dchp.p, dtok.p, tv, dcl_f.p, dcf_f.p, qs);
-            dspark_markov_step_greedy(dw1.p, dw2.p, dtl.p, dcw.p + 5120, dchp.p, dtok.p, tv, dtok_f.p, dcf_g.p,
-                                      dm_ws.p, qs);
-            check(cudaStreamSynchronize(qs), "fused markov odd v");
-            fok = fok && same_bits(dcl_r.down(), dcl_f.down()) && dtok_ref.down() == dtok_f.down() && same_bits(cf_ref, dcf_g.down());
+        const auto col_solo_ref = dcol.down();
+        const auto tok_solo_ref = dtok_ref.down();
+        uint64_t fnv_dev = 0, fnv_mapped = 0;
+        auto hash_solo = [](const std::vector<float>& col_v, float cf_v, int32_t tok_v) {
+            uint64_t h = 1469598103934665603ull;
+            const auto feed = [&](const void* ptr, size_t bytes) {
+                const auto* p = static_cast<const uint8_t*>(ptr);
+                for (size_t i = 0; i < bytes; ++i) h = (h ^ p[i]) * 1099511628211ull;
+            };
+            feed(col_v.data(), col_v.size() * sizeof(float));
+            feed(&cf_v, sizeof(float));
+            feed(&tok_v, sizeof(int32_t));
+            return h;
+        };
+        const uint64_t fnv_ref = hash_solo(col_solo_ref, cf_ref[0], tok_solo_ref[0]);
+        bool fok = true;
+        for (int mapped = 0; mapped < 2; ++mapped) {
+            const uint16_t* w1_ptr = mapped ? mw1.dev : dw1.p;
+            dspark_markov_stage_w1(w1_ptr, dtok.p, 1, 0, 1, dm_ws.p, qs);
+            dspark_markov_bias_conf(dw2.p, dlog.p, dcw.p + 5120, dchp.p, kV, dcol_f.p, dcf_f.p, dm_ws.p, qs);
+            dspark_markov_step_greedy(nullptr, dw2.p, dlog.p, dcw.p + 5120, dchp.p, kV, dtok_f.p, dcf_g.p, dm_ws.p, qs);
+            check(cudaStreamSynchronize(qs), "fused markov solo");
+            const auto col_got = dcol_f.down();
+            const auto cf_fg = dcf_g.down();
+            const auto tok_got = dtok_f.down();
+            const uint64_t h = hash_solo(col_got, cf_fg[0], tok_got[0]);
+            (mapped ? fnv_mapped : fnv_dev) = h;
+            fok = fok && same_bits(col_solo_ref, col_got) && same_bits(cf_ref, dcf_f.down()) &&
+                  same_bits(cf_ref, cf_fg) && tok_solo_ref == tok_got && h == fnv_ref;
+            // non-multiple-of-4 vocab (1003) and tiny vocab (3) with exact ties and 2-step tail-prefetch chain
+            for (int tv : {1003, 3}) {
+                std::vector<float> tl((size_t) tv);
+                for (int v = 0; v < tv; ++v) tl[(size_t) v] = -1.0f;
+                tl[1] = 50.0f;
+                if (tv > 2) tl[(size_t) (tv - 1)] = 50.0f;
+                Dev<float> dtl(tl), dcl_r(tv), dcl_f(tv), dcl_r2(tv), dcl_f2(tv);
+                Dev<float> dp2(256);
+                Dev<int32_t> dtok_chain(std::vector<int32_t>{5, 0, 0});
+                dspark_markov_bias(dw2.p, dp.p, dtl.p, tv, dcl_r.p, qs);
+                argmax_index(dcl_r.p, tv, dtok_ref.p, dam_ws.p, qs);
+                dspark_markov_gather(w1_ptr, dtok_ref.p, dp2.p, qs);
+                dspark_markov_bias(dw2.p, dp2.p, dtl.p, tv, dcl_r2.p, qs);
+                Dev<int32_t> dtok_ref2(1);
+                argmax_index(dcl_r2.p, tv, dtok_ref2.p, dam_ws.p, qs);
+
+                dspark_markov_stage_w1(w1_ptr, dtok_chain.p, 3, 0, 1, dm_ws.p, qs);
+                dspark_markov_bias_conf(dw2.p, dtl.p, dcw.p + 5120, dchp.p, tv, dcl_f.p, dcf_f.p, dm_ws.p, qs);
+                dspark_markov_step_greedy(w1_ptr, dw2.p, dtl.p, dcw.p + 5120, dchp.p, tv, dtok_chain.p + 1, dcf_g.p,
+                                          dm_ws.p, qs);
+                dspark_markov_bias_conf(dw2.p, dtl.p, dcw.p + 5120, dchp.p, tv, dcl_f2.p, nullptr, dm_ws.p, qs);
+                dspark_markov_step_greedy(nullptr, dw2.p, dtl.p, dcw.p + 5120, dchp.p, tv, dtok_chain.p + 2, nullptr,
+                                          dm_ws.p, qs);
+                check(cudaStreamSynchronize(qs), "fused markov odd v");
+                const auto ch = dtok_chain.down();
+                fok = fok && same_bits(dcl_r.down(), dcl_f.down()) && same_bits(dcl_r2.down(), dcl_f2.down()) &&
+                      dtok_ref.down()[0] == ch[1] && dtok_ref2.down()[0] == ch[2] &&
+                      same_bits(cf_ref, dcf_f.down()) && same_bits(cf_ref, dcf_g.down());
+            }
         }
-        std::printf("%-22s %s\n", "markov fused solo", fok ? "bitwise" : "FAIL");
+        std::printf("%-22s %s (fnv=%016llx mapped=%016llx)\n", "markov fused solo", fok ? "bitwise" : "FAIL",
+                    (unsigned long long) fnv_dev, (unsigned long long) fnv_mapped);
         if (!fok) ++failures;
     }
 

@@ -13,6 +13,8 @@
 
 #include "basalt/platform/mapped_file.hpp"
 
+namespace basalt::platform { class OpenedFile; }
+
 namespace basalt {
 
 // ---- ggml type ids we care about. 42 = Q2_0, the PrismML ternary 2-bit encoding this engine targets.
@@ -93,11 +95,10 @@ struct VirtualGguf {
     std::map<std::string, MetaValue> meta;
     std::vector<TensorInfo> tensors;   // offset: absolute, from the start of the data file
     std::string data_path;             // the file the offsets index; empty: the path it is registered under
+    std::shared_ptr<const platform::OpenedFile> file;   // the open data file whose offsets were validated
 };
 
-std::map<std::string, std::shared_ptr<const VirtualGguf>>& gguf_virtual_registry();
-
-void gguf_register_virtual(const std::string& path, std::shared_ptr<const VirtualGguf> v);
+void gguf_register_virtual(const std::string& path, const std::shared_ptr<const VirtualGguf>& v);
 
 class GgufFile {
 public:
@@ -115,6 +116,8 @@ public:
     uint64_t file_size() const { return size_; }
     uint64_t alignment() const { return alignment_; }
     const std::string& path() const { return path_; }
+    /// The pack part that backs a registered view's absolute tensor offsets.
+    const std::shared_ptr<const platform::OpenedFile>& file() const { return file_; }
     /// A view over a registered non-GGUF file (see VirtualGguf): tensor offsets are absolute, data_start() is 0.
     bool is_virtual() const { return virtual_; }
 
@@ -134,6 +137,7 @@ private:
     uint64_t range_off_ = 0, range_bytes_ = 0;
     uint32_t version_ = 0;
     platform::MappedFile map_;
+    std::shared_ptr<const platform::OpenedFile> file_;
     bool virtual_ = false;
     std::vector<TensorInfo> tensors_;
     std::map<std::string, MetaValue> meta_;
