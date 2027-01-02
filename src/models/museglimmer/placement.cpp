@@ -56,14 +56,15 @@ bool layer_proj_slab_bytes(const Pack& pack, const std::string& name, int64_t ro
     return false;
 }
 
-uint64_t conv_host_bytes(const Geometry& g, int64_t context, KvType kv) {
-    uint64_t n = 0;
-    for (int l = 0; l < g.n_layers; ++l)
-        if (!g.swa[(size_t) l]) n += 2 * cell_bytes(g, kv, false) * (uint64_t) context;
-    return n;
-}
-
 }  // namespace
+
+uint64_t host_kv_bytes(const Geometry& g, int64_t context, KvType kv, uint64_t slots, int layers, uint64_t gran) {
+    if (!gran || !layers) return 0;
+    // Each slot opens separate ElasticArrays for K and V in every host layer.
+    const uint64_t bytes = cell_bytes(g, kv, false) * (uint64_t) context;
+    const uint64_t per_array = (bytes + gran - 1) / gran * gran;
+    return slots * (uint64_t) layers * 2 * per_array;
+}
 
 bool make_layer_slab(const Pack& pack, int l, LayerSlab& out) {
     const Geometry& g = pack.geo;
@@ -269,7 +270,8 @@ SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::Lo
                                                uint64_t adapter_bytes) {
     const Geometry& g = pack.geo;
     const bool drafter = req.draft && g.draft.layers > 0;
-    const bool kv_host_vmm = req.kv_host_vmm && core::vmm::host_granularity() > 0;
+    const uint64_t host_gran = req.kv_host_vmm ? core::vmm::host_granularity() : 0;
+    const bool kv_host_vmm = host_gran > 0;
     const program::VramReserve reserve =
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0);
     const int64_t stage_cells = kv_host_vmm ? want : 0;
@@ -293,7 +295,7 @@ SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::Lo
     }
     std::optional<uint64_t> embd_pinnable = host_pinnable;
     if (kv_host_vmm && embd_pinnable.has_value()) {
-        const uint64_t kv_host_b = n_sess * conv_host_bytes(g, want, kv);
+        const uint64_t kv_host_b = host_kv_bytes(g, want, kv, n_sess, global_layers(g), host_gran);
         *embd_pinnable = *embd_pinnable > kv_host_b ? *embd_pinnable - kv_host_b : 0;
     }
     return decide_single_card_placement(

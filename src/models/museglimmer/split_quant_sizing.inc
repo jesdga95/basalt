@@ -324,9 +324,16 @@ void check_mx8_sizing(const basalt::model::GpuCards& c) {
               "--gpu-plan keeps all global KV on the card after mapping the MXFP8 embedding");
         // The host layout reserves pins for its global KV before considering the embedding.
         ask.req.kv_host_vmm_auto = false;
-        const bool host = basalt::core::vmm::host_granularity() > 0;
+        check(host_kv_bytes(p8.geo, 1, kv, 2, 3, 2 * kMiB) == 24 * kMiB,
+              "two slots with three host layers round twelve separate arrays even without a GPU");
+        const uint64_t host_gran = basalt::core::vmm::host_granularity();
+        const bool host = host_gran > 0;
+        const auto host_array = [&](int64_t cells) {
+            const uint64_t bytes = cell_bytes(p8.geo, kv, false) * cells;
+            return host ? (bytes + host_gran - 1) / host_gran * host_gran : 0;
+        };
         const uint64_t runtime = host ? kRuntimeKvHostBytes : kRuntimeBytes;
-        const uint64_t pins = te_bytes + (host ? 2 * gcell * ctx : 0);
+        const uint64_t pins = te_bytes + 2 * host_array(ctx);
         const auto layout = place(ask.cards[0].total, pins);
         const uint64_t limit = all_weights + layout.workspace + layout.reserve + layout.conv + runtime;
         const auto host_agrees = [&](uint64_t free, uint64_t budget, bool mapped) {
@@ -343,6 +350,24 @@ void check_mx8_sizing(const basalt::model::GpuCards& c) {
         check(host_agrees(limit, pins, host) && host_agrees(limit - 1, pins, true) && host_agrees(limit, pins - 1, false),
               host ? "--gpu-plan maps the embedding with host KV even when the table fits on the card"
                    : "--gpu-plan falls back to the base runtime term without host VMM");
+        if (host) {
+            auto two = ask;
+            two.req.sessions = 2;
+            two.context = ctx - 1;
+            two.cards[0].free = two.cards[0].total;
+            const uint64_t kv_pins = 4 * host_array(two.context);  // separate K and V for each slot
+            for (bool fits : {false, true}) {
+                const uint64_t budget = kv_pins + te_bytes - (fits ? 0 : 1);
+                two.host_pinnable = budget;
+                const auto loaded = plan_single_card_placement(p8, two.req, two.context, kv, two.cards[0].free, true, budget);
+                basalt::model::MemoryPlan plan;
+                plan_memory(two, plan);
+                check(loaded.map_embd_host == fits && plan.why.empty() && plan.cards.size() == 1 &&
+                          plan.cards[0].weights == loaded.gpu_weights && plan.host.pinned == kv_pins + (fits ? te_bytes : 0),
+                      fits ? "two unaligned slots leave exactly enough pins for the embedding"
+                           : "one byte short after rounding each slot's K and V keeps the embedding on the card");
+            }
+        }
         ask.req.kv_host_vmm_auto = true;
 
         if (host) {

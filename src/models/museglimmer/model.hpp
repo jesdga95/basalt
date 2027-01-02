@@ -230,6 +230,7 @@ uint64_t conv_bytes(const Geometry& g, int64_t context, KvType kv, bool drafter,
 /// Whether an optional second staging buffer (counted in `need`) leaves room for the rest of the requested KV pool.
 bool staging_fits(uint64_t need, uint64_t free_b, const core::KvFloorPlan& plan, int64_t floor);
 int global_layers(const Geometry& g);
+uint64_t host_kv_bytes(const Geometry& g, int64_t context, KvType kv, uint64_t slots, int layers, uint64_t gran);
 /// Whether the prompt path's staging planes hold two decode staging slots at `context` positions.
 bool prompt_aliases_two(const Geometry& g, int64_t context, KvType kv);
 

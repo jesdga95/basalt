@@ -54,7 +54,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.free = ask.cards[0].free;
     c.total = ask.cards[0].total;
     const bool drafter = req.draft && g.draft.layers > 0;
-    bool kv_host_vmm = req.kv_host_vmm && core::vmm::host_granularity() > 0;
+    const uint64_t host_gran = req.kv_host_vmm ? core::vmm::host_granularity() : 0;
+    bool kv_host_vmm = host_gran > 0;
     const bool kv_auto = kv_host_vmm && req.kv_host_vmm_auto;
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
@@ -140,7 +141,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
     p.cards.push_back(c);
     p.host.available = ask.host_available;
-    p.host.pinned += n_sess * (uint64_t) spilled * 2 * cell_bytes(g, kv, false) * (uint64_t) want;
+    p.host.pinned += host_kv_bytes(g, want, kv, n_sess, spilled, host_gran);
 }
 
 }  // namespace basalt::models::museglimmer
