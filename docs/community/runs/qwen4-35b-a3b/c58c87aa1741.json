@@ -1,6 +1,6 @@
 {
   "submitter": "Renaninou",
-  "date": "2027-01-01",
+  "date": "2027-01-02",
   "commit": "91a09610d0",
   "engine_version": "0.12.0",
   "preset": "community-1",
@@ -11,9 +11,9 @@
       "vram_gib": 16,
       "power_w": 180,
       "pcie": "5.0 x8",
-      "h2d_gbps": 27.5,
-      "sm_mhz": 2775,
-      "mem_mhz": 13801
+      "h2d_gbps": 27.4,
+      "sm_mhz": 3052,
+      "mem_mhz": 16801
     },
     {
       "name": "RTX 5060 Ti",
@@ -21,30 +21,30 @@
       "power_w": 180,
       "pcie": "4.0 x4",
       "h2d_gbps": 7.2,
-      "sm_mhz": 2790,
-      "mem_mhz": 13801
+      "sm_mhz": 3082,
+      "mem_mhz": 16801
     }
   ],
   "ram_gib": 32,
   "cpu": "Intel Core i7-14700K, 20 cores",
-  "ram_gbps": 97.8,
+  "ram_gbps": 93.8,
   "os": "Windows",
   "quant": "NVFP4",
   "kv": "int8",
   "ple_io": "direct",
-  "prefill_16k_tps": 6824.9,
-  "prefill_64k_tps": 7282.6,
-  "decode_tps": 518.5,
-  "decode_conv_tps": 311.5,
-  "decode_struct_tps": 659.6,
-  "decode_prose_tps": 287.9,
-  "accept_conv_pct": 58.8,
-  "accept_struct_pct": 92.1,
-  "accept_prose_pct": 55.6,
-  "draft_len_conv": 3.0,
+  "prefill_16k_tps": 6714.2,
+  "prefill_64k_tps": 7450.5,
+  "decode_tps": 596.8,
+  "decode_conv_tps": 393.0,
+  "decode_struct_tps": 753.3,
+  "decode_prose_tps": 331.2,
+  "accept_conv_pct": 62.4,
+  "accept_struct_pct": 91.7,
+  "accept_prose_pct": 53.0,
+  "draft_len_conv": 3.1,
   "draft_len_struct": 6.9,
-  "draft_len_prose": 2.3,
+  "draft_len_prose": 2.4,
   "ssd_experts": 0,
   "engine_args": "--gpu 0,1 --gpu-mode tensor --max-context 66661 --kv int8",
-  "notes": "Official Qwen4-35B-A3B NVFP4 pack with its stock DFlash 2 drafter: no fine-tune, no LoRA. Stock clocks. Card 1 sits in a chipset x4 slot."
+  "notes": "Official NVFP4 pack, stock DFlash 2 drafter. Offsets +300 MHz core, +3000 MHz memory. First of 7 runs, median decode 586.8. Card 1 sits in a chipset x4 slot, no P2P."
 }
