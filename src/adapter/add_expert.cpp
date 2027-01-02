@@ -4,6 +4,7 @@
 
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/platform/compiler.hpp"
+#include "basalt/platform/process.hpp"
 
 #include <algorithm>
 #include <array>
@@ -12,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -215,7 +217,13 @@ constexpr size_t kMinAxpyWorkPerThread = 32768;
 // Column block alignment (64 floats = 256 bytes = 4 cache lines) prevents false sharing on y[].
 constexpr size_t kColBlockSize = 64;
 
-std::atomic<bool> g_pool_destroyed{false};
+// Set in a forked child via platform::register_atfork_child so it falls back to inline execution instead of deadlocking
+// on inherited worker_count_ whose threads no longer exist in the child process.
+std::atomic<bool> g_forked_child{false};
+
+void on_fork_child() {
+    g_forked_child.store(true, std::memory_order_release);
+}
 
 struct WorkerSlot {
     std::atomic<uint64_t> work_epoch{0};
@@ -233,24 +241,11 @@ struct PoolJob {
 
 class AdapterPool {
 public:
-    AdapterPool() = default;
+    AdapterPool() {
+        platform::register_atfork_child(on_fork_child);
+    }
     AdapterPool(const AdapterPool&) = delete;
     AdapterPool& operator=(const AdapterPool&) = delete;
-
-    ~AdapterPool() {
-        g_pool_destroyed.store(true, std::memory_order_release);
-        stop_.store(true, std::memory_order_seq_cst);
-        for (int i = 0; i < worker_count_; ++i) {
-            WorkerSlot& slot = *slots_[static_cast<size_t>(i)];
-            std::lock_guard<std::mutex> lk(slot.mu);
-            slot.cv.notify_one();
-        }
-        for (int i = 0; i < worker_count_; ++i) {
-            if (workers_[static_cast<size_t>(i)].joinable()) {
-                workers_[static_cast<size_t>(i)].join();
-            }
-        }
-    }
 
     void run(size_t units, int threads, void (*fn)(void*, size_t, size_t), void* ctx) {
         const int n = std::min<int>(threads, kMaxPoolThreads);
@@ -264,17 +259,27 @@ public:
             fn(ctx, 0, units);
             return;
         }
+        struct BusyGuard {
+            std::atomic<bool>& flag;
+            ~BusyGuard() { flag.store(false, std::memory_order_release); }
+        } guard{busy_};
 
         const int need = n - 1;
-        ensure_workers(need);
+        const int have = ensure_workers(need);
+        const int active_workers = std::min(need, have);
+        if (active_workers <= 0) {
+            fn(ctx, 0, units);
+            return;
+        }
+        const int actual_shards = active_workers + 1;
 
         job_.fn = fn;
         job_.ctx = ctx;
         job_.units = units;
-        job_.n_shards = n;
-        remaining_.store(need, std::memory_order_release);
+        job_.n_shards = actual_shards;
+        remaining_.store(active_workers, std::memory_order_release);
 
-        for (int i = 0; i < need; ++i) {
+        for (int i = 0; i < active_workers; ++i) {
             WorkerSlot& slot = *slots_[static_cast<size_t>(i)];
             slot.work_epoch.fetch_add(1, std::memory_order_seq_cst);
             if (slot.sleeping.load(std::memory_order_seq_cst)) {
@@ -284,7 +289,7 @@ public:
         }
 
         // Caller executes shard 0 directly.
-        const size_t hi0 = units / static_cast<size_t>(n);
+        const size_t hi0 = units / static_cast<size_t>(actual_shards);
         fn(ctx, 0, hi0);
 
         int spins = 0;
@@ -296,17 +301,22 @@ public:
                 std::this_thread::yield();
             }
         }
-        busy_.store(false, std::memory_order_release);
     }
 
 private:
-    void ensure_workers(int need) {
+    int ensure_workers(int need) {
         while (worker_count_ < need) {
             const int id = worker_count_;
-            slots_[static_cast<size_t>(id)] = std::make_unique<WorkerSlot>();
-            workers_[static_cast<size_t>(id)] = std::thread([this, id] { worker_loop(id); });
-            ++worker_count_;
+            try {
+                slots_[static_cast<size_t>(id)] = std::make_unique<WorkerSlot>();
+                workers_[static_cast<size_t>(id)] = std::thread([this, id] { worker_loop(id); });
+                ++worker_count_;
+            } catch (const std::exception&) {
+                slots_[static_cast<size_t>(id)].reset();
+                break;
+            }
         }
+        return worker_count_;
     }
 
     void worker_loop(int id) {
@@ -315,34 +325,29 @@ private:
         for (;;) {
             uint64_t cur = slot.work_epoch.load(std::memory_order_acquire);
             if (cur == seen) {
-                if (stop_.load(std::memory_order_acquire)) return;
                 for (int s = 0; s < kWorkerPauseSpins; ++s) {
                     platform::cpu_relax();
                     cur = slot.work_epoch.load(std::memory_order_acquire);
-                    if (cur != seen || stop_.load(std::memory_order_acquire)) break;
+                    if (cur != seen) break;
                 }
             }
             if (cur == seen) {
                 for (int y = 0; y < kWorkerYieldSpins; ++y) {
                     std::this_thread::yield();
                     cur = slot.work_epoch.load(std::memory_order_acquire);
-                    if (cur != seen || stop_.load(std::memory_order_acquire)) break;
+                    if (cur != seen) break;
                 }
             }
             if (cur == seen) {
-                if (stop_.load(std::memory_order_acquire)) return;
                 std::unique_lock<std::mutex> lk(slot.mu);
                 slot.sleeping.store(true, std::memory_order_seq_cst);
                 slot.cv.wait(lk, [&] {
                     cur = slot.work_epoch.load(std::memory_order_seq_cst);
-                    return cur != seen || stop_.load(std::memory_order_seq_cst);
+                    return cur != seen;
                 });
                 slot.sleeping.store(false, std::memory_order_relaxed);
             }
-            if (cur == seen) {
-                if (stop_.load(std::memory_order_acquire)) return;
-                continue;
-            }
+            if (cur == seen) continue;
             seen = cur;
 
             const size_t shard = static_cast<size_t>(id + 1);
@@ -362,12 +367,13 @@ private:
     std::array<std::thread, kMaxPoolThreads - 1> workers_{};
     std::atomic<int> remaining_{0};
     std::array<std::unique_ptr<WorkerSlot>, kMaxPoolThreads - 1> slots_{};
-    std::atomic<bool> stop_{false};
 };
 
+// Leaked on purpose and never destroyed (matching src/core/trace_recorder.cpp): avoids joining threads
+// during static destruction / std::exit teardown where the OS ends worker threads with the process.
 AdapterPool& pool() {
-    static AdapterPool p;
-    return p;
+    static AdapterPool* const p = new AdapterPool();
+    return *p;
 }
 
 int max_pool_threads() {
@@ -466,10 +472,11 @@ void axpy_cols_neon(const uint8_t* b_expert, Num type, size_t R, size_t out,
 }  // namespace detail
 
 void add_expert(const Factors& f, const Place& p, int expert, const float* h, float* y) {
+    if (f.rank <= 0 || p.in <= 0 || p.out <= 0 || expert < 0) return;
+
     const size_t in = static_cast<size_t>(p.in);
     const size_t out = static_cast<size_t>(p.out);
     const size_t R = static_cast<size_t>(f.rank);
-    if (R == 0 || in == 0 || out == 0) return;
 
     const size_t unit = detail::size_of(f.type);
     const uint8_t* a_expert = f.a.data() + static_cast<size_t>(expert) * R * in * unit;
@@ -497,7 +504,7 @@ void add_expert(const Factors& f, const Place& p, int expert, const float* h, fl
     }
 
     const int max_t = detail::max_pool_threads();
-    const bool pool_live = max_t > 1 && !detail::g_pool_destroyed.load(std::memory_order_acquire);
+    const bool pool_live = max_t > 1 && !detail::g_forked_child.load(std::memory_order_acquire);
 
     // Phase 1: z[r] = scale * dot(A_e[r], h) for r in 0..R-1.
     const size_t dot_work = R * in;
