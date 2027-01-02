@@ -28,6 +28,7 @@ struct Prefill::Run::Chunk::Experts {
     bool fused();
     bool fp4_fused();
     bool mx8_flat();
+    bool stq_flat();
     bool finish();
     bool wait_issued(size_t k) { return chunk.wait_issued(k); }
     void give_back(size_t upto) { chunk.give_back(upto); }
@@ -118,6 +119,9 @@ struct Prefill::Run::Chunk::Experts {
     // (expert_mx8.cpp); the streamed walk's layers grouped on the GPU with no host sync, like the flat NVFP4 path
     const bool mx8_l = mmq_plan().mx8_any && mmq_plan().mx8[(size_t) l];
     const bool mx8_flat_l = mx8_l && stream_all && !ppc && fused::built();
+    // STQ-PAIR1 experts: fused on-the-fly FP16->FP16 block-MMA kernels at every chunk size (expert_stq.cpp)
+    const bool stq_l = mmq_plan().stq_any && mmq_plan().stq[(size_t) l];
+    const bool stq_flat_l = stq_l && stream_all && !ppc && fused::built();
     bool peer_now = false;                // multi-GPU: the peer computed rows of this layer (MMQ path only)
     const float* peer_acc = nullptr;      // non-null when PeerShare::Reduce wrote [T, N] sum into Dm
     int32_t peer_lo = 0, peer_hi = 0;     // [peer_lo, peer_hi): slot range covered by peer_acc
@@ -140,10 +144,12 @@ struct Prefill::Run::Chunk::Experts::Group {
     bool stage_one(size_t j);
     bool fp4_flush();
     bool mx8_flush();
+    bool stq_flush();
     bool flush();
     bool compute(size_t j, const uint8_t* blob_dev, int slot);
     bool compute_fp4(size_t j, const uint8_t* blob_dev, int slot);
     bool compute_mx8(size_t j, const uint8_t* blob_dev, int slot);
+    bool compute_stq(size_t j, const uint8_t* blob_dev, int slot);
     bool compute_mmq(size_t j, const uint8_t* blob_dev, int slot);
     bool compute_fp16(size_t j, const uint8_t* blob_dev, int slot);
     const uint8_t* resident_blob(size_t j);
@@ -211,6 +217,7 @@ struct Prefill::Run::Chunk::Experts::Group {
     decltype(Experts::mmq_ut)& mmq_ut = experts.mmq_ut;
     decltype(Experts::fp4_l)& fp4_l = experts.fp4_l;
     decltype(Experts::mx8_l)& mx8_l = experts.mx8_l;
+    decltype(Experts::stq_l)& stq_l = experts.stq_l;
     decltype(Experts::fused_nat)& fused_nat = experts.fused_nat;
     decltype(Experts::fused_l)& fused_l = experts.fused_l;
     decltype(Experts::peer_now)& peer_now = experts.peer_now;

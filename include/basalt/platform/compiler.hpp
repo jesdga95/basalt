@@ -37,6 +37,11 @@
 #define BASALT_TARGET_AVX2_FMA_F16C __attribute__((target("avx2,fma,f16c")))
 #endif
 
+// Native MSVC stages arrays of decoded vector blocks on the stack. Keep clang-cl on the regular path.
+#if defined(_MSC_VER) && !defined(__clang__) && !defined(__INTEL_COMPILER)
+#define BASALT_AVOID_DECODED_ROW_ARRAY 1
+#endif
+
 // Keeps per-width kernel instantiations out of their dispatch switch so each width gets its own register frame.
 #if defined(_MSC_VER)
 #define BASALT_NOINLINE __declspec(noinline)
