@@ -389,6 +389,65 @@ class AssemblerStreaming(unittest.TestCase):
             {"role": "tool", "content": "ok"},
         ])
 
+    def test_long_fragmented_tool_turn_joins_once_with_newline_and_image_boundaries(self):
+        import tracemalloc
+
+        img_a = "data:image/png;base64,iVBORw0KGgo="
+        img_b = "data:image/png;base64,R0lGODlhAQABAAAAACw="
+        boundary_items = [
+            {"role": "user", "content": "inspect"},
+            {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "part1 "}]},
+            {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "part2"}]},
+            {"type": "function_call", "call_id": "c1", "name": "read_a", "arguments": "{}"},
+            {"type": "message", "role": "assistant", "content": "alpha\n"},
+            {"type": "message", "role": "assistant", "content": [
+                {"type": "output_text", "text": "beta"},
+                {"type": "input_image", "image_url": img_a},
+                {"type": "output_text", "text": "gamma"},
+            ]},
+            {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "mid\n"}]},
+            {"type": "function_call", "call_id": "c2", "name": "read_b", "arguments": "{}"},
+            {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "tail"}]},
+            {"type": "message", "role": "assistant", "content": [
+                {"type": "output_text", "text": "delta"},
+                {"type": "input_image", "image_url": img_b},
+            ]},
+        ]
+        # Verify both end-of-input turn closure and explicit tool-output closure.
+        for suffix in ([], [{"type": "function_call_output", "call_id": "c1", "output": "ok"}]):
+            msgs = input_messages({"input": [*boundary_items, *suffix]})
+            self.assertEqual(msgs[1]["reasoning_content"], "part1 part2\nmid\ntail")
+            self.assertEqual(msgs[1]["content"], [
+                {"type": "text", "text": "alpha\nbeta"},
+                {"type": "image", "source": img_a},
+                {"type": "text", "text": "gamma\ndelta"},
+                {"type": "image", "source": img_b},
+            ])
+
+        n = 2000
+        chunk_c = "c" * 32
+        chunk_r = "r" * 32
+        long_items = [
+            {"role": "user", "content": "go"},
+            {"type": "function_call", "call_id": "c0", "name": "step", "arguments": "{}"},
+        ]
+        for _ in range(n):
+            long_items.append({"type": "message", "role": "assistant", "content": chunk_c})
+            long_items.append({"type": "reasoning", "content": [{"type": "reasoning_text", "text": chunk_r}]})
+            long_items.append({"type": "function_call", "call_id": "cx", "name": "noop", "arguments": "{}"})
+        tracemalloc.start()
+        try:
+            tracemalloc.reset_peak()
+            msgs = input_messages({"input": long_items})
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(msgs[1]["content"], "\n".join([chunk_c] * n))
+        self.assertEqual(msgs[1]["reasoning_content"], "\n".join([chunk_r] * n))
+        self.assertEqual(len(msgs[1]["tool_calls"]), n + 1)
+        # Single-pass join stays well under 16 MiB (quadratic copying of 2000 x 32-char fragments exceeded 130M chars).
+        self.assertLess(peak, 16 * 1024 * 1024)
+
 
 if __name__ == "__main__":
     unittest.main()
