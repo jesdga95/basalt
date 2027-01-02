@@ -29,8 +29,14 @@ struct MissingSource : basalt::core::ExpertSource {
 
 // Pinned expert without a mapped device alias: must NOT be scheduled for PCIe fetch (no null ptr2).
 struct UnmappedPinnedSource : basalt::core::ExpertSource {
-    const uint8_t* blob(int64_t, int64_t) override { return nullptr; }
-    bool pinned(int64_t, int64_t) const override { return true; }
+    uint8_t host[16] = {};
+    int host_reads = 0;
+    const uint8_t* blob(int64_t, int64_t e) override {
+        if (e != 2) return nullptr;
+        ++host_reads;
+        return host;
+    }
+    bool pinned(int64_t, int64_t e) const override { return e == 2; }
     bool pcie_layer(int64_t) const override { return true; }
     const uint8_t* device_alias(int64_t, int64_t) const override { return nullptr; }
 };
@@ -133,10 +139,12 @@ int main() {
         sink.staging_cap = 2;
         sink.cap = 2;
         d.plan = &sink;
-        const int32_t ids[1] = {2};
-        basalt::core::expert_pool_dispatch_multi(d, x.data(), ids, 1, 1, out.data());
+        // Expert 2 has a real pinned host blob but no device alias. Missing expert 3 stops the window before the pool.
+        const int32_t ids[2] = {2, 3};
+        basalt::core::expert_pool_dispatch_multi(d, x.data(), ids, 1, 2, out.data());
         if (counts[2] != 0 || d.pcie_experts != 0) return fail("null device_alias scheduled a PCIe fetch");
-        if (!d.failed || d.fail_expert != 2) return fail("unmapped pinned miss should fall back to CPU blob lookup");
+        if (!d.failed || d.fail_expert != 3 || unmapped.host_reads != 1 || d.multi_entries != 1)
+            return fail("unmapped pinned miss should build one CPU job and read its blob once");
         if (!job_of_clean(d)) return fail("job_of after unmapped pinned miss");
     }
 
@@ -146,7 +154,13 @@ int main() {
         alignas(16) uint8_t mapped_alias[16] = {};
         struct MixedSource final : basalt::core::ExpertSource {
             const uint8_t* alias = nullptr;
-            const uint8_t* blob(int64_t, int64_t) override { return nullptr; }
+            uint8_t host[2][16] = {};
+            int reads_by_expert[3] = {};
+            const uint8_t* blob(int64_t, int64_t e) override {
+                if (e != 1 && e != 2) return nullptr;
+                ++reads_by_expert[e];
+                return host[e - 1];
+            }
             bool pinned(int64_t, int64_t e) const override { return e == 1 || e == 2; }
             const uint8_t* device_alias(int64_t, int64_t e) const override { return e == 1 ? alias : nullptr; }
             bool pcie_layer(int64_t) const override { return true; }
@@ -175,8 +189,9 @@ int main() {
         basalt::core::expert_pool_dispatch_multi(d, x.data(), ids, 1, 3, out3.data());
         if (counts[2] != 1 || d.pcie_experts != 1) return fail("mixed layer did not schedule exactly 1 PCIe fetch");
         if (ptr2[0] != (unsigned long long) (uintptr_t) mapped_alias) return fail("mixed layer PCIe ptr2 mismatch");
-        if (!d.failed || (d.fail_expert != 2 && d.fail_expert != 3))
-            return fail("mixed layer unmapped/unpinned misses did not fall back to CPU blob lookup");
+        if (!d.failed || d.fail_expert != 3 || d.multi_entries != 1 || mixed.reads_by_expert[2] != 1)
+            return fail("mixed layer should build one CPU job for expert 2 before missing expert 3");
+        if (mixed.reads_by_expert[1] != 1) return fail("count the mapped expert once when PCIe takes it");
         if (!job_of_clean(d)) return fail("job_of after mixed layer misses");
     }
 
