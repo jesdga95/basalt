@@ -107,22 +107,78 @@ inline uint64_t staging_need(uint64_t need, uint64_t avail, uint64_t loan, uint6
     return beside + floor >= staging ? need : std::max(need, beside + staging);
 }
 
-/// The bytes above the floor to ask of the tier for a prompt. When `direct_staging` is true (direct peer DMA into
-/// cudaMalloc staging, no external loan), count the shared buffer layout's `savings` against `own`, and check the
-/// single-block staging fallback against the free memory strictly above `floor` (`beside >= stage_room`).
-inline uint64_t prompt_need(uint64_t own, uint64_t savings, uint64_t extra, uint64_t staging, uint64_t stage_room,
-                            uint64_t avail, uint64_t loan, uint64_t floor, bool direct_staging) {
-    if (direct_staging) {
-        const uint64_t base = (own > savings ? own - savings : 0) + extra + staging;
-        return staging_need(base, avail, loan, 0, stage_room);
-    }
-    return staging_need(own + extra + staging, avail, loan, floor, stage_room);
+/// Minimum chunk width kept while halving to stay in one pass; narrower widths (1024, 512) carry high per-chunk
+/// overhead, so at this width the planner trims pass streams before halving further.
+inline constexpr int kMinPassChunk = 2048;
+
+/// Full-width chunks a pass targets at chunk width `chunk` (capped by `max_pass` and by the pass span
+/// `pass_limit * max_chunk` when `chunk < max_chunk`).
+inline int pass_target_chunks(int total_rows, int chunk, int max_chunk, int pass_limit, int max_pass, int tail_rows,
+                              int ride) {
+    const int c = std::max(1, chunk);
+    const int rem = total_rows % c;
+    const int whole = std::max(1, (total_rows + c - 1) / c - (tail_rows > 0 && rem > 0 && rem <= ride ? 1 : 0));
+    const int cap = std::min(std::max(1, max_pass), std::max(1, pass_limit) * std::max(1, max_chunk / c));
+    return std::min(cap, whole);
 }
 
-/// Whether to protect every slot in `loan` (keeping `bufs_.left = 0`) because sharing covers the loan. With
-/// `direct_staging`, also require the free VRAM outside the loan to cover `need_outside`.
-inline bool protect_loan(uint64_t loan, uint64_t savings, uint64_t free_out, uint64_t need_outside, bool direct_staging) {
-    return loan > 0 && loan <= savings && (!direct_staging || free_out >= need_outside);
+/// Whether `chunk` rows can cover `total_rows` in a single pass of at most `max_pass` chunks.
+inline bool pass_width_meets_target(int total_rows, int chunk, int max_pass, int tail_rows, int ride) {
+    const int c = std::max(1, chunk);
+    const int rem = total_rows % c;
+    const int whole = std::max(1, (total_rows + c - 1) / c - (tail_rows > 0 && rem > 0 && rem <= ride ? 1 : 0));
+    return whole <= std::max(1, max_pass);
+}
+
+struct PromptWidthStep {
+    int rows = 0;
+    bool drop_one_extra = false;
+};
+
+/// Next sizing step after a lend fails at `rows`: halve down to `min_pass_chunk` while the narrower width still fits
+/// `total_rows` within `max_pass` chunks; otherwise trim one chunk stream from `extra` before halving below
+/// `min_pass_chunk` down to `min_chunk`. Returns false when nothing remains to relax.
+inline bool next_prompt_width_step(int rows, int min_chunk, int min_pass_chunk, int total_rows, int max_pass,
+                                   int tail_rows, int ride, uint64_t extra, PromptWidthStep& out) {
+    const int floor_w = std::max(min_chunk, min_pass_chunk);
+    if (rows > floor_w) {
+        const int next_rows = std::max(floor_w, rows / 2);
+        if (extra == 0 || pass_width_meets_target(total_rows, next_rows, max_pass, tail_rows, ride)) {
+            out = {next_rows, false};
+            return true;
+        }
+    }
+    if (extra > 0) {
+        out = {rows, true};
+        return true;
+    }
+    if (rows > min_chunk) {
+        out = {std::max(min_chunk, rows / 2), false};
+        return true;
+    }
+    return false;
+}
+
+/// Shared-layout savings to credit against `own` during prompt sizing: full `savings` for direct peer staging,
+/// otherwise keeping `scan_fork_reserve` inside the loan so un-aliased scan-fork buffers still fit unless dropped.
+inline uint64_t prompt_savings_credit(uint64_t savings, uint64_t scan_fork_reserve, bool direct_staging) {
+    if (direct_staging) return savings;
+    return savings > scan_fork_reserve ? savings - scan_fork_reserve : 0;
+}
+
+/// The bytes above the floor to ask of the tier for a prompt, crediting `savings` from the shared buffer layout
+/// against `own`. When `direct_staging` is true (direct peer DMA into cudaMalloc staging, no external loan), check
+/// the single-block staging fallback against the free memory strictly above `floor` (`beside >= stage_room`).
+inline uint64_t prompt_need(uint64_t own, uint64_t savings, uint64_t extra, uint64_t staging, uint64_t stage_room,
+                            uint64_t avail, uint64_t loan, uint64_t floor, bool direct_staging) {
+    const uint64_t base = (own > savings ? own - savings : 0) + extra + staging;
+    return staging_need(base, avail, loan, direct_staging ? 0 : floor, stage_room);
+}
+
+/// Whether to protect every slot in `loan` (keeping `bufs_.left = 0`) because sharing covers the loan and free
+/// VRAM outside the loan holds `need_outside`.
+inline bool protect_loan(uint64_t loan, uint64_t savings, uint64_t free_out, uint64_t need_outside) {
+    return loan > 0 && loan <= savings && free_out >= need_outside;
 }
 
 /// Device-byte shortfall for opening prompt work buffers (`own_bytes`, margin included) and one contiguous staging
@@ -134,7 +190,6 @@ inline uint64_t prompt_room_shortfall(uint64_t own_bytes, uint64_t staging_bytes
                                       uint64_t free_above, uint64_t floor, uint64_t ext_bytes,
                                       uint64_t arena_bytes, uint64_t kv_grow_bytes = 0,
                                       bool direct_staging = false, uint64_t savings = 0) {
-    // Match prompt_need: only direct copies credit sharing and keep the floor out of staging.
     const uint64_t total_need = prompt_need(own_bytes, savings, 0, staging_bytes, 0, 0, 0, floor, direct_staging);
     if (direct_staging) floor = 0;
     const uint64_t stage_block = staging_bytes > 0 ? staging_bytes + stage_room : 0;
