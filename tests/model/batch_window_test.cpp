@@ -1,6 +1,7 @@
 // tests/model/batch_window_test.cpp - several sessions' windows as one window of segments: rows, positions, the device
 // segment table and a row's segment, the refusals, and the composition graphs' least recently used eviction (CPU).
 #include "basalt/model/batch_window.hpp"
+#include "basalt/model/mixed_batch.hpp"
 
 #include <cstdio>
 #include <memory>
@@ -13,9 +14,60 @@ void check(bool ok, const char* what) {
     std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
     if (!ok) ++failures;
 }
+struct TestSession {
+    int id;
+    int solo = 0;
+    int batched = 0;
+    bool fail = false;
+
+    basalt::model::Result decode_window(const basalt::model::DecodeRequest& request) {
+        ++solo;
+        *request.next_token = id * 10 + request.n_tokens;
+        return {};
+    }
+
+    basalt::model::Result decode_batch(TestSession* const* peers, const basalt::model::DecodeRequest* requests, int n) {
+        check(peers[0] == this && n > 1, "eligible leader owns a real batch");
+        if (fail) return {basalt::model::Status::Error, "test failure"};
+        for (int i = 0; i < n; ++i) {
+            ++peers[i]->batched;
+            *requests[i].next_token = peers[i]->id * 10 + requests[i].n_tokens;
+        }
+        return {};
+    }
+};
+
+void check_mixed() {
+    for (unsigned mask = 0; mask < 16; ++mask) {
+        TestSession sessions[] = {{0}, {1}, {2}, {3}};
+        TestSession* peers[] = {sessions, sessions + 1, sessions + 2, sessions + 3};
+        int32_t tokens[4] = {-1, -1, -1, -1};
+        basalt::model::DecodeRequest reqs[4];
+        const auto ready = [mask](int i) { return (mask & (1u << i)) != 0; };
+        int eligible = 0;
+        for (int i = 0; i < 4; ++i) {
+            reqs[i].next_token = &tokens[i];
+            reqs[i].n_tokens = i + 1;
+            eligible += ready(i);
+        }
+        bool ok = basalt::model::decode_mixed(peers, reqs, 4, ready).ok();
+        for (int i = 0; i < 4; ++i) {
+            ok = ok && tokens[i] == i * 11 + 1 && sessions[i].batched == int(ready(i) && eligible > 1)
+                    && sessions[i].solo + sessions[i].batched == 1;
+        }
+        check(ok, "mixed windows preserve output ownership and single dispatch");
+        if (mask == 6) {
+            sessions[1].fail = true;
+            check(!basalt::model::decode_mixed(peers, reqs, 4, ready).ok() &&
+                  sessions[0].solo == 1 && sessions[1].solo == 0 && sessions[3].solo == 1,
+                  "failed batch is not replayed as individual requests");
+        }
+    }
+}
 }  // namespace
 
 int main() {
+    check_mixed();
     using basalt::model::BatchWindow;
     using basalt::model::DecodeRequest;
     namespace bk = basalt::kernels;

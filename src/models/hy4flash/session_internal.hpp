@@ -153,7 +153,8 @@ protected:
     // leader's card-0 one.
     cudaStream_t batch_stream() const override { return split_ ? cs_[(size_t) m_.head_card()].stream : stream_; }
     bool batch_captured() const override { return false; }
-    bool batch_ready() const override { return !rope_on_ && m_.diag_dump().empty(); }   // [vision] a picture's rotary table: in turn
+    bool batch_ready() const override { return !rope_on_ && m_.diag_dump().empty(); }
+    bool isolate_unready() const override { return rope_on_ && m_.diag_dump().empty(); }
     // session_batch.cpp
     bool batch_stage0_capable() const override;
     cudaStream_t batch_stream_stage0() const override { return split_ && card_ == 1 ? cs_[0].stream : stream_; }

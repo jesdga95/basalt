@@ -107,6 +107,8 @@ protected:
     virtual bool batch_key_sessions() const { return true; }
     /// False while this session holds state its batch path does not cover: the batch's windows run in turn.
     virtual bool batch_ready() const { return true; }
+    /// This session's private state requires a solo window, but permits the other windows to run together.
+    virtual bool isolate_unready() const { return false; }
     /// On session i, queued on v.stream: segment i's head rows into its own logits (what row_logprobs, copy_logits and
     /// resample_row read next), its r.logits, and its host bookkeeping (history).
     virtual void batch_take(const BatchView& v, int i) = 0;
