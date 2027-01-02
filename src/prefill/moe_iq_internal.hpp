@@ -16,7 +16,7 @@ constexpr int AB = 80;              // 64 int8 codes + {d0, d1} + 8 B pad
 constexpr int kThreads = 256;
 constexpr int kOutRows = 256;       // weight rows per CTA tile
 constexpr int kTileNr = kTileRows;  // 128
-constexpr int kFmtCount = 7;
+constexpr int kFmtCount = 8;
 
 constexpr int T_Q2_K = GGML_TYPE_Q2_K;
 constexpr int T_IQ1_S = GGML_TYPE_IQ1_S;
@@ -25,6 +25,7 @@ constexpr int T_IQ2_XS = GGML_TYPE_IQ2_XS;
 constexpr int T_IQ2_S = GGML_TYPE_IQ2_S;
 constexpr int T_IQ3_XXS = GGML_TYPE_IQ3_XXS;
 constexpr int T_IQ3_S = GGML_TYPE_IQ3_S;
+constexpr int T_MXFP4 = GGML_TYPE_MXFP4;
 
 struct Tables {
     int32_t *cnt, *off, *fill, *ts;
@@ -55,6 +56,7 @@ BASALT_IQ_HD constexpr int block_bytes(int t) {
          : t == T_IQ2_S ? 82
          : t == T_IQ3_XXS ? 98
          : t == T_IQ3_S ? 110
+         : t == T_MXFP4 ? 136
          : 0;
 }
 
@@ -67,6 +69,7 @@ inline int fmt_index(int t) {
         case T_IQ2_S: return 4;
         case T_IQ3_XXS: return 5;
         case T_IQ3_S: return 6;
+        case T_MXFP4: return 7;
         default: return -1;
     }
 }
@@ -89,6 +92,7 @@ BASALT_DECLARE_IQ_FMT(iq2xs)
 BASALT_DECLARE_IQ_FMT(iq2s)
 BASALT_DECLARE_IQ_FMT(iq3xxs)
 BASALT_DECLARE_IQ_FMT(iq3s)
+BASALT_DECLARE_IQ_FMT(mxfp4)
 
 #undef BASALT_DECLARE_IQ_FMT
 

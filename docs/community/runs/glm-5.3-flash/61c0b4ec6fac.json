@@ -1,0 +1,32 @@
+{
+  "submitter": "puiul",
+  "date": "2026-12-26",
+  "commit": "06e3e2ef7a",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "GLM-5.3-Flash",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 575,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 28.3,
+      "sm_mhz": 2902,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 504,
+  "cpu": "AMD EPYC 7663, 48 cores",
+  "ram_gbps": 155.2,
+  "os": "Linux",
+  "quant": "Q4_K_XL",
+  "kv": "f32",
+  "prefill_16k_tps": 576.2,
+  "prefill_64k_tps": 576.7,
+  "decode_tps": 26.7,
+  "decode_conv_tps": 23.3,
+  "decode_struct_tps": 27.4,
+  "decode_prose_tps": 25.7,
+  "engine_args": "--gpu 0 --max-context 60180"
+}

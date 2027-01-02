@@ -16,6 +16,7 @@ a string value written as it is, any other as JSON. The template takes `reasonin
 """
 from __future__ import annotations
 
+import io
 import json
 import re
 from datetime import date, datetime
@@ -76,7 +77,7 @@ _SUPPORTED_EMPTY_SCHEMA_URIS = frozenset({
 })
 _EXPLICIT_TO_HEADER = re.compile(rf"(?:{ROLE}\s+)?to=({_IDENT}(?:\.{_IDENT})*)(?:{_CONSTRAIN}{_IDENT})?")
 # A header without `<|eom|><|start|>assistant` before it (Meta's framing makes `<|start|>assistant` optional).
-_BARE_HEADER = re.compile(rf"\s?(?<![A-Za-z0-9_])to={_RECIPIENT}(?:{_CONSTRAIN}{_IDENT})?{M_MESSAGE}")
+_BARE_HEADER = re.compile(rf"\s?(?<![A-Za-z0-9_])to=({_RECIPIENT})(?:{_CONSTRAIN}{_IDENT})?{M_MESSAGE}")
 _BARE_START = re.compile(r"\s\Z|\s?(?<![A-Za-z0-9_])t")
 _BARE_RECIP = re.compile(rf"\s?to={_RECIPIENT}")
 _BARE_IDENT = re.compile(_IDENT)
@@ -86,15 +87,29 @@ def _is_word(ch: str) -> bool:
     return ch.isascii() and (ch.isalnum() or ch == "_")
 
 
-def _find_bare_header(buf: str, after: int) -> int:
+def _tool_prefix(buf: str, head: int, end: int) -> int:
+    """Include the explicit role and its whitespace if the whole pending header fits the lookback."""
+    at = buf.rfind(M_START, max(0, end - _BARE_HEADER_MAX), head)
+    if at >= 0:
+        prefix = buf[at:head]
+        if prefix.rstrip() == M_START + ROLE or (head == end and (M_START + ROLE).startswith(prefix)):
+            return at
+    return head
+
+
+def _find_bare_header(buf: str, after: int, tools_only: dict | set[str] | None) -> int:
     """Start index of the earliest bare header at/after `after` whose `to=...<|message|>` core is at most
     `_BARE_HEADER_MAX` characters (matching `_bare_tail`'s incremental lookback contract), or -1."""
     pos = after
     while h := _BARE_HEADER.search(buf, pos):
+        # A thought may recap turns in the template's own syntax. Only a known tool can interrupt it.
+        if tools_only is not None and (h[1] not in tools_only or h[1] in ("user", "commentary", "self")):
+            pos = h.end()
+            continue
         # Count the spelled-out marker even though the detokenizer sends it as one character.
         core_len = h.end() - h.start() + len(MESSAGE) - 1 - (1 if buf[h.start()].isspace() else 0)
         if core_len <= _BARE_HEADER_MAX:
-            return h.start()
+            return _tool_prefix(buf, h.start(), h.end() - 1) if tools_only is not None else h.start()
         pos = h.start() + 1
     return -1
 
@@ -239,6 +254,7 @@ class GlimmerParser:
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = True):
         self.state = "header"
+        self._after_eom: str | None = None
         self.buf = ""
         self.stream_tools = stream_tools
         self.tools = {t.get("name"): t for t in tools or [] if isinstance(t, dict) and t.get("name")}
@@ -270,7 +286,7 @@ class GlimmerParser:
         self.key = ""
         self.schema = None
         self.text_value = False
-        self.raw = ""
+        self.raw = io.StringIO()
         self.block_called = False
         self.after_calls = False
         self.started = False
@@ -283,6 +299,12 @@ class GlimmerParser:
         return (self.state == "call" and self.forced_tool is not None
                 and self.recipient != self.forced_tool and self.call is None
                 and not self.block_called and not self.buf.strip())
+
+    def continues_reasoning(self) -> bool:
+        """True when held text without a header follows a reasoning message, so ending here would leave no answer."""
+        text = self.buf.strip()
+        return (self.state == "header" and self._after_eom == "reasoning" and bool(text)
+                and not text.startswith(("to=", ROLE)))
 
     def _bare_call(self, out: list) -> bool:
         """An empty message with an explicit `to=TOOL` header whose schema clearly permits `{}`: emit a `{}` call."""
@@ -316,14 +338,14 @@ class GlimmerParser:
         self._calls_emitted += 1
         self.call = None
         self.sub = "between"
-        self.raw = ""
+        self.raw = io.StringIO()
         self.started = False
 
     def _drop_call(self) -> None:
         """The open call was cut off: its streamed arguments stay open and no "tool_call" follows."""
         if self.started:
             self._calls_emitted += 1
-        self.call, self.sub, self.raw, self.started = None, "between", "", False
+        self.call, self.sub, self.raw, self.started = None, "between", io.StringIO(), False
 
     def _end_message(self, out: list) -> bool:
         i, n = self._end()
@@ -346,16 +368,22 @@ class GlimmerParser:
         b = self.buf
         if b.startswith(M_START):
             self.header_prefix = ROLE
+            self._after_eom = None
             self.buf = b[1:]
             return True
-        at = b.find(M_MESSAGE)
-        if at < 0:
-            # a header that cannot be one (an end, or too long): the text is the answer's
-            stray = min((i for i in (b.find(M_EOM), b.find(M_EOT)) if i >= 0), default=-1)
-            if stray >= 0 or len(b) > 512:
+        at = b.find(M_MESSAGE, 0, _BARE_HEADER_MAX + 1)
+        # A later message's header cannot name the text before an intervening boundary.
+        end = at if at >= 0 else len(b)
+        if end > _BARE_HEADER_MAX or any(b.find(mark, 0, end) >= 0 for mark in (M_EOM, M_EOT, M_START)):
+            if self._after_eom:
+                self.state = self._after_eom
+            else:
                 self.state, self.recipient = "content", "user"
-                return True
+            self._after_eom = None
+            return True
+        if at < 0:
             return False
+        self._after_eom = None
         head = _unmark(b[:at]).strip()
         m_explicit = _EXPLICIT_TO_HEADER.fullmatch(head)
         if head.startswith(ROLE):
@@ -376,14 +404,18 @@ class GlimmerParser:
 
     def _end(self) -> tuple[int, int]:
         """Where the current message ends: (index, marker length), or (-1, 0) while it goes on."""
-        ends = [(i, len(m)) for m in (M_EOM, M_EOT, M_START) if (i := self.buf.find(m)) >= 0]
+        markers = (M_EOM, M_EOT) if self.recipient == "self" else (M_EOM, M_EOT, M_START)
+        ends = [(i, len(m)) for m in markers if (i := self.buf.find(m)) >= 0]
         if self.state == "call":
             # A bare header follows the block's end; once that end is consumed (after_calls), the next
             # CALLS_END in buf belongs to a later block, so the search must start at 0.
             after = 0 if self.after_calls else self.buf.find(CALLS_END)
         else:
             after = 1 if (self._prev_word and self.buf and not self.buf[0].isspace()) else 0
-        if after >= 0 and (h := _find_bare_header(self.buf, after)) >= 0:
+        tools_only = self.tools if self.recipient == "self" else None
+        if tools_only is not None and self.forced_tool is not None:
+            tools_only = tools_only.keys() & {self.forced_tool}
+        if after >= 0 and (h := _find_bare_header(self.buf, after, tools_only)) >= 0:
             ends.append((h, -1))       # a bare header: the message ends here, the header stays for _header
         if not ends:
             return -1, 0
@@ -394,15 +426,20 @@ class GlimmerParser:
         i, n = self._end()
         kind = self.state
         if i >= 0:
+            # Headerless text following a message end continues the same text channel.
+            self._after_eom = kind if self.buf.startswith(M_EOM, i) else None
             if i:
-                out.append(Event(kind, self.buf[:i].replace(M_MESSAGE, MESSAGE)))
+                out.append(Event(kind, _unmark(self.buf[:i])))
             self.buf, self.state, self._prev_word = self.buf[i + n:], "header", False
             self.header_prefix = START + ROLE
             return True
         keep = _bare_tail(self.buf, self._prev_word)
+        if self.recipient == "self" and self.tools:
+            # Hold a possible role prefix until we know whether the recipient is a tool.
+            keep = len(self.buf) - _tool_prefix(self.buf, len(self.buf) - keep, len(self.buf))
         if len(self.buf) > keep:
             chunk = self.buf[:len(self.buf) - keep]
-            out.append(Event(kind, chunk.replace(M_MESSAGE, MESSAGE)))
+            out.append(Event(kind, _unmark(chunk)))
             self._prev_word = _is_word(chunk[-1])
             self.buf = self.buf[len(self.buf) - keep:]
         return False
@@ -443,20 +480,20 @@ class GlimmerParser:
                 keep = frontend.hold_back(self.buf, (PARAM_END,))
                 text, self.buf = self.buf[:len(self.buf) - keep], self.buf[len(self.buf) - keep:]
                 text = _unmark(text)
-                self.raw += text
+                self.raw.write(text)
                 if self.text_value:
                     self._args(out, json.dumps(text, ensure_ascii=False)[1:-1])
                 return False
             chunk = _unmark(self.buf[:end])
-            self.raw += chunk
-            self.args[self.key] = frontend._decode_param(self.raw, self.schema)
+            self.raw.write(chunk)
+            self.args[self.key] = frontend._decode_param(self.raw.getvalue(), self.schema)
             if self.text_value:
                 self._args(out, json.dumps(chunk, ensure_ascii=False)[1:-1] + '"')
             else:
                 self._args(out, _json(self.args[self.key]))
             self.buf = self.buf[end + len(PARAM_END):]
             self.sub = "invoke"
-            self.raw = ""
+            self.raw = io.StringIO()
             return True
 
         if self.after_calls:
@@ -513,7 +550,7 @@ class GlimmerParser:
             self.schema = frontend._tool_properties(self.tools.get(self.call.name)).get(self.key)
             text, null = frontend._text_kinds(self.schema)
             self.text_value = text and not null
-            self.raw = ""
+            self.raw = io.StringIO()
             if not self.started:
                 out.append(Event("tool_start", call=self.call))
                 self._args(out, "{")
@@ -573,7 +610,7 @@ class GlimmerParser:
             if text.startswith(M_START):
                 text = text[1:]
             if text.strip() and not text.strip().startswith(("to=", ROLE)):
-                out.append(Event("content", _unmark(text)))
+                out.append(Event(self._after_eom or "content", _unmark(text)))
         self.buf = ""
         return out
 
@@ -736,6 +773,17 @@ class MuseGlimmer(Dialect):
         if name is None:
             return " to="
         return " to=" + name + MESSAGE + CALLS + '\n<atem:invoke name="' + name + '">\n'
+
+    def required_opening(self, tools, encode):
+        # A recipient can start with a token like "=find". Leave the '=' to the grammar if forcing
+        # it separately would change how the model writes any of the offered names.
+        head = self.forced_opening(None)
+        prefix = encode(head)
+        for tool in tools:
+            name = tool.get("name")
+            if isinstance(name, str) and encode(head + name)[:len(prefix)] != prefix:
+                return head[:-1]
+        return head
 
     def answer_lead_for(self, tools) -> str:
         # without tools the only answer recipient is user; with tools the model still chooses user, commentary, or a tool

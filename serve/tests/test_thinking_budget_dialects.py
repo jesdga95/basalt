@@ -130,6 +130,20 @@ class Budget:
         self.assertEqual(second, first + self.case.tok.encode(THOUGHT[:20]) +
                          self.case.tok.encode(close, parse_special=True))
 
+    def test_the_ceiling_counts_the_thought_and_its_wrap_up_before_the_answer(self):
+        self.start(ANSWER)
+        # A small cap uses the bare close to leave room for the answer.
+        close = self.case.dialect.reasoning_close
+        self.svc.max_output_tokens = 20 + len(self.case.tok.encode(close, parse_special=True)) + 1
+        code, b = self.chat(reasoning_budget_tokens=20)
+        self.assertEqual(code, 200, b)
+        first, second = self.engine.caps
+        self.assertLessEqual(first, 20)
+        self.assertGreater(second, 0)
+        self.assertEqual(first + len(self.case.tok.encode(close, parse_special=True)) + second,
+                         self.svc.max_output_tokens)
+        self.assertEqual(b["choices"][0]["finish_reason"], "length")
+
     def test_tools_do_not_delay_a_budget_cut_on_a_space(self):
         self.start(ANSWER)
         self.engine.thought = "plan " * 50

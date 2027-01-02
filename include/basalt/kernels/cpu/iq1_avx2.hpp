@@ -24,5 +24,8 @@ void iq1_256_rows_bmi2(int ggml_type, const uint8_t* w, size_t row_bytes, int n,
 /// AVX-VNNI + BMI2 build (caller must check cpu_avxvnni_ok()).
 void iq1_256_rows_vnni(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
                        float* const* out, int r0, int r1);
+/// AVX-VNNI-INT8 + BMI2 build (caller must check cpu_avxvnni_ok() && cpu_avxvnni_int8_ok()).
+void iq1_256_rows_vnni_int8(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
+                            float* const* out, int r0, int r1);
 
 }  // namespace basalt::kernels::cpu

@@ -35,6 +35,10 @@ int model(Context& context) {
                 select_shape(g);
                 g.native_dense = o.native_dense;
                 g.hc_bf16 = o.hc_bf16;
+                g.dense_stq = o.dense_stq;
+                g.dense_stq_max_in = o.dense_stq_max_in;
+                g.dense_stq_max_out = o.dense_stq_max_out;
+                g.dense_stq_max_ff = o.dense_stq_max_ff;
                 K = g.n_expert_used;
                 keys = basalt::model::rope_keys(model_gguf, "qwen4exp");
             } catch (const std::exception& e) {
@@ -100,8 +104,13 @@ int model(Context& context) {
         if (o.serve && !o.expert_profile_save.empty()) {
             uint64_t bytes = 0;
             std::string perr;
-            if (basalt::platform::file_size(o.expert_profile_save, bytes) && bytes > 0) {
-                if (basalt::core::read_expert_profile(basalt::core::FileRange(o.expert_profile_save), g.n_layers,
+            if (basalt::platform::file_size(o.expert_profile_save, bytes)) {
+                if (bytes == 0) {
+                    // Present but empty: unlike a missing file (the first run before any save), this one was
+                    // there to be read, so say what took its place.
+                    basalt::log::warn("basalt generate", "%s is empty: the engine's profile instead",
+                                      o.expert_profile_save.c_str());
+                } else if (basalt::core::read_expert_profile(basalt::core::FileRange(o.expert_profile_save), g.n_layers,
                                                       g.n_expert, profile, pslots, perr)) {
                     learned = true;
                     o.expert_profile = o.expert_profile_save;

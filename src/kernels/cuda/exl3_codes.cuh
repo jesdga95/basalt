@@ -222,11 +222,11 @@ struct LaneWin {
                               : (step_end_of<K2, N>(3) - step_end_of<K2, N>(first_step) + W <= 32 &&
                                  step_end_of<K2, N>(7) - step_end_of<K2, N>(4 + first_step) + W <= 32) ? 2 : 3;
     // PAIR1 KIND=2 windows always start in the same or the next 32-bit word (hi1 - hi0 in {0, 1}), so a lane reads
-    // at most three distinct words (two when both windows share the same hi word). N=48 and N=64 W18 are the
-    // two-word cases (Sushi OPT1/OPT2 adapted to the CUDA lane layout).
-    static constexpr bool kPairDedup = N > 0 && kind == 2 && W == 18;
-    static constexpr bool kPair64 = kPairDedup && N == 64 && W == 18;
-    static constexpr bool kPair48 = kPairDedup && N == 48 && W == 18;
+    // at most three distinct words (two when both windows share the same hi word). N=48 and N=64 (W16 and W18) are
+    // the two-word cases (Sushi OPT1/OPT2 adapted to the CUDA lane layout).
+    static constexpr bool kPairDedup = N > 0 && kind == 2;
+    static constexpr bool kPair64 = kPairDedup && N == 64;
+    static constexpr bool kPair48 = kPairDedup && N == 48;
     static constexpr int NW = kind == 1 ? 2 : (kPair64 || kPair48) ? 2 : kPairDedup ? 3 : (kind == 2 ? 4 : 6);
     int idx[NW];
     int sh[2];
@@ -344,14 +344,9 @@ struct LaneWin {
 #pragma unroll
             for (int g = 0; g < 2; ++g) {
                 const uint32_t v = __funnelshift_r(w[2 * g], w[2 * g + 1], sh[g]);
-                if constexpr (N > 0) {
-                    st[4 * g + 1] = field(v, step_end_of<K2, N>(4 * g + 3) - step_end_of<K2, N>(4 * g + 1));
-                    st[4 * g + 3] = field(v, 0);
-                } else {
 #pragma unroll
-                    for (int i = 0; i < 4; ++i)
-                        st[4 * g + i] = field(v, step_end_of<K2, N>(4 * g + 3) - step_end_of<K2, N>(4 * g + i));
-                }
+                for (int i = 0; i < 4; ++i)
+                    st[4 * g + i] = field(v, step_end_of<K2, N>(4 * g + 3) - step_end_of<K2, N>(4 * g + i));
             }
         } else {
 #pragma unroll

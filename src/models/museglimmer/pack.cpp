@@ -249,6 +249,10 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             }
             r.rate_n = n;
             p.has_stq = true;
+            if (name.starts_with("dflash."))
+                p.has_stq_drafter = true;
+            else
+                p.has_stq_trunk = true;
             if (r.type >= 217)
                 has_stq_w18 = true;
             else
@@ -256,6 +260,22 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         }
         r.offset = sec->offset + t.get("offset")->u64();
         p.tensors.emplace(name, std::move(r));
+    }
+    p.drafter_blas = true;
+    if (p.has_stq_drafter && p.geo.draft.layers > 0) {
+        bool all_ctx_stq = true;
+        int n_tmp = 0;
+        for (int j = 0; all_ctx_stq && j < kTaps; ++j) {
+            const TensorRef* t = p.find("dflash.fc." + std::to_string(j) + ".weight");
+            all_ctx_stq = t && stq_pair_type(t->type, n_tmp);
+        }
+        for (int l = 0; all_ctx_stq && l < p.geo.draft.layers; ++l) {
+            const std::string b = "dflash.blk." + std::to_string(l) + ".";
+            const TensorRef* tk = p.find(b + "attn_k.weight");
+            const TensorRef* tv = p.find(b + "attn_v.weight");
+            all_ctx_stq = tk && stq_pair_type(tk->type, n_tmp) && tv && stq_pair_type(tv->type, n_tmp);
+        }
+        p.drafter_blas = !all_ctx_stq;
     }
     if (!text_table(p, err)) {
         err = path + ": " + err;

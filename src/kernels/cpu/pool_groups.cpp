@@ -61,7 +61,14 @@ void ExpertPool::warm_expert(const NativeFmt& f, const uint8_t* blob) {
 }
 
 void ExpertPool::warm_start() {
-    if (n_groups_ > 0) idle_start(&ExpertPool::warm_work, this);
+    if (n_groups_ <= 0) return;
+    bool any = false;
+    for (int g = 0; g < n_groups_; ++g)
+        if (warm_next_[g].load(std::memory_order_relaxed) < (int) warm_[g].size()) {
+            any = true;
+            break;
+        }
+    if (any) idle_start(&ExpertPool::warm_work, this);
 }
 
 // A parked worker's warm work: its group's spans, a claim at a time, one load a cache line, until they run out or the

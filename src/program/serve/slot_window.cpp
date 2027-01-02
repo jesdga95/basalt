@@ -74,8 +74,9 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     const int own = s.own_window(sl.dprob, sl.n_dr);
     const bool is_tree = sl.n_dr > 0 && sl.dprob[0] > 1.5f;
     const bool sampled_req = !(sp.greedy || sp.temperature <= 0.0f);
-    const int policy_w = sampled_req ? bpolicy->window_with_tail(sl.dprob, sl.n_dr_neural, sl.n_dr)
-                                     : bpolicy->window(sl.dprob, sl.n_dr);
+    const int policy_w = w.packed_rows ? w.packed_rows
+                         : sampled_req ? bpolicy->window_with_tail(sl.dprob, sl.n_dr_neural, sl.n_dr)
+                                       : bpolicy->window(sl.dprob, sl.n_dr);
     w.T = std::max(1, std::min(is_tree || w.cost_planned ? sl.n_dr + 1 : own > 0 ? own : w.confident ? sl.n_dr + 1 : policy_w, most));
     w.from_sfx = false;
     w.from_grammar = false;
@@ -86,7 +87,8 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         const int64_t available = std::min<int64_t>(room, sl.max_new - sl.produced);
         const bool greedy = sp.greedy || sp.temperature <= 0.0f;
         const bool constrained = sl.guard && sl.guard->on();
-        const int widest = s.max_lookup_window();
+        const int widest =
+            greedy && !constrained && !sl.script_guard.on ? s.max_greedy_lookup_window() : s.max_lookup_window();
         // sampled or constrained: as wide as this request's own copies have earned, as in the solo loop
         int copy_cap = 0, series_cap = 0;
         if ((!greedy || constrained) && widest > most && available > most) {
@@ -199,7 +201,11 @@ bool Runtime::slot_window_finish(int b, SlotWin& w) {
         }
         w.drafting = r.ok();
     }
-    return slot_window_end(b, w);
+    // Count through the draft read unless this window finishes the slot: BDONE needs its lookups before it prints.
+    if (w.fin != nullptr) stats_lookups_end();
+    if (!slot_window_end(b, w)) return false;
+    if (w.fin == nullptr) stats_lookups_end();
+    return true;
 }
 
 // The window's accepted drafts, grammar, logprobs and tokens; the rows it keeps (w.kept); whether drafts follow (w.want).
@@ -307,6 +313,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
                 if (!r.ok()) why = r.message;
                 return r.ok();
             });
+        if (wgs == WindowGuardStatus::no_scores) return failed(kNoScores);
         if (wgs != WindowGuardStatus::ok) {
             const char* fallback_err = wgs == WindowGuardStatus::script_failed ? "the script filter draw failed"
                                                                                : "the masked draw failed";
@@ -556,12 +563,12 @@ void Runtime::end_slot(int b, const char* fin) {
     if (sl.gate) sl.gate.reset();   // a gate stream that did not finish whole (cancelled): its scored rows are already written
     for (const std::string& l : gaps.take_lines()) basalt::log::raw_text(l);   // the last gap warning lines first
     if (const std::string sum = gaps.take_request_summary(b); !sum.empty()) basalt::log::raw_text(sum);
-    // the request's expert lookups (hits, lookups, offloaded): the windows it ran in, shared ones counted for each slot
+    // The tally includes any decode window at admission. Shared rounds count their lookups for each slot.
     const SlotTally* tl = stats.slot(b);
     const LookupCounts lc = tl != nullptr ? tl->look : LookupCounts{};
     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
     std::printf("BDONE %d %lld %s %.1f %lld %lld %lld %lld %lld %lld %lld\n", b, (long long) sl.produced, fin, ms,
-                (long long) sl.drafts_accepted, (long long) sl.drafts_offered, (long long) sl.windows,
+                (long long) sl.drafts_accepted, (long long) sl.drafts_offered, (long long) (sl.admission_windows + sl.windows),
                 (long long) lc.hits, (long long) lc.lookups, (long long) lc.offloaded, (long long) lc.files);
     if (sl.decode_timing && sl.windows > 0) {
         const auto& timing = *sl.decode_timing;
@@ -588,7 +595,7 @@ void Runtime::end_slot(int b, const char* fin) {
                           sl.sum_prompt.c_str(), (long long) sl.produced, all_ms, all_ms > 0 ? 1000.0 * sl.produced / all_ms : 0.0,
                           (long long) (sl.sum_drafts_accepted + sl.drafts_accepted), (long long) (sl.sum_drafts_offered + sl.drafts_offered),
                           sl.checks.size(), std::strcmp(fin, "cancel") == 0 ? " (cancelled)" : "");
-        log_expert_counts(sl.sum_hits + lc.hits, sl.sum_lookups + lc.lookups, sl.sum_offloaded + lc.offloaded);
+        log_expert_counts(lc.hits, lc.lookups, lc.offloaded);
     }
     const bool was_swapped = sl.swapped;
     // A swapped slot's cells are in RAM already: keep its conversation in the RAM tier so a request ended with `room`
@@ -649,6 +656,7 @@ void Runtime::end_slot(int b, const char* fin) {
         if (!sl.cached) drop_slot(b);
     }
     sl.idle_busy = busy_now();
+    sl.idle_decode_busy = decode_busy_s;
     sl.idle_wall = Clock::now();
     if (sl.guard != nullptr) log_grammar_counts(*sl.guard, sl.grammar_resamples);
     sl.guard.reset();
