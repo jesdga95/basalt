@@ -718,18 +718,22 @@ inline int cpu_prefill_take(const CpuPrefillRates& r, const std::vector<CpuExper
     return best;
 }
 
-/// STQ CPU-share budget constants: the CPU pool of a layer runs beside the layer's routed GPU span (Phase 1/1b/2,
-/// measured between an event recorded at routed_stq entry and one recorded right after the Phase 2 loop, so the
-/// host join is excluded). The take is priced against a fraction of that span: 0.75 keeps the CPU thread well
-/// inside the attention+ffn window the host join has before weighted_sum must be queued (W2 steady chunk: routed
-/// span ~50 ms/layer, attention ~26 ms/layer). Default 0.020 s before any span exists; clamped [0.012, 0.050] s.
+/// STQ CPU-share budget: the CPU pool of a layer runs beside the layer's routed GPU span (Phase 1/1b/2, measured
+/// between an event recorded at routed_stq entry and one recorded right after the Phase 2 loop, so the host join is
+/// excluded). The take is priced against a fraction of a recent measured routed GPU span (EMA): 0.75 keeps the CPU
+/// thread well inside the attention+ffn window the host join has before weighted_sum must be queued. The constants
+/// below are the rule's own: a fixed budget (`fixed_s > 0`) is returned directly, also before any span exists;
+/// otherwise factor x EMA clamped to [min_s, max_s] (0.012 to 0.050 s, 12-50 ms), and 0.020 s before any
+/// span exists.
 inline constexpr double kStqShareBudgetFactor = 0.75;
 inline constexpr double kStqShareBudgetMinS = 0.012;
 inline constexpr double kStqShareBudgetMaxS = 0.050;
 inline constexpr double kStqShareBudgetDefaultS = 0.020;
-inline double stq_cpu_share_budget(double gpu_span_s) {
+inline double stq_cpu_share_budget(double gpu_span_s, double factor = kStqShareBudgetFactor, double min_s = kStqShareBudgetMinS,
+                                   double max_s = kStqShareBudgetMaxS, double fixed_s = 0.0) {
+    if (fixed_s > 0.0) return fixed_s;
     if (!(gpu_span_s > 0.0)) return kStqShareBudgetDefaultS;
-    return std::clamp(kStqShareBudgetFactor * gpu_span_s, kStqShareBudgetMinS, kStqShareBudgetMaxS);
+    return std::clamp(factor * gpu_span_s, min_s, max_s);
 }
 
 /// Prices `take` candidates of `work` (in plan_stq_cpu_share's ascending-rows order): the serial pool makespan of

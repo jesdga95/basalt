@@ -798,6 +798,17 @@ int main() {
         CHECK(stq_cpu_share_budget(0.010) == 0.012);
         CHECK(stq_cpu_share_budget(0.040) == 0.030);
         CHECK(stq_cpu_share_budget(0.200) == 0.050);
+        // The flag-explicit form equals the defaulted rule: factor 0.75, clamp 12-50 ms, no override.
+        CHECK(stq_cpu_share_budget(0.040, 0.75, 12 / 1000.0, 50 / 1000.0, 0.0) == 0.75 * 0.040);
+        CHECK(stq_cpu_share_budget(0.0, 0.75, 12 / 1000.0, 50 / 1000.0, 0.0) == 0.020);
+        // A custom factor scales the derived budget; custom clamps bound it from below and above.
+        CHECK(stq_cpu_share_budget(0.040, 0.5, 12 / 1000.0, 50 / 1000.0, 0.0) == 0.020);
+        CHECK(stq_cpu_share_budget(0.040, 0.5, 25 / 1000.0, 50 / 1000.0, 0.0) == 0.025);
+        CHECK(stq_cpu_share_budget(0.200, 0.75, 12 / 1000.0, 40 / 1000.0, 0.0) == 0.040);
+        // A fixed budget overrides the rule, with or without a span, and is not clamped.
+        CHECK(stq_cpu_share_budget(0.040, 0.75, 0.012, 0.050, 0.030) == 0.030);
+        CHECK(stq_cpu_share_budget(0.0, 0.75, 0.012, 0.050, 0.030) == 0.030);
+        CHECK(stq_cpu_share_budget(0.040, 0.75, 0.012, 0.050, 0.060) == 0.060);
 
         CpuPrefillRates hr;
         hr.link0 = 30e9;
