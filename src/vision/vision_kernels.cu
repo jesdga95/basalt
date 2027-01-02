@@ -145,14 +145,14 @@ __global__ void __launch_bounds__(128) attention_k(const __half* __restrict__ Q,
 #if defined(BASALT_VISION_SM75)
     constexpr int DS = HDP + 8;              // shared-memory row stride (halves), conflict-free
     constexpr int KS = HDP / 16, NT = HD / 8, CH = HDP / 8, OW = H * HD;
-    __shared__ __align__(16) __half sQ[BQ * DS], sK[BK * DS], sV[BK * DS];
-    const int h = blockIdx.y, q0 = q_begin + blockIdx.x * BQ, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    __shared__ __align__(16) __half sQ[attention::BQ * DS], sK[attention::BK * DS], sV[attention::BK * DS];
+    const int h = blockIdx.y, q0 = q_begin + blockIdx.x * attention::BQ, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int gq = lane >> 2, tg = lane & 3;
     const __half* Qh = Q + (size_t) h * n * HDP;
     const __half* Kh = K + (size_t) h * n * HDP;
     const __half* Vh = V + (size_t) h * n * HDP;
     const uint4 zero4 = make_uint4(0, 0, 0, 0);
-    for (int i = tid; i < BQ * CH; i += 128) {
+    for (int i = tid; i < attention::BQ * CH; i += 128) {
         const int r = i / CH, c = i % CH;
         *reinterpret_cast<uint4*>(&sQ[r * DS + c * 8]) =
             q0 + r < q_end ? *reinterpret_cast<const uint4*>(Qh + (size_t) (q0 + r) * HDP + c * 8) : zero4;
@@ -172,9 +172,9 @@ __global__ void __launch_bounds__(128) attention_k(const __half* __restrict__ Q,
     for (int i = 0; i < NT; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
     float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f;
 
-    for (int k0 = 0; k0 < n; k0 += BK) {
+    for (int k0 = 0; k0 < n; k0 += attention::BK) {
         __syncthreads();
-        for (int i = tid; i < BK * CH; i += 128) {
+        for (int i = tid; i < attention::BK * CH; i += 128) {
             const int r = i / CH, c = i % CH;
             const bool ok = k0 + r < n;
             *reinterpret_cast<uint4*>(&sK[r * DS + c * 8]) = ok ? *reinterpret_cast<const uint4*>(Kh + (size_t) (k0 + r) * HDP + c * 8) : zero4;
