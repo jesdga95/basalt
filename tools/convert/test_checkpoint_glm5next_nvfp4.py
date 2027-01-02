@@ -206,6 +206,22 @@ class Glm5NextNvfp4CheckpointTest(unittest.TestCase):
                 out[f"{p}{key}"] = (shard, 0, *value)
         return out
 
+    def test_expert_only_conversion_rejects_ignored_options(self):
+        with tempfile.TemporaryDirectory() as td:
+            build_exl3(self.base, Path(td))
+            for source, args in (("--checkpoint", ["--dense-q8-0"]), ("--exl3", ["--dense-q8-0"]),
+                                 ("--checkpoint", ["--mtp-dense", str(self.base)]),
+                                 ("--checkpoint", ["--stream-shards"]), ("--exl3", ["--ngram-from-base"])):
+                with self.subTest(source=source, option=args[0]):
+                    ck = self.ck if source == "--checkpoint" else Path(td) / "exl3"
+                    out = Path(td) / f"{source}{args[0]}.basalt"
+                    ran = subprocess.run([sys.executable, str(HERE / "convert.py"), "--sections-from", str(self.base),
+                                          source, str(ck), *args, "--out", str(out)], cwd=ROOT,
+                                         capture_output=True, text=True)
+                    self.assertNotEqual(ran.returncode, 0)
+                    self.assertIn(args[0], ran.stderr)
+                    self.assertFalse(out.exists())
+
     def test_documented_command_line_writes_the_pack(self):
         self.assertEqual(self.ran.returncode, 0, self.ran.stderr[-800:])
         self.assertIsNotNone(self.new, "no output pack")
