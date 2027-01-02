@@ -548,7 +548,9 @@ int bench_report(const Options& o, const std::vector<std::string>& args, std::ma
                 j.key("drafted"); j.integer(r.d.offered);
                 j.key("accepted"); j.integer(r.d.accepted);
                 j.key("acceptance_pct"); j.num(r.d.offered > 0 ? 100.0 * (double) r.d.accepted / (double) r.d.offered : 0.0);
-                j.key("tokens_per_pass"); j.num(r.d.generated > r.d.accepted ? (double) r.d.generated / (double) (r.d.generated - r.d.accepted) : 0.0);
+                // EOS or a length limit can cut emission short after the drafts have been counted.
+                const bool have_pass_count = r.win.present || r.d.generated > r.d.accepted;
+                j.key("tokens_per_pass"); j.num(have_pass_count ? (double) r.d.generated / window_count(r) : 0.0);
                 j.key("mean_draft_len"); j.num(r.d.offered > 0 ? (double) r.d.offered / window_count(r) : 0.0);
                 j.key("finish"); j.str(r.d.finish);
                 j.key("hit_pct"); j.num(r.d.lookups > 0 ? 100.0 * (double) r.d.hits / (double) r.d.lookups : 0.0);
