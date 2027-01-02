@@ -1,0 +1,38 @@
+{
+  "submitter": "puiul",
+  "date": "2026-12-26",
+  "commit": "14a54d7236",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "RTX 5080",
+      "vram_gib": 16,
+      "power_w": 360,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 28.3,
+      "sm_mhz": 2902,
+      "mem_mhz": 14801
+    }
+  ],
+  "ram_gib": 504,
+  "cpu": "AMD EPYC 7663, 48 cores",
+  "ram_gbps": 154.0,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 7503.0,
+  "prefill_64k_tps": 10862.5,
+  "decode_tps": 549.8,
+  "decode_conv_tps": 218.0,
+  "decode_struct_tps": 1012.8,
+  "decode_prose_tps": 228.3,
+  "accept_conv_pct": 49.6,
+  "accept_struct_pct": 97.6,
+  "accept_prose_pct": 52.0,
+  "draft_len_conv": 1.8,
+  "draft_len_struct": 16.7,
+  "draft_len_prose": 1.5,
+  "engine_args": "--gpu 0 --max-context 59375 --kv int8"
+}

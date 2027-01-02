@@ -234,12 +234,17 @@ void PrefillFfnImpl::plan_peer() {
 // Brings the experts only the file holds, in the order the products take them, a ring's worth ahead of them into
 // the pinned ring. Piece `seq` of that order sits in ring slot seq % ring_pieces_; a slot is read again once the copy
 // out of it is done. The card's layers, in its order: l is the tier's index too.
-bool PrefillFfnImpl::start_ahead() {
+bool PrefillFfnImpl::start_single_ahead() {
     // A wide solo read in a batch can cross kAheadPairs. With spill, stage only routed experts
     // instead of reading the entire file tier, including groups that receive no tokens.
     if (m_.sessions() > 1 && m_.cards() == 1 && !tier_->peer() && tier_->spill().experts > 0 &&
         !m_.tiers().reproducible)
         return false;
+    return start_ahead();
+}
+
+// The dual-chunk path requires the ring for both chunks, even when only one card spills.
+bool PrefillFfnImpl::start_ahead() {
     const int nl = run_layers_;
     plan_peer();
     pf_idx_.assign((size_t) nl, std::vector<int32_t>((size_t) g_.n_expert, -1));
@@ -664,9 +669,17 @@ cudaError_t PrefillFfnImpl::stop_prefetch() {
     return recorded;
 }
 
+platform::FileCache PrefillFfnImpl::prompt_cache() const {
+    return tier_ ? tier_->prompt_cache() : platform::FileCache::Bypass;
+}
+
+bool PrefillFfnImpl::open_reads(core::FileReads& reads, std::string& err) {
+    return reads.is_open() || reads.open(m_.pack().experts_range.path, m_.experts_fd(), err, prompt_cache());
+}
+
 // The long-chunk reader owns the ring until stop_prefetch() joins its thread.
 bool PrefillFfnImpl::read_blobs(const std::vector<core::FileReads::Blob>& blobs, std::string& err) {
-    auto* reader = blob_reads_.open(m_.pack().experts_range.path, m_.experts_fd(), err);
+    auto* reader = blob_reads_.open(m_.pack().experts_range.path, m_.experts_fd(), err, prompt_cache());
     if (!reader) return false;
     reader->start(blobs);
     return reader->wait(err);
@@ -708,7 +721,7 @@ bool PrefillFfnImpl::prime_iq_files(int il, int rows, std::string& err) {
     prefillp::prime_iq_experts(rows, stage.places, recent_[(size_t) tl], g_.n_expert,
                                [&](int r) { return tier_->ranked(tl, r); }, issue);
     return blob_reads_.prime(il, m_.pack().experts_range.path, m_.experts_fd(), reads,
-                             [this](std::string& e) { return wait_file_copies(e); }, err);
+                             [this](std::string& e) { return wait_file_copies(e); }, err, prompt_cache());
 }
 
 bool PrefillFfnImpl::wait_file_copies(std::string& err) {
@@ -727,7 +740,7 @@ bool PrefillFfnImpl::start_files(LayerFiles& files, int tl, std::string& err) {
                                             platform::DirectFile::alignment());
     files.data = host.ring ? host.ring : host.stage[0];
     files.stride = stage.stride;
-    files.reader = blob_reads_.open(m_.pack().experts_range.path, m_.experts_fd(), err);
+    files.reader = blob_reads_.open(m_.pack().experts_range.path, m_.experts_fd(), err, prompt_cache());
     if (!files.reader || !files.reader->wait(err) || !wait_file_copies(err)) return false;
     files.first = files.end;
     files.end = std::min({files.experts.size(), files.first + stage.places, files.first + file_ready_.size()});

@@ -6,6 +6,7 @@
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/expert_source.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/ram_load.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
@@ -96,7 +97,14 @@ int run() {
     // planned, the copy holds no pinned or locked page: it takes its RAM as the pass reads into it, and is pinned after
     LoadPlan reads;
     // Back one prompt-loan slot in RAM as well. Its separate file read must count even though the GPU copy is filled.
+    const uint64_t bound = src.pinned_complement_bound(cache, cache.slots() - 1, 0, 0);
+    const uint64_t no_loan = src.pinned_complement_bound(cache, -1, 0, 0);
+    require(bound - no_loan >= blob, "the bound includes the registered prompt copy");
+    require(src.pinned_complement_bound(cache, -1, 1, 0) == no_loan + 8 * (bound - no_loan),
+            "swap places use the same page stride and eight-place minimum as the cache");
     require(src.plan_cache_complement(reads, cache, err, true, {}, cache.slots() - 1, 0), err);
+    require(bound == src.resident_bytes() && basalt::core::ram_padded(bound) >= src.pin_pending(),
+            "the pre-deal bound covers the registered arena before any peer takes experts");
     require(src.resident_lent_slots() == 1, "one prompt-loan slot is backed in RAM");
     require(reads.counted() == (uint64_t) (layers * (experts - held) + 1) * blob,
             "the bar counts every expert the complement reads, including the prompt-loan copy");

@@ -1,7 +1,8 @@
 // src/core/elastic_array.cpp - see elastic_array.hpp.
 #include "basalt/core/elastic_array.hpp"
 
-#include "basalt/core/device.hpp"
+#include "basalt/core/cuda_error.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/vmm.hpp"
 
@@ -39,13 +40,13 @@ bool clear_extent(void* data, uint64_t bytes, bool& idle, cudaStream_t stream = 
 
 bool check_keep_free(uint64_t fresh_bytes, uint64_t keep_free, std::string& err) {
     if (keep_free == 0 || fresh_bytes == 0) return true;
-    uint64_t free_b = 0, total_b = 0;
-    std::string why;
-    if (!device_memory(-1, free_b, total_b, why)) {
-        err = "cannot read the free device memory: " + why;
+    size_t avail = 0;
+    if (const cudaError_t e = gpu_mem_info_after_reserve(keep_free, &avail, nullptr); e != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "cannot read the free device memory: " + cuda_error_text(e);
         return false;
     }
-    if (keep_free > free_b || fresh_bytes > free_b - keep_free) {
+    if (fresh_bytes > avail) {
         err = "the VRAM reserve of " + std::to_string(keep_free >> 20) + " MiB stays free";
         return false;
     }

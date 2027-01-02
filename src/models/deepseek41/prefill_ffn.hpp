@@ -77,6 +77,10 @@ public:
     /// The running chunk ends early: the tokens each of its layers takes from the next one on. No layer past them is read
     /// ahead any more. Between two layers only.
     virtual void shorten(const std::vector<int>& tokens) = 0;
+    /// A prompt starts: what the last one's chunks routed says nothing about this one's (the copies ahead pick by it).
+    virtual void forget_rows() {}
+    /// Gives the copy-ahead buffer back to the card; the workspace reads on without copies ahead. False: it held none.
+    virtual bool drop_ahead() { return false; }
     /// The shared expert over T tokens.
     virtual bool shared(int layer, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;
     /// Attaches an optional temporary split-mode PeerShare borrowing the idle partner GPU during --gpu-mode split
