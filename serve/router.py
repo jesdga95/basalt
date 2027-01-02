@@ -820,7 +820,7 @@ class Router(RouterQueue, RouterStatus):
     def stop_telemetry(self) -> None:
         sampler = getattr(self.shared, "telemetry", None)
         if sampler is not None:
-            sampler.stop()
+            sampler.stop(wait=True)
 
     def _start_worker(self) -> None:
         if self.worker is None:
