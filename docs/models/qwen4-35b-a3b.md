@@ -302,3 +302,9 @@ To check long-context extraction on a running server, run
 The synthetic bulletins ask for article numbers and approved amounts in English and Brazilian Portuguese.
 Leave room for chat formatting and 240 generated tokens above each target. To compare KV formats, keep the pack,
 expert placement and `--seed` fixed. Match prompt hashes and lengths, then check JSON format errors separately from wrong values.
+
+## Two Turing cards (TP2)
+
+A separate opt-in executable, `bin/basalt-tp2`, runs this model tensor-parallel across two `sm_75` cards (for example
+2x RTX 2080 Ti 22 GB) over NVLink/CUDA P2P, with the sm_75 kernels and MTP v2 from Strata's sFNX split engine.  It
+uses the split-native GGUF and MTP runtime files rather than a `.basalt` pack: [guide](qwen4-35b-a3b-tp2.md).

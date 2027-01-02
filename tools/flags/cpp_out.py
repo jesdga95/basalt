@@ -23,7 +23,8 @@ def identifier(key: str) -> str:
 
 
 def mask(names: list[str], models: list[str]) -> str:
-    return f"0x{sum(1 << models.index(m) for m in names):x}"
+    # This fork ships only some of upstream's models: names it does not build have no bit in this list.
+    return f"0x{sum(1 << models.index(m) for m in names if m in models):x}"
 
 
 def flag_rows(table: dict, models: list[str], sections: dict[str, bytes]) -> str:

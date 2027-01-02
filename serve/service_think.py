@@ -1,9 +1,50 @@
 """The thinking of a reply: the loop watch, a pass's sampling, the cap a text prompt settles and the close that ends it."""
 from __future__ import annotations
 
+import collections
+import re
+
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
 from serve.prompt import CTX_SLACK, overflow_error
 from serve.service_core import WRAP_SOFT_MAX, pass_effective
+
+
+def at_text_boundary(parser, detok) -> bool:
+    """A pass can end between complete characters and tags. A parser must keep trimmable gaps out of buf."""
+    return not parser.buf and not detok.pending()
+
+
+def can_close_thinking(parser, detok) -> bool:
+    return parser.state == "reasoning" and at_text_boundary(parser, detok)
+
+
+LOOP_CHECK_EVERY = 256          # reasoning tokens between repeated-passage checks
+LOOP_TEXT_WIDTH = 12            # words in a repeated passage
+LOOP_TEXT_WINDOW = 2000         # the share of the latest reasoning words the coverage is taken over
+LOOP_TEXT_HISTORY_WORDS = 30000  # how far back the passages are counted
+LOOP_TEXT_TAIL_CHARS = 2048
+LOOP_TEXT_TAIL_PERIOD = 64
+
+
+def reasoning_repeat_coverage(text: str) -> float:
+    """The share of the latest reasoning words inside 12-word passages seen at least three times.
+
+    A periodic tail catches a single repeated long word (a digit run has no word break).  The literal
+    view is intentional: a recomputation loop whose numbers change needs a different view."""
+    tail = text[-LOOP_TEXT_TAIL_CHARS:].lower()
+    if len(tail) == LOOP_TEXT_TAIL_CHARS and any(
+            tail[p:] == tail[:-p] for p in range(1, LOOP_TEXT_TAIL_PERIOD + 1)):
+        return 1.0
+    words = re.findall(r"\w+|[^\w\s]", text.lower())[-LOOP_TEXT_HISTORY_WORDS:]
+    if len(words) < LOOP_TEXT_WINDOW:
+        return 0.0
+    grams = [tuple(words[i:i + LOOP_TEXT_WIDTH]) for i in range(len(words) - LOOP_TEXT_WIDTH + 1)]
+    counts = collections.Counter(grams)
+    covered = set()
+    for i in range(len(words) - LOOP_TEXT_WINDOW, len(grams)):
+        if counts[grams[i]] >= 3:
+            covered.update(range(i, i + LOOP_TEXT_WIDTH))
+    return len(covered) / LOOP_TEXT_WINDOW
 
 
 def at_text_boundary(parser, detok) -> bool:
@@ -140,7 +181,7 @@ class ServiceThink:
         return max_new, cap, budget, budget_ready
 
     def _continuation(self, *, ended_thinking, wrap, resumed, quoted, force, room_left, parser, tail, n, thought,
-                      thinking_n, looped, asked, reopened, loop_reason, run_n, marker, answer_lead=None):
+                      thinking_n, looped, passage_loop, asked, reopened, loop_reason, run_n, marker, answer_lead=None):
         """The token ids a pass that stopped early goes on with: the thinking closed (the turn ended in it, the budget
         or a loop or answer now wrapped it up), nothing (the pass stopped at a split tag or character), a quoted
         marker, or the forced call's opening. The next prompt extends this one, so the engine keeps its prefix.
@@ -160,7 +201,7 @@ class ServiceThink:
                 return extra, close_n, force, "stop"
             print("[server] the model ended while thinking, closing it for an answer", flush=True)
         elif wrap:
-            close = self.dialect.reasoning_close if looped or asked else \
+            close = self.dialect.reasoning_close if (looped or asked) and not passage_loop else \
                 (self.wrap_up_text() or self.dialect.reasoning_close)
 
             def closing(text):

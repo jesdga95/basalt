@@ -89,11 +89,20 @@ function heroChart(el, a, color, fill, shown) {
 
 /* ---- Speed: each figure is a number and one 60 s chart. Best, the cache, the last prompt and the prefix hit are in the number's
    tooltip and in Requests; the per-slot lines are in Slots ---- */
+/* hero hold: each hero number's last live figure, kept for 3 s. A handover frame (reading→decoding, or the moment a done
+   line lands) can carry no live figure while the newest finished request is still an older one — the number snaps back and
+   jumps when the new data arrives. While a request is in flight, show the held value through that gap instead. */
+const HERO_HOLD = { dec: null, decAt: 0, pre: null, preAt: 0 };
 function drawHero(live, hist, reqs, best, slots, total) {
   const generating = live.state === "generating", reading = live.state === "reading";
+  const act = slots.filter(x => x.is_processing).length;   // up here: the holds below need to know whether a request is in flight
+  const nowMs = Date.now(), inflight = act > 0 || generating || reading;
   // the live rate while generating, else the newest finished request's that has one
   const r = reqs[0], rd = reqs.find(x => num(x.decode_tok_s)), last = rd ? rd.decode_tok_s : null;
-  const liveDec = generating && num(live.tok_s), dec = liveDec ? live.tok_s : last;
+  const decNow = generating && num(live.tok_s);
+  if (decNow) { HERO_HOLD.dec = live.tok_s; HERO_HOLD.decAt = nowMs; }
+  const liveDec = decNow || (inflight && HERO_HOLD.dec != null && nowMs - HERO_HOLD.decAt < 3000);
+  const dec = decNow ? live.tok_s : liveDec ? HERO_HOLD.dec : last;
   // the live figure is the last 2 s summed over the pool, the idle one a single request's own rate: the qualifiers say which
   html($("#dec-k"), `${esc(BTI18N.t('hero.decode'))}${!liveDec && last != null ? `<span>${esc(BTI18N.t('hero.decodeLastRequest'))}</span>` : liveDec ? `${total > 1 ? `<span>${esc(BTI18N.t('hero.allSlots'))}</span>` : ""}<span>${esc(BTI18N.t('hero.last2s'))}</span>` : ""}`);
   fig($("#dec-v"), num(dec) ? dec.toFixed(1) : null, "tok/s");
@@ -102,7 +111,6 @@ function drawHero(live, hist, reqs, best, slots, total) {
   heroChart($("#dec-chart"), tail(hist.tok_s), liveDec ? "var(--accent)" : "var(--fg-2)", liveDec ? "rgba(255,122,61,.14)" : "rgba(154,164,173,.08)", dec);
   hoverChart($("#dec-chart"), tail(hist.tok_s));
   const bd = best.decode, bp = bestRead(best, reqs), conv = M.conversation;
-  const act = slots.filter(x => x.is_processing).length;
   text($("#dec-sub"), total > 1 ? act ? BTI18N.t('hero.slotsBusy', { total, active: act }) : BTI18N.t('hero.slotsIdle', { total }) : act ? BTI18N.t('hero.oneSlotBusy') : BTI18N.t('hero.oneSlotIdle'));
   title($("#dec-v"), [bd ? BTI18N.t('hero.bestDecodeTitle', { rate: fmt(bd.tok_s, 1), id: bd.id, tokens: fmt(bd.output_tokens), time: clock(bd.time * 1000) }) : "",
     cached(conv, live) ? BTI18N.t('hero.chatCachedLine', { n: conv.parked, gib: gib(conv.bytes) }) : ""].filter(Boolean).join("\n"));
@@ -110,8 +118,22 @@ function drawHero(live, hist, reqs, best, slots, total) {
   // the live read rate while reading, else the newest finished request's that really read its prompt (a follow-up that read a
   // few tokens past its cache has no meaningful rate)
   const rp = reqs.find(realRead), lastPre = rp ? readRate(rp) : null;
-  const livePre = reading && num(live.prefill_tok_s_mean) && live.prefill_tok_s_mean > 0;
-  const pre = livePre ? live.prefill_tok_s_mean : lastPre;
+  // any slot row in prefill counts as reading: run_state folds parallel requests into one state, and another
+  // slot decoding would mask the reader (the PP mean is engine-level and tracks whoever reads now). A SUBSTANTIVE
+  // reader brings at least SUBSTANTIVE_READ new tokens: a session continuation that re-reads a few hundred tokens
+  // past its cache (~2.5k t/s bursts) must not displace the round's figure -- idle keeps the previous round's value
+  const SUBSTANTIVE_READ = 5000;
+  const preReading = reading || slots.some(x => x.is_processing && x.state === "prefill");
+  const bigReader = slots.some(x => x.is_processing && x.state === "prefill"
+    && (x.prompt_tokens || 0) - (x.reused || 0) >= SUBSTANTIVE_READ);
+  const preNow = preReading && num(live.prefill_tok_s_mean) && live.prefill_tok_s_mean > 0;
+  // the hold lasts until the next substantive read replaces it, so decoding and idle keep the round's own figure;
+  // with nothing held yet a small read still boots the number instead of leaving it blank
+  const preSig = preNow && (bigReader || HERO_HOLD.pre == null);
+  if (preSig) { HERO_HOLD.pre = live.prefill_tok_s_mean; HERO_HOLD.preAt = nowMs; }
+  // the 3 s bridge still covers a read→decoding handover frame while requests are in flight
+  const livePre = preSig || (inflight && HERO_HOLD.pre != null && nowMs - HERO_HOLD.preAt < 3000);
+  const pre = preSig ? live.prefill_tok_s_mean : HERO_HOLD.pre != null ? HERO_HOLD.pre : lastPre;
   html($("#pre-k"), `${esc(BTI18N.t('hero.prefill'))}${!livePre && lastPre != null ? `<span>${rp === reqs[0] ? esc(BTI18N.t('hero.prefillLastRequest')) : esc(BTI18N.t('hero.lastRead'))}</span>` : ""}`);
   fig($("#pre-v"), num(pre) ? fmt(pre) : null, "tok/s");
   $("#pre-v").classList.toggle("idle", !livePre);
@@ -147,10 +169,10 @@ const onKey = e => {
 $("#ticker").addEventListener("click", () => setTab("logs"));
 function drawTabs(live, reqs, slots, total, G) {
   const n = live.queued || 0, active = slots.filter(s => s.is_processing).length;
-  // while a slot runs, busy over all; otherwise the slot count, in grey
+  // the slot badge is always present — 0/N when idle — so the tab width never changes and the page never jumps
   const T = [["req", BTI18N.t('tabs.requests'), n ? BTI18N.t('tabs.queuedBadge', { n }) : reqs.length ? String(reqs.length) : "", n ? "hot" : ""],
     ["stats", BTI18N.t('tabs.stats'), "", ""],
-    ["slots", BTI18N.t('tabs.slots'), active ? (total > 1 ? BTI18N.t('tabs.activeOf', { active, total }) : BTI18N.t('tabs.oneActive')) : total > 1 ? "" : BTI18N.t('tabs.oneSlot'), active ? "hot" : ""],
+    ["slots", BTI18N.t('tabs.slots'), total > 1 ? BTI18N.t('tabs.activeOf', { active, total }) : BTI18N.t(active ? 'tabs.oneActive' : 'tabs.oneSlot'), active ? "hot keep" : "keep"],
     ["hw", BTI18N.t('tabs.hardware'), G.length ? BTI18N.t(G.length === 1 ? 'tabs.gpuOne' : 'tabs.gpus', { n: G.length }) : "", ""],
     ["logs", BTI18N.t('tabs.logs'), warnCount ? BTI18N.t('tabs.warnBadge', { n: warnCount }) : logCount ? fmt(logCount) : "", warnCount ? "warn" : ""]];
   html($("#tabs"), T.map(t => `<button type="button" role="tab" data-t="${t[0]}" aria-selected="${t[0] === tab}">`
@@ -390,7 +412,7 @@ function draw() {
   // only the open pane is drawn; the others are drawn when opened
   if (tab === "req") drawReq(live, listed, total);
   else if (tab === "stats") drawStats(live, reqs);
-  else if (tab === "slots") drawSlots(slots, slots.map(s => tail((hist.slot_tok_s || [])[s.id])), reqs, total, pool, M.replicas || []);
+  else if (tab === "slots") drawSlots(slots, slots.map(s => tail((hist.slot_tok_s || [])[s.id])), reqs, total, pool, M.replicas || [], eng);
   else if (tab === "hw") drawHw(M.hardware || {}, M.hardware_static || {}, hist, eng);
 }
 

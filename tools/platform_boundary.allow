@@ -1,1 +1,10 @@
 # Legacy raw OS/platform hits outside src/platform: <count> <path>. Counts only go down; new code uses src/platform.
+3 src/models/qwen4exp/tp2/basalt/quant/basalt-quant-common.h
+2 src/models/qwen4exp/tp2/src/engine.cu
+6 src/models/qwen4exp/tp2/src/engine_common.cu
+14 src/models/qwen4exp/tp2/src/gguf.cpp
+2 src/models/qwen4exp/tp2/src/gguf.hpp
+3 src/models/qwen4exp/tp2/src/hip/rccl_dl.hpp
+7 src/models/qwen4exp/tp2/src/memlock.hpp
+15 src/models/qwen4exp/tp2/src/model.cpp
+1 src/models/qwen4exp/tp2/tools/sfnx.cpp

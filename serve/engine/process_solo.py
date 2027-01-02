@@ -42,6 +42,10 @@ class EngineSolo:
         its prompt, and taken back should the KV pool send it back to wait; a later pass keeps the first one."""
         self.net_read = None
         if isinstance(embeddings, MediaFile):
+            if getattr(self, "info", {}).get("engine") in ("glimmer-tp2", "sfnx"):
+                yield from self._generate_once(ids, max_new, sampling, cancel, embeddings.sve_path(), session,
+                                               stop_soon, pin_session, stamps)
+                return
             yield from self._generate_media(ids, max_new, sampling, cancel, embeddings, session, stop_soon, pin_session,
                                             stamps)
             return

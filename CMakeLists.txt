@@ -34,6 +34,8 @@ option(WERROR "Treat compiler warnings as errors" OFF)
 # allows a non-Blackwell card to serve as the expert tier, but adds build time.
 option(PEER_ADA "Compile peer kernels for sm_89 (Ada) in addition to sm_120" OFF)
 option(PEER_AMPERE "Compile peer kernels for sm_86 and sm_80 (Ampere) in addition to sm_120" OFF)
+option(BASALT_TP2 "Build the Turing (sm_75) two-card tensor-parallel engine for Qwen4-35B-A3B" OFF)
+option(BASALT_MUSEGLIMMER_TP2 "Build the Turing (sm_75) two-card TP2 engine that serves Muse-Glimmer 1.5 .basalt packs" OFF)
 option(BASALT_NVTX "NVTX ranges and marks in domain basalt (header-only, no cost without a tool attached)" ON)
 # Test-only failure injection in the async loan return (env BASALT_TEST_LOAN_FAIL_BATCH); off in shipped builds.
 option(BASALT_TEST_INJECTION "Compile the loan-return failure-injection test hook" OFF)
@@ -187,6 +189,11 @@ include(${CMAKE_CURRENT_LIST_DIR}/cmake/tests_host.cmake)
 endif()
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/cpu_prefill_libs.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/tests_prefill_cpu.cmake)
+
+# The Muse-Glimmer TP2 engine: a standalone target beside the Qwen4 one, sharing the TP2 grammar library.
+if(BASALT_MUSEGLIMMER_TP2)
+  add_subdirectory(src/models/museglimmer)
+endif()
 # Sources compiled together, and the standard library as one precompiled header: after every target.
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/batches.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/precompiled_header.cmake)

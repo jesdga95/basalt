@@ -117,6 +117,7 @@ Command line `--name`; the Where column says which config block takes it.
 | `reasoning-budget-tokens` | entry or engine | integer | `0` | Thinking budget for requests that name none. A request's own value wins. |
 | `reasoning-wrap-up` | entry or engine | `model` or `bare` | `model` | At the thinking budget, `bare` writes only the closing marker. `model` adds the model's wrap-up sentence if available and it fits. See [sampling](sampling.md#thinking). |
 | `thinking-loop-tokens` | entry or engine | integer | `256` | End thinking when one token repeats this many times in a row, or a passage of up to 64 tokens repeats word for word over this many tokens, at least 8 times; `0` turns it off. |
+| `thinking-loop-coverage` | entry or engine | number, 0 to 1 | `0` | End thinking when 12-word passages seen at least three times cover this share of the last 2,000 words of reasoning; `0` turns it off. |
 | `thinking-max-codeblocks` | entry or engine | integer | `0` | End thinking once it completes this many fenced code blocks (` ``` `); `0` turns it off (e.g. `6` to `8`). |
 | `answer-room` | entry or engine | `auto` or integer | `auto` | Output tokens kept for closing the thinking and the answer: `auto`, or a fixed number (`0`: none). See [sampling](sampling.md#thinking). |
 | `config` | command line | path | none | The config file. Command line only. |

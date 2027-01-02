@@ -201,7 +201,7 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; width: 100
 /* ---------- the hero: decode | prefill | experts. Two focal points: the decode number and the expert map ---------- */
 /* the hero takes the height the panel leaves, and scales with the window: figures, gaps, charts and the expert map */
 .hero { --fs-hero: clamp(56px, min(calc(7.5 * var(--vh)), calc(5.2 * var(--vw))), 128px); --hgap: clamp(16px, calc(2.4 * var(--vh)), 34px);
-        flex: 1 0 auto; display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) minmax(380px, 30%); grid-template-rows: auto auto minmax(0, 1fr);
+        flex: none; display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) minmax(380px, 30%); grid-template-rows: auto auto minmax(0, 1fr);
         column-gap: clamp(48px, calc(4.5 * var(--vw)), 96px); padding: clamp(24px, calc(3.2 * var(--vh)), 48px) 0 clamp(20px, calc(2.8 * var(--vh)), 40px); }
 /* the three columns share three rows (title, figures, chart or map): titles start level, the figure blocks end level, the charts and
    the map start level */
@@ -217,7 +217,7 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; width: 100
 .v.big, .v.mid { margin-top: calc(var(--hgap) * .6); font-size: var(--fs-hero); line-height: .9; letter-spacing: -.045em; }
 .v.idle { color: var(--fg); }
 .ch { position: relative; height: 52px; margin-top: 18px; }
-.ch.big { height: auto; min-height: 140px; margin-top: var(--hgap); }
+.ch.big { height: 120px; margin-top: var(--hgap); }
 .ch svg { position: absolute; left: 0; top: 0; width: calc(100% - 34px); height: 100%; overflow: visible; }
 .ch.big { touch-action: pan-y; }
 .ch .hv { position: absolute; top: 0; bottom: 0; width: 0; pointer-events: none; }
@@ -229,7 +229,7 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; width: 100
 .ch .tk { position: absolute; right: 0; top: 0; font: var(--fs-meta)/1 var(--font-mono); color: var(--fg-3); }
 .bar4 { grid-column: 1 / -1; height: 4px; border-radius: 2px; background: var(--basalt-800); overflow: hidden; }
 .bar4 i { display: block; height: 100%; border-radius: 2px; background: var(--fg-2); transition: width .6s ease; }
-.map { position: relative; flex: 1; min-height: 160px; margin-top: var(--hgap); }
+.map { position: relative; flex: 1; min-height: 0; max-height: 110px; margin-top: var(--hgap); }
 .map svg { position: absolute; inset: 0; display: block; }
 .map canvas.act { position: absolute; inset: 0; width: 100%; height: 100%; display: block; pointer-events: none; }
 .map polygon { fill-opacity: .3; stroke: transparent; stroke-width: 1.2; }
@@ -260,7 +260,7 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; width: 100
 .sw.ram::before { background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 9 10'%3E%3Cpolygon points='4.5,.6 8.4,2.8 8.4,7.2 4.5,9.4 .6,7.2 .6,2.8' fill='%2312161A' stroke='%23A4AEB8' stroke-width='1.1'/%3E%3C/svg%3E"); clip-path: none; }
 
 /* ---------- the panel: tabs over a fixed-height body; its tables and the log scroll inside it ---------- */
-.panel { flex: none; height: clamp(360px, calc(40 * var(--vh)), 520px); display: flex; flex-direction: column; }   /* one height for every tab and state, capped: the hero takes the rest */
+.panel { flex: 1 1 auto; height: clamp(360px, calc(40 * var(--vh)), 520px); display: flex; flex-direction: column; }   /* one height for every tab and state, capped: the hero takes the rest */
 .tabs { flex: none; display: flex; align-items: center; gap: 12px; border-bottom: 1px solid var(--line); }
 #tabs { display: flex; gap: 2px; }
 .tabs button[data-t] { position: relative; display: flex; align-items: baseline; gap: 8px; padding: 13px 14px 12px; font: 500 var(--fs-ui)/1 var(--font-sans); color: var(--fg-2); white-space: nowrap; transition: color .15s; }
@@ -389,7 +389,7 @@ tr.live td { color: var(--accent); }
 
 /* Slot cards (1 to 4 slots): each section is heading, headline figure, its graphic right under it, then its rows. One strip
    spans the card's bottom: the slot's decode rate over 60 s, with tokens accepted per window as faint ticks. */
-.scards { height: 100%; max-height: 520px; display: grid; gap: 16px 48px; }   /* the cards stop growing; a taller panel is empty space under them */
+.scards { height: 100%; display: grid; gap: 16px 48px; }   /* the cards stop growing; a taller panel is empty space under them */
 .scards.n2 { grid-template-columns: 1fr 1fr; }
 .scards.n3, .scards.n4 { max-height: 360px; grid-template-columns: 1fr 1fr; grid-template-rows: repeat(2, minmax(0, 1fr)); row-gap: 22px; }
 .scard { min-height: 0; display: flex; flex-direction: column; }
@@ -449,7 +449,7 @@ tr.live td { color: var(--accent); }
 .scard.half .kv.sm dt { overflow: hidden; text-overflow: ellipsis; }
 .pos { display: flex; align-items: flex-end; gap: 4px; height: 100%; }
 .pos i { flex: 1; min-height: 1px; background: var(--fg-3); border-radius: 2px 2px 0 0; transition: height .6s ease; }
-.strip { flex: 1 1 0; min-height: 30px; max-height: 150px; overflow: hidden; display: flex; flex-direction: column; margin-top: 12px; padding-top: 8px; border-top: 1px solid var(--line-soft); }
+.strip { flex: 1 1 0; min-height: 30px; max-height: 240px; overflow: hidden; display: flex; flex-direction: column; margin-top: 12px; padding-top: 8px; border-top: 1px solid var(--line-soft); }
 .strip .sh { flex: none; display: flex; justify-content: space-between; font: 400 var(--fs-meta)/1.3 var(--font-sans); color: var(--fg-3); }
 .strip .sc { position: relative; flex: 1; min-height: 0; margin-top: 6px; }
 .strip .sc svg { position: absolute; left: 0; top: 0; width: 100%; height: 100%; overflow: visible; }
@@ -571,7 +571,7 @@ a.tot { color: inherit; text-decoration: none; }
   .hero { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 0 56px; }
   .col.exp { grid-column: 1 / -1; grid-row: 4; margin-top: 80px; display: flex; flex-direction: column; }
   .col.exp .hd { align-self: stretch; }
-  .map { flex: none; height: 240px; }
+  .map { flex: none; height: 240px; max-height: 140px; }
   .none { grid-column: 1 / -1; }
   .rq { grid-template-columns: minmax(0, 1fr); gap: 32px; height: auto; }
   .pane#p-req { overflow: auto; }
@@ -613,7 +613,7 @@ a.tot { color: inherit; text-decoration: none; }
   .tabs button[data-t] { padding: 13px 8px 12px; gap: 5px; }
   #tabs button:first-child { margin-left: -8px; }
   .tabs button[data-t]::after { left: 8px; right: 8px; }
-  .tabs em:not(.hot):not(.warn) { display: none; }
+  .tabs em:not(.hot):not(.warn):not(.keep) { display: none; }   /* the slot badge stays: 0/N when idle, so the tab never changes width */
   .rq { height: auto; }
   .pane#p-req { overflow: auto; }
   .gpus, .gpus.n3, .gpus.n4, .gpus.n1 .gch { grid-template-columns: minmax(0, 1fr); gap: 32px; }
@@ -694,3 +694,12 @@ a.tot { color: inherit; text-decoration: none; }
 .support-alt { padding: 16px 24px 0; font: 400 13px/1.5 var(--font-sans); color: var(--fg-3); }
 .support-alt a { color: var(--fg-2); text-decoration: underline; text-decoration-color: var(--line); text-underline-offset: 3px; }
 .support-alt a:hover { color: var(--accent); text-decoration-color: var(--accent-line); }
+
+/* ---------- frozen-fit desktop mode (2027-01-01): the layout is one fixed 1600x900 design; resizing the window
+   only scales the picture, it never re-flows. Enabled by app.js fit() at >=1200x780; below that the normal
+   responsive breakpoints take over. The split sits at mid-height: hero half, panel half. ---------- */
+html.frozen { --vw: 16px; --vh: 9px; }
+html.frozen { display: flex; align-items: center; justify-content: center; height: 100%; }
+html.frozen body { width: 1600px; height: 900px; margin: 0; overflow: hidden; }
+html.frozen .hero { flex: none; height: 50%; grid-template-rows: auto auto auto; align-content: center; }
+html.frozen .panel { height: auto; min-height: 0; }

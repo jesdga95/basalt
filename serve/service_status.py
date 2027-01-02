@@ -54,11 +54,19 @@ class ServiceStatus:
                    if s.get("busy") and s.get("first_token"))
 
     def _prefill_tok_s_mean(self):
-        """Engine-reported mean over newly read tokens, excluding the cached prefix."""
+        """Engine-reported mean over newly read tokens, excluding the cached prefix.
+        While a read is in flight the last reported value is held (chunk-granular PP lines
+        and per-request resets otherwise punch nulls into the chart between chunks)."""
         with self.status_lock:
             many = [st for st, _ in self.live_reqs.values()] or [self.status]
             reading = any(s.get("busy") and s.get("first_token") is None for s in many)
-        return getattr(self.engine, "prefill_tok_s_mean", None) if reading else 0.0
+        if not reading:
+            self._pp_hold = None
+            return 0.0
+        val = getattr(self.engine, "prefill_tok_s_mean", None)
+        if val is not None:
+            self._pp_hold = val
+        return getattr(self, "_pp_hold", None) or 0.0
 
     def slot_stats(self) -> dict:
         """Request slots: how many exist, how many requests run in them, and how many wait for one."""
@@ -141,7 +149,7 @@ class ServiceStatus:
                 if console is not None else {"accept_pos": None, "accept_hist": None, "hit": None}
             row = {"id": i, "n_ctx": self.engine.max_context, "is_processing": i in by_slot, "state": "idle",
                    "api": None, "model": None, "tok_s": 0.0, "generated": 0, "max_tokens": None, "prompt_tokens": 0,
-                   "prefill_done": 0, "reused": None, "ttft_s": None, "draft_len": None,
+                   "prefill_done": 0, "reused": None, "ttft_s": None, "draft_len": held.get("draft_len"),  # this slot last finished request average window, kept like its draft counts
                    "ctx_used": held.get("ctx", 0), "drafts_offered": held.get("offered"),
                    "drafts_accepted": held.get("accepted"),       # draft counts are the slot's last finished request's
                    "started": None, "path": None, "prompt_ms": None,
@@ -162,11 +170,12 @@ class ServiceStatus:
                            prompt_tokens=prompt, prefill_done=done, ctx_used=prompt + gen, reused=st.get("reused"),
                            ttft_s=round(st["first_token"] - st["started"], 2) if decoding and st.get("started")
                            else None,
-                           draft_len=round(win_tokens / windows, 2) if windows else None,
+                           draft_len=round(win_tokens / windows, 2) if windows else held.get("draft_len"),  # no window yet: the kept figure stands
                            started=st.get("started"), path=st.get("path"), prompt_ms=st.get("prompt_ms"),
-                           # a running request's own drafts (the engine's XSLOT counts), none before its first window
-                           drafts_offered=row.get("drafts_offered") if console is None or "drafts_offered" in cons else None,
-                           drafts_accepted=row.get("drafts_accepted") if console is None or "drafts_accepted" in cons else None)
+                           # a running request's own drafts (the engine's XSLOT counts); before its first window the
+                           # kept figures of the slot stand, so a card does not drop to dashes while a prompt is read
+                           drafts_offered=cons.get("drafts_offered", row.get("drafts_offered")),
+                           drafts_accepted=cons.get("drafts_accepted", row.get("drafts_accepted")))
             if i in preempted:                          # its cells wait in RAM for the KV pool's room
                 row["state"] = "preempted"
             rows.append(row)

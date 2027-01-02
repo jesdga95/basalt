@@ -118,8 +118,14 @@ class ServiceFinish:
             account.totals[key] += add
         account._save_totals()
         if st.get("slot") is not None:
-            self.slot_last[st["slot"]] = {"ctx": seen + n, "offered": last.get("drafts_offered"),
-                                          "accepted": last.get("drafts_accepted"), "at": time.time()}
+            prev = self.slot_last.get(st["slot"]) or {}
+            off = last.get("drafts_offered")
+            acc_n = last.get("drafts_accepted")
+            # carry every held figure over: fresh engine counts stand when a request reported them; a request with
+            # no decode windows, or one the engine sent no draft counts for, must not erase what the slot last knew
+            self.slot_last[st["slot"]] = {"ctx": seen + n, "offered": off if off is not None else prev.get("offered"),
+                                          "accepted": acc_n if acc_n is not None else prev.get("accepted"), "draft_len": prev.get("draft_len"),
+                                          "at": time.time()}
         ft = st.get("first_token")
         ttft = ft - st["started"] if ft and st.get("started") else None
         now_done = time.time()
@@ -134,6 +140,11 @@ class ServiceFinish:
         )
         windows, window_tokens = st.get("windows") or 0, st.get("window_tokens") or 0
         dl = window_tokens / windows if windows else None
+        if dl is not None and st.get("slot") is not None:
+            # keep the average window the way the offered/accepted counts are kept: an idle slot row then reports
+            # the draft figures of its last finished request, so a card never falls back to a dash between
+            # requests; a request with no decode windows leaves the previous figure in place instead of erasing it
+            self.slot_last.setdefault(st["slot"], {})["draft_len"] = round(dl, 2)
         self.history.append({
             **({"gpu": self.pool_gpu} if self.pool_gpu is not None else {}),
             "id": f"r_{account.requests_done:04d}", "path": path, "slot": self._slot_of(st),

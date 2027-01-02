@@ -71,15 +71,15 @@ def tokenizer_files(mf: ModelFile) -> dict[str, bytes]:
 
 
 def vision_config(mf: ModelFile, engine_bin: str, sidecar: bool = True, vision_exe: str | None = None) -> dict:
-    """The vision sidecar's config, which names the model file (the sidecar opens `vision/mmproj` inside it);
-    ValueError names what is missing."""
+    """The vision sidecar's config, which names the model file (the sidecar opens `vision/mmproj` inside it or
+    follows the pack named by `vision/source`); ValueError names what is missing."""
     engine = Path(engine_bin).resolve()
     if vision_exe:
         side = Path(vision_exe).resolve()
     else:
         side = engine.parent / (VISION_EXE + engine.suffix)   # with the engine's suffix: basalt-vision.exe on Windows
-    if "vision/mmproj" not in mf.sections:
-        raise ValueError("this model file has no vision projector (vision/mmproj); drop --vision")
+    if "vision/mmproj" not in mf.sections and "vision/source" not in mf.sections:
+        raise ValueError("this model file has no vision projector (vision/mmproj or vision/source); drop --vision")
     if sidecar and not side.is_file():
         raise ValueError(f"{side} not found (build the vision sidecar), or drop --vision")
     return {"vision_bin": str(side), "model": os.path.abspath(mf.path)}
@@ -122,7 +122,11 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
            "arch": (meta.get("gguf_kv") or {}).get("general.architecture"),
            "chat_protocol": chat_protocol(meta.get("gguf_kv") or {}), "log": str(cdir / "engine.log"),
            "tokenizer": tokenizer_files(mf)}
-    if vision and (dialect := dialect_for(cfg["arch"])).in_engine_vision:
+    # An explicit vision-exe names a sidecar encoder even for a dialect whose main engine encodes in-engine:
+    # the TP2 glimmer engine swallows --vision (no encoder inside it), its pictures go through the separate
+    # vision sidecar binary, which speaks the same ENC/OK protocol as the in-engine encoder.
+    sidecar_asked = bool(vision) and vision != "dynamic" and bool(spec.vision_exe)
+    if vision and (dialect := dialect_for(cfg["arch"])).in_engine_vision and not sidecar_asked:
         if vision != "dynamic":
             raise ValueError(f"this model's images are encoded in the engine: --vision dynamic, not {vision}")
         if dialect.vision_layers_key:

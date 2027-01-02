@@ -21,7 +21,7 @@ SOURCE = frozenset({".c", ".h", ".cpp", ".hpp", ".cu", ".cuh", ".inc", ".in", ".
                     ".sh", ".cmake", ".yml", ".toml", ".jinja", ".manifest"})
 SOURCE_NAMES = frozenset({"CMakeLists.txt", "Dockerfile", "pytest.ini"})
 DATA = frozenset({".json", ".md", ".txt", ".ids", ".prof", ".tsv", ".allow", ".lock",  # documents, fixtures, lists
-                  ".svg", ".png", ".ico", ".webp", ".gif", ".woff2", ".mp4", ".webm"})  # images, fonts, video
+                  ".svg", ".png", ".ico", ".webp", ".gif", ".woff2", ".mp4", ".webm", ".bin"})  # images, fonts, video, data
 DATA_NAMES = frozenset({"LICENSE", "THIRD_PARTY_LICENSES", ".gitignore", ".gitattributes", ".dockerignore"})
 
 # Third-party code kept as its upstream wrote it. A path ending in "/" is a directory.
@@ -43,6 +43,10 @@ OWN = frozenset({
     "src/kernels/cpu/ggml/ggml_nvfp4_neon.inc",
     "src/prefill/mmq/mmq_host.cu",
 })
+
+# The Turing TP2 engine is ported from Strata's sFNX split engine and keeps its upstream file layout;
+# split its CUDA sources only when the port itself is reworked.
+LONG_OK = ("src/models/qwen4exp/tp2/",)
 
 
 def kind(path: str) -> str | None:
@@ -88,7 +92,7 @@ def problems(root: pathlib.Path, files: list[str], licenses: str) -> list[str]:
         k = kind(f)
         if k is None:
             out.append(f"{f}: unclassified file type: add it to SOURCE or DATA in tools/check_file_lines.py")
-        elif k == "source" and not vendored(f) and (root / f).is_file():
+        elif k == "source" and not vendored(f) and not any(under(f, p) for p in LONG_OK) and (root / f).is_file():
             n = line_count(root / f)
             if n > LIMIT:
                 long.append((n, f))

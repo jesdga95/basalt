@@ -12,7 +12,8 @@ const slotWord = s => !s.is_processing ? BTI18N.t('slots.idle') : s.state === "p
 
 const accept = s => s.drafts_offered > 20 ? Math.round(s.drafts_accepted / s.drafts_offered * 100) : null;
 const prefixHit = s => num(s.reused) && s.prompt_tokens > 0 ? Math.round(s.reused / s.prompt_tokens * 100) : null;
-const drafts = s => num(s.drafts_offered) || num(s.draft_len);     // a model with no drafting has no figures to show
+const drafts = s => num(s.drafts_offered) || num(s.draft_len);
+let draftSeen = false;   // once any slot showed the Drafting column it stays for the session: card layout must not collapse mid-read     // a model with no drafting has no figures to show
 // a slot's requests; a request the server did not place in a slot ran in the only one
 const mine = (reqs, s) => reqs.filter(r => r.slot === s.id || (r.slot == null && s.id === 0));
 function slotRows(rows, series, all = rows) {
@@ -57,10 +58,12 @@ function slotParts(s) {
   const n = s.n_ctx || 1, used = s.ctx_used || 0, known = cachedTok + read + gen, k = known > 0 ? Math.min(1, used / known) : 0;
   return { n, used, cached: cachedTok * k, read: read * k, gen: gen * k, other: Math.max(0, used - known * k) };
 }
-function slotSections(slot, series, reqs, size, pool) {
+// when every expert is resident in VRAM, a request whose own windows counted nothing still had all of them there
+const RES_HIT = Object.freeze({ vram: 1, peer: 0, bus: 0, cpu: 0, lookups_s: null, peer_s: null, bus_s: null, ram_s: null });
+function slotSections(slot, series, reqs, size, pool, res = false) {
   const last = mine(reqs, slot)[0] || null, s = settled(slot, last);
   const run = s.is_processing, st = busyStats(series), acc = accept(s), now = Date.now() / 1000;
-  const C = slotParts(s), hit = s.hit;
+  const C = slotParts(s), hit = s.hit || (res ? RES_HIT : null);
   const started = s.started, path = s.path, readMs = run ? s.prompt_ms : last ? last.prompt_ms : null;
   const pct = v => `${(v * 100).toFixed(1)}%`, per = v => num(v) ? `${big(v)} <span class="u">/ s</span>` : "-";
   const rate = run ? s.tok_s : last && num(last.decode_tok_s) ? last.decode_tok_s : st ? st.avg : null;
@@ -82,7 +85,8 @@ function slotSections(slot, series, reqs, size, pool) {
       [esc(BTI18N.t('slots.cachedPrefix')), kc(Math.round(C.cached))], [esc(BTI18N.t('slots.promptRead')), kc(Math.round(C.read + C.other))],
       num(readMs) ? [esc(BTI18N.t('slots.readTime')), esc(BTI18N.t('ui.seconds', { n: (readMs / 1000).toFixed(2) }))] : null]) + `</section>`;
   const pos = s.accept_pos || [];
-  const drafting = !drafts(s) ? "" : `<section>${head(esc(BTI18N.t('slots.drafting')), `<b>${acc != null ? `${acc}%` : "-"}</b><span class="u"> ${esc(BTI18N.t('slots.accepted'))}</span>`)}`
+  // a slot mid-prefill has no draft windows yet: show the section with dashes instead of a blank column
+  const drafting = !drafts(s) && !run ? "" : `<section>${head(esc(BTI18N.t('slots.drafting')), `<b>${acc != null ? `${acc}%` : "-"}</b><span class="u"> ${esc(BTI18N.t('slots.accepted'))}</span>`)}`
     + `<div class="vis grow">${pos.length ? `<div class="pos" title="${esc(BTI18N.t('slots.acceptanceTitle', { n: pos.length }))}">${pos.map((p, i) => `<i style="height:${(p * 100).toFixed(0)}%" title="${esc(BTI18N.t('slots.positionTitle', { n: i + 1, pct: Math.round(p * 100) }))}"></i>`).join("")}</div>` : ""}</div>`
     + kvs([[esc(BTI18N.t('slots.avgWindow')), num(s.draft_len) ? s.draft_len.toFixed(1) : "-"], [esc(BTI18N.t('slots.drafts')), num(s.drafts_offered) ? `${fmt(s.drafts_accepted)} <span class="u">/ ${fmt(s.drafts_offered)}</span>` : "-"],
       [esc(BTI18N.t('slots.tokensStep')), num(s.draft_len) && acc != null ? (1 + s.draft_len * acc / 100).toFixed(2) : "-"], [esc(BTI18N.t('slots.rejected')), num(s.drafts_offered) ? fmt(s.drafts_offered - s.drafts_accepted) : "-"]]) + `</section>`;
@@ -120,7 +124,7 @@ function slotStrip(s, series, max) {
     + `<div class="sc"><svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">${baseLine}${ticks}${line}</svg></div></div>`;
 }
 function slotCard(s, series, reqs, max, size, want) {
-  const run = s.is_processing, X = slotSections(s, series, reqs, size, want.pool), gap = "<section></section>";
+  const run = s.is_processing, X = slotSections(s, series, reqs, size, want.pool, want.res), gap = "<section></section>";
   // "Slot 1 · OpenAI · chat", the API name in orange while the slot runs, then the request's endpoint; the state word is the tooltip
   const head = `<header title="${esc(BTI18N.t('slots.slotTitle', { n: s.id + 1, state: slotWord(s) }))}"><b>${esc(BTI18N.t('slots.slotNamed', { n: s.id + 1 }))}</b><span class="sep">·</span><span class="${run ? "hot" : ""}">${esc(API[s.api] || s.api || slotWord(s))}</span>`
     + `${X.where ? `<span class="sep">·</span><span>${esc(ep(X.where))}</span>` : ""}</header>`;
@@ -150,7 +154,7 @@ function replicaRows(replicas) {
   }).join("")}</div>`;
 }
 // with many slots only the busy ones and those that ran in the last 60 s are listed, the rest being idle capacity
-function drawSlots(all, allSeries, reqs, total, pool, replicas = []) {
+function drawSlots(all, allSeries, reqs, total, pool, replicas = [], eng = null) {
   const reps = replicaRows(replicas), pane = body => html($("#p-slots"), reps ? `<div class="slp">${reps}${body}</div>` : body);
   const slots = all.filter((s, k) => total <= 4 || s.is_processing || allSeries[k].some(x => x > 0)), series = [];
   all.forEach((s, k) => { series[s.id] = allSeries[k]; });
@@ -162,8 +166,11 @@ function drawSlots(all, allSeries, reqs, total, pool, replicas = []) {
   const shown = slots.map(s => s.is_processing ? s.tok_s : (mine(reqs, s)[0] || {}).decode_tok_s).filter(num);
   const max = nice(Math.max(20, ...shown, ...series.flatMap(a => a.filter(num)))), size = n === 1 ? "full" : n === 2 ? "half" : "quarter";
   // one column per section any slot shows
-  const draft = slots.some(drafts), hit = slots.some(s => s.hit != null);
-  const want = { draft, hit, pool, cols: `repeat(${2 + draft + hit}, minmax(0, 1fr))${size === "full" ? " minmax(0, 1.3fr)" : ""}` };
+  // resident (every expert in VRAM) keeps an expert column honest even for a request whose own windows counted nothing
+  const res = !!eng && !eng.spill && num(eng.expert_slots) && num(eng.expert_total) && eng.expert_total > 0 && eng.expert_slots >= eng.expert_total;
+  if (slots.some(drafts)) draftSeen = true;
+  const draft = draftSeen, hit = slots.some(s => s.hit != null) || res;
+  const want = { draft, hit, res, pool, cols: `repeat(${2 + draft + hit}, minmax(0, 1fr))${size === "full" ? " minmax(0, 1.3fr)" : ""}` };
   pane(`<div class="scards n${n}">${slots.map(s => slotCard(s, series[s.id], reqs, max, size, want)).join("")}</div>`);
 }
 

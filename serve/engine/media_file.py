@@ -255,6 +255,28 @@ class MediaFile(os.PathLike):
             pass       # gather any rows we could not verify
         return media
 
+    def sve_path(self) -> Path:
+        """Plain SVE1 embeddings file (all media rows included, no SVI1 headers) for engines without SVI1 support."""
+        pins = []
+        try:
+            need = set(range(len(self.jobs)))
+            media = self.vision._gather(self.jobs, pins, need)
+            path = self.vision._ensure_workdir() / f"req-{uuid.uuid4().hex[:12]}.sve"
+            try:
+                with open(path, "wb") as f:
+                    for m in media:
+                        if m.blob is not None:
+                            f.write(m.blob)
+            except BaseException:
+                _unlink_quietly(path)
+                raise
+            if self.path is not None:
+                _unlink_quietly(self.path)
+            self.path = path
+            return path
+        finally:
+            self.vision._unpin(pins)
+
     def read(self) -> None:
         """The engine has read this request's prompt: from now on its media can be named."""
         if (seen := getattr(self.vision, "seen", None)) is not None:
