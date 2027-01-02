@@ -64,6 +64,8 @@ jobs:
           - os: ubuntu-24.04
             platform: linux-x64
             cuda_arch: 120
+            cuda_version: "13.4.3"
+            cache_key: ubuntu-24.04-cuda-13.4
           - os: ubuntu-24.04-arm   # the DGX Spark's build: Arm64 with the integrated GB10 (12.1)
             platform: linux-arm64
             cuda_arch: 121
@@ -87,11 +89,11 @@ jobs:
           ref: refs/tags/${{ env.TAG }}
           persist-credentials: false
 
-      # the same toolchain and cache keys as ci.yml, so a release build starts from main's compiler cache
+      # Keep a separate compiler cache where the release toolkit differs from CI.
       - uses: ./.github/actions/toolchain
         with:
           cuda-version: ${{ matrix.cuda_version || env.CUDA_VERSION }}
-          cache-key: ${{ matrix.os }}
+          cache-key: ${{ matrix.cache_key || matrix.os }}
 
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:

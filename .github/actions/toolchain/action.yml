@@ -3,7 +3,7 @@ description: CUDA 13 toolkit, the MSVC environment on Windows and the ccache cac
 
 inputs:
   cuda-version:
-    description: The CUDA toolkit version to install on Windows (Linux installs the 13.0 packages). Windows on Arm needs 13.4.1 or newer.
+    description: CUDA toolkit version (Linux installs the matching major.minor packages). Windows on Arm needs 13.4.1 or newer.
     required: true
   cache-key:
     description: The job's ccache cache key (the runner's architecture is appended).
@@ -22,17 +22,24 @@ runs:
   steps:
     - name: Prepare CUDA directory (Linux)
       if: runner.os == 'Linux'
+      id: cuda-linux
       shell: bash
+      env:
+        VERSION: ${{ inputs.cuda-version }}
       run: |
-        sudo mkdir -p /usr/local/cuda-13.0
-        sudo chown "$USER:$USER" /usr/local/cuda-13.0
+        [[ "$VERSION" =~ ^([0-9]+)\.([0-9]+)\.[0-9]+$ ]] || exit 1
+        root="/usr/local/cuda-${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+        sudo mkdir -p "$root"
+        sudo chown "$USER:$USER" "$root"
+        echo "root=$root" >> "$GITHUB_OUTPUT"
+        echo "suffix=${BASH_REMATCH[1]}-${BASH_REMATCH[2]}" >> "$GITHUB_OUTPUT"
 
     - name: Cache CUDA toolkit (Linux)
       id: cuda-linux-cache
       if: runner.os == 'Linux'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        path: /usr/local/cuda-13.0
+        path: ${{ steps.cuda-linux.outputs.root }}
         key: cuda-linux-${{ runner.arch }}-${{ inputs.cuda-version }}-v2
 
     - name: CUDA toolkit (Linux)
@@ -44,8 +51,9 @@ runs:
         wget -q "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/$repo/cuda-keyring_1.1-1_all.deb"
         sudo dpkg -i cuda-keyring_1.1-1_all.deb
         sudo apt-get update
+        # cuda-cudart-dev depends on the toolkit's matching CCCL package.
         sudo apt-get install -y --no-install-recommends ninja-build \
-          cuda-nvcc-13-0 cuda-cuobjdump-13-0 cuda-nvdisasm-13-0 cuda-cudart-dev-13-0 cuda-crt-13-0 cuda-cccl-13-0 cuda-nvrtc-dev-13-0 libcublas-dev-13-0
+          {cuda-nvcc,cuda-cuobjdump,cuda-nvdisasm,cuda-cudart-dev,cuda-crt,cuda-nvrtc-dev,libcublas-dev}-${{ steps.cuda-linux.outputs.suffix }}
 
     - name: Configure CUDA environment (Linux)
       if: runner.os == 'Linux'
@@ -55,10 +63,11 @@ runs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ninja-build
         fi
-        echo /usr/local/cuda-13.0/lib64 | sudo tee /etc/ld.so.conf.d/cuda-13-0.conf >/dev/null
+        root="${{ steps.cuda-linux.outputs.root }}"
+        echo "$root/lib64" | sudo tee "/etc/ld.so.conf.d/cuda-${{ steps.cuda-linux.outputs.suffix }}.conf" >/dev/null
         sudo ldconfig
-        echo /usr/local/cuda-13.0/bin >> "$GITHUB_PATH"
-        echo CUDA_PATH=/usr/local/cuda-13.0 >> "$GITHUB_ENV"
+        echo "$root/bin" >> "$GITHUB_PATH"
+        echo "CUDA_PATH=$root" >> "$GITHUB_ENV"
 
     - name: Cache CUDA toolkit (Windows)
       id: cuda-win-cache
