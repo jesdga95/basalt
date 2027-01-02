@@ -107,6 +107,24 @@ class Checkpoint(C.Checkpoint):
             raise S.ConvertError(f"{name} is {dt} {sh}, expected one F32")
         return float(np.fromfile(p, dtype="<f4", count=1, offset=off)[0])
 
+    def config_bytes(self) -> bytes:
+        return (self.dir / "config.json").read_bytes()
+
+    def tokenizer_kv(self) -> dict:
+        return C.tokenizer_kv(self, ARCH, SPLIT)
+
+
+def open_sources(checkpoint, drafter=None, gguf=None) -> tuple[Checkpoint, Checkpoint | None]:
+    """The model's checkpoint and its drafter's (or None): release directories, or GGUFs of them (`gguf` over the release
+    directory `checkpoint`; checkpoint_museglimmer_gguf.py)."""
+    if gguf is None:
+        return Checkpoint(checkpoint), Checkpoint(drafter, single=True) if drafter else None
+    import checkpoint_museglimmer_gguf as G
+    ck = G.GgufCheckpoint(gguf, checkpoint)
+    if not drafter:
+        return ck, None
+    return ck, G.GgufDrafter(drafter, ck.text) if G.is_gguf(drafter) else Checkpoint(drafter, single=True)
+
 
 class Geometry:
     """The text model's shape from config.json, checked against what the engine runs."""
@@ -400,7 +418,7 @@ def model_kv(ck: Checkpoint, g: Geometry, name: str, dg=None, vck: Checkpoint | 
     vck = tower(ck, g, vck)
     if vck is not None:
         kv.update(V.kv(vck))
-    kv.update(C.tokenizer_kv(ck, ARCH, SPLIT))
+    kv.update(ck.tokenizer_kv())
     return kv
 
 
@@ -410,9 +428,8 @@ def build(a, Job, fingerprint, die) -> None:
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
     try:
-        ck = Checkpoint(a.checkpoint)
+        ck, dck = open_sources(a.checkpoint, a.drafter if D.present(a) else None, a.gguf[0] if getattr(a, "gguf", None) else None)
         g = Geometry(ck)
-        dck = Checkpoint(a.drafter, single=True) if D.present(a) else None
         vck = Checkpoint(a.vision_from) if getattr(a, "vision_from", None) else None
         plan = Plan(ck, g, dck, vck)
         name = a.name or ("Muse Glimmer 1.5 30B MXFP8" if g.mx8 else "Muse Glimmer 1.5 30B NVFP4")
@@ -468,7 +485,7 @@ def meta_json(a, ck: Checkpoint, kv: dict, tens: dict, name: str, fingerprint, d
         "license": {"name": "Apache-2.0"},
         "checkpoint": {
             "dir": pathlib.Path(a.checkpoint).name,
-            "config_sha256": hashlib.sha256((ck.dir / "config.json").read_bytes()).hexdigest(),
+            "config_sha256": hashlib.sha256(ck.config_bytes()).hexdigest(),
             "nvfp4": "NVFP4_PLANES: weight (E2M1 pairs) as stored, then weight_scale (UE4M3 per 16) in 128-row x 4-group "
                      "tiles, unchanged; weight_scale_2 (FP32) as <name>.scale; q, gate, k and v of a layer stacked by rows "
                      "as attn_qgkv (one shared weight_scale_2); the embedding and the head padded with zero rows to whole "
@@ -480,6 +497,10 @@ def meta_json(a, ck: Checkpoint, kv: dict, tens: dict, name: str, fingerprint, d
                       "other; fc1 NVFP4_PLANES as the text model's; everything else BF16 as stored",
         },
     }
+    if getattr(a, "gguf", None):
+        meta["checkpoint"]["gguf"] = ("the text weights, tokenizer and sampling defaults are the GGUF's, its blocks and row order taken "
+                                      "back to the release's; the vision tower, the settings the GGUF leaves out and, where the "
+                                      "GGUF's is Q8_0, the token embedding are the release's")
     if dck is not None:
         meta["drafter"] = D.record(dck, fingerprint)
     if mx8:

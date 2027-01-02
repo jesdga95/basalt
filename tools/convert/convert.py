@@ -112,6 +112,9 @@ From Meta's Muse Glimmer 1.5 NVFP4 release (no --sections-from; tools/convert/ch
                      takes the same --drafter DIR and compares every drafter tensor byte for byte
   A BF16 checkpoint of the model (meta-models/Muse-Glimmer-1.5-30B or a tune of it; config.json names no quantization)
   becomes an 8-bit pack: every text matrix rounded to MXFP8 (type 46, scales computed as for Mistral 5), norms BF16.
+  --gguf FILE        with the release's --checkpoint DIR: an NVFP4 GGUF of a tune of the model; its text weights, tokenizer and
+                     sampling defaults, with DIR's settings, vision tower and (for a Q8_0 one) token embedding. --drafter
+                     then also takes the drafter's GGUF. --verify takes the same (tools/convert/checkpoint_museglimmer_gguf.py)
   --vision-from DIR  with a BF16 checkpoint: the vision tower taken from the NVFP4 release in DIR, every byte as
                      released (a BF16 tower is not rounded); without it the pack has no tower. --verify takes the same
                      --vision-from DIR
@@ -579,6 +582,25 @@ def warn_unofficial():
     print(msg, file=sys.stderr, flush=True)
 
 
+def glimmer_gguf(ap, a) -> None:
+    """--gguf with a Muse Glimmer --checkpoint: convert, or --verify."""
+    if len(a.gguf) != 1 or a.mmproj or a.sections_from or a.vision_from or a.head or a.dflash2 or a.dspark or a.dfly \
+            or a.compat_bf16 or a.no_vision or a.dry_run or a.hf_dir or bool(a.out) == bool(a.verify):
+        ap.error("a Muse Glimmer --gguf takes only --checkpoint, --drafter, --name, --force and one of --out and --verify")
+    for f in (a.gguf[0], a.drafter):
+        if f and not Path(f).exists():
+            ap.error(f"missing input: {f}")
+    if a.verify:
+        import verify_museglimmer
+        try:
+            ok = verify_museglimmer.verify(a.verify, a.checkpoint, a.drafter, gguf=a.gguf[0])
+        except S.ConvertError as e:
+            die(str(e))
+        sys.exit(0 if ok else 1)
+    import checkpoint_museglimmer as MG
+    MG.build(a, Job, fingerprint, die)
+
+
 def main():
     global _PART_CUT
     ap, a = parse_args(__doc__)
@@ -647,6 +669,9 @@ def main():
         ap.error("--dmtp takes --into and --undo-dir")
     if a.dfly and (not a.gguf or a.verify or a.checkpoint):
         ap.error("--dfly takes --into and --undo-dir, or a Hy4 BF16 GGUF")
+    if a.gguf and a.checkpoint and checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer":
+        glimmer_gguf(ap, a)
+        return
     if a.verify and a.checkpoint and not a.gguf:   # a pack built from Mistral's or Meta's release: repeat its conversion
         glimmer = checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer"
         if a.out or a.sections_from or a.dspark or a.dflash2 or (a.drafter and not glimmer):
@@ -809,6 +834,8 @@ def main():
         import inkling2_gguf as IG
         IG.build(a, Job, source_paths, export_tokenizer, fingerprint, die)
         return
+    if src_arch == "muse-glimmer":
+        ap.error("a Muse Glimmer GGUF needs --checkpoint DIR, Meta's NVFP4 release (its config.json, vision and embedding shards)")
     arch = A.for_architecture(src_arch)
     if arch.side_sections:
         a.name = a.name or arch.default_name(a.gguf[0], {}, bool(a.sections_from))

@@ -175,7 +175,7 @@ def kv(dg) -> dict:
 
 def record(dck, fingerprint) -> dict:
     """The meta's account of the drafter release (verify_museglimmer checks it)."""
-    return {"dir": dck.dir.name, "config_sha256": hashlib.sha256((dck.dir / "config.json").read_bytes()).hexdigest(),
+    return {"dir": dck.dir.name, "config_sha256": hashlib.sha256(dck.config_bytes()).hexdigest(),
             "sources": [{"path": p.name, "size": p.stat().st_size,
                          "fingerprint_sha256_first_last_64mib_and_size": fingerprint(p)} for p in dck.shards],
             "bits": "dflash.*: fc, q, k, v, o and the MLP NVFP4_PLANES as the text model's (codes as stored, block scales "
