@@ -20,10 +20,11 @@ add_library(model_mistral5 STATIC src/models/mistral5/adapter.cpp src/models/mis
   src/models/mistral5/session_tp2_settle.cpp src/models/mistral5/session_tp2_draft.cpp
   src/models/mistral5/session_forward.cpp src/models/mistral5/session_mtp.cpp src/models/mistral5/session_batch.cpp src/models/mistral5/session_state.cpp
   src/models/mistral5/session_prompt.cpp src/models/mistral5/session_image_group.cpp src/models/mistral5/memory_plan.cpp
+  src/models/mistral5/dflash_load.cpp
   src/models/mistral5/vision.cpp)
 target_include_directories(model_mistral5 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
   PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
-target_link_libraries(model_mistral5 PUBLIC adapter_bank model tokenizer spec engine_session mistral5_kernels expert_tier tiers session_core kernels
+target_link_libraries(model_mistral5 PUBLIC adapter_bank model tokenizer spec engine_session mistral5_kernels expert_tier tiers session_core kernels window_gemm
   kernels_cpu prefill_mxfp8 core vision_core cublas_library ${_gpu_runtime_target})
 
 if(BUILD_TESTING)
@@ -76,6 +77,13 @@ if(BUILD_TESTING)
   target_link_libraries(mistral5_save_reusing_cells_test PRIVATE model_mistral5 ${_gpu_runtime_target})
   basalt_gpu_test(NAME mistral5_save_reusing_cells_test COMMAND mistral5_save_reusing_cells_test)
   set_tests_properties(mistral5_save_reusing_cells_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+  add_executable(mistral5_dflash_parse_test tests/models/mistral5/dflash_parse_test.cpp)   # the block drafter's record (CPU)
+  target_link_libraries(mistral5_dflash_parse_test PRIVATE model_mistral5)
+  basalt_cpu_test(NAME mistral5_dflash_parse_test COMMAND mistral5_dflash_parse_test)
+  add_executable(mistral5_dflash_load_test tests/models/mistral5/dflash_load_test.cpp)
+  target_link_libraries(mistral5_dflash_load_test PRIVATE model_mistral5)
+  basalt_gpu_test(NAME mistral5_dflash_load_test COMMAND mistral5_dflash_load_test)
+  set_tests_properties(mistral5_dflash_load_test PROPERTIES SKIP_RETURN_CODE 77)
   add_executable(mistral5_tp_limits_test src/models/mistral5/tp_limits_test.cpp)
   target_include_directories(mistral5_tp_limits_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   basalt_cpu_test(NAME mistral5_tp_limits_test COMMAND mistral5_tp_limits_test)
