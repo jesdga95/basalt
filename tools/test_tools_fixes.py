@@ -554,6 +554,43 @@ class TestPdlPlainPath(unittest.TestCase):
 
 
 class TestPdlScanFile(unittest.TestCase):
+    def test_repeated_symbol_in_one_fatbin(self):
+        def sass(arch, offset):
+            return (f"arch = {arch}\nFunction : probe\n"
+                    f"/*0000*/ LDC.64 R2, c[0x0][{pdl.PARAM_BASE + offset:#x}];\n"
+                    "/*0010*/ LDG.E.CONSTANT R0, desc[UR4][R2.64];\n"
+                    "/*0020*/ ACQBULK;\n")
+        bad, good = sass("sm_120", 8), sass("sm_121", 0)
+        for text in (bad + good, good + bad):
+            proc = mock.Mock(stdout=io.StringIO(text), stderr=io.StringIO(), returncode=0)
+            with mock.patch.object(pdl.subprocess, "Popen", return_value=proc):
+                scans = pdl.scan_file("both.cu.o", "cuobjdump")
+            self.assertEqual(self.audit([scans]), 1)
+            self.assertIn("0.cu.o [sm_120] probe", self.err)
+            self.assertNotIn("sm_121", self.err)
+            self.assertEqual(self.audit([scans], "--list"), 0)
+            self.assertEqual(self.out.strip(), "probe p+0,p+8")
+
+    def test_repeated_symbol_in_different_objects(self):
+        good = [("probe", "sm_120", [(0, {"p+0"}, True)])]
+        bad = [("probe", "sm_120", [(0, {"p+8"}, True)])]
+        self.assertEqual(self.audit([good, good]), 0)
+        for i, scans in enumerate(([bad, good], [good, bad])):
+            self.assertEqual(self.audit(scans), 1)
+            self.assertIn(f"{i}.cu.o [sm_120] probe", self.err)
+
+    def audit(self, scans, *flags):
+        args = ["check_pdl_order", *flags, *(f"{i}.cu.o" for i in range(len(scans)))]
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(sys, "argv", args), mock.patch.object(pdl, "ProcessPoolExecutor") as pool, \
+                mock.patch.object(pdl, "demangle", side_effect=list), \
+                mock.patch.object(pdl, "load_allow", return_value=[(re.compile("probe"), {"p+0"})]), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            pool.return_value.__enter__.return_value.map.return_value = scans
+            rc = pdl.main()
+        self.out, self.err = out.getvalue(), err.getvalue()
+        return rc
+
     def test_scan_file_raises_on_nonzero_cuobjdump(self):
         for rc, stderr_text, expected in (
             (1, "cuobjdump error: invalid cubin\n", "cuobjdump error: invalid cubin"),
