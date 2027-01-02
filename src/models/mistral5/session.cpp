@@ -250,8 +250,10 @@ void lay_batch_drafts(BatchScratch& b, const Geometry& g, int rows, A&& a) {
 // The batch's row tables: each sparse attention layer's (and the MTP block's) cache of every row.
 template <class A>
 void lay_row_kv(BatchScratch& b, const Geometry& g, A&& a) {
-    b.row_kv = (const uint8_t**) a((size_t) (g.sdsa_layers() + 1) * kBatchCap * sizeof(void*));
+    b.row_kv = (uint8_t**) a((size_t) (2 * g.sdsa_layers() + 1) * kBatchCap * sizeof(void*));
     b.gseg = (GdpSeg*) a((size_t) bk::kWindowSegsMax * sizeof(GdpSeg));
+    b.seg_of = (uint8_t*) a((size_t) kBatchCap);
+    b.tap_row = (float**) a((size_t) kBatchCap * sizeof(float*));
     b.draw_ids = (uint64_t*) a((size_t) 2 * kBatchCap * sizeof(uint64_t));
     b.picks = (int32_t*) a((size_t) kBatchCap * sizeof(int32_t));
 }
@@ -315,6 +317,8 @@ BatchScratch::~BatchScratch() {
     if (dr.io_h) cudaFreeHost(dr.io_h);
     if (row_kv_h) cudaFreeHost(row_kv_h);
     if (gseg_h) cudaFreeHost(gseg_h);
+    if (seg_of_h) cudaFreeHost(seg_of_h);
+    if (tap_row_h) cudaFreeHost(tap_row_h);
     if (picks_h) cudaFreeHost(picks_h);
 }
 
@@ -353,7 +357,12 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, i
         err = "cannot pin the batch's segment tables";
         return false;
     }
-    if (cudaHostAlloc((void**) &b.row_kv_h, (size_t) kStage * (g.sdsa_layers() + 1) * kBatchCap * sizeof(void*), cudaHostAllocDefault) !=
+    if (cudaHostAlloc((void**) &b.seg_of_h, (size_t) kStage * kBatchCap, cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc((void**) &b.tap_row_h, (size_t) kStage * kBatchCap * sizeof(float*), cudaHostAllocDefault) != cudaSuccess) {
+        err = "cannot pin the batch's row destinations";
+        return false;
+    }
+    if (cudaHostAlloc((void**) &b.row_kv_h, (size_t) kStage * (2 * g.sdsa_layers() + 1) * kBatchCap * sizeof(void*), cudaHostAllocDefault) !=
         cudaSuccess) {
         b.row_kv_h = nullptr;
         err = "cannot pin the batch's row tables";
@@ -520,6 +529,7 @@ int64_t Session::keys_of(int64_t last) const {
 bool Session::settle(int64_t pos, std::string& err) {
     if (m_.tp2()) return settle_tp2(pos, err);
     if (pos == 0) {   // a new conversation
+        batch_logits_ = nullptr;
         win_rows_ = 0;
         mtp_next_ = 0;
         cudaMemsetAsync(gs_, 0, gs_floats_ * 4, stream_);
@@ -586,7 +596,7 @@ bool Session::settle(int64_t pos, std::string& err) {
             if (!ok(cudaMemcpyAsync(gs_, gs_win_, gs_floats_ * 4, cudaMemcpyDeviceToDevice, gst), "state copy"))
                 return false;
         }
-        gdp_conv_commit(rec_in_, cc, (int64_t) stride * cc, gconv_, g_.gdp_layers(), n, gs, gst);
+        if (!win_conv_inplace_) gdp_conv_commit(rec_in_, cc, (int64_t) stride * cc, gconv_, g_.gdp_layers(), n, gs, gst);
         if (fork && !ok(cudaEventRecord(join_ev_, side_), "join record")) return false;
         if (m_.mtp()) {
             // the rows whose next token is known: the row before the window (h_last_) and the kept rows but the last
@@ -617,6 +627,7 @@ bool Session::settle(int64_t pos, std::string& err) {
     win_pos_ = pos;
     win_rows_ = 0;
     win_inplace_ = false;
+    win_conv_inplace_ = false;
     return true;
 }
 

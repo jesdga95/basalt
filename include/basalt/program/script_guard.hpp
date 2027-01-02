@@ -74,12 +74,7 @@ public:
         return (id >= 0 && (size_t) id < utf8_flags_.size()) ? utf8_flags_[(size_t) id] : 0;
     }
 
-    std::string_view token_bytes(int32_t id) const {
-        if (id < 0 || (size_t) id + 1 >= byte_offsets_.size()) return {};
-        const uint32_t lo = byte_offsets_[(size_t) id];
-        const uint32_t hi = byte_offsets_[(size_t) id + 1];
-        return std::string_view(byte_pool_.data() + lo, hi - lo);
-    }
+    std::string_view token_bytes(int32_t id) const;
 
     /// Evaluates `pending[0..pending_len) + token_bytes(id)`: writes script mask bits of the combined bytes to
     /// `script_out` and sets `broken_utf8` if `id` fails to validly continue the pending UTF-8 lead sequence.
@@ -137,102 +132,18 @@ struct ScriptGuard {
     /// pending UTF-8, unlock, and emitted_pos state). Returns false when `tok` must be resampled; in soft mode
     /// `last_hit_pos` is updated for the hit, while code-span, pending UTF-8, and emitted_pos stay at the accepted
     /// prefix state before `tok`.
-    bool accept_token(const ScriptVocab* sv, int32_t tok) {
-        if (!on || banned_mask == 0 || sv == nullptr || sv->empty()) return true;
-        bool in_code = false;
-        if (latin_mode) {
-            const uint8_t mk = sv->token_marks(tok);
-            if ((mk & ScriptVocab::kMarkFence) != 0) {
-                fence_open = !fence_open;
-                in_code = true;   // the info string after ``` is code too
-            } else if ((mk & ScriptVocab::kMarkTick) != 0) {
-                inline_open = !inline_open;
-                in_code = true;
-            } else {
-                in_code = fence_open || inline_open;
-            }
-        }
-        uint16_t orig_bits = 0;
-        bool broken_pending = false;
-        if (!in_code) {
-            if (utf8_len == 0) {
-                orig_bits = (uint16_t) (sv->token_script(tok) & banned_mask);
-            } else {
-                uint16_t comb_script = 0;
-                sv->eval_pending_token(utf8_buf, utf8_len, tok, comb_script, broken_pending);
-                orig_bits = (uint16_t) (comb_script & banned_mask);
-            }
-        }
-        if (orig_bits != 0 || (hard_ban && utf8_len > 0 && broken_pending)) {
-            const int hit_pos = emitted_pos;
-            if (!hard_ban && orig_bits != 0) {
-                bool unlocked_here = false;
-                for (int b = 0; b < kNumGuardedScripts; ++b) {
-                    const uint16_t bit = (uint16_t) (1u << b);
-                    if ((orig_bits & bit) == 0) continue;
-                    if (last_hit_pos[(size_t) b] >= 0 && (hit_pos - last_hit_pos[(size_t) b]) <= kUnlockWindowTokens) {
-                        banned_mask &= (uint16_t) ~bit;
-                        last_hit_pos[(size_t) b] = -1;
-                        unlocked_here = true;
-                    } else {
-                        last_hit_pos[(size_t) b] = hit_pos;
-                    }
-                }
-                if (banned_mask == 0) on = false;
-                if (unlocked_here && (orig_bits & banned_mask) == 0) {
-                    if (utf8_len > 0 || (sv->utf8_flags(tok) & ScriptVocab::kUtf8EndsIncomplete) != 0)
-                        sv->advance_pending_utf8(utf8_buf, utf8_len, tok);
-                    ++emitted_pos;
-                    return true;
-                }
-            }
-            return false;
-        }
-        if (utf8_len > 0 || (sv->utf8_flags(tok) & ScriptVocab::kUtf8EndsIncomplete) != 0)
-            sv->advance_pending_utf8(utf8_buf, utf8_len, tok);
-        ++emitted_pos;
-        return true;
-    }
+    bool accept_token(const ScriptVocab* sv, int32_t tok);
 
     /// Advances accepted-token tracking (code-span markers, pending UTF-8 buffer, emitted_pos) after a token chosen
     /// by a script or grammar redraw is committed.
-    void advance_token(const ScriptVocab* sv, int32_t tok) {
-        if (!on || sv == nullptr || sv->empty()) return;
-        if (latin_mode) {
-            const uint8_t mk = sv->token_marks(tok);
-            if ((mk & ScriptVocab::kMarkFence) != 0) fence_open = !fence_open;
-            else if ((mk & ScriptVocab::kMarkTick) != 0) inline_open = !inline_open;
-        }
-        if (utf8_len > 0 || (sv->utf8_flags(tok) & ScriptVocab::kUtf8EndsIncomplete) != 0)
-            sv->advance_pending_utf8(utf8_buf, utf8_len, tok);
-        ++emitted_pos;
-    }
+    void advance_token(const ScriptVocab* sv, int32_t tok);
 
     /// Builds the bias vector for redrawing the next token at the current accepted-prefix state.
     /// Sets `bias_out` to `&req_bias`, `shared_out.get()`, or `&scratch_out`, and returns true when a script-guard
     /// bias override is active (false when off/unlocked or inside a code span under `ban-latin`).
     bool redraw_bias(const ScriptVocab* sv, const std::vector<float>& req_bias,
                      std::shared_ptr<const std::vector<float>>& shared_out, std::vector<float>& scratch_out,
-                     const std::vector<float>*& bias_out) const {
-        if (!on || banned_mask == 0 || sv == nullptr || sv->empty() ||
-            (latin_mode && (fence_open || inline_open))) {
-            bias_out = &req_bias;
-            return false;
-        }
-        if (utf8_len > 0) {
-            sv->pending_utf8_bias(utf8_buf, utf8_len, req_bias, banned_mask, hard_ban, scratch_out);
-            bias_out = &scratch_out;
-            return true;
-        }
-        if (req_bias.empty()) {
-            shared_out = sv->bias(banned_mask, hard_ban);
-            bias_out = shared_out.get();
-            return true;
-        }
-        sv->combined_bias(req_bias, banned_mask, hard_ban, scratch_out);
-        bias_out = &scratch_out;
-        return true;
-    }
+                     const std::vector<float>*& bias_out) const;
 
     /// Scans `out[first .. emit_a]` (stopping at `max_emit` or any id in `eos_ids`). If a banned script token is
     /// found at `miss`, in soft (`auto`) mode unlocks that script if the model's original pick already hit the same

@@ -176,7 +176,8 @@ int check_multitoken_bounds(bool vnni, bool avx512) {
     std::mt19937 rng(913);
     std::normal_distribution<float> nd(0.0f, 1.0f);
 
-    // (1) IQ2/3/4_XS gate/up and dot rows (AVX2 base/vnni, plus AVX-512 if present)
+    const bool vnni_i8 = vnni && cpu::cpu_avxvnni_int8_ok();
+    // (1) IQ2/3/4_XS gate/up and dot rows (AVX2 base/vnni/vnni_i8, plus AVX-512 if present)
     for (int type : {16, 17, 18, 21, 22, 23}) {
         cpu::NativeFmt f;
         std::string err;
@@ -190,6 +191,10 @@ int check_multitoken_bounds(bool vnni, bool avx512) {
             if (vnni) {
                 cpu::iq256_gu_rows_vnni(type, blob.data(), f.gu_row, f.up_off, H, nullptr, nt, nullptr, 0, kRows);
                 cpu::iq256_rows_vnni(type, blob.data(), f.gu_row, H, nullptr, nt, nullptr, 0, kRows);
+            }
+            if (vnni_i8) {
+                cpu::iq256_gu_rows_vnni_int8(type, blob.data(), f.gu_row, f.up_off, H, nullptr, nt, nullptr, 0, kRows);
+                cpu::iq256_rows_vnni_int8(type, blob.data(), f.gu_row, H, nullptr, nt, nullptr, 0, kRows);
             }
             if (avx512 && cpu::iq512_supported(type)) {
                 cpu::iq512_gu_rows(type, blob.data(), f.gu_row, f.up_off, H, nullptr, nt, nullptr, 0, kRows);
@@ -230,6 +235,7 @@ int check_multitoken_bounds(bool vnni, bool avx512) {
         };
         check_pair("avx2-base", cpu::iq256_gu_rows_base, cpu::iq256_rows_base);
         if (vnni) check_pair("avx2-vnni", cpu::iq256_gu_rows_vnni, cpu::iq256_rows_vnni);
+        if (vnni_i8) check_pair("avx2-vnni-i8", cpu::iq256_gu_rows_vnni_int8, cpu::iq256_rows_vnni_int8);
         if (avx512 && cpu::iq512_supported(type)) check_pair("avx512", cpu::iq512_gu_rows, cpu::iq512_rows);
     }
 

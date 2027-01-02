@@ -72,8 +72,11 @@ int main(int argc, char** argv) {
     cudaStream_t st;
     ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "stream");
 
-    auto reference = [&](int T) {   // the verify window's per-row chain
+    auto reference = [&](int T, int fork = 0) {   // the verify window's per-row chain
         for (int t = 0; t < T; ++t) {
+            if (fork && t == T - 1)
+                ck(cudaMemcpyAsync(hist, snap + (size_t) (fork - 1) * HS, HS * sizeof(float),
+                                   cudaMemcpyDeviceToDevice, st), "common history");
             float* Rt = R + (size_t) t * D;
             k::native_gr_post(Rt, bo + (size_t) t * N, inj + (size_t) t * H, Rt, N, H, st);
             k::PleOut po;
@@ -84,10 +87,10 @@ int main(int argc, char** argv) {
             ck(cudaMemcpyAsync(snap + (size_t) t * HS, hist, (size_t) HS * 4, cudaMemcpyDeviceToDevice, st), "snap");
         }
     };
-    auto fused = [&](int T) {
+    auto fused = [&](int T, const int32_t* depth = nullptr) {
         k::PleWindowArgs a;
         a.R = R; a.block_out = bo; a.inject = inj; a.key = key; a.value = val; a.history = hist; a.hist_snap = snap;
-        a.scratch = win; a.T = T;
+        a.scratch = win; a.T = T; a.last_depth = depth;
         k::native_ple_window(a, w, st);
     };
     auto reset = [&] {
@@ -118,6 +121,25 @@ int main(int argc, char** argv) {
                     break;
                 }
     }
+    // Replay the primary chain up to the sibling's parent for each possible split.
+    int32_t* depth = dalloc<int32_t>(1);
+    for (int T = 3; T <= MT; ++T) {
+        for (int d = 1; d < T - 1; ++d) {
+            reset();
+            reference(T, d);
+            ck(cudaStreamSynchronize(st), "split reference");
+            const auto expected = down(R, (size_t) T * D), snapshots = down(snap, (size_t) T * HS);
+            reset();
+            up(depth, std::vector<int32_t>{d});
+            fused(T, depth);
+            ck(cudaStreamSynchronize(st), "split");
+            if (ndiff(expected, down(R, (size_t) T * D)) || ndiff(snapshots, down(snap, (size_t) T * HS))) {
+                std::printf("split T=%d d=%d DIFF\n", T, d);
+                ++fail;
+            }
+        }
+    }
+    ck(cudaFree(depth), "depth");
     // segments of different sequences (a batch window): each segment over its own history equals the window of that
     // segment alone; every split of T rows, one-row segments included
     {

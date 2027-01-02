@@ -330,7 +330,7 @@ basalt::model::Result Session::prepare() {
         if (std::string e; !e_.hold_pool_floor(e)) return {basalt::model::Status::Error, e};
         e_.init_repro_kv_budget();
         e_.state_kv_ceiling();
-        e_.size_tp_vision();
+        e_.size_vision();
     }
     return {};
 }
@@ -361,6 +361,14 @@ int Engine::serve() {
     warm_solo_graphs();
     warm_batch_graphs();
     warm_dflash2_commit();
+    // With just the bound verifier set, put the slot's draft graph in that room before the prompt and
+    // elastic KV size themselves from free memory. A declined capture still runs the draft in parts.
+    if (df_on && !df_early_off && ver.series_rows() > 0) {
+        if (std::string e; !dflash2.warm_solo_graph(ver.stream(), e)) {
+            basalt::log::error("basalt serve", "%s", e.c_str());
+            return 1;
+        }
+    }
     warm_prompt_path(static_cast<Session&>(*started.sessions[0]));
     if (o.diag_batch_check) {   // after the warm-up serving runs, so the check meets the engine as a request does
         init_repro_kv_budget();

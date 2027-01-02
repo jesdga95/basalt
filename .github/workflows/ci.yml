@@ -84,7 +84,7 @@ jobs:
       - name: Engine log lines
         run: tools/check_stderr_logging.sh
       - name: Build structure
-        run: tools/check_cu_includes.sh
+        run: tools/check_cu_includes.sh && python3 tools/check_heavy_headers.py
       - name: File length
         run: python3 tools/check_file_lines.py
       # every release entry after the cutoff: its Summary line, the required sections, and an index row with the same summary
@@ -213,6 +213,12 @@ jobs:
         if: runner.os == 'Linux'
         run: python tools/check_spills.py build
 
+      # a clean build takes as long as the machine code of its kernels: a file or a kernel that grows past the limits
+      # slows every build down
+      - name: Device code within limits
+        if: runner.os == 'Linux'
+        run: python tools/check_device_code.py build
+
       # a file the peer list in cmake/core_libs.cmake lacks shows only on an older second card, which no runner has
       - name: Peer kernels are built for older cards
         if: runner.os == 'Linux'
@@ -232,11 +238,37 @@ jobs:
           path: build/Testing/Temporary/
           if-no-files-found: ignore
 
+  # The C++ files as a build without a compiler launcher compiles them, with the precompiled header and the batches the
+  # `build` jobs never use (tools/cpp_objects.py). No nvcc run: only the CUDA headers are used.
+  cpp:
+    name: C++ without ccache
+    needs: [plan, lint]
+    if: needs.plan.outputs.builds == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/toolchain
+        with:
+          cuda-version: ${{ env.CUDA_VERSION }}
+          cache-key: none
+          ccache: 'false'
+      - name: Configure
+        run: cmake --preset release -DWERROR=ON -DBASALT_PYTHON_ENV=OFF -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+      - name: Names in the batches
+        run: python3 tools/check_batches.py build
+      - name: Compile
+        run: |
+          python3 tools/cpp_objects.py build > cpp_objects.txt
+          xargs -a cpp_objects.txt ninja -C build -k 0
+
   # the one required check of the main ruleset: the plan, the quick checks and the Python tests passed, no build was held
   # back for a draft, and every build the plan asked for passed (a skipped build counts only when the plan asked for none)
   ci-ok:
     if: always()
-    needs: [plan, lint, tests, build]
+    needs: [plan, lint, tests, build, cpp]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
@@ -246,6 +278,7 @@ jobs:
           LINT: ${{ needs.lint.result }}
           TESTS: ${{ needs.tests.result }}
           BUILD: ${{ needs.build.result }}
+          CPP: ${{ needs.cpp.result }}
           PLANNED: ${{ needs.plan.outputs.builds }}
           HELD: ${{ needs.plan.outputs.held }}
         run: |
@@ -257,8 +290,10 @@ jobs:
             echo "draft: its builds run once it is marked ready" >&2
             fail=1
           fi
-          case "$PLANNED:$BUILD" in
-            true:success | false:skipped) ;;
-            *) echo "builds planned: '$PLANNED', build ended: $BUILD" >&2; fail=1 ;;
-          esac
+          for pair in "build=$BUILD" "cpp=$CPP"; do
+            case "$PLANNED:${pair#*=}" in
+              true:success | false:skipped) ;;
+              *) echo "builds planned: '$PLANNED', ${pair%%=*} ended: ${pair#*=}" >&2; fail=1 ;;
+            esac
+          done
           exit $fail

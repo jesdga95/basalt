@@ -61,12 +61,12 @@ struct Cfg {
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return ptx::smem_u32(p); }
 
 __device__ __forceinline__ uint64_t evict_first_policy() { return ptx::evict_first_policy(); }
-// (the 8-byte copy takes no L2 cache hint: the hinted form traps on sm_120)
+// (the 8-byte copy takes no eviction policy: its L2::cache_hint form traps on sm_120)
 __device__ __forceinline__ void cp_async8(void* dst, const void* src, uint64_t pol) {
     (void) pol;
-    ptx::cp_async_ca_8(dst, src);
+    ptx::cp_async_ca_8_l2_128(dst, src);
 }
-__device__ __forceinline__ void cp_async16(void* dst, const void* src) { ptx::cp_async_cg_16(dst, src); }
+__device__ __forceinline__ void cp_async16(void* dst, const void* src) { ptx::cp_async_cg_16_l2_128(dst, src); }
 __device__ __forceinline__ void cp_async16_ef(void* dst, const void* src, uint64_t pol) {
     asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;"
                  ::"r"(smem_u32(dst)), "l"(src), "l"(pol) : "memory");
@@ -176,6 +176,7 @@ struct Plan {
     const int32_t* n_groups = nullptr;
     const int32_t* dst = nullptr;
     const int32_t* tok = nullptr;
+    bool one_tile = false;   ///< every non-empty group has at most TT entries (tile index == group index)
 };
 
 /// Work item `item` of a grid of tiles x nblk: its group, first entry and entries (group -1: past the call's tiles).
@@ -205,7 +206,27 @@ __device__ __forceinline__ void find_tile(const Plan& P, int tile, int* s_t) {
             s_t[2] = min(TT, cnt - u * TT);
         }
         before += __shfl_sync(0xffffffffu, inc, 31);
+        if (before > tile) break;
     }
+}
+
+template<int TT>
+__device__ __forceinline__ void resolve_tile(const Plan& P, int tile, int* s_t) {
+    if (P.one_tile) {
+        if ((threadIdx.x & 31) == 0) {
+            const int ng = *P.n_groups;
+            if (tile < ng) {
+                const int e0 = P.start[tile];
+                s_t[0] = tile;
+                s_t[1] = e0;
+                s_t[2] = P.start[tile + 1] - e0;
+            } else {
+                s_t[0] = -1;
+            }
+        }
+        return;
+    }
+    find_tile<TT>(P, tile, s_t);
 }
 
 /// The work of one item: the staged chunks' products, kept in acc. GU: smem rows [0, ROWS / 2) are gate rows i0.., the
@@ -314,19 +335,19 @@ __device__ __forceinline__ float chains(const float (&a)[4][4], int i) {
 /// One work item of gate/up with the SwiGLU: tile `tile`, weight row block `rblk` (a grid of tiles x 2 n_ff / ROWS items,
 /// or a persistent grid's loop over them); writes h [entry][n_ff] in the down's activation layout (f16 for an NVFP4
 /// down, bf16 for MXFP8). X: the rows of the entries' tokens [row][n_embd]. `smem`: C::SMEM bytes. Every thread of the
-/// block calls it; PDL: the plan comes from a programmatic dependency. A caller that runs items in a loop puts a
+/// block calls it; pdl: the plan comes from a programmatic dependency (without it the wait is never reached). A caller that runs items in a loop puts a
 /// __syncthreads() between them.
-template<int TY, int K, class C, bool PDL>
+template<int TY, int K, class C>
 __device__ __forceinline__ void gate_up_item(const Plan& P, const NativeExpertLayout& L, const uint16_t* __restrict__ X,
-                                             uint16_t* __restrict__ H, uint8_t* smem, int tile, int rblk) {
+                                             uint16_t* __restrict__ H, uint8_t* smem, int tile, int rblk, bool pdl) {
     __shared__ int s_t[3];
     __shared__ int s_arow[C::TT];
     __shared__ const uint8_t* s_rowp[C::ROWS];
-    if constexpr (PDL) {
+    if (pdl) {
         pdl_wait();   // the plan
         pdl_launch_dependents();
     }
-    if (threadIdx.x < 32) find_tile<C::TT>(P, tile, s_t);
+    if (threadIdx.x < 32) resolve_tile<C::TT>(P, tile, s_t);
     __syncthreads();
     const int gi = s_t[0];
     if (gi < 0) return;
@@ -369,16 +390,16 @@ __device__ __forceinline__ void gate_up_item(const Plan& P, const NativeExpertLa
 }
 
 /// Gate/up with the SwiGLU: work item blockIdx.x = tile * (2 n_ff / ROWS) + row block.
-template<int TY, int K, class C, bool PDL = true>
+template<int TY, int K, class C>
 __global__ void __launch_bounds__(C::NT, 2) gate_up_kernel(Plan P, NativeExpertLayout L, const uint16_t* __restrict__ X,
-                                                           uint16_t* __restrict__ H) {
+                                                           uint16_t* __restrict__ H, bool pdl) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     extern __shared__ __align__(128) uint8_t smem[];
     const int nblk = 2 * (int) L.n_ff / C::ROWS;
     const int tile = (int) blockIdx.x / nblk, rblk = (int) blockIdx.x - tile * nblk;
-    gate_up_item<TY, K, C, PDL>(P, L, X, H, smem, tile, rblk);
+    gate_up_item<TY, K, C>(P, L, X, H, smem, tile, rblk, pdl);
 #else
-    (void) P; (void) L; (void) X; (void) H;
+    (void) P; (void) L; (void) X; (void) H; (void) pdl;
     __trap();
 #endif
 }
@@ -399,13 +420,13 @@ __device__ __forceinline__ void run_finishes(const F& f, const int* s_fin, int n
 
 /// One work item of down: tile `tile`, output row block `rblk` (a grid of tiles x n_embd / ROWS items, or a persistent
 /// grid's loop over them) writes rows dst[e] [n_embd] (fp32) of its entries; with `fin`, then counts them on its
-/// segments' tickets and runs the finishes it completes. With PDL a programmatic dependent of gate/up: the plan and the
+/// segments' tickets and runs the finishes it completes. With pdl a programmatic dependent of gate/up: the plan and the
 /// first weights before its wait; without it the caller has waited for gate/up's h. Every thread of the block calls it;
 /// a caller that runs items in a loop puts a __syncthreads() between them.
-template<int TY, int K, class C, class F, bool PDL>
+template<int TY, int K, class C, class F>
 // A fused finish reads out through its row view, so out may alias storage in f.
 __device__ __forceinline__ void down_item(const Plan& P, const NativeExpertLayout& L, const uint16_t* __restrict__ H,
-                                          float* out, const F& f, bool fin, uint8_t* smem, int tile, int rblk) {
+                                          float* out, const F& f, bool fin, uint8_t* smem, int tile, int rblk, bool pdl) {
     __shared__ int s_t[3];
     __shared__ int s_arow[C::TT];
     __shared__ const uint8_t* s_rowp[C::ROWS];
@@ -413,7 +434,7 @@ __device__ __forceinline__ void down_item(const Plan& P, const NativeExpertLayou
     __shared__ int s_nfin;
     const int ncb = (int) L.n_embd / kTicketCh;
     const int tid = threadIdx.x;
-    if (tid < 32) find_tile<C::TT>(P, tile, s_t);   // the plan came before gate/up
+    if (tid < 32) resolve_tile<C::TT>(P, tile, s_t);   // the plan came before gate/up
     __syncthreads();
     const int gi = s_t[0];
     if (gi < 0) return;
@@ -433,7 +454,7 @@ __device__ __forceinline__ void down_item(const Plan& P, const NativeExpertLayou
             cp_async8(ws + r * C::WSZ + 8 * p, a8 + 8 * p, pol);
         }
     }
-    if constexpr (PDL) {
+    if (pdl) {
         pdl_wait();   // gate/up's h
         pdl_launch_dependents();
     }
@@ -495,21 +516,24 @@ __device__ __forceinline__ void down_item(const Plan& P, const NativeExpertLayou
 }
 
 /// Down: work item blockIdx.x = tile * (n_embd / ROWS) + row block.
-template<int TY, int K, class C, class F, bool PDL = true>
+template<int TY, int K, class C, class F>
 __global__ void __launch_bounds__(C::NT, 2) down_kernel(Plan P, NativeExpertLayout L, const uint16_t* __restrict__ H,
-                                                        float* out, F f, bool fin) {
+                                                        float* out, F f, bool fin, bool pdl) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     extern __shared__ __align__(128) uint8_t smem[];
     const int nblk = (int) L.n_embd / C::ROWS;
     const int tile = (int) blockIdx.x / nblk, rblk = (int) blockIdx.x - tile * nblk;
-    down_item<TY, K, C, F, PDL>(P, L, H, out, f, fin, smem, tile, rblk);
+    down_item<TY, K, C, F>(P, L, H, out, f, fin, smem, tile, rblk, pdl);
 #else
-    (void) P; (void) L; (void) H; (void) out; (void) f; (void) fin;
+    (void) P; (void) L; (void) H; (void) out; (void) f; (void) fin; (void) pdl;
     __trap();
 #endif
 }
 
 /// Tiles a call of `pairs` entries over at most `groups` groups can have.
-constexpr int max_tiles(int pairs, int groups, int tt) { return (pairs + tt - 1) / tt + (pairs < groups ? pairs : groups); }
+constexpr int max_tiles(int pairs, int groups, int tt, int max_group = 0) {
+    const int g = pairs < groups ? pairs : groups;
+    return (max_group > 0 && max_group <= tt) ? g : (pairs + tt - 1) / tt + g;
+}
 
 }  // namespace basalt::kernels::xt

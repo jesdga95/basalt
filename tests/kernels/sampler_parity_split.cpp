@@ -1,5 +1,7 @@
 #include "sampler_parity.hpp"
 
+#include <random>
+
 namespace sampler_parity_test {
 
 // The probe (sample_tokens_probe): the same picks as sample_tokens, bit for bit; each row's query probability against

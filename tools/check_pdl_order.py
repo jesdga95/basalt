@@ -22,6 +22,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 from concurrent.futures import ProcessPoolExecutor
 
 INS = re.compile(r'/\*([0-9a-f]{4,})\*/\s+(.*?)\s*;')
@@ -125,7 +126,8 @@ class Tracer:
 
 
 def pre_wait_loads(ins):
-    """Indices of the LDG*.CONSTANT instructions reachable from the entry without passing an ACQBULK."""
+    """The LDG*.CONSTANT instructions reachable from the entry without passing an ACQBULK: (index, whether an ACQBULK
+    can still follow)."""
     at = {a: k for k, (a, _) in enumerate(ins)}
     n = len(ins)
     succ = [[] for _ in range(n)]
@@ -145,7 +147,17 @@ def pre_wait_loads(ins):
         reach[k] = True
         if 'ACQBULK' not in ins[k][1]:
             stack.extend(succ[k])
-    return [k for k in range(n) if reach[k] and 'LDG' in ins[k][1] and '.CONSTANT' in ins[k][1]]
+    pred = [[] for _ in range(n)]
+    for k in range(n):
+        for j in succ[k]:
+            pred[j].append(k)
+    waits, stack = [False] * n, [k for k in range(n) if 'ACQBULK' in ins[k][1]]
+    while stack:
+        k = stack.pop()
+        if not waits[k]:
+            waits[k] = True
+            stack.extend(pred[k])
+    return [(k, waits[k]) for k in range(n) if reach[k] and 'LDG' in ins[k][1] and '.CONSTANT' in ins[k][1]]
 
 
 def scan_function(name, lines):
@@ -158,17 +170,20 @@ def scan_function(name, lines):
             ins.append((int(m.group(1), 16), m.group(2)))
     tr = Tracer(ins)
     found = []
-    for k in pre_wait_loads(ins):
+    for k, waits in pre_wait_loads(ins):
         am = re.search(r'\]\[(U?R\d+)', ins[k][1]) or re.search(r'\[(U?R\d+)', ins[k][1])
         r = tr.before(k, am.group(1)) if am else set()
-        found.append((ins[k][0], frozenset(r) if r else frozenset({'?'})))
+        found.append((ins[k][0], frozenset(r) if r else frozenset({'?'}), waits))
     return found
 
 
 def scan_file(path, cuobjdump):
-    """(mangled name, [(address, roots)]) for every PDL function in the file's SASS with loads before its wait."""
-    proc = subprocess.Popen([cuobjdump, '-sass', path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-                            errors='replace')
+    """(mangled name, [(address, roots, whether a wait can follow)]) for every PDL function in the file's SASS with loads before its wait."""
+    proc = subprocess.Popen([cuobjdump, '-sass', path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            encoding='utf-8', errors='replace')
+    err_chunks = []
+    err_thread = threading.Thread(target=lambda: err_chunks.append(proc.stderr.read()), daemon=True)
+    err_thread.start()
     results, name, lines = [], None, []
 
     def flush():
@@ -177,20 +192,28 @@ def scan_file(path, cuobjdump):
             if r:
                 results.append((name, r))
 
-    for line in proc.stdout:
-        if 'Function : ' in line:
-            flush()
-            name, lines = line.split('Function : ')[1].strip(), []
-        elif name is not None:
-            lines.append(line)
-    flush()
-    proc.wait()
+    try:
+        for line in proc.stdout:
+            if 'Function : ' in line:
+                flush()
+                name, lines = line.split('Function : ')[1].strip(), []
+            elif name is not None:
+                lines.append(line)
+        flush()
+        proc.wait()
+    finally:
+        proc.stdout.close()
+        err_thread.join()
+        proc.stderr.close()
+    if proc.returncode != 0:
+        msg = ''.join(err_chunks).strip() or 'exit status %d' % proc.returncode
+        raise RuntimeError('%s failed on %s: %s' % (cuobjdump, path, msg))
     return results
 
 
 def load_allow(path):
     rules = []
-    with open(path) as f:
+    with open(path, encoding='utf-8') as f:
         for raw in f:
             line = raw.split('#', 1)[0].strip()
             if not line:
@@ -242,7 +265,7 @@ def main():
     if a.list:
         seen = {}
         for n in names:
-            seen.setdefault(fams[n], set()).update(*(r for _, r in funcs[n]))
+            seen.setdefault(fams[n], set()).update(*(r for _, r, _ in funcs[n]))
         for fam in sorted(seen):
             print(fam, ','.join(sorted(seen[fam])))
         return 0
@@ -253,7 +276,9 @@ def main():
         for rx, al in rules:
             if rx.match(fams[n]):
                 allowed |= al
-        for addr, r in funcs[n]:
+        for addr, r, waits in funcs[n]:
+            if not waits and 'plain' in allowed:   # the path of a plain launch
+                continue
             if not r <= allowed:
                 bad += 1
                 print('%s: load at /*%04x*/ before ACQBULK reads %s (allowed: %s)' %

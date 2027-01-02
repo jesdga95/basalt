@@ -5,6 +5,7 @@
 // handling (including a failed last-layer read before promotions drain) and late experts without a CUDA device.
 #pragma once
 
+#include <algorithm>
 #include <string>
 #include <utility>
 
@@ -30,6 +31,18 @@ bool learn_layers_ordered(int learn_layers, int layers_per_event, bool refill, b
     }
     if (refill && !await_reads(err)) return false;
     return true;
+}
+
+// A group of writes normally waits on its own merge. Staged evictions may start inside a group
+// and must wait for the last merge. Each nonempty range is issued only at its first layer.
+struct CopyRange {
+    int end, event;
+};
+
+inline CopyRange copy_range(int layer, int group, int layers, int per_event, int first_staged) {
+    if (layer == first_staged) return {layers, (layers - 1) / per_event};
+    if (layer > first_staged || layer != group * per_event) return {layer, group};
+    return {std::min({layer + per_event, first_staged, layers}), group};
 }
 
 // Runs `learn_fn` (which awaits all file-backed reads when active) and drains queued promotions via `issue_after` only

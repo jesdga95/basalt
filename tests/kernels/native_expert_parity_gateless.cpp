@@ -7,6 +7,7 @@
 #include "../../src/kernels/cpu/sectors/async.hpp"
 
 #include <numeric>
+#include <random>
 
 namespace native_expert_parity_test {
 

@@ -1,8 +1,9 @@
 // src/program/serve/prompt_window.hpp - scheduling batch windows between synchronized prompt chunks.
 #pragma once
 
+#include "basalt/platform/clock.hpp"
+
 #include <algorithm>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -49,6 +50,25 @@ inline bool prompt_first_windows_before_read(bool batch_running, int64_t remaini
     return remaining >= floor;
 }
 
+/// The most prompt rows read whole in a row before the replies they hold back start (prompt_burst_whole).
+constexpr int64_t kPromptBurstMax = 65536;
+
+/// True when a read of `rows` rows goes whole because every running slot was only just admitted: the prompts arrived together,
+/// and reading them beside the first replies ends the last one later. A slot that has run a window is never held for it. Slot 0's
+/// request may draw its first token before it joins the batch: that token alone does not end the burst.
+/// `held`: the rows read since the last window; `burst_rows`: the model's prefill_burst_rows, 0 for never.
+template <class Slots>
+bool prompt_burst_whole(const Slots& slots, int64_t rows, int64_t held, int64_t burst_rows) {
+    if (rows >= burst_rows || held + rows > kPromptBurstMax) return false;
+    bool fresh = false;
+    for (const auto& s : slots) {
+        if (!s.active || s.swapped) continue;   // a swapped-out slot runs no window the read could hold
+        if (s.produced > 1 || s.windows > 0) return false;   // a scoring slot counts its rows, not its windows
+        fresh = true;
+    }
+    return fresh;
+}
+
 /// True when a read that gave way resumes and the slots admitted meanwhile should take a bounded first turn before it. A model that
 /// yields inside a chunk always gives it. Any other model parks only at a chunk's end (BYIELD); its resumed read is then like a
 /// fresh one: the turn pays off on the same terms (prompt_first_windows_before_read), not beside a read or before a short rest.
@@ -63,14 +83,15 @@ inline bool prompt_first_windows_before_resume(bool at_start, bool resumed_parti
 inline bool prompt_first_turn_takes_lines(bool resumed, bool yieldable) { return resumed && yieldable; }
 
 /// Apply leading stops for active slots. Lines that change nothing a window runs are passed over and stay in the queue
-/// for dispatch: "TRACE" (its trace_reply is a no-op once a window's gaps_flush answered it), and a stop for a slot
-/// that is not running (one that ended meanwhile, or the slot being admitted). These lines do not hold running slots
+/// for dispatch: "TRACE" (its trace_reply is a no-op once a window's gaps_flush answered it), "BYIELD <slot>" (the read
+/// it names takes it at its chunk's end, dispatch drops it), "EYIELD" (the encode under way takes it), and a stop for a
+/// slot that is not running (one that ended meanwhile, or the slot being admitted). These lines do not hold running slots
 /// behind a long read. Any other command keeps its place before the next window.
 template <class Slot>
 bool prompt_window_queue(std::deque<std::string>& lines, std::vector<Slot>& slots) {
     for (size_t i = 0; i < lines.size();) {
         const std::string& cmd = lines[i];
-        if (cmd == "TRACE") { ++i; continue; }   // passed over, not popped
+        if (cmd == "TRACE" || cmd == "EYIELD" || cmd.rfind("BYIELD ", 0) == 0) { ++i; continue; }   // passed over, not popped
         if (cmd.rfind("BSTOP ", 0) != 0) return false;
         const int b = std::atoi(cmd.c_str() + 6);
         if (b < 0 || b >= (int) slots.size() || !slots[(size_t) b].active) { ++i; continue; }
@@ -104,6 +125,11 @@ inline bool tail_in_first_window(int64_t at, int64_t turn_at, int64_t to, int64_
     return turn_at > 0 && at == turn_at && to == n - 1 && to > at && n - at <= rows;
 }
 
+/// A full read has no room for the reply's input. Never fold across a checkpoint or into an empty reply.
+inline bool join_read_tail(int64_t at, int64_t to, int64_t n, int width, int64_t max_new) {
+    return max_new > 0 && to == n - 1 && at >= 0 && at < to && to - at < width;
+}
+
 /// Between two prompt chunks, run at least one ready window. Start another while less than half the chunk time has elapsed.
 template <class Clock, class Ready, class Next>
 bool prompt_decode_windows(std::chrono::time_point<Clock> chunk_start, Ready ready, Next next) {
@@ -135,6 +161,12 @@ inline bool admission_gridded(bool batch_on, int admit_slot, size_t n_slots, boo
 
 inline bool admission_can_yield(int admit_slot, size_t n_slots, bool has_ppl, int prompt_cache) {
     return admit_slot >= 0 && n_slots > 1 && (size_t) admit_slot < n_slots && !has_ppl && prompt_cache > 0;
+}
+
+/// Whether the engine can park and resume a prompt that carries media (`prefill_yield_media=1` in INFO): either
+/// cooperative mid-chunk yield (`prefill_yieldable`), or batched chunk-boundary admission yield (`BYIELD <slot>`).
+inline bool prefill_yields_media(bool yieldable, int batch, int prompt_cache, int window_rows, int alone_rows) {
+    return yieldable || (batch > 1 && prompt_cache > 0 && (window_rows > 0 || alone_rows > 0));
 }
 
 /// `one_part`: a read beside running slots shorter than the model's prefill_between_min_rows, read whole.

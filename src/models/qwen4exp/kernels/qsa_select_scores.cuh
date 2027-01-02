@@ -70,7 +70,7 @@ __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restr
         for (int64_t b = b0; b < b1; ++b) {
             const int w = weight(b);
             if (w == 0) continue;
-            const uint32_t k = order_key(sc[b]);
+            const uint32_t k = block_order_key(sc[b], b == n_bid);
             if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[(k >> shift) & 255], w);
         }
         __syncthreads();
@@ -95,7 +95,7 @@ __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restr
     for (int64_t b = b0; b < b1; ++b) {
         const int w = weight(b);
         if (w == 0) continue;
-        const uint32_t k = order_key(sc[b]);
+        const uint32_t k = block_order_key(sc[b], b == n_bid);
         if (k > thr) gt += w;
         else if (k == thr) eq += w;
     }
@@ -129,7 +129,7 @@ __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restr
     for (int64_t b = b0; b < b1; ++b) {
         const int w = weight(b);
         if (w == 0) continue;
-        const uint32_t k = order_key(sc[b]);
+        const uint32_t k = block_order_key(sc[b], b == n_bid);
         if (k > thr) {
             for (int c = 0; c < w; ++c) out[wpos++] = (int32_t) (b * R + c);
         } else if (k == thr) {
@@ -279,20 +279,30 @@ __global__ void __launch_bounds__(32) block_scores_tail_kernel(const float* __re
 }
 
 // ---- the block scores in BF16 MMA, adapted from NInfer (Apache-2.0, see THIRD_PARTY_LICENSES),
-// src/ops/softmax_attention/qsa/indexer/score.cuh (indexer_score_tile): a CTA holds a tile of 32 queries' indexer
+// src/ops/softmax_attention/qsa/indexer/score.cuh (indexer_score_tile): a CTA holds a tile of BF_QT queries' indexer
 // heads as A fragments (rows (query, head), BF16) and walks a stripe of 32-block key stages (BF16 in shared memory,
-// double-buffered through registers); relu per head, the heads summed by two shuffles. Blocks < n_bid only; the tail
-// block is block_scores_tail_kernel's.
-constexpr int BF_QT = 32;                    // queries per CTA (8 warps x 4 queries x 4 heads)
-constexpr int BF_NB = 32;                    // blocks per key stage
+// double-buffered through registers, loaded into B fragments via ldmatrix.x4); relu per head, the heads summed by two
+// shuffles. Blocks < n_bid only; the tail block is block_scores_tail_kernel's.
+constexpr int BF_WARPS = 16;                         // warps per CTA (512 threads)
+constexpr int BF_THREADS = BF_WARPS * 32;
+constexpr int BF_QT_W = 2;                           // 16-row (4-query x 4-head) A tiles per warp
+constexpr int BF_QT = BF_WARPS * 4 * BF_QT_W;        // queries per CTA (128: 4x key reuse vs 32)
+constexpr int BF_NB = 32;                            // blocks per key stage
 static_assert(BF_NB == 32, "one 8-key fragment per indexer head after the exchange");
-constexpr int BF_KS = IDX_DIM + 8;           // key row stride in BF16 values (conflict-free fragment reads)
+constexpr int BF_KS = IDX_DIM + 8;                   // key row stride in BF16 values (conflict-free ldmatrix.x4)
 constexpr int BF_SMEM = 2 * BF_NB * BF_KS * (int) sizeof(uint16_t);
 
 __device__ __forceinline__ uint32_t bf2(float lo, float hi) {
     uint32_t r;
     asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
     return r;
+}
+__device__ __forceinline__ void ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3,
+                                            const void* smem_ptr) {
+    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+                 : "r"(addr));
 }
 __device__ __forceinline__ void mma_bf16(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
@@ -301,51 +311,55 @@ __device__ __forceinline__ void mma_bf16(float* c, const uint32_t* a, uint32_t b
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
-__global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* __restrict__ pooled, int64_t ps,
-                                                                const float* __restrict__ q_idx,
-                                                                const int32_t* __restrict__ steps, int64_t nq,
-                                                                int64_t max_blocks, int64_t reach,
-                                                                float* __restrict__ out) {
+__global__ void __launch_bounds__(BF_THREADS, BF_QT_W == 1 ? 2 : 1)
+block_scores_bf16_kernel(const float* __restrict__ pooled, int64_t ps, const float* __restrict__ q_idx,
+                         const int32_t* __restrict__ steps, int64_t nq, int64_t max_blocks, int64_t reach,
+                         float* __restrict__ out) {
     extern __shared__ __align__(16) float bsm[];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5, gid = lane >> 2, lid = lane & 3;
     const int64_t q0 = (int64_t) blockIdx.y * BF_QT;
     // the key range: blocks below the tile's largest n_bid (each query writes below its own)
     __shared__ int s_hi;
+    __shared__ int s_nbid[BF_QT];
     if (t == 0) s_hi = 0;
     __syncthreads();
-    if (t < BF_QT && q0 + t < nq) atomicMax(&s_hi, steps[(q0 + t) * kStepCount + kStepNBid]);
+    if (t < BF_QT) {
+        const int nb = q0 + t < nq ? steps[(q0 + t) * kStepCount + kStepNBid] : 0;
+        s_nbid[t] = nb;
+        if (nb > 0) atomicMax(&s_hi, nb);
+    }
     __syncthreads();
     const int64_t hi = s_hi < reach ? s_hi : reach;
     const int64_t first = (int64_t) blockIdx.x * BF_NB, stride = (int64_t) gridDim.x * BF_NB;
     if (first >= hi) return;
-    // A fragments: rows r = warp * 16 + gid (+ 8): query q0 + r / 4, indexer head r % 4
-    uint32_t qa[IDX_DIM / 16][4];
-    int nbid[2];
-    int64_t qrow[2];
+    // A fragments: rows r = (warp * BF_QT_W + qt) * 16 + gid (+ 8): query q0 + r / 4, indexer head r % 4
+    uint32_t qa[BF_QT_W][IDX_DIM / 16][4];
 #pragma unroll
-    for (int half = 0; half < 2; ++half) {
-        const int r = warp * 16 + gid + half * 8;
-        qrow[half] = q0 + r / 4;
-        nbid[half] = qrow[half] < nq ? steps[qrow[half] * kStepCount + kStepNBid] : 0;
-        const float* qp = q_idx + (qrow[half] < nq ? qrow[half] : 0) * IDX_HEADS * IDX_DIM + (r % 4) * IDX_DIM;
+    for (int qt = 0; qt < BF_QT_W; ++qt) {
 #pragma unroll
-        for (int k = 0; k < IDX_DIM / 16; ++k)
+        for (int half = 0; half < 2; ++half) {
+            const int r = (warp * BF_QT_W + qt) * 16 + gid + half * 8;
+            const int64_t qr = q0 + (r >> 2);
+            const float* qp = q_idx + (qr < nq ? qr : 0) * IDX_HEADS * IDX_DIM + (r & 3) * IDX_DIM;
 #pragma unroll
-            for (int col = 0; col < 2; ++col) {
-                float2 v = make_float2(0.f, 0.f);
-                if (qrow[half] < nq) v = *reinterpret_cast<const float2*>(qp + k * 16 + lid * 2 + col * 8);
-                qa[k][half + 2 * col] = bf2(v.x, v.y);
-            }
+            for (int k = 0; k < IDX_DIM / 16; ++k)
+#pragma unroll
+                for (int col = 0; col < 2; ++col) {
+                    float2 v = make_float2(0.f, 0.f);
+                    if (qr < nq) v = *reinterpret_cast<const float2*>(qp + k * 16 + lid * 2 + col * 8);
+                    qa[qt][k][half + 2 * col] = bf2(v.x, v.y);
+                }
+        }
     }
     // keys converted to BF16 as they are staged (NInfer stages BF16 keys): the next stage's rows load into registers
     // under this stage's MMAs, then go to the other buffer
     uint16_t* ksm = reinterpret_cast<uint16_t*>(bsm);
-    constexpr int PF = BF_NB * IDX_DIM / 4 / 256;   // float4 a thread a stage
+    constexpr int PF = BF_NB * IDX_DIM / 4 / BF_THREADS;   // float4 a thread a stage (2 for 512T)
     float4 pf[PF];
     auto load = [&](int64_t b0) {
 #pragma unroll
         for (int i = 0; i < PF; ++i) {
-            const int e = i * 256 + t, row = e / (IDX_DIM / 4), c = (e % (IDX_DIM / 4)) * 4;
+            const int e = i * BF_THREADS + t, row = e / (IDX_DIM / 4), c = (e % (IDX_DIM / 4)) * 4;
             pf[i] = b0 + row < hi ? __ldg(reinterpret_cast<const float4*>(pooled + (b0 + row) * ps + c))
                                   : make_float4(0.f, 0.f, 0.f, 0.f);
         }
@@ -354,10 +368,12 @@ __global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* 
         uint16_t* dst = ksm + buf * BF_NB * BF_KS;
 #pragma unroll
         for (int i = 0; i < PF; ++i) {
-            const int e = i * 256 + t, row = e / (IDX_DIM / 4), c = (e % (IDX_DIM / 4)) * 4;
+            const int e = i * BF_THREADS + t, row = e / (IDX_DIM / 4), c = (e % (IDX_DIM / 4)) * 4;
             *reinterpret_cast<uint2*>(dst + row * BF_KS + c) = make_uint2(bf2(pf[i].x, pf[i].y), bf2(pf[i].z, pf[i].w));
         }
     };
+    const int ld_row_off = ((lane >> 4) & 1) * 8 + (lane & 7);
+    const int ld_col_off = ((lane >> 3) & 1) * 8;
     load(first);
     store(0);
     __syncthreads();
@@ -366,15 +382,23 @@ __global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* 
         const bool more = b0 + stride < hi;
         if (more) load(b0 + stride);
         const uint16_t* keys = ksm + buf * BF_NB * BF_KS;
-        float acc[BF_NB / 8][4];
+        float acc[BF_QT_W][BF_NB / 8][4];
 #pragma unroll
-        for (int n = 0; n < BF_NB / 8; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.f;
+        for (int qt = 0; qt < BF_QT_W; ++qt)
+#pragma unroll
+            for (int n = 0; n < BF_NB / 8; ++n)
+                acc[qt][n][0] = acc[qt][n][1] = acc[qt][n][2] = acc[qt][n][3] = 0.f;
 #pragma unroll
         for (int k = 0; k < IDX_DIM / 16; ++k) {
 #pragma unroll
-            for (int n = 0; n < BF_NB / 8; ++n) {
-                const uint16_t* kr = keys + (n * 8 + gid) * BF_KS + k * 16 + lid * 2;
-                mma_bf16(acc[n], qa[k], *reinterpret_cast<const uint32_t*>(kr), *reinterpret_cast<const uint32_t*>(kr + 8));
+            for (int p = 0; p < BF_NB / 16; ++p) {
+                uint32_t b0_f, b1_f, b2_f, b3_f;
+                ldmatrix_x4(b0_f, b1_f, b2_f, b3_f, keys + (p * 16 + ld_row_off) * BF_KS + k * 16 + ld_col_off);
+#pragma unroll
+                for (int qt = 0; qt < BF_QT_W; ++qt) {
+                    mma_bf16(acc[qt][p * 2], qa[qt][k], b0_f, b1_f);
+                    mma_bf16(acc[qt][p * 2 + 1], qa[qt][k], b2_f, b3_f);
+                }
             }
         }
         // Four lanes spaced four apart cover one query. Each keeps one of four 8-key fragments.
@@ -382,19 +406,24 @@ __global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* 
         // Add heads 0+1 and 2+3 before combining the pairs, as in the full reductions.
         const bool high = (gid & 2) != 0, odd = (gid & 1) != 0;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            float v[2];
+        for (int qt = 0; qt < BF_QT_W; ++qt) {
 #pragma unroll
-            for (int pair = 0; pair < 2; ++pair) {
-                const float x = fmaxf(acc[pair * 2][j], 0.f);
-                const float y = fmaxf(acc[pair * 2 + 1][j], 0.f);
-                v[pair] = (odd ? y : x) + __shfl_xor_sync(0xffffffffu, odd ? x : y, 4);
+            for (int j = 0; j < 4; ++j) {
+                float v[2];
+#pragma unroll
+                for (int pair = 0; pair < 2; ++pair) {
+                    const float x = fmaxf(acc[qt][pair * 2][j], 0.f);
+                    const float y = fmaxf(acc[qt][pair * 2 + 1][j], 0.f);
+                    v[pair] = (odd ? y : x) + __shfl_xor_sync(0xffffffffu, odd ? x : y, 4);
+                }
+                const float sum = (high ? v[1] : v[0]) + __shfl_xor_sync(0xffffffffu, high ? v[0] : v[1], 8);
+                const int half = j / 2;
+                const int qi_loc = (warp * BF_QT_W + qt) * 4 + (gid >> 2) + half * 2;
+                const int64_t qr = q0 + qi_loc;
+                const int64_t b = b0 + (gid & 3) * 8 + lid * 2 + (j & 1);
+                if (qr < nq && b < s_nbid[qi_loc] && b < max_blocks)
+                    out[qr * max_blocks + b] = sum;
             }
-            const float sum = (high ? v[1] : v[0]) + __shfl_xor_sync(0xffffffffu, high ? v[0] : v[1], 8);
-            const int half = j / 2;
-            const int64_t b = b0 + (gid & 3) * 8 + lid * 2 + (j & 1);
-            if (qrow[half] < nq && b < nbid[half] && b < max_blocks)
-                out[qrow[half] * max_blocks + b] = sum;
         }
         if (more) store(1 - buf);
         __syncthreads();

@@ -10,14 +10,14 @@
 #include "../../../kernels/cuda/stq_pair_common.cuh"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/slices.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <cmath>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::museglimmer {
 namespace {
@@ -28,7 +28,7 @@ constexpr int D = kHeadDim / 32;   // dims a lane holds
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("museglimmer ") + what + ": " + cudaGetErrorString(e));
+        basalt::throw_runtime("museglimmer %s: %s", what, cudaGetErrorString(e));
 }
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -199,7 +199,7 @@ __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) 
     const int heads = a.first_group ? kPeerHeads : sh.n_head;
     const int r = blockIdx.x / heads, head = blockIdx.x % heads, d = threadIdx.x, lane = d & 31;
     if (r >= rows) return;
-    const Split sp = split_of(a.pos[r], sh.window);
+    const Split sp = split_of(a.pos[r], sh.window, a.max_chunks);
     const size_t at = ((size_t) r * sh.n_head + head) * kMaxChunks;
     const float* part = a.scratch + at * hd;
     const float* ml = a.scratch + part_ml(rows, sh.n_head) + 2 * at;
@@ -320,7 +320,7 @@ __global__ void __launch_bounds__(256) stage_host_kv_kernel(StageHostKv s) {
 void check_shape(const LayerShape& sh) {
     if (sh.hd != kHeadDim || sh.n_kv < 1 || sh.n_head % sh.n_kv || sh.n_head > kMaxHeads || sh.n_head / sh.n_kv > kMaxGroup ||
         sh.rot < 0 || sh.rot > sh.hd / 2)
-        throw std::invalid_argument("museglimmer attention: unsupported shape");
+        basalt::throw_invalid("museglimmer attention: unsupported shape");
 }
 
 }  // namespace
@@ -350,9 +350,9 @@ void rope_tables(int hd, int rot, double base, int64_t positions, float* lo, flo
 
 void tree_compact(const TreeCompact& t, void* stream) {
     if (t.len <= 1 || t.n <= 0) return;
-    if (t.n > kTreeLayers) throw std::invalid_argument("museglimmer tree_compact: unsupported caches");
+    if (t.n > kTreeLayers) basalt::throw_invalid("museglimmer tree_compact: unsupported caches");
     for (int l = 0; l < t.n; ++l)
-        if (t.cell_bytes[l] <= 0 || t.cell_bytes[l] % 4) throw std::invalid_argument("museglimmer tree_compact: unsupported caches");
+        if (t.cell_bytes[l] <= 0 || t.cell_bytes[l] % 4) basalt::throw_invalid("museglimmer tree_compact: unsupported caches");
     tree_compact_kernel<<<dim3((unsigned) t.n, 2), 256, 0, (cudaStream_t) stream>>>(t);
     check("tree_compact");
 }
@@ -360,7 +360,7 @@ void tree_compact(const TreeCompact& t, void* stream) {
 void stage_host_kv(const StageHostKv& s, void* stream) {
     if (!s.k_src || !s.v_src || !s.k_dst || !s.v_dst || s.cell_bytes <= 0 || s.cell_bytes % 16 != 0 ||
         ((s.pos || s.tree) && s.rows <= 0))
-        throw std::invalid_argument("museglimmer stage_host_kv: invalid staging parameters");
+        basalt::throw_invalid("museglimmer stage_host_kv: invalid staging parameters");
     const unsigned gx = s.sm_blocks > 0 ? (unsigned) s.sm_blocks
                                         : (s.mode == StageHostMode::Tail ? 32u : s.mode == StageHostMode::Prefix ? 64u : 256u);
     bk::launch_pdl(stage_host_kv_kernel, dim3(gx, 2), dim3(256), 0, (cudaStream_t) stream, s);
@@ -369,9 +369,18 @@ void stage_host_kv(const StageHostKv& s, void* stream) {
 
 size_t attn_scratch_floats(int rows, int n_head, int hd) { return (size_t) rows * n_head * kMaxChunks * (hd + 2); }
 
+// A window of 16 rows over a deep cache runs two groups of eight rows for each key/value head, a block a chunk, and a
+// multiprocessor holds one such block: the count ends that launch, and those of more such groups, on whole waves where one
+// close to the most does. It stays close because a row alone runs faster the more chunks it has.
+int attn_max_chunks(const LayerShape& sh, int sms) {
+    if (sh.window > 0) return kMaxChunks;
+    return bk::slice_count(sms, {1}, 2 * sh.n_kv, kMaxChunks - kMaxChunks / 8, kMaxChunks);
+}
+
 void attn_decode(const Attn& a, int rows, void* stream) {
     if (rows <= 0) return;
     check_shape(a.sh);
+    if (a.max_chunks < 1 || a.max_chunks > kMaxChunks) basalt::throw_invalid("museglimmer attention: unsupported chunk count");
     cudaStream_t st = (cudaStream_t) stream;
     attn_chunks(a, rows, st);
     bk::launch_pdl(attn_merge_kernel, dim3((unsigned) (rows * (a.first_group ? kPeerHeads : a.sh.n_head))), dim3(kHeadDim), 0, st, a, rows);

@@ -447,6 +447,19 @@ int gpu_parity(int k2, int dk2, cudaStream_t s, int pair_n = 0, int pair_dn = 0,
                     lab.c_str(), max_abs, sum_abs / (sum_ref + 1e-30), worst, bad, 3 * H * FF, nonfinite,
                     bad || nonfinite ? "FAIL" : "ok");
         failures += bad != 0 || nonfinite != 0;
+
+        // Single-launch fused expert dequant must be bit-identical to separate gu + down launches.
+        CK(cudaMemsetAsync(g.dq_gu, 0xaa, gu.size() * 2, s));
+        CK(cudaMemsetAsync(g.dq_d, 0xaa, dn.size() * 2, s));
+        k::exl3_dequant_expert_f16(g.L, g.blobs, g.dq_gu, g.dq_d, s);
+        std::vector<uint16_t> gu1(gu.size()), dn1(dn.size());
+        CK(cudaMemcpyAsync(gu1.data(), g.dq_gu, gu1.size() * 2, cudaMemcpyDeviceToHost, s));
+        CK(cudaMemcpyAsync(dn1.data(), g.dq_d, dn1.size() * 2, cudaMemcpyDeviceToHost, s));
+        CK(cudaStreamSynchronize(s));
+        const bool match = (gu1 == gu) && (dn1 == dn);
+        std::printf("%s gpu fp16 fused single-launch vs two-launch: %s\n", lab.c_str(),
+                    match ? "bit-identical" : "DIFFER");
+        if (!match) ++failures;
     }
     return failures;
 }
@@ -520,8 +533,18 @@ void gpu_bench_fmt(const cpu::NativeFmt& f, const std::string& lab, int groups, 
         float ms = 0;
         CK(cudaEventElapsedTime(&ms, e0, e1));
         const double us = 1e3 * ms / it;
-        std::printf("bench %s: fp16 dequantizer %.1f us per expert, %.0f GB/s of fp16 written\n", lab.c_str(), us,
+        std::printf("bench %s: fp16 dequantizer (2-launch) %.1f us per expert, %.0f GB/s of fp16 written\n", lab.c_str(), us,
                     3.0 * H * FF * 2 / (us * 1e3));
+        for (int i = 0; i < 10; ++i) k::exl3_dequant_expert_f16(g.L, g.blobs, g.dq_gu, g.dq_d, s);
+        CK(cudaEventRecord(e0, s));
+        for (int i = 0; i < it; ++i) k::exl3_dequant_expert_f16(g.L, g.blobs, g.dq_gu, g.dq_d, s);
+        CK(cudaEventRecord(e1, s));
+        CK(cudaEventSynchronize(e1));
+        float ms1 = 0;
+        CK(cudaEventElapsedTime(&ms1, e0, e1));
+        const double us1 = 1e3 * ms1 / it;
+        std::printf("bench %s: fp16 dequantizer (1-launch) %.1f us per expert, %.0f GB/s of fp16 written\n", lab.c_str(), us1,
+                    3.0 * H * FF * 2 / (us1 * 1e3));
     }
     cudaFree(d_tabs);
     cudaEventDestroy(e0);

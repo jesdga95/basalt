@@ -19,6 +19,7 @@
 //     - SM120 invariant: fence.proxy.async.shared::cta + __syncwarp() before every mbar_arrive(empty).
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/throw.hpp"
 #include "models/mistral5/gdp_tc_plan.hpp"
 
 #include <cuda_bf16.h>
@@ -27,8 +28,6 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::mistral5 {
 namespace {
@@ -37,7 +36,7 @@ namespace bk = basalt::kernels;
 
 void check_tc(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("mistral5 ") + what + ": " + cudaGetErrorString(e));
+        basalt::throw_runtime("mistral5 %s: %s", what, cudaGetErrorString(e));
 }
 
 __device__ __forceinline__ uint32_t su32(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
@@ -669,7 +668,7 @@ void launch_stage_ab(const float* conv, int64_t ld, const float* ab, int64_t ld_
                      size_t scratch_bytes) {
     int dev = -1;
     if (const cudaError_t e = cudaGetDevice(&dev); e != cudaSuccess)
-        throw std::runtime_error(std::string("mistral5 gdp_scan_tc device: ") + cudaGetErrorString(e));
+        basalt::throw_runtime("mistral5 gdp_scan_tc device: %s", cudaGetErrorString(e));
     const size_t chunk_row_bytes = (size_t) s.heads * sizeof(PackedPre);
     const size_t max_chunks = scratch_bytes / chunk_row_bytes;
     const int strip_rows = (int) std::min<size_t>((size_t) rows, max_chunks * (size_t) kTcC);
@@ -703,7 +702,7 @@ void launch_stage_ab(const float* conv, int64_t ld, const float* ab, int64_t ld_
                                                            cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                            (int) kStageBSmemBytes);
                 e != cudaSuccess)
-                throw std::runtime_error(std::string("mistral5 gdp_scan_tc_stage_b smem: ") + cudaGetErrorString(e));
+                basalt::throw_runtime("mistral5 gdp_scan_tc_stage_b smem: %s", cudaGetErrorString(e));
             if (cached) set_smem[dev].store((int) kStageBSmemBytes, std::memory_order_release);
         }
         const dim3 grid((unsigned) (s.heads * (kGdpV / kTcVTile)));

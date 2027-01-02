@@ -82,10 +82,10 @@ The memory section of that answer on a 16 GB card, two of its five `largest_cont
 | `vision` | The image encoder on the card. |
 | `experts.count`, `experts.full`, `experts.share` | Routed experts on the card at start, once the whole context is in use, and the share of all of them. |
 | `used` | The card's memory the start takes: `weights`, `kv.bytes`, `workspace`, `runtime`, `vision` and the experts. |
-| `host.experts` | Routed experts no card holds once the whole context is in use: the CPU reads them from RAM. |
-| `host.expert_bytes` | RAM that holds experts. The `qwen4exp` page-locked copy is sized up to the whole expert set, and the start refuses a machine whose RAM cannot hold it. |
+| `host.experts` | Routed experts no card holds once the whole context is in use. The CPU can read these from RAM or the mapped file. |
+| `host.expert_bytes` | RAM for expert weights at startup. For `qwen4exp` this is an upper bound. A plain file mapping takes no copy. A resident copy is capped by `--resident-budget-gib` or, without a cap, by the expert set. A single integrated GPU that holds every expert skips the automatic copy. Without mapping, all experts must fit in RAM. |
 | `host.ple_mode`, `host.ple` | For a model with an n-gram table: `--ple-io` (`direct` reads rows from the drive, `ram` holds the table in RAM) and the RAM it takes. |
-| `host.pinned`, `host.total`, `host.available` | Other page-locked buffers (the token embedding, codebooks, the checkpoint pool), the sum, and the RAM available before the start. |
+| `host.pinned`, `host.total`, `host.available`, `host.reclaimed` | Other page-locked buffers (the token embedding, codebooks, the checkpoint pool), the sum, the RAM available before the start (with `reclaimed`), and what `--plan-reclaim-mib host:MIB` counted free (0 without it). |
 | `largest_context` | For each `--kv` value the model takes: the largest context (in steps of 1024) that starts, and the largest that is `fits`. 0: none. |
 
 A model whose start sizes its memory as it allocates, without a dry run, answers `"memory": null` with `"memory_reason"` beside it.
@@ -102,7 +102,7 @@ The dry run covers:
   slots of the largest size would fit.
 - Qwen3.5/3.6/3.8 (`qwen35`, `qwen35moe`): one card, and split over any number of cards at the start's cut, each card's layers,
   weights and cells.
-- Gemma 4: one card.
+- Gemma 4: one card. On paged drivers, when the runtime budget is below physical free memory, the dry run stays conservative because it still subtracts the full reserve from the capped reading.
 - Muse Glimmer 1.5: one card, and split over any number of cards at the start's cut (the main card filled first), each card's
   layers, weights and cells.
 - Mistral 5 Nano: one card, and peer with up to five cards (experts; with two or more peers each holds a share of every layer);
@@ -121,13 +121,13 @@ use them.
 
 #### A start that replaces a running server
 
-A server already running on the cards holds memory that its own restart frees. To plan the start that replaces it, pass that
-memory per card with `--plan-reclaim-mib`, in MiB and by `--gpu` number; the plan counts it as free everywhere it reads a card's
-free memory (the cards' figures, the verdict, `largest_context`, the split's cut), up to the card's total, and reports it per card
-as `reclaimed`. The memory a server's processes hold is in `nvidia-smi --query-compute-apps=pid,gpu_uuid,used_memory`.
+A server already running on the cards holds VRAM and host RAM that its own restart frees. To plan the start that replaces it, pass that
+memory per card (by `--gpu` number) and optionally `host:MIB` for host RAM with `--plan-reclaim-mib`, in MiB; the plan counts it as free
+everywhere it reads free VRAM or RAM (capped at physical totals and cgroup limits) and reports it as `reclaimed`. The card memory a server's
+processes hold is in `nvidia-smi --query-compute-apps=pid,gpu_uuid,used_memory`.
 
 ```
-basalt --model pack.basalt --serve --kv int8 --gpu 0,1 --gpu-mode peer --plan-reclaim-mib 0:21504,1:3100 --gpu-plan
+basalt --model pack.basalt --serve --kv int8 --gpu 0,1 --gpu-mode peer --plan-reclaim-mib 0:21504,1:3100,host:32768 --gpu-plan
 ```
 
 A card the plan does not use is left out; the flag is refused without `--gpu-plan`.
@@ -144,7 +144,7 @@ A card the plan does not use is left out; the flag is refused without `--gpu-pla
 | Model | peer | split | tensor |
 | --- | --- | --- | --- |
 | [Qwen3.8-Flash-Next](../models/qwen38-flash-next.md#memory) | up to 4 cards: experts and prompt layers | up to 8 cards | refused |
-| [DeepSeek-V4.1-Flash](../models/deepseek41.md#cards) | up to 5 cards: experts, a block of layers each | 2 cards | refused |
+| [DeepSeek-V4.1-Flash](../models/deepseek41.md#cards) | up to 9 cards: experts, a block of layers each | 2 cards | refused |
 | [Hy4-flash](../models/hy4-flash.md#cards) | up to 4 cards: experts, a block of layers each | 2 cards: layers up to a cut, the rest with the head | refused |
 | [Qwen4-35B-A3B](../models/qwen4-35b-a3b.md#memory-and-cards) | up to 4 cards: experts and prompt layers | up to 8 cards | 2 cards |
 | [Qwen3.8-27B](../models/qwen38-27b.md#cards) | 2 cards: the last layers of long prompts | up to 8 cards | refused |
@@ -164,11 +164,12 @@ its own model and KV cache. The slot limit `max-running` applies per replica; a 
 order of `gpu` (`"max-running": "16,8"` runs 16 slots on the first card and 8 on the second), for cards of different
 sizes. Pool mode has no `gpu-share` setting. A cold pool load may start its replicas at once (Linux, when memory
 headroom covers a private copy per replica); otherwise replicas load one after another, as before.
-For mistral5, replicas whose RAM expert tier is complete may share one host-RAM backing region for
-the expert payload across the pool instead of one private copy per replica (each replica still
-registers its own mapping of the region), so host RAM grows by one payload plus small per-replica
-tracking rather than one payload per replica. A replica that is not eligible to share, or is refused
-admission, keeps a private tier, as before.
+For mistral5 and DeepSeek-V4.1-Flash, replicas whose RAM expert tier is complete (and copies-only) may
+share one host-RAM backing region for the expert payload across the pool instead of one private copy per
+replica (each replica still registers its own mapping of the region), so host RAM grows by one payload
+plus small per-replica tracking rather than one payload per replica. A per-expert layout shares the same
+way: each layer starts on a 2 MiB boundary and its experts sit at their exact sizes. A replica that is
+not eligible to share, or is refused admission, keeps a private tier, as before.
 
 Clients use the same model alias for every request. The server sends each request to the least full replica (its
 outstanding requests over its slots; with equal slots, the one with the fewest) when it has no affinity, and among

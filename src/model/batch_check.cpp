@@ -1,10 +1,10 @@
 // src/model/batch_check.cpp - the batch conformance check (batch_check.hpp): solo windows against the same windows batched.
 #include "basalt/model/batch_check.hpp"
 #include "basalt/model/beside.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -366,6 +366,8 @@ Result check_mixed(ModelSession* const* ss, int n, const std::vector<int32_t>& p
     // its cells backed before the read, as an admission backs a prompt's (a model's prefill_chunk need not grow them)
     if (Result r = ss[0]->kv_back((int64_t) lp.size() + 256); !r.ok()) return r;
     const auto read_long = [&](ModelSession* s, const std::function<void()>& beside) -> Result {
+        if (beside)
+            if (Result b = s->beside_begin(0); !b.ok()) return b;
         Result res;
         std::atomic<bool> done{false};
         std::thread worker([&] {   // (a session makes its own card current for a prompt read, on any thread)

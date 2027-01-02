@@ -106,6 +106,7 @@ int64_t Engine::slot_backed_cells(int b) {
 Result Engine::ensure_slot_backed(int b, int64_t end_pos) {
     if (std::string e; !slot_kv_usable_all(b, e)) return {Status::Error, e};
     if (kv_floor <= 0 || end_pos <= 0) return {};
+    if (std::string le; !prompt_loan_return(le)) return {Status::Error, le};
     bool short_cells = false;
     for (size_t k = 0; k <= stages.size(); ++k) {
         const int64_t have = basalt::core::session_kv_cells(stage_state(k, b));
@@ -153,10 +154,13 @@ Result Engine::privatize_slot(int b, int64_t pos, bool trim_tail) {
         const uint64_t need = basalt::core::session_kv_privatize_bytes(u, pos);
         const int64_t fresh = std::max<int64_t>(0, (int64_t) need - pool_floor_free((int) k));
         if (fresh > 0 && kv_floor > 0 &&
-            !graph_room_side(kv_side((int) k), (uint64_t) fresh, e, "copy-on-write KV prefix", &u, pool_headroom()))
+            !graph_room_side(kv_side((int) k), (uint64_t) fresh, e, "copy-on-write KV prefix", &u, pool_headroom())) {
+            if (k > 0) regrow_due_ = true;
             return {kv_short ? Status::Refused : Status::Error, e};
+        }
         const uint64_t keep_free = kv_floor > 0 ? ((uint64_t) o.vram_reserve_mib << 20) : 0;
         if (!basalt::core::session_kv_privatize_from(u, pos, e, keep_free)) {
+            if (kv_floor > 0) regrow_due_ = true;
             kv_short = e.rfind(basalt::core::kKvNoVram, 0) == 0;
             return {kv_short ? Status::Refused : Status::Error, e};
         }
@@ -282,9 +286,11 @@ int64_t Engine::slot_cells(const basalt::core::SessionState& u, int64_t position
     return std::min<int64_t>(std::max<int64_t>(cells_needed(u, positions), grown), u.max_cells);
 }
 
-Result Engine::slot_kv_back(int b, int64_t positions) { return slot_kv_back_floor(b, positions, 0); }
+Result Engine::slot_kv_back(int b, int64_t positions, bool allow_reloan) {
+    return slot_kv_back_floor(b, positions, 0, allow_reloan);
+}
 
-Result Engine::slot_kv_back_floor(int b, int64_t positions, int64_t min_backed_cells) {
+Result Engine::slot_kv_back_floor(int b, int64_t positions, int64_t min_backed_cells, bool allow_reloan) {
     // the slot backs cells again: a trim still held back for it would take them; the others' free room first
     if ((size_t) b < trim_due_.size()) trim_due_[(size_t) b] = -1;
     trims_due_apply();
@@ -328,7 +334,7 @@ Result Engine::slot_kv_back_floor(int b, int64_t positions, int64_t min_backed_c
         before[(size_t) k] = {&u, held, k == 0 ? home_dev() : stages[(size_t) k - 1]->dev};
         const int64_t target = std::min<int64_t>(std::max<int64_t>(need, positions >= 0 ? slot_cells(u, positions) : 0), u.max_cells);
         std::string ke;
-        if (!kv_fit_side(kv_side(k), u, target, ke, true, need)) return rollback(ke, kv_short);
+        if (!kv_fit_side(kv_side(k), u, target, ke, true, need, allow_reloan && k == 0)) return rollback(ke, kv_short);
     }
     // kv_fit_side may trim a side to min_cells, so the sides can hold different cells: give the extra back on the larger
     // ones so every side holds the least one granted (no regrow here: room_take maps the freed room later)
@@ -379,7 +385,7 @@ void Engine::slot_kv_trim(int b, int64_t positions) {
     for (int k = 0; k <= (int) stages.size(); ++k) {
         e.clear();
         basalt::core::SessionState& u = stage_state((size_t) k, b);
-        const int64_t keep = positions <= 0 ? 0 : o.batch > 0 ? cells_needed(u, positions) : positions + kKvGrowCells;
+        const int64_t keep = trim_keep_cells(o.batch, b, positions, kv_floor, cells_needed(u, positions), kKvGrowCells);
         if (!kv_release_side(kv_side(k), u, keep, e, false, positions <= 0 && b > 0)) {
             // the string carries its own "elastic KV: " prefix when it has one; errors that never had it - an
             // "expert loan residency:" refusal, say - keep the wrapper's context
@@ -434,10 +440,10 @@ void Engine::room_take() {
         }
     }
     regrow_due_ = !stages.empty() && !all;   // a split side that failed stays due, so the next room_take retries it
-    // A single card retries while its slots still need their experts, including failed refills after a successful map.
+    // A single card retries while its slots still need their backing or experts, including failed refills after a map.
     const bool was_short = regrow_short_;
-    regrow_short_ = stages.empty() && xcache.segmented() && !vram_evicted.empty() &&
-                    (xcache.mapped_bytes() < xcache.full_mapped_bytes() || regrow_refill_due(vram_evicted, xcache.slots()));
+    regrow_short_ = stages.empty() && xcache.segmented() &&
+                    regrow_needed(xcache.mapped_bytes(), xcache.full_mapped_bytes(), vram_evicted, xcache.slots());
     if (regrow_short_ && (!was_short || regrow_wait_ <= 0)) regrow_wait_ = kRegrowRetryRounds;
     if (was_short && !regrow_short_)
         basalt::log::info("basalt serve", "elastic KV: the expert cache is whole again after a deferred regrow (%lld slots)",
@@ -458,8 +464,8 @@ uint64_t Engine::slot_room_wanted(int b, int64_t positions) {
             add = std::max<int64_t>(0, kv_fresh_bytes(sd, u, cells));   // (a held floor's free pages need no room)
         }
         const int64_t unmapped =
-            sd.cache->segmented() && sd.cache->mapped_bytes() < sd.cache->full_bytes() && !sd.evicted->empty()
-                ? (int64_t) (sd.cache->full_bytes() - sd.cache->mapped_bytes())
+            sd.cache->segmented() && sd.cache->mapped_bytes() < sd.cache->full_mapped_bytes()
+                ? (int64_t) (sd.cache->full_mapped_bytes() - sd.cache->mapped_bytes())
                 : 0;
         const int64_t need = add + unmapped;
         if (need <= 0) continue;

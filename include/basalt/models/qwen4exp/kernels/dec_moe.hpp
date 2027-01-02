@@ -198,9 +198,8 @@ size_t dec_moe_peer_scratch_bytes(int n_embd, int n_ff, bool exl = false);
 size_t dec_moe_xh_bytes(int n_embd);
 /// Whether the peer window's tensor-core kernel (DmPeerArgs::xh_m) runs on the current device.
 bool dec_moe_peer_tile_ok();
-/// Blocks the peer kernel runs with on the current device (all co-resident); 0 when it cannot run there.  q2: the
-/// kernel for a model with Q2_0 gate/up layers.
-int dec_moe_peer_blocks(bool q2 = false, bool tile = false, bool mix = false, bool exl = false);
+/// Blocks the peer kernel runs with on the current device (all co-resident); 0 when it cannot run there.
+int dec_moe_peer_blocks(bool tile = false, bool mix = false, bool exl = false);
 /// Whether the persistent kernels cover this layer's expert formats (`up_type`: the up rows' type, -1 for gu_type's).
 /// `peer`: the peer card's kernel too (experts up to 640 wide, in 32-value steps); without it CUDA0's grouped kernels
 /// take any width they support.
@@ -211,8 +210,7 @@ bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, i
 /// needs whole 256-value rows.
 bool dec_moe_layer_ok(const basalt::kernels::cpu::NativeFmt& f, bool has_peer);
 /// Launches the peer window (cooperative) on `stream` of the current device; false on a launch error.
-bool dec_moe_peer_launch(const DmPeerArgs& a, int blocks, void* stream, bool q2 = false, bool tile = false,
-                         bool exl = false);
+bool dec_moe_peer_launch(const DmPeerArgs& a, int blocks, void* stream, bool tile = false, bool exl = false);
 /// Entries one dec_moe_table_put launch carries in its arguments.
 constexpr int kDmTablePutMax = 320;
 /// Changes to a device table of blob addresses: tab[idx[i]] = val[i] for i < n.
@@ -250,22 +248,6 @@ std::string dec_moe_stats_text(const unsigned long long* w, double windows);
 void dec_moe_wait(const DmPlan* plan, const volatile uint32_t* peer_done_m, const volatile uint32_t* host_flag_m,
                   uint32_t ring, void* stream, unsigned long long* stats = nullptr, int layer = 0, bool trigger = false,
                   bool skip_peer = false);
-
-/// CUDA0's VRAM share of the plan in one launch (gate/up, SwiGLU, down; native_expert_grouped's rows bit for bit):
-/// entry e's row into row plan->dst[e] of `out`.  `sync`: kDmCap + 1 zeroed device words, left zeroed.
-size_t dec_moe_vram_scratch_bytes(int n_ff);
-/// kind 0: one launch (co-resident blocks, group counters); 1: the same with the weight rows through bulk copies into
-/// shared memory; 2 / 3: gate/up with 1 / 2 rows a warp and each lane's weight parts loaded first, then
-/// native_expert_grouped's SwiGLU and down launches over `cap` possible groups (the window's entries).
-void dec_moe_vram(const NativeExpertLayout& L, const DmPlan* plan, const void* xq, void* scratch, float* out,
-                  unsigned int* sync, void* stream, int kind = 0, int cap = kDmCap);
-
-/// The tests: the persistent kernel's per-group math against native_expert_grouped on one device, without rings.
-/// Entries [start[g], start[g+1]) of group g read q8_1 row tok[e] and write row dst[e] of `out` (device).  `gu2`:
-/// the gate/up rows two a warp, as the peer window runs them.
-void dec_moe_peer_math_test(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* start,
-                            int n_groups, const int32_t* tok, const int32_t* dst, const void* xq, void* scratch,
-                            float* out, void* stream, bool gu2 = false);
 
 /// The layer's FFN output: entry i's row from its tier (CUDA0's `parts`, the peer's or the CPU pool's mapped rows,
 /// entry i at row i of each), summed with the router weights in native_moe_combine_multi's order, plus `shared`.

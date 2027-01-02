@@ -41,6 +41,11 @@ budget at the level it names (up to 2048 low, up to 8192 medium, else high; Deep
 `chat_template_kwargs.reasoning_effort`, then `reasoning_effort`, then the level a `reasoning_budget` implies, and last the entry's
 `reasoning-effort` (unset: the template's default). For the token
 cap, `reasoning_budget_tokens` wins over `thinking_budget_tokens`, then `reasoning_budget`, then `thinking.budget_tokens`.
+
+For Mistral 5, setting `chat_template_kwargs.preserve_reasoning` to `false` on `/v1/chat/completions` or
+`/apply-template` drops earlier assistant reasoning, including reasoning from calls followed by tool results. A trailing
+assistant reply in the prompt keeps its reasoning.
+
 `chat_template_kwargs.terse` (Qwen4) appends the Qwen Sharp terse block to the last leading client system message (or
 its own system turn after the effort/tools turn when none leads); off by default, `true` asks for it. The server's
 `terse` option (config `"terse": true`, `--terse`) makes it the default for requests that set no `terse` switch.
@@ -177,6 +182,8 @@ generated token.
 
 - **Single-token loops:** when one token repeats 256 times inside the thinking, the server closes the thinking and the model answers
   (`thinking-loop-tokens`, `0` turns it off). Only the thinking is watched. `finish_reason` stays honest.
+- **A few words over and over:** the same setting ends a thinking that repeats a passage of up to 64 tokens word for word, back to back,
+  over that many tokens and at least 8 times. A passage written with changes in between does not count.
 - **Repeated code-block drafts:** `thinking-max-codeblocks` (default `0`, off; e.g. `6` to `8`) closes the thinking once it completes
   that many fenced code blocks (` ``` `), stopping runaway draft-rewrite loops. The counter resets whenever the parser leaves
   the thinking state.

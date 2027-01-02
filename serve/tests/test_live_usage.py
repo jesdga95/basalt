@@ -422,12 +422,17 @@ class WebApp(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertIn("text/html", ctype)
         web = ROOT / "serve" / "web"
-        for name in ("app.js", "favicon.svg", "favicon-32.png", "apple-touch-icon.png", "app.css", "rtl.css"):
+        for name in ("app.js", "favicon.svg", "favicon-32.png", "apple-touch-icon.png",
+                     "app.css", "monitor_share.css", "chat_bench.css", "buddy.css", "rtl.css"):
             with self.subTest(name=name):   # relative (works behind a path-prefixed proxy), versioned by content hash
                 v = hashlib.sha256((web / name).read_bytes()).hexdigest()[:10]
                 self.assertIn(b'"web/' + name.encode() + b'?v=' + v.encode() + b'"', body)
-        self.assertLess(body.index(b'"web/app.css?v='), body.index(b'"web/rtl.css?v='))
-        for path, want in (("/web/app.js", "javascript"), ("/web/app.css", "text/css"), ("/web/rtl.css", "text/css"),
+        self.assertLess(body.index(b'"web/app.css?v='), body.index(b'"web/monitor_share.css?v='))
+        self.assertLess(body.index(b'"web/monitor_share.css?v='), body.index(b'"web/chat_bench.css?v='))
+        self.assertLess(body.index(b'"web/chat_bench.css?v='), body.index(b'"web/buddy.css?v='))
+        self.assertLess(body.index(b'"web/buddy.css?v='), body.index(b'"web/rtl.css?v='))
+        for path, want in (("/web/app.js", "javascript"), ("/web/app.css", "text/css"),
+                           ("/web/monitor_share.css", "text/css"), ("/web/chat_bench.css", "text/css"), ("/web/rtl.css", "text/css"),
                            ("/web/mark.svg", "image/svg+xml"),
                            ("/web/favicon.svg", "image/svg+xml"), ("/web/favicon-32.png", "image/png"),
                            ("/web/apple-touch-icon.png", "image/png"), ("/web/salty-cards.webp", "image/webp"),
@@ -660,6 +665,33 @@ class UsageAndStatus(unittest.TestCase):
         last = self.chat("/v1/chat/completions", stream=True)[-1]
         self.assertEqual(last["usage"]["prompt_tokens_details"]["cached_tokens"], ClockedEngine.REUSED)
         self.assertEqual(last["timings"]["cache_n"], ClockedEngine.REUSED)
+
+    def test_responses_timings(self):
+        for stream in (False, True):
+            for limit, want in ((20, "completed"), (1, "incomplete")):
+                with self.subTest(stream=stream, max_output_tokens=limit):
+                    body = {"model": "basalt", "input": "hi", "max_output_tokens": limit, "stream": stream}
+                    status, raw = self.request("/v1/responses", body)
+                    self.assertEqual(status, 200)
+                    if stream:
+                        events = [json.loads(line[6:]) for line in raw.decode().splitlines()
+                                  if line.startswith("data: {")]
+                        for event in events[:-1]:
+                            self.assertNotIn("timings", event)
+                            self.assertNotIn("timings", event.get("response", {}))
+                        self.assertEqual(events[-1]["type"], f"response.{want}")
+                        b = events[-1]["response"]
+                        self.assertNotIn("timings", b)
+                        t = events[-1]["timings"]
+                    else:
+                        b = json.loads(raw)
+                        t = b["timings"]
+                    self.assertEqual(b["status"], want)
+                    u = b["usage"]
+                    self.assertEqual(t["cache_n"], ClockedEngine.REUSED)
+                    self.assertEqual(t["prompt_n"] + t["cache_n"], u["input_tokens"])
+                    self.assertEqual(t["predicted_n"], u["output_tokens"])
+                    self.assertEqual(t["prompt_ms"], 40.0)
 
     def test_anthropic(self):
         b = self.chat("/v1/messages")

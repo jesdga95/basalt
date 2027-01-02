@@ -21,11 +21,11 @@
 #include "basalt/prefill/moe_mmq.hpp"
 
 #include "basalt/ggml/ggml.h"
+#include "basalt/platform/clock.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -306,7 +306,7 @@ bool format(Rig& rig, ggml_type t, bool list) {
         }
         const int many = std::max(rig.sms, FEW);
         const Weights w(t, W, std::max(many, GROUP), rng);
-        mmq::load((int) t, W, true);
+        mmq::load((int) t, W);
         rig.quantize(t);
         for (int opt = 8; opt <= 128; opt += 8) {
             // stream-k: a full tile, no rows, one row, a row less than the tile, two rows
@@ -337,9 +337,9 @@ bool format(Rig& rig, ggml_type t, bool list) {
     return st.ok;
 }
 
-// --bench: one product of 16 experts at a gate/up pair's shape, timed both ways to address the weights
+// --bench: one product of 16 experts at a gate/up pair's shape, at a row count a tile width, timed both ways to address the weights
 void bench(cudaStream_t s) {
-    constexpr int W = 1280, COLS = 2560, N = 16, ROWS = N * 256, RUNS = 5, REPS = 20;
+    constexpr int W = 1280, COLS = 2560, N = 16, ROWS = N * 256, RUNS = 5, REPS = 40;
     std::vector<float> x((size_t) ROWS * COLS);
     std::mt19937 rng(99);
     std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -350,10 +350,10 @@ void bench(cudaStream_t s) {
     mmq::Context ctx;
     for (ggml_type t : kFormats) {
         const Weights w(t, W, N, rng, COLS, false);
-        mmq::load((int) t, W, true);
+        mmq::load((int) t, W);
         mmq::quantize(x_dev.as<float>(), nullptr, xq.p, (int) t, COLS, COLS, ROWS, s);
         std::printf("%s 1280 x 2560, 16 experts:", ggml_type_name(t));
-        for (int per : {256, 100}) {
+        for (int per : {256, 100, 64, 40, 24, 16, 8}) {
             std::vector<int32_t> b((size_t) N + 1);
             for (int e = 0; e <= N; ++e) b[(size_t) e] = e * per;
             ck(cudaMemcpyAsync(bounds.p, b.data(), b.size() * 4, cudaMemcpyHostToDevice, s), "bounds");

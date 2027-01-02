@@ -132,18 +132,28 @@ void dyn_conv2_add(const float* x, const float* dyn, int64_t ld_dyn, const float
 /// dyn_conv2's rows as bf16 rows [T][H] in `out` (bitwise dyn_conv2 then wgemm::pack).
 void dyn_conv2_bf16(const float* x, const float* dyn, int64_t ld_dyn, const float* base, void* out, int64_t T, int64_t H,
                     int group, void* stream, const WindowSegs* segs = nullptr);
+/// Fused dyn_conv2_add(x -> res) followed by RMSNorm(res[norm_row0..T), norm_w, eps) -> xn (optional fp32) and out16 (bf16).
+/// Bitwise identical to dyn_conv2_add then wgemm::norm_pack<float>.
+void dyn_conv2_add_norm_pack(const float* x, const float* dyn, int64_t ld_dyn, const float* base, float* res,
+                             const float* norm_w, float eps, void* out16, float* xn, int64_t T, int64_t H, int group,
+                             int norm_row0 = 0, void* stream = nullptr, const WindowSegs* segs = nullptr);
 /// How candidate_path picks: temperature <= 0 the best score; above 0 a draw from softmax(score / temperature) on
 /// Philox's draft stream at (seed, pos0 + position).  q_ids / q_p (optional, device [n][top]): the candidates and the
 /// distribution the pick came from (one-hot at the best for an argmax pick), what speculative sampling keeps drafts by.
 struct CandidateDraw {
+    struct Alternate {
+        int32_t id;
+        float ratio;   // exp(score - best), zero when there is no other finite candidate
+    };
     float temperature = 0.0f;
     uint64_t seed = 0;
     int64_t pos0 = 0;
     int32_t* q_ids = nullptr;
     float* q_p = nullptr;
+    Alternate* alternate = nullptr;   ///< optional second choice per position on a candidate path
 };
-/// A selector's shortlisted codebooks: pred and succ hold the listed tokens' rows only, token id's at row col_of[id]; a token
-/// not listed (col_of -1) reads its row from pred_all / succ_all, the whole tables in memory the device reads (mapped host
+/// A selector's cached codebooks: pred and succ hold the listed tokens and cached context rows at col_of[id]. A token
+/// outside that cache (col_of -1) reads its row from pred_all / succ_all, the whole tables in memory the device reads (mapped host
 /// memory).  The rows are the same values either way, so the scores are the same bits.  Null col_of: pred and succ are
 /// the whole tables.
 struct SelectorRows {
@@ -158,19 +168,21 @@ struct SelectorRows {
 /// score's softmax share at temperature 1, whichever is picked).  `pairs` (device, candidate_path_pair_floats): every
 /// predecessor's dots first, all positions at once, then a walk that only reads them - the same bits as the walk
 /// alone (null) that computes each position's dots after the pick before it.  More positions than a grid's height: the
-/// walk alone.
+/// walk alone.  `draw_dev` (device), when given, is read in place of `draw` as the walk runs (a captured graph's).
 void candidate_path(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
                     int rank, const int32_t* anchor, int n, int32_t* ids, float* conf, const CandidateDraw& draw,
                     void* stream, const float* u_scale = nullptr, const float* c_scale = nullptr, float* pairs = nullptr,
-                    const SelectorRows& sel = {});
+                    const SelectorRows& sel = {}, const CandidateDraw* draw_dev = nullptr);
 size_t candidate_path_pair_floats(int n, int top);
 /// candidate_path for `nslots` blocks in one launch: slot s takes lp_rows + s * lp_slot, h + s * h_slot, anchor + s *
 /// anchor_slot and writes ids / conf at s * out_slot; every slot's result is that of its own candidate_path call.
+/// Optional `c_scale` is the same device array of n pair multipliers as in candidate_path, shared across slots.
 /// When `draws` is non-null, slot s uses device array entry `draws[s]` (else default argmax draw, no q outputs).
 void candidate_path_slots(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred,
                           const uint16_t* succ, int rank, const int32_t* anchor, int n, int32_t* ids, float* conf, int nslots,
                           int64_t lp_slot, int64_t h_slot, int64_t anchor_slot, int64_t out_slot, void* stream,
-                          const SelectorRows& sel = {}, const CandidateDraw* draws = nullptr);
+                          const SelectorRows& sel = {}, const CandidateDraw* draws = nullptr,
+                          const float* c_scale = nullptr);
 
 /// Compact UBTree proposal (up to 32 nodes, node 0 = anchor) built on the GPU from depth-conditioned bigram scores.
 struct DraftTree {
@@ -208,15 +220,5 @@ struct KvCompactPlan {
     int n_planes;
 };
 void compact_tree_kv(const KvCompactPlan& plan, int64_t pos0, TreePath path, void* stream);
-
-/// Output of GPU SpecInfer multi-child tree rejection sampling.
-struct TreeVerifyOut {
-    int32_t path[32];     // accepted node indices (path[0] = 0, length = len)
-    int32_t tokens[32];   // accepted draft tokens + final bonus token (length = len)
-    int32_t len;          // 1..T (accepted = len - 1)
-};
-/// SpecInfer multi-child rejection sampling over a verified DraftTree at temperature > 0.
-void tree_verify_sample(const float* logits, int n_vocab, int T, const DraftTree* tree, const int32_t* fallback_picks,
-                        float temperature, uint64_t seed, uint64_t counter, TreeVerifyOut* out, void* stream);
 
 }  // namespace basalt::kernels

@@ -3,10 +3,10 @@
 // over chunk-wide buffers (the DeltaProduct states kept as the rows go). The MXFP8 products run on the FP8 block-scaled
 // tensor cores (prefill/moe_mxfp8.hpp), the BF16 ones on cuBLAS with the rows rounded to BF16, the routed experts' MXFP4
 // codes widened to E4M3 against MXFP8 rows on the same tensor cores (W4A8), grouped by expert and read in place: the
-// card's from the tier, the others copied from the RAM tier into one or two staging buffers. The squared ReLU of the MLPs
-// and the routed experts runs in the up product's epilogue, which writes the down product's MXFP8 rows. The path's
-// buffers and the staging are borrowed from the tier's copies while prompts are read (ExpertTier::lend) and given back
-// when the conversation decodes again (end).
+// card's from the tier, the others copied from the RAM tier, or read ahead from the pack file, into one or two staging
+// buffers. The squared ReLU of the MLPs and the routed experts runs in the up product's epilogue, which writes the down
+// product's MXFP8 rows. The path's buffers and the staging are borrowed from the tier's copies while prompts are read
+// (ExpertTier::lend) and given back when the conversation decodes again (end).
 #pragma once
 
 #include "models/mistral5/model.hpp"
@@ -14,7 +14,6 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cstdint>
 #include <future>
 #include <memory>
@@ -23,7 +22,9 @@
 #include <vector>
 
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
+#include "models/mistral5/prompt_file_ring.hpp"
 #include "models/mistral5/routed_split.hpp"
 
 namespace basalt::kernels {
@@ -71,6 +72,7 @@ public:
     static constexpr int kMinChunk = 512;
     static constexpr uint64_t kStageRoom = 32ull << 20;   // beside the staging's own bytes: its zeroed page and the allocation's granule
     static constexpr uint64_t kMargin = 256ull << 20;     // beside the path's own bytes: the products' launch scratch
+    static constexpr uint64_t kLoanMargin = 64ull << 20;  // the same within a loan that stays mapped: the optional scan strip, no launch's
 
     explicit PromptPath(Mistral5Model& m);
     ~PromptPath();
@@ -86,8 +88,9 @@ public:
     /// Before a read of `rows` more rows: the tier lends the room, the buffers (for up to kMaxChunk of them) and the
     /// staging open and the experts' tables are written. Already begun with buffers that wide, it only picks between a routed read
     /// and a pass; after decode windows (windows_ran()) it opens again. A group of pictures asks for pass_chunks streams of that width.
+    /// When full context does not fit in the host-KV stage loan, kv_end sizes a prompt-end fallback loan.
     /// On a memory shortage, restore the tier and set windows for the rest of this read.
-    bool begin(cudaStream_t st, int rows, bool& windows, std::string& err, int pass_chunks = 0);
+    bool begin(cudaStream_t st, int rows, bool& windows, std::string& err, int pass_chunks = 0, int64_t kv_end = 0);
     /// The rows a chunk of the open buffers takes.
     int chunk_rows() const { return rows_; }
     /// A pass: up to pass_cap() chunks of chunk_rows() rows, each with its own streams and rows (use), run block by
@@ -119,10 +122,10 @@ public:
     /// Keep each layer's staging after its experts run: every chunk of a pass but its last.
     void hold(bool h) { hold_ = h; }
     /// The room back to the tier (its copies refilled); before a window decodes.
-    bool end(cudaStream_t st, std::string& err);
+    bool end(cudaStream_t st, std::string& err, bool defer_peer = false);
     /// Restore borrowed expert storage and publish the tables after a prompt, image or KV allocation.
     /// A nested loan restores only the arena mapped when that specific operation began.
-    bool restore_tier(cudaStream_t st, std::string& err, int64_t boundary = -1);
+    bool restore_tier(cudaStream_t st, std::string& err, int64_t boundary = -1, bool defer_peer = false);
     bool began() const { return began_; }
     /// True when the prompt chunk owns separate expert output and hidden-plane buffers beside the mixer's projection. A routed read
     /// has its choices and activations back on the host before its experts run, so none of them run beside the mixer.
@@ -163,6 +166,10 @@ public:
     /// layer `l` for choices `ids` [rows][k] into `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging
     /// is free for the next layer using that bank.
     void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st, bool lat_ready = false);
+    /// Whether a layer's experts take longer to arrive than its mixer runs, which reads the same input: a routed read's do. The mixer then goes
+    /// first: experts() without an `out` only sends for them, and their products run in cpu_merge(). Their latent rows have to outlast the
+    /// mixer (inp_alias_: in a buffer it does not use), and copies from memory that is not page-locked would hold the host.
+    bool mixer_first(int l) const { return routed_ && staging_ && link_free(l) && inp_alias_; }
     /// The CPU's rows of a routed read into `out` (after experts(), before the rows are combined). Nothing otherwise.
     void cpu_merge(float* out, cudaStream_t st);
     // A routed read: at most a chunk of rows, every expert off the card in RAM, no second card. Copying in all of them costs the
@@ -171,7 +178,6 @@ public:
     // split so that the link and the pool end together. The staging holds what one layer copies in and the tier keeps its
     // copies. A read goes this way when the measured link, pool and card say it takes less than copying all of them in
     // (routed_split.hpp), so a fast link keeps it to short reads or to none.
-    static constexpr int kRoutedStage = 128;    // the experts a staging half holds then: a layer copies in up to two halves
     /// Whether a read of `rows` rows pays as a routed one.
     bool routed_pays(int rows);
     /// Before a read: its pieces are judged by what is measured and off the card now.
@@ -213,7 +219,7 @@ private:
                  bool accumulate, cudaStream_t st);
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
-    bool issue(int l, int rows, std::string& err);
+    bool issue(int l, int rows, cudaStream_t st, std::string& err);
     size_t staging_bytes() const { return banks_ * (size_t) stage_n_ * m_.stage_slot() + 4096; }
     cudaError_t alloc_all();
     bool alloc_scan_fork(bool protect, uint64_t loan_pool, uint64_t margin, uint64_t& untouched, std::string& err);
@@ -249,6 +255,7 @@ private:
     cudaEvent_t kv_src_ready_ = nullptr, kv_copied_ = nullptr;
     uint8_t* kv_stage_ = nullptr;
     size_t kv_stage_cap_ = 0;
+    bool kv_stage_loan_ = false;   // the tier owns this slice until end() gives back the loan
     int64_t kv_pass_end_ = 0, kv_chunk_end_ = 0, kv_pass_staged_ = 0;
     int kv_pass_layer_ = -1;
     bool kv_copy_pending_ = false;
@@ -260,6 +267,8 @@ private:
         int card = -1, bk = -1;   // its second card (ExpertTier::peers) and slot in the bounce
         bool ready = false;       // already staged for the next use of this layer
         bool batch = false;       // `host` is page-locked memory: copied in with the layer's others in one batched call
+        bool file = false;        // only the pack file holds it, `at` this offset (`host` is its mapping): read ahead through file_ring_
+        uint64_t at = 0;
     };
     // A second card's homes have no RAM place: each crosses to page-locked memory on that card's own link, then to the
     // staging on the main card's, as the RAM tier's do (no peer access between the cards; cudaMemcpyPeer through the
@@ -273,6 +282,17 @@ private:
     bool open_bounce(std::string& err);
     uint8_t* bounce_slot(int b, int j) const { return bounce_.host + ((size_t) b * bounce_.n + j) * m_.stage_slot(); }
     std::vector<std::vector<Staged>> ram_;           // [moe layer] the experts copied in, by staging slot
+    // ---- the experts only the pack file holds (prompt_files.cpp); nothing of it is allocated without any
+    struct FileCopies;
+    void open_files();
+    void close_files();
+    void read_files(int l);
+    bool copy_files(int l, cudaStream_t st, std::string& err);
+    PromptFileRing file_ring_;
+    void* file_pin_ = nullptr;                       // the ring's page-locked banks
+    std::vector<cudaEvent_t> file_done_;             // [bank] its copies to the staging landed
+    bool file_asked_ = false;                        // open_files() ran
+    bool file_on_ = false;                           // the open staging has such experts and the ring to read them through
     // the pass: each chunk's streams [rows_][kStreams][E] and rows [2][rows_] (chunk 0's are the work's own)
     static constexpr int kMaxPass = 64;
     static constexpr int kPassChunks = 3;   // the chunks of a pass at most: a stop waits for the pass in hand
@@ -316,7 +336,29 @@ private:
     bool take_open(cudaStream_t st, int rows);
     bool write_tables(cudaStream_t st);
     void experts_routed(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    void routed_products(int l, int rows, float* out, cudaStream_t st);
     int stage_of(int off) const;
+    // From a layer's last copy until the next layer's choices are back the link has nothing to do. So the experts that layer most likely
+    // needs come over meanwhile, as many as fit into that time: its rows that chose them find them on the card, the others are split as before.
+    void plan_ahead(int rows);
+    /// Whether nothing but a routed read's experts crosses the link before layer `l`, and that layer's without the host. K/V it holds would come
+    /// behind the experts ahead: all copies in share one queue, and the wait would look like time in which the link was free.
+    bool link_free(int l) const { return layer_locked_[(size_t) l] && !m_.kv_host_vmm(); }
+    void copy_ahead(int l);
+    uint8_t* routed_slot(int k) const { return staging_ + (size_t) k * m_.stage_slot(); }
+    RoutedStage routed_stage_;
+    int off_most_ = 0;                              // the most experts a layer has off the card while the path is open
+    int ahead_layer_ = -1;                          // the layer that ahead_ is for: its experts by slot,
+    std::vector<int32_t> ahead_, ahead_hit_;        // and the slots of those its rows chose
+    cudaEvent_t ahead_ev_ = nullptr;                // the experts ahead have landed
+    cudaEvent_t free_ev_[2] = {nullptr, nullptr};   // the link is free: a layer's own copies have landed, until the next choices are back
+    cudaEvent_t products_ev_ = nullptr;             // the card has computed its experts' rows; from then on it waits for the pool's
+    std::vector<RowTime> products_;                 // [layer] the time from its last copy until then,
+    double products_ms_ = 0;                        // that of the last layer in the read,
+    int products_layer_ = -1, products_rows_ = 0;   // and the layer that products_ev_ times
+    cudaEvent_t behind_ev_ = nullptr;               // mixer_first(): the layer's experts and tables have landed,
+    int behind_layer_ = -1, behind_rows_ = 0;       // whose products cpu_merge() still has to run
+    uint64_t r_ahead_ = 0, r_ahead_hit_ = 0;
     struct PoolPair {
         int pair, expert;      // [row * n_used + choice]
         const uint8_t* blob;   // the expert in RAM
@@ -347,13 +389,17 @@ private:
     cudaEvent_t link_ev_[2] = {nullptr, nullptr};   // around that layer's copies,
     int link_timed_ = 0;                            // so many of them,
     bool link_locked_ = true;                       // from page-locked memory or not,
-    bool all_locked_ = true;                        // the driver page-locked every layer that has an expert off the card,
+    std::vector<uint8_t> layer_locked_;             // [layer] the driver page-locked it, as far as its experts are off the card,
+    bool all_locked_ = true;                        // and all of them,
     double job_ms_ = 0, units_ = 0;                 // the pool's a full job (0 before its first batch; units_: those of its turn),
     double card_ms_ = 0, card_rows_ = 0;            // and the card's a layer until its choices are back, over as many rows
     double pass_ms_ = 0;                            // the least a row and layer took in a pass: the card's part is not longer
     cudaEvent_t pass_ev_[2] = {nullptr, nullptr};   // around a pass's layers,
     bool pass_timed_ = false;                       // whether the first is recorded,
     int pass_rows_ = 0, timed_rows_ = 0;            // its rows so far, and all of them once the second is
+    double pass_copy_ms_ = 0;                       // the link's time an expert in a pass (copy_ms_ is a routed read's), from page-locked memory,
+    cudaEvent_t pass_link_ev_[2] = {nullptr, nullptr};   // around the copies of one of its layers,
+    int pass_link_timed_ = 0, pass_staged_ = 0;     // so many of them, and those of the last pass that was timed
     RoutedChoices choices_;
     int judged_rows_ = -1;                          // routed_pays()'s last answer
     bool judged_ = false;

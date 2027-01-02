@@ -8,6 +8,7 @@
 // Exit 77 without a GPU.  Prints one line per check and a microbench line for the decode and prompt kernels.
 #include "gqa_attn_parity.hpp"
 #include <cstring>
+#include <random>
 
 using namespace gqa_attn_parity_test;
 

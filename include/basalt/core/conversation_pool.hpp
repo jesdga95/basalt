@@ -1,16 +1,16 @@
+// the memory a parked conversation's checkpoints lie in.
 #pragma once
 
-#include "basalt/core/conversation_buffer.hpp"
+#include "basalt/platform/clock.hpp"
+
 #include <algorithm>
 #include <atomic>
-#include <chrono>
+#include <cstddef>
 #include <cstdint>
-#include <map>
-#include <cstring>
+#include <iterator>
+#include <memory>
 #include <new>
 #include <utility>
-#include <memory>
-#include <mutex>
 #include <vector>
 
 namespace basalt::core {
@@ -48,199 +48,125 @@ extern const HostRangeLock kMlockRange;
 /// speed and can be asynchronous; they are handed out first.  A smaller buffer (a short conversation's state) takes the
 /// front of the smallest reserved piece that holds it, the rest staying in the pool, and gives it back to be joined
 /// with its free neighbours of the same block.
-template <class T>
-struct PooledAlloc {
-    using value_type = T;
+/// The pool of those blocks: one for the process (conversation_pool.cpp).
+struct CheckpointPool {
     static constexpr size_t kMinBytes = size_t(1) << 20;   // smaller blocks are not worth pooling
     static constexpr size_t kMaxBlocks = 4;                // blocks kept beyond the reserved ones; the rest are freed
     static constexpr size_t kAlign = 4096;                 // large blocks start on a page: a lock covers only them
+    /// `bytes` >= kMinBytes: a pooled block, a piece of a reserved one, or fresh memory.
+    static void* take(size_t bytes);
+    static void give(void* ptr, size_t bytes) noexcept;
+    /// Allocates `count` blocks of `bytes` now, their pages written, for checkpoints to take.  False when they cannot
+    /// be allocated (none is kept then).  With `pin`, each block is page-locked before its pages are written; one the
+    /// driver refuses stays ordinary memory.
+    static bool reserve(size_t bytes, size_t count, const HostPin* pin = nullptr);
+    /// Frees the blocks the pool keeps beyond the reserved ones; returns their bytes.
+    static size_t release_pooled();
+    /// How many simultaneous allocations of `bytes` fit in one free reserved piece of `piece_bytes`, matching
+    /// `take`'s kAlign rounding and kMinBytes split-tail rules.
+    static constexpr size_t states_in_piece(size_t piece_bytes, size_t bytes) noexcept {
+        if (bytes == 0 || piece_bytes < bytes) return 0;
+        const size_t tail = bytes > kMinBytes ? bytes : kMinBytes;
+        if (piece_bytes < tail) return 1;
+        if (bytes > ~size_t(0) - (kAlign - 1)) return 1;
+        const size_t step = (bytes + kAlign - 1) / kAlign * kAlign;
+        return 1 + (piece_bytes - tail) / step;
+    }
+    /// The bytes of the blocks reserved for checkpoints, in the pool or held by checkpoints.
+    static size_t reserved_bytes();
+    /// How many simultaneous allocations of `bytes` fit in the pool's free reserved pieces (matching `take`).
+    static size_t reserved_states(size_t bytes);
+    /// Whether `ptr` lies in a reserved block: its bytes stay with the pool when their holder is gone.
+    static bool is_reserved(const void* ptr);
+    /// The bytes of the blocks page-locked now, in the pool or held by checkpoints.
+    static size_t locked_bytes();
+};
+
+template <class T>
+struct PooledAlloc : CheckpointPool {
+    using value_type = T;
     PooledAlloc() = default;
     template <class U>
     PooledAlloc(const PooledAlloc<U>&) noexcept {}
     T* allocate(size_t n) {
         const size_t bytes = n * sizeof(T);
-        if (bytes >= kMinBytes) {
-            Pool& p = pool();
-            std::lock_guard<std::mutex> lk(p.mu);
-            size_t at = p.blocks.size();   // a locked block of this size first, else any
-            for (size_t i = 0; i < p.blocks.size(); ++i) {
-                if (p.blocks[i].bytes != bytes) continue;
-                if (locked_at(p, p.blocks[i].ptr)) { at = i; break; }
-                if (at == p.blocks.size()) at = i;
-            }
-            if (at == p.blocks.size()) {   // else the smallest reserved piece that holds it, a locked one first
-                for (size_t i = 0; i < p.blocks.size(); ++i) {
-                    const Block& c = p.blocks[i];
-                    if (c.bytes < bytes || !in(p.reserved, c.ptr)) continue;
-                    if (at == p.blocks.size()) { at = i; continue; }
-                    const Block& o = p.blocks[at];
-                    const bool cl = locked_at(p, c.ptr), ol = locked_at(p, o.ptr);
-                    if (cl != ol ? cl : c.bytes < o.bytes) at = i;
-                }
-                if (at < p.blocks.size()) {
-                    Block& c = p.blocks[at];
-                    T* r = static_cast<T*>(c.ptr);
-                    const size_t take = (bytes + kAlign - 1) / kAlign * kAlign;
-                    if (c.bytes >= take && c.bytes - take >= kMinBytes) {   // the rest stays a piece of the pool
-                        c.ptr = static_cast<uint8_t*>(c.ptr) + take;
-                        c.bytes -= take;
-                        p.out[r] = take;
-                    } else {
-                        if (c.bytes != bytes) p.out[r] = c.bytes;
-                        p.blocks.erase(p.blocks.begin() + (std::ptrdiff_t) at);
-                    }
-                    return r;
-                }
-            }
-            if (at < p.blocks.size()) {
-                T* r = static_cast<T*>(p.blocks[at].ptr);
-                p.blocks.erase(p.blocks.begin() + (std::ptrdiff_t) at);
-                return r;
-            }
-            return static_cast<T*>(::operator new(bytes, std::align_val_t(kAlign)));
-        }
-        return static_cast<T*>(::operator new(bytes));
+        return static_cast<T*>(bytes >= kMinBytes ? take(bytes) : ::operator new(bytes));
     }
     void deallocate(T* ptr, size_t n) noexcept {
-        size_t bytes = n * sizeof(T);
-        if (bytes < kMinBytes) {
-            ::operator delete(ptr);
-            return;
-        }
-        Pool& p = pool();
-        std::lock_guard<std::mutex> lk(p.mu);
-        if (auto it = p.out.find(ptr); it != p.out.end()) {   // a piece: its own bytes
-            bytes = it->second;
-            p.out.erase(it);
-        }
-        if (const auto* r = in(p.reserved, ptr)) {   // joined with the free pieces beside it in its block
-            uint8_t* lo = static_cast<uint8_t*>((void*) ptr);
-            uint8_t* hi = lo + bytes;
-            for (size_t i = p.blocks.size(); i-- > 0;) {
-                uint8_t* b = static_cast<uint8_t*>(p.blocks[i].ptr);
-                if (in(p.reserved, b) != r) continue;
-                if (b + p.blocks[i].bytes == lo) lo = b;
-                else if (b == hi) hi = b + p.blocks[i].bytes;
-                else continue;
-                p.blocks.erase(p.blocks.begin() + (std::ptrdiff_t) i);
-            }
-            p.blocks.push_back({lo, (size_t) (hi - lo)});
-            return;
-        }
-        size_t kept = 0;   // the blocks kept beyond the reserved ones
-        for (const Block& b : p.blocks) kept += in(p.reserved, b.ptr) == nullptr;
-        if (kept < kMaxBlocks) {
-            p.blocks.push_back({ptr, bytes});
-            return;
-        }
-        drop(p, ptr);
+        const size_t bytes = n * sizeof(T);
+        if (bytes >= kMinBytes) give(ptr, bytes);
+        else ::operator delete(ptr);
     }
     template <class U>
     void construct(U* p) noexcept { ::new (static_cast<void*>(p)) U; }   // resize leaves new bytes as they are
     // No construct(p, args...): with one, the standard library copies a vector of these element by element (a 112 MiB
     // checkpoint in ~31 ms on the N1X) instead of as one memmove (~4.4 ms); without, allocator_traits constructs from
     // arguments by placement new itself.
-    /// Allocates `count` blocks of `bytes` now, their pages written, for checkpoints to take.  False when they cannot
-    /// be allocated (none is kept then).  With `pin`, each block is page-locked before its pages are written; one the
-    /// driver refuses stays ordinary memory.
-    static bool reserve(size_t bytes, size_t count, const HostPin* pin = nullptr) {
-        if (bytes < kMinBytes || count == 0) return true;
-        std::vector<std::pair<void*, bool>> got;
-        for (size_t i = 0; i < count; ++i) {
-            void* b = ::operator new(bytes, std::align_val_t(kAlign), std::nothrow);
-            if (b == nullptr) {
-                for (auto& x : got) {
-                    if (x.second) pin->unpin(x.first);
-                    ::operator delete(x.first, std::align_val_t(kAlign));
-                }
-                return false;
-            }
-            const bool locked = pin != nullptr && pin->pin(b, bytes);
-            std::memset(b, 0, bytes);
-            got.emplace_back(b, locked);
-        }
-        Pool& p = pool();
-        std::lock_guard<std::mutex> lk(p.mu);
-        for (auto& x : got) {
-            p.blocks.push_back({x.first, bytes});
-            p.reserved.emplace(x.first, bytes);
-            if (x.second) {
-                p.locked.emplace(x.first, std::make_pair(pin, bytes));
-                p.locked_total += bytes;
-            }
-        }
-        return true;
-    }
-    /// Frees the blocks the pool keeps beyond the reserved ones; returns their bytes.
-    static size_t release_pooled() {
-        Pool& p = pool();
-        std::lock_guard<std::mutex> lk(p.mu);
-        size_t n = 0;
-        for (size_t i = p.blocks.size(); i-- > 0;) {
-            if (in(p.reserved, p.blocks[i].ptr)) continue;
-            n += p.blocks[i].bytes;
-            drop(p, p.blocks[i].ptr);
-            p.blocks.erase(p.blocks.begin() + (std::ptrdiff_t) i);
-        }
-        return n;
-    }
-    /// The bytes of the blocks reserved for checkpoints, in the pool or held by checkpoints.
-    static size_t reserved_bytes() {
-        Pool& p = pool();
-        std::lock_guard<std::mutex> lk(p.mu);
-        size_t n = 0;
-        for (const auto& r : p.reserved) n += r.second;
-        return n;
-    }
-    /// The bytes of the blocks page-locked now, in the pool or held by checkpoints.
-    static size_t locked_bytes() {
-        Pool& p = pool();
-        std::lock_guard<std::mutex> lk(p.mu);
-        return p.locked_total;
-    }
     template <class U>
     bool operator==(const PooledAlloc<U>&) const noexcept { return true; }
     template <class U>
     bool operator!=(const PooledAlloc<U>&) const noexcept { return false; }
+};
+
+/// A checkpoint's running-state bytes.  A copy holds the same block, so a park and a restore copy no checkpoint
+/// state.  `data()` is the address every holder has; `edit()`, `resize` and `assign` first give a holder that shares
+/// its block one of its own.
+class CheckpointBytes {
+public:
+    using allocator_type = PooledAlloc<uint8_t>;
+    using value_type = uint8_t;
+
+    CheckpointBytes() = default;
+    explicit CheckpointBytes(size_t n, uint8_t value = 0) { assign(n, value); }
+
+    size_t size() const noexcept { return block_ ? block_->size() : 0; }
+    size_t capacity() const noexcept { return block_ ? block_->capacity() : 0; }
+    bool empty() const noexcept { return size() == 0; }
+    const uint8_t* data() const noexcept { return block_ ? block_->data() : nullptr; }
+    const uint8_t* begin() const noexcept { return data(); }
+    const uint8_t* end() const noexcept { return data() + size(); }
+    const uint8_t& operator[](size_t i) const { return (*block_)[i]; }
+    /// The bytes to write.
+    uint8_t* edit() { return block_ ? own(size()).data() : nullptr; }
+
+    /// New bytes are left as they are.
+    void resize(size_t n) { if (n != size()) own(n).resize(n); }
+    void resize(size_t n, uint8_t value) { if (n != size()) own(n).resize(n, value); }
+    void assign(size_t n, uint8_t value) { fresh().assign(n, value); }
+    template <class It, class = typename std::iterator_traits<It>::iterator_category>
+    void assign(It first, It last) { Block b(first, last); fresh().swap(b); }
+
+    /// How many hold this block, and which block it is (null: no bytes).
+    long holders() const noexcept { return block_.use_count(); }
+    const void* block() const noexcept { return block_.get(); }
+
+    friend bool operator==(const CheckpointBytes& a, const CheckpointBytes& b) {
+        return a.block_ == b.block_ || (a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin()));
+    }
 
 private:
-    struct Block {
-        void* ptr;
-        size_t bytes;
-    };
-    struct Pool {
-        std::mutex mu;
-        std::vector<Block> blocks;   // the free ones (reserved blocks and their pieces among them)
-        std::map<void*, std::pair<const HostPin*, size_t>> locked;   // every page-locked block, in the pool or out
-        size_t locked_total = 0;
-        std::map<void*, size_t> reserved;   // the blocks reserved for checkpoints: always kept, never freed
-        std::map<void*, size_t> out;        // pieces handed out, by their bytes, where those differ from what was asked
-    };
-    /// The entry of `m` (a block start -> its bytes) whose block holds `ptr`, else null.
-    template <class V>
-    static const std::pair<void* const, V>* in(const std::map<void*, V>& m, const void* ptr) {
-        auto it = m.upper_bound(const_cast<void*>(ptr));
-        if (it == m.begin()) return nullptr;
-        --it;
-        const size_t bytes = bytes_of(it->second);
-        return static_cast<const uint8_t*>(ptr) < static_cast<const uint8_t*>(it->first) + bytes ? &*it : nullptr;
+    using Block = std::vector<uint8_t, allocator_type>;
+    bool sole() const noexcept {
+        if (!block_ || block_.use_count() != 1) return false;
+        std::atomic_thread_fence(std::memory_order_acquire);   // another thread may have just let go
+        return true;
     }
-    static size_t bytes_of(size_t b) { return b; }
-    static size_t bytes_of(const std::pair<const HostPin*, size_t>& v) { return v.second; }
-    static bool locked_at(const Pool& p, const void* ptr) { return in(p.locked, ptr) != nullptr; }
-    static void drop(Pool& p, void* ptr) {
-        if (auto it = p.locked.find(ptr); it != p.locked.end()) {
-            it->second.first->unpin(ptr);
-            p.locked_total -= it->second.second;
-            p.locked.erase(it);
+    Block& fresh() {
+        if (!sole()) block_ = std::make_shared<Block>();
+        return *block_;
+    }
+    /// This holder's own block, with the first `n` bytes of a shared one.
+    Block& own(size_t n) {
+        if (sole()) return *block_;
+        auto b = std::make_shared<Block>();
+        if (block_) {
+            b->reserve(n);
+            b->assign(block_->begin(), block_->begin() + (std::ptrdiff_t) std::min(n, block_->size()));
         }
-        ::operator delete(ptr, std::align_val_t(kAlign));
+        block_ = std::move(b);
+        return *block_;
     }
-    static Pool& pool() {
-        static Pool* p = new Pool;   // never destroyed: checkpoints may outlive static destruction
-        return *p;
-    }
+    std::shared_ptr<Block> block_;
 };
-using CheckpointBytes = std::vector<uint8_t, PooledAlloc<uint8_t>>;
 
 }  // namespace basalt::core

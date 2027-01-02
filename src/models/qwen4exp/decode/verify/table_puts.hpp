@@ -61,4 +61,53 @@ TablePuts publish_table_puts(const int32_t* want, std::vector<int32_t>& mirror, 
     return TablePuts::Published;
 }
 
+// Peer addresses ride in kernel arguments to pass the refill copies on the copy engine. The mirror already
+// includes the residency update, so a failed address put must force a refresh of both tables on the next sync.
+template <class Addr, class Launch>
+bool publish_peer_puts(std::vector<int32_t>& mirror, const std::vector<uint32_t>& ch, unsigned long long* tab,
+                       Addr addr, Launch launch) {
+    constexpr size_t kMax = (size_t) basalt::kernels::kDmTablePutMax;
+    basalt::kernels::DmTablePut tp;
+    tp.tab = tab;
+    for (size_t k = 0; k < ch.size(); k += kMax) {
+        tp.n = (int) std::min(ch.size() - k, kMax);
+        for (int j = 0; j < tp.n; ++j) {
+            tp.idx[j] = ch[k + (size_t) j];
+            tp.val[j] = addr(tp.idx[j]);
+        }
+        if (!launch(tp)) {
+            mirror_unknown(mirror);
+            return false;
+        }
+    }
+    return true;
+}
+
+// Per-layer flag: 1 when at least one expert in the layer is not resident on the main GPU or any peer GPU.
+// Unknown mirror sentinels (kMirrorUnknown < 0) are treated conservatively as uncovered.
+inline void refresh_cpu_warm_layers(const int32_t* res0, const int32_t* res1,
+                                    const std::vector<const int32_t*>& xres,
+                                    int n_layers, int n_expert, std::vector<uint8_t>& has_cpu) {
+    has_cpu.assign(n_layers > 0 ? (size_t) n_layers : 0, 0);
+    if (res0 == nullptr || n_layers <= 0 || n_expert <= 0) return;
+    for (int l = 0; l < n_layers; ++l) {
+        const size_t base = (size_t) l * (size_t) n_expert;
+        for (int e = 0; e < n_expert; ++e) {
+            const size_t idx = base + (size_t) e;
+            if (res0[idx] >= 0) continue;
+            if (res1 != nullptr && res1[idx] >= 0) continue;
+            bool on_xpeer = false;
+            for (const int32_t* xr : xres)
+                if (xr != nullptr && xr[idx] >= 0) {
+                    on_xpeer = true;
+                    break;
+                }
+            if (!on_xpeer) {
+                has_cpu[(size_t) l] = 1;
+                break;
+            }
+        }
+    }
+}
+
 }  // namespace basalt::core::verify_detail

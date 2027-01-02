@@ -42,6 +42,14 @@ if(BUILD_TESTING)
   add_executable(prefill_pinned_copy_test tests/models/qwen4exp/prefill/prefill_pinned_copy_test.cpp)
   target_include_directories(prefill_pinned_copy_test PRIVATE src)
   basalt_cpu_test(NAME prefill_pinned_copy_test COMMAND prefill_pinned_copy_test)
+  add_executable(prefill_grouped_plan_test tests/models/qwen4exp/prefill/prefill_grouped_plan_test.cpp)
+  target_include_directories(prefill_grouped_plan_test PRIVATE src)
+  target_link_libraries(prefill_grouped_plan_test PRIVATE warnings)
+  basalt_cpu_test(NAME prefill_grouped_plan_test COMMAND prefill_grouped_plan_test)
+  add_executable(kv_disk_async_flush_test tests/models/qwen4exp/prefill/kv_disk_async_flush_test.cpp)
+  target_link_libraries(kv_disk_async_flush_test PRIVATE model_qwen4exp_kernels platform ${_gpu_runtime_target})
+  basalt_gpu_test(NAME kv_disk_async_flush_test COMMAND kv_disk_async_flush_test)
+  set_tests_properties(kv_disk_async_flush_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
   add_executable(prefill_ple_warm_test tests/models/qwen4exp/prefill/prefill_ple_warm_test.cpp)
   target_include_directories(prefill_ple_warm_test PRIVATE src)
   target_link_libraries(prefill_ple_warm_test PRIVATE warnings Threads::Threads)
@@ -56,6 +64,10 @@ if(BUILD_TESTING)
   target_link_libraries(prefill_cancel_stream_sync_test PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
   basalt_gpu_test(NAME prefill_cancel_stream_sync_test COMMAND prefill_cancel_stream_sync_test)
   set_tests_properties(prefill_cancel_stream_sync_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+  add_executable(prefill_hc_combine_test tests/models/qwen4exp/prefill/prefill_hc_combine_test.cpp)
+  target_link_libraries(prefill_hc_combine_test PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
+  basalt_gpu_test(NAME prefill_hc_combine_test COMMAND prefill_hc_combine_test)
+  set_tests_properties(prefill_hc_combine_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
   # the prompt path's routed-entry histogram against a host count
   add_executable(prefill_route_count_test tests/models/qwen4exp/prefill/prefill_route_count_test.cpp)
   target_link_libraries(prefill_route_count_test PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
@@ -144,6 +156,13 @@ if(BUILD_TESTING)
   target_link_libraries(prefill_hc_up_mix_q_test PRIVATE model_qwen4exp_prefill model_qwen4exp_kernels ${_gpu_runtime_target})
   basalt_gpu_test(NAME prefill_hc_up_mix_q_test COMMAND prefill_hc_up_mix_q_test --no-bench)
   set_tests_properties(prefill_hc_up_mix_q_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  add_executable(prefill_fp4_test tests/models/qwen4exp/prefill/prefill_fp4_test.cpp)
+  target_link_libraries(prefill_fp4_test PRIVATE prefill_fp4 mmq ${_gpu_runtime_target})
+  basalt_gpu_test(NAME prefill_fp4_test COMMAND prefill_fp4_test --no-bench)
+  set_tests_properties(prefill_fp4_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+endif()
+endif()
+if(BUILD_TESTING)
   # the TMA dense W4A4 product against a double reference, rows bitwise at any chunk length; --bench for TFLOP/s
   add_executable(fp4_dense_tma_test tests/kernels/fp4_dense_tma_test.cpp)
   target_link_libraries(fp4_dense_tma_test PRIVATE prefill_fp4 kernels ${_gpu_runtime_target})
@@ -161,13 +180,6 @@ if(BUILD_TESTING)
   target_link_libraries(silu_parity PRIVATE ${_gpu_runtime_target})
   basalt_gpu_test(NAME silu_parity COMMAND silu_parity)
   set_tests_properties(silu_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
-  add_executable(prefill_fp4_test tests/models/qwen4exp/prefill/prefill_fp4_test.cpp)
-  target_link_libraries(prefill_fp4_test PRIVATE prefill_fp4 mmq ${_gpu_runtime_target})
-  basalt_gpu_test(NAME prefill_fp4_test COMMAND prefill_fp4_test --no-bench)
-  set_tests_properties(prefill_fp4_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
-endif()
-endif()
-if(BUILD_TESTING)
   add_executable(native_expert_parity
     tests/kernels/native_expert_parity.cpp
     tests/kernels/native_expert_parity_cpu.cpp
@@ -229,6 +241,10 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME exl3_mul1_bp_parity COMMAND exl3_mul1_bp_parity)
   set_tests_properties(exl3_mul1_bp_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   if(BASALT_MODEL_QWEN4EXP)
+  # the peer window kernel's work items as a kernel of their own, for the tests that compare them with the grouped path
+  add_library(dec_moe_peer_math STATIC tests/models/qwen4exp/kernels/dec_moe_peer_math.cu)
+  target_include_directories(dec_moe_peer_math PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(dec_moe_peer_math PUBLIC model_qwen4exp_kernels)
   # DEC_MOE's kernels on real GGUF experts, bitwise vs the path they replace (--bench: timings)
   add_executable(dec_moe_parity
     tests/models/qwen4exp/kernels/dec_moe_parity.cpp
@@ -237,7 +253,7 @@ if(BUILD_TESTING)
     tests/models/qwen4exp/kernels/dec_moe_parity_window.cpp
     tests/models/qwen4exp/kernels/dec_moe_parity_exl3.cpp)
   target_include_directories(dec_moe_parity PRIVATE ${_gpu_include_directories})
-  target_link_libraries(dec_moe_parity PRIVATE model_qwen4exp_kernels artifact ggml_quants ${_gpu_runtime_target})
+  target_link_libraries(dec_moe_parity PRIVATE dec_moe_peer_math artifact ggml_quants ${_gpu_runtime_target})
   basalt_gpu_test(NAME dec_moe_parity_nvfp4 COMMAND dec_moe_parity --nvfp4)   # synthetic experts: no GGUF needed
   basalt_gpu_test(NAME dec_moe_parity_a3b COMMAND dec_moe_parity --a3b)   # the same at Qwen4-35B-A3B's widths, peer kernel included
   basalt_gpu_test(NAME dec_moe_parity_a3b_mxfp8 COMMAND dec_moe_parity --a3b-mxfp8)   # MXFP8 experts at Qwen4-35B-A3B's widths, peer kernel included
@@ -302,6 +318,13 @@ if(BUILD_TESTING)
   target_link_libraries(exl3_rows_parity PRIVATE kernels kernels_cpu ${_gpu_runtime_target})
   basalt_gpu_test(NAME exl3_rows_parity COMMAND exl3_rows_parity)
   set_tests_properties(exl3_rows_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  add_executable(expert_tier_fetch_rows_parity tests/kernels/expert_tier_fetch_rows_parity.cpp)
+  target_include_directories(expert_tier_fetch_rows_parity PRIVATE include ${_gpu_include_directories})
+  target_compile_definitions(expert_tier_fetch_rows_parity PRIVATE BASALT_TEST_TMPDIR="${CMAKE_CURRENT_BINARY_DIR}")
+  target_link_libraries(expert_tier_fetch_rows_parity PRIVATE expert_tier kernels kernels_cpu ${_gpu_runtime_target})
+  basalt_embed_manifest(expert_tier_fetch_rows_parity)
+  basalt_gpu_test(NAME expert_tier_fetch_rows_parity COMMAND expert_tier_fetch_rows_parity)
+  set_tests_properties(expert_tier_fetch_rows_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
 # real-weight checks: test programs, not part of a release
 if(BUILD_TESTING)
@@ -347,7 +370,7 @@ if(BUILD_TESTING)
   endif()
   add_executable(q5_projection_parity tests/kernels/q5_projection_parity.cpp)
   target_include_directories(q5_projection_parity PRIVATE ${_gpu_include_directories})
-  target_link_libraries(q5_projection_parity PRIVATE kernels artifact ggml_quants ${_gpu_runtime_target})
+  target_link_libraries(q5_projection_parity PRIVATE dequant_forms artifact ggml_quants ${_gpu_runtime_target})
 endif()
 
 if(BUILD_TESTING)
@@ -366,7 +389,7 @@ if(BUILD_TESTING)
   # the device dequantizers vs the artifact's CPU dequantizers on the real shards (not a ctest: needs
   # the full model; run it by hand)
   add_executable(dequant_bf16_test tests/kernels/dequant_bf16_test.cpp)
-  target_link_libraries(dequant_bf16_test PRIVATE kernels artifact ${_gpu_runtime_target})
+  target_link_libraries(dequant_bf16_test PRIVATE dequant_forms artifact ${_gpu_runtime_target})
 
   # the CPU expert kernels on each instruction set side by side (timing; the parity checks are native_expert_parity)
   if(BASALT_BUILD_BENCH)
@@ -388,6 +411,15 @@ if(BUILD_TESTING)
     set_tests_properties(mxfp4_cpu_rows_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;neon")
   else()
     set_tests_properties(mxfp4_cpu_rows_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx2")
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND Python3_Interpreter_FOUND)
+      basalt_cpu_test(NAME mxfp4_prefetch_test
+                      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/cpu/mxfp4_prefetch_test.py
+                              "${CMAKE_CXX_COMPILER}"
+                              "$<FILTER:$<TARGET_OBJECTS:kernels_cpu>,INCLUDE,/mxfp4_avx2(_vnni)?([.]cpp)?[.]obj$>"
+                      COMMAND_EXPAND_LISTS)
+      set_tests_properties(mxfp4_prefetch_test PROPERTIES TIMEOUT 60 LABELS "cpu;avx2"
+                           DISABLED "$<NOT:$<CONFIG:Release>>")
+    endif()
   endif()
 
   # the MXFP8 CPU dot on each instruction set, bit for bit against the scalar row (the AVX-512 rows run where the host has them)
@@ -435,6 +467,7 @@ if(BUILD_TESTING)
   basalt_cpu_test(NAME iq_avx2_test COMMAND iq_avx2_test)
   # single-token gate/up dispatch at the DeepSeek geometry, including clamped IQ layers and scalar guards
   add_executable(iq_single_token_gu_test tests/kernels/cpu/iq_single_token_gu_test.cpp)
+  target_include_directories(iq_single_token_gu_test PRIVATE src)   # it compiles native_expert.cpp with its calls counted
   target_link_libraries(iq_single_token_gu_test PRIVATE kernels_cpu platform)
   basalt_cpu_test(NAME iq_single_token_gu_test COMMAND iq_single_token_gu_test)
   set_tests_properties(iq_single_token_gu_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx2")
@@ -451,6 +484,11 @@ if(BUILD_TESTING)
   target_link_libraries(iq_avx512_test PRIVATE kernels_cpu platform)
   basalt_cpu_test(NAME iq_avx512_test COMMAND iq_avx512_test)
   set_property(TEST iq_avx512_test APPEND PROPERTY LABELS avx512)
+  # i-quant experts as bit planes against the i-quant rows (bitwise), token-count independence and a double reference
+  add_executable(iq_planes_test tests/kernels/cpu/iq_planes_test.cpp)
+  target_link_libraries(iq_planes_test PRIVATE kernels_cpu platform)
+  basalt_cpu_test(NAME iq_planes_test COMMAND iq_planes_test)
+  set_tests_properties(iq_planes_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx512")
 
   # DirectFile has a Linux backend and a Windows backend, and this test covers those two; macOS is not a platform
   # the engine builds for.

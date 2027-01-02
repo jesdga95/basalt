@@ -5,10 +5,10 @@
 // never names a slot that holds the prompt path's buffers, and a fresh request computes what one alone does. The table, the cache and the
 // copies are plain memory here; tools/loan_return_harness.py `beside` runs the same on a card.
 #include "models/qwen4exp/serve/beside_mail.hpp"
+#include "basalt/platform/clock.hpp"
 #include "models/qwen4exp/serve/loan_moves.hpp"
 
 #include <atomic>
-#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <functional>

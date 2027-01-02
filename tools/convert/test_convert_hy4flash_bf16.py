@@ -523,7 +523,7 @@ class Hy4FlashBf16Test(unittest.TestCase):
         # Invalid --dfly must be rejected before Pool creation / heavy conversion work starts.
         bad_dfly = self.t / "bad_dfly.safetensors"
         bad_dfly.write_bytes(self.dfly.read_bytes()[:-1])
-        with mock.patch("hy4flash_bf16.multiprocessing.Pool", side_effect=AssertionError("pool must not start")):
+        with mock.patch("hy4flash_bf16.S.worker_pool", side_effect=AssertionError("pool must not start")):
             with self.assertRaises(SystemExit):
                 convert.convert_bf16(self.args(dfly=str(bad_dfly), out=str(self.t / "never.basalt")))
         self.assertFalse((self.t / "never.basalt").exists())

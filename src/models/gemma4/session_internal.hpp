@@ -169,6 +169,7 @@ public:
     // session_state.cpp
     size_t running_bytes() const override;
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
+    int64_t checkpoint_lag_rows() const override { return kChunk; }
     model::Result running_restored(int64_t pos, const uint8_t*) override;
 
     int cell_format() const { return m_.kv_type() == KvType::F4 ? 5 : m_.kv_type() == KvType::F8 ? 1 : 3; }   // 3: fp16, 1: E4M3, 5: NVFP4

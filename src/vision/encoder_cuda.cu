@@ -1,6 +1,7 @@
 // src/vision/encoder_cuda.cu - see basalt/vision/encoder_cuda.hpp.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
 #include "basalt/vision/encoder_cuda.hpp"
 
@@ -247,9 +248,12 @@ struct CudaEncoder::Impl {
                     up((size_t) H * T * DP * 2), up((size_t) H * T * DP * 2), up((size_t) H * T * DP * 2),
                     up(N / 4 * (size_t) proj * 4), kBlasWorkspace};
         }
-        return {up(N * 768 * 4), up(N * E * 4), up(N * F * 4), up(N * F * 2), up(N * 36 * 2 * 4),
+        // On the same stream the patch product finishes before g is needed, and the last norm consumes x
+        // before the merged rows are written. Keep separate storage for the tower with extra newline rows.
+        const bool reuse = !hy4 && F >= 1536 && proj <= 4 * E;
+        return {reuse ? 0 : up(N * 768 * 4), up(N * E * 4), up(N * F * 4), up(N * F * 2), up(N * 36 * 2 * 4),
                 up((size_t) H * N * DP * 2), up((size_t) H * N * DP * 2), up((size_t) H * N * DP * 2),
-                up((N / 4 + (hy4 ? kNewlineRows : 0)) * (size_t) proj * 4), kBlasWorkspace};
+                reuse ? 0 : up((N / 4 + (hy4 ? kNewlineRows : 0)) * (size_t) proj * 4), kBlasWorkspace};
     }
 
     // Y[M][N] = X[M][K] . W[N][K]^T
@@ -363,10 +367,12 @@ struct CudaEncoder::Impl {
         }
         size_t cur = placed_weights();
         auto next = [&](size_t n) { uint8_t* p = at(cur); cur += n; return p; };
-        d_patches = (float*) next(w.patches); x = (float*) next(w.x); g = (float*) next(w.g);
+        d_patches = w.patches ? (float*) next(w.patches) : nullptr;
+        x = (float*) next(w.x); g = (float*) next(w.g);
+        if (!w.patches) d_patches = g;
         act = (__nv_bfloat16*) next(w.act); rope = (float*) next(w.rope);
         qh = (__half*) next(w.q); kh = (__half*) next(w.k); vh = (__half*) next(w.v);
-        d_out = (float*) next(w.out);
+        d_out = w.out ? (float*) next(w.out) : x;
         uint8_t* ws = next(w.blas);
         CB(cublasSetWorkspace(blas, ws, w.blas));
         CK(cudaMemcpyAsync(arena, image, (pool || layerwise) ? o_layers : wbytes, cudaMemcpyHostToDevice, stream));
@@ -477,6 +483,7 @@ struct CudaEncoder::Impl {
             for (int l = 0; l < std::min(layers, 2); ++l)
                 if (!issue(l)) return false;
         for (int l = 0; l < layers; ++l) {
+            basalt::core::progress_beat();
             if (layerwise) CK(cudaStreamWaitEvent(stream, copied[l & 1], 0));
             const Layer& y = L[layerwise ? (l & 1) : l];
             launch_layernorm(x, y.ln1w, y.ln1b, act, n, E, eps, stream);
@@ -557,6 +564,7 @@ struct CudaEncoder::Impl {
         launch_rope_axial(rope, T, gx, stream);
         const float scale_log2 = (1.0f / sqrtf((float) D)) * 1.4426950408889634f;
         for (int l = 0; l < layers; ++l) {
+            basalt::core::progress_beat();
             const Layer& y = L[l];
             for (int r0 = 0; r0 < T; r0 += kChunkRows) {   // q, k and v of every row before any row's attention
                 const int c = std::min(kChunkRows, T - r0);
@@ -637,6 +645,7 @@ struct CudaEncoder::Impl {
         for (int l = 0; l < std::min(layers, 2); ++l)
             if (!issue(l)) return false;
         for (int l = 0; l < layers; ++l) {
+            basalt::core::progress_beat();
             const Layer& y = L[l & 1];
             CK(cudaStreamWaitEvent(stream, copied[l & 1], 0));
             launch_rmsnorm(x, y.ln1w, act, n, eps, stream);

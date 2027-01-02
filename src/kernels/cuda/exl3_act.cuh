@@ -34,11 +34,13 @@ __device__ __forceinline__ int group_of(const int32_t* __restrict__ grp_start, i
 // An activation as the tensor cores read it: per 128-value block a power-of-two scale s (the block's largest
 // magnitude to [2^13, 2^14)), and v s = hi + lo as two fp16 values, so hi + lo carries about 22 bits of v.  Each
 // 16-value tile is stored in mma B-fragment order: position 4 t + j holds input 2 t + {0, 1, 8, 9}[j].
+}  // namespace
 struct ActRef {
     __half* hi;
     __half* lo;
     float* inv;   // 1 / s per block
 };
+namespace {
 
 __device__ __forceinline__ int frag_pos(int i) {   // the stored position of input i of a block
     const int r = i & 15, t = (r & 7) >> 1, j = (r & 1) + ((r >> 3) << 1);

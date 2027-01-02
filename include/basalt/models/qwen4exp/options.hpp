@@ -11,6 +11,10 @@ struct Options : CommonOptions {
     /// The forms the pack's weights are in, from its sections (engine_run): the prompt path's readers and buffers follow them.
     bool native_dense = false;   ///< the dense projections are native GGUF blocks (no int8 copy)
     bool hc_bf16 = false;        ///< the hyper-connection matrices are BF16 (no int8 or FP8 copy)
+    bool dense_stq = false;      ///< the pack holds dense STQ-Trellis projections (meta.dense_stq)
+    int64_t dense_stq_max_in = 0;    ///< widest input width among meta.dense_stq projections
+    int64_t dense_stq_max_out = 0;   ///< widest output row count among meta.dense_stq projections
+    int64_t dense_stq_max_ff = 0;    ///< widest ffn_gate output width among meta.dense_stq projections
     /// The verifier's window rows, decided when the expert cache is sized (cache_size): the batch slots' whole draft
     /// windows (kernels::verify_window_rows) when that leaves every expert resident, else the most rows that do; 0
     /// before the decision.
@@ -21,6 +25,9 @@ struct Options : CommonOptions {
     /// The VRAM the start's plan left free beside the reserve for what the first requests allocate (cache_size); 0 when
     /// the expert cache's size was given.
     int64_t first_request_bytes = 0;
+    /// The VRAM CUDA0 allocates after init_prompt (verify windows, draft head, graphs, checkpoints, first requests),
+    /// sized alongside the expert cache so tensor prompt sizing leaves it and the reserve free; 0 when not computed.
+    int64_t post_prompt_bytes = 0;
     int64_t ple_row_cache = model::flag_default::ple_row_cache;   ///< bounded row cache (rows of 90 B); 0 disables
     int ple_inflight = model::flag_default::ple_inflight;   // the prompt path reads a chunk's rows at once, so the SSD stays busy
     double ple_delay_us = model::flag_default::ple_delay_us;   ///< fault injection: every row read completes no earlier than this
@@ -50,6 +57,9 @@ struct Options : CommonOptions {
     bool resident_pin = false;
     uint64_t resident_headroom = 8ull << 30;
     bool resident_soft = false;
+    /// The RAM copy also holds the experts of the cache slots a prompt or the elastic KV may borrow (lent_slots_backed,
+    /// set at the start); false: those come back from the file.
+    bool lent_backed = true;
     bool resident_cpu_explicit = false;   // --resident-cpu-experts given by itself (not only implied)
     int peer_adapt_swaps = model::flag_default::peer_adapt_swaps;
     /// The peer's experts are held only on the peer, not also in the RAM complement (needs --resident-experts).

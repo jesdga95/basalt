@@ -3,8 +3,9 @@
 // prompt lane, the read's loan) is posted here and runs on the serving thread between two rounds (beside_service).
 #pragma once
 
+#include "basalt/platform/clock.hpp"
+
 #include <atomic>
-#include <chrono>
 #include <condition_variable>
 #include <exception>
 #include <functional>

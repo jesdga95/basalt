@@ -2,6 +2,7 @@
 // keeping the hottest slots, lending the base or ext_ tail, and reclaiming.
 #include "basalt/core/expert_tier.hpp"
 
+#include "basalt/core/deferred_restore.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/log.hpp"
 
@@ -11,6 +12,19 @@
 #include <vector>
 
 namespace basalt::core {
+
+namespace {
+
+// A bounded loan comes back as far as the free memory reaches, and each later reclaim tries for the rest: expected, so a part
+// or nothing coming back is info. Only a grow that fails is a warning.
+void log_take_back(const char* area, const char* kind, int64_t gained, int64_t lent, uint64_t free_b, bool ok, const std::string& why) {
+    if (ok && gained >= lent) return;
+    (ok ? basalt::log::info : basalt::log::warn)(area, "VRAM expert tier takes back %.2f of its %.2f GiB %s (%lld MiB free)%s%s",
+                                                 (double) gained / 1073741824.0, (double) lent / 1073741824.0, kind,
+                                                 (long long) (free_b >> 20), ok ? "" : ": ", why.c_str());
+}
+
+}  // namespace
 
 void ExpertTier::keep_hottest(const std::vector<int64_t>& keep, const uint8_t* save_end, int staged_layers) {
     const bool scratch = save_end != nullptr;
@@ -25,7 +39,7 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep, const uint8_t* s
         held.clear();
         for (int64_t s = lo; s < lo + live_n(l); ++s)
             if (owner_[(size_t) s] >= 0) held.push_back((int32_t) s);
-        for (int64_t s = nb + ext_lo(l); s < nb + ext_lo(l) + ext_n(l); ++s)
+        for (int64_t s = nb + ext_lo(l); s < nb + ext_lo(l) + ext_live_n(l); ++s)
             if (owner_[(size_t) s] >= 0) held.push_back((int32_t) s);
         std::stable_sort(held.begin(), held.end(), [&](int32_t a, int32_t b) {
             const int ea = owner_[(size_t) a], eb = owner_[(size_t) b];
@@ -187,7 +201,7 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep, const uint8_t* s
             owner_[(size_t) s] = -1;
         };
         for (int64_t s = lo + kept; s < lo + live_n(l); ++s) drop(s);
-        for (int64_t s = nb + ext_lo(l); s < nb + ext_lo(l) + ext_n(l); ++s) drop(s);
+        for (int64_t s = nb + ext_lo(l); s < nb + ext_lo(l) + ext_live_n(l); ++s) drop(s);
     }
     if (const cudaError_t ce = cudaStreamSynchronize(copy_stream_); ce != cudaSuccess) {
         basalt::log::error(s_.area.c_str(), "tier keep sync: %s", cudaGetErrorString(ce));
@@ -347,16 +361,51 @@ bool ExpertTier::lend(uint64_t bytes, bool scratch, uint64_t preserve, int stage
     std::string why;
     if (!core::device_memory(-1, free_b, total_b, why)) return false;
     free_b += lent_bytes_;
-    if (free_b >= bytes + free_floor_) return true;
-    return lend_bytes(bytes + free_floor_ - free_b, scratch, preserve, staged_layers);
+    return core::lend_with_deferred_cancel(
+        has_deferred_restore(), [&] { return finish_deferred_restore(/*cancel_queued=*/true); },
+        [&] { return free_b >= bytes + free_floor_; },
+        [&] { return lend_bytes(bytes + free_floor_ - free_b, scratch, preserve, staged_layers); });
 }
 
 bool ExpertTier::lend_bytes(uint64_t miss, bool scratch, uint64_t preserve, int staged_layers) {
     if (tier_failed_ || (!scratch && lent_bytes_) || ext_lent_bytes_ || !partial_lend() || lent_per_layer_ > 0 ||
         !cache_.valid() || miss > INT64_MAX)
         return false;
+    if (has_deferred_restore() && !finish_deferred_restore(/*cancel_queued=*/true)) return false;
     if (!miss) return true;
-    const uint64_t beside = ext_per_layer_ ? (uint64_t) ext_.bytes() : 0;
+    const uint64_t beside = ext_per_layer_ ? (uint64_t) ext_.mapped_bytes() : 0;
+    // Fast path: when ext_ is VMM-segmented and its mapped bytes cover `miss`, unmap only the exact tail segments
+    // needed from ext_ while keeping the hottest ext_ prefix and all base slots untouched.
+    if (!lent_bytes_ && ext_partial_lend() && beside > 0 && miss <= beside) {
+        const int64_t ext_mapped = ext_.mapped_bytes();
+        const int64_t eseg = ext_.segment_bytes();
+        const int64_t keep_ext_b = (eseg > 0 && ext_mapped > (int64_t) miss)
+            ? (ext_mapped - (int64_t) miss) / eseg * eseg
+            : 0;
+        std::vector<int64_t> keep_ext((size_t) n_layers_);
+        const int64_t kept_ext_slots = ext_.slots_within(keep_ext_b);
+        for (int l = 0; l < n_layers_; ++l) {
+            int64_t k = 0;
+            while (k < ext_live_n(l) && ext_phys_[(size_t) (ext_lo(l) + k)] < kept_ext_slots) ++k;
+            keep_ext[(size_t) l] = k;
+        }
+        settle();
+        const int64_t had = slots();
+        keep_hottest_ext(keep_ext);
+        if (tier_failed_) return false;
+        std::string e;
+        ++backing_epoch_;
+        const bool ok = ext_.shrink(keep_ext_b, e);
+        count_ext_live();
+        if (!ok) {
+            basalt::log::warn(s_.area.c_str(), "VRAM expert tier could not partially lend ext slots: %s", e.c_str());
+            return false;
+        }
+        basalt::log::info(s_.area.c_str(), "VRAM expert tier partially lends %.2f GiB from elastic ext: %lld of its %lld slots stay",
+                          (double) (ext_mapped - ext_.mapped_bytes()) / 1073741824.0, (long long) slots(), (long long) had);
+        return true;
+    }
+    if (live_.empty()) return false;   // base arena is unsegmented (homes_.main > 0) and miss exceeds ext_
     const int64_t mapped = cache_.mapped_bytes() - (int64_t) lent_bytes_;
     int64_t keep_b = mapped;
     if (miss > beside) {   // whole segments of the arena's tail
@@ -373,11 +422,24 @@ bool ExpertTier::lend_bytes(uint64_t miss, bool scratch, uint64_t preserve, int 
     }
     settle();
     const int64_t had = slots();
-    const bool reuse = scratch && keep_b < mapped && cache_.mapped_bytes() >= cache_.full_bytes();
+    const bool reuse = scratch && keep_b < mapped && cache_.mapped_bytes() >= cache_.full_mapped_bytes();
     const uint8_t* save_end = reuse ? cache_.device_slot(0) + keep_b + std::min<uint64_t>(preserve, mapped - keep_b) : nullptr;
     keep_hottest(keep, save_end, staged_layers);
     if (tier_failed_) return false;
-    shrink();
+    if (ext_partial_lend()) {
+        if (ext_.mapped_bytes() > 0) {
+            std::string ee;
+            ++backing_epoch_;
+            const bool ok = ext_.shrink(0, ee);
+            count_ext_live();
+            if (!ok) {
+                basalt::log::warn(s_.area.c_str(), "VRAM expert tier could not lend ext slots: %s", ee.c_str());
+                return false;
+            }
+        }
+    } else {
+        shrink();
+    }
     if (reuse) {
         // The caller can write the very same pages. keep_hottest has removed the owners in the
         // tail and synchronized their copies. The shorter live prefixes exclude it from placement.
@@ -401,33 +463,80 @@ bool ExpertTier::lend_bytes(uint64_t miss, bool scratch, uint64_t preserve, int 
 }
 
 bool ExpertTier::reclaim_to(int64_t boundary, std::string& err) {
-    if (tier_failed_ || lent_bytes_ || ext_lent_bytes_ || !partial_lend() || boundary < mapped_base()) {
+    const int64_t base_cap = cache_.full_mapped_bytes();
+    const int64_t max_boundary = base_cap + (ext_partial_lend() ? ext_.full_mapped_bytes() : 0);
+    if (tier_failed_ || lent_bytes_ || ext_lent_bytes_ || !partial_lend() || boundary < mapped_base() || boundary > max_boundary) {
         err = s_.name + ": invalid expert cache boundary";
         return false;
     }
-    if (boundary == mapped_base()) return true;
+    if (boundary == mapped_base()) {
+        if (has_deferred_restore() && !finish_deferred_restore(/*cancel_queued=*/false)) {
+            err = s_.name + ": failed to finish restoring the VRAM expert tier";
+            return false;
+        }
+        return true;
+    }
     settle();
-    std::string why;
-    ++backing_epoch_;
-    const bool full = cache_.grow(boundary, why);
-    count_live();
-    if (!full) basalt::log::warn(s_.area.c_str(), "partial expert cache restore: %s", why.c_str());
-    if (restore(false)) return true;
-    err = s_.name + ": failed to refill the expert cache";
-    return false;
+    const int64_t want_base = std::min(boundary, base_cap);
+    if (!live_.empty() && want_base > cache_.mapped_bytes()) {
+        std::string why;
+        ++backing_epoch_;
+        const bool full = cache_.grow(want_base, why);
+        count_live();
+        if (!full) basalt::log::warn(s_.area.c_str(), "partial expert cache restore: %s", why.c_str());
+    }
+    bool ext_tail_zeroed = false;
+    bool ext_grew = false;
+    if (ext_partial_lend() && boundary > base_cap && cache_.mapped_bytes() >= base_cap) {
+        const int64_t want_ext = boundary - base_cap;
+        const int64_t prev_ext = ext_.mapped_bytes();
+        const int64_t prev_slots = ext_.slots();
+        if (want_ext > prev_ext) {
+            std::string why;
+            ++backing_epoch_;
+            const bool full = ext_.grow(want_ext, why);
+            count_ext_live();
+            const int64_t now_ext = ext_.mapped_bytes();
+            ext_grew = now_ext > prev_ext;
+            if (ext_grew && ext_.slots() > 0) {
+                uint8_t* p0 = ext_.device_slot(0);
+                const int64_t zero_from = prev_slots > 0 ? prev_ext : 0;
+                if (p0 && cudaMemsetAsync(p0 + zero_from, 0, (size_t) (now_ext - zero_from), copy_stream_) != cudaSuccess) {
+                    err = s_.name + ": cannot zero reclaimed ext tail";
+                    return false;
+                }
+                ext_tail_zeroed = (p0 != nullptr);
+            }
+            if (!full) basalt::log::warn(s_.area.c_str(), "partial expert cache ext restore: %s", why.c_str());
+        }
+    }
+    if (!restore(false)) {
+        err = s_.name + ": failed to refill the expert cache";
+        return false;
+    }
+    if (copies_from_file() && ext_grew) seed_direct_ext();
+    if (ext_tail_zeroed && cudaStreamSynchronize(copy_stream_) != cudaSuccess) {
+        err = s_.name + ": cannot sync reclaimed ext tail zeroing";
+        return false;
+    }
+    return true;
 }
 
 // The slots a prompt borrowed come back at the size planned at the start, or as many as the card holds above the tier's
 // room and the reserve when what the prompt left (caches that grew) takes some of theirs; a later reclaim opens the
 // planned size again once it fits.
-bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
+bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room, bool defer_peer) {
     if (no_room) *no_room = false;
     if (tier_failed_) { err = s_.name + ": the VRAM expert tier could not be restored safely"; return false; }
+    if (!defer_peer && has_deferred_restore() && !finish_deferred_restore(/*cancel_queued=*/false)) {
+        err = s_.name + ": failed to finish restoring the VRAM expert tier";
+        return false;
+    }
     if (lent_bytes_) {
         ++backing_epoch_;
         lent_bytes_ = 0;
         count_live();
-        if (restore_lent && !restore(false)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
+        if (restore_lent && !restore(false, defer_peer)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
         return true;
     }
     if (ext_lent_bytes_) {
@@ -475,26 +584,60 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
     const bool v8_tier = any_per_expert();
     const uint64_t mod_room = (v8_tier && token_ > 0) ? std::min<uint64_t>(modules_, 128ull << 20) : modules_;
     const uint64_t reclaim_room = homes_.main > 0 ? reserve_ : (mod_room > 0 ? std::min(reserve_, mod_room) : reserve_);
-    if (partial_lend() && lent_per_layer_ == 0 && cache_.mapped_bytes() < cache_.full_mapped_bytes()) {   // a bounded lend: map the tail again
-        uint64_t free_b = 0, total_b = 0;
-        std::string why;
-        if (!core::device_memory(-1, free_b, total_b, why)) {
-            err = s_.name + ": cannot query the free device memory: " + why;
+    const bool base_partial = !live_.empty() && lent_per_layer_ == 0 && cache_.mapped_bytes() < cache_.full_mapped_bytes();
+    const bool ext_partial = ext_partial_lend() && lent_per_layer_ == 0 && ext_.mapped_bytes() < ext_.full_mapped_bytes();
+    if (base_partial || ext_partial) {   // a bounded lend: map the unmapped tail(s) again
+        const uint64_t keep = (v8_tier && token_ > 0) ? std::max(free_floor_, reclaim_room) : (reclaim_room + free_floor_);
+        if (base_partial) {
+            uint64_t free_b = 0, total_b = 0;
+            std::string why;
+            if (!core::device_memory(-1, free_b, total_b, why)) {
+                err = s_.name + ": cannot query the free device memory: " + why;
+                return false;
+            }
+            const int64_t mapped = cache_.mapped_bytes(), lent = cache_.full_mapped_bytes() - mapped;
+            const bool all = free_b >= free_floor_ + (uint64_t) lent;
+            const int64_t room = all ? lent : free_b > keep ? (int64_t) (free_b - keep) : 0;
+            std::string e;
+            ++backing_epoch_;
+            const bool ok = cache_.grow(all ? INT64_MAX : mapped + room, e);
+            count_live();
+            log_take_back(s_.area.c_str(), "lent", cache_.mapped_bytes() - mapped, lent, free_b, ok, e);
+        }
+        bool ext_tail_zeroed = false;
+        if (ext_partial && cache_.mapped_bytes() >= cache_.full_mapped_bytes()) {
+            uint64_t free_b = 0, total_b = 0;
+            std::string why;
+            if (!core::device_memory(-1, free_b, total_b, why)) {
+                err = s_.name + ": cannot query the free device memory: " + why;
+                return false;
+            }
+            const int64_t mapped = ext_.mapped_bytes(), lent = ext_.full_mapped_bytes() - mapped;
+            const int64_t prev_slots = ext_.slots();
+            const bool all = free_b >= free_floor_ + (uint64_t) lent;
+            const int64_t room = all ? lent : free_b > keep ? (int64_t) (free_b - keep) : 0;
+            std::string e;
+            ++backing_epoch_;
+            const bool ok = ext_.grow(all ? INT64_MAX : mapped + room, e);
+            count_ext_live();
+            const int64_t now_mapped = ext_.mapped_bytes();
+            if (now_mapped > mapped && ext_.slots() > 0) {
+                uint8_t* p0 = ext_.device_slot(0);
+                const int64_t zero_from = prev_slots > 0 ? mapped : 0;
+                if (p0 && cudaMemsetAsync(p0 + zero_from, 0, (size_t) (now_mapped - zero_from), copy_stream_) != cudaSuccess) {
+                    err = s_.name + ": cannot zero reclaimed ext tail";
+                    return false;
+                }
+                ext_tail_zeroed = (p0 != nullptr);
+            }
+            log_take_back(s_.area.c_str(), "ext lent", now_mapped - mapped, lent, free_b, ok, e);
+        }
+        if (restore_lent && fill_reads_.is_open()) seed_direct_ext();   // from recall_, then the profile: no RAM to restore from
+        else if (restore_lent && !restore(true)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
+        if (ext_tail_zeroed && cudaStreamSynchronize(copy_stream_) != cudaSuccess) {
+            err = s_.name + ": cannot sync reclaimed ext tail zeroing";
             return false;
         }
-        const int64_t mapped = cache_.mapped_bytes(), lent = std::max<int64_t>(0, cache_.full_bytes() - mapped);
-        const bool all = free_b >= free_floor_ + (uint64_t) lent;
-        const uint64_t keep = (v8_tier && token_ > 0) ? std::max(free_floor_, reclaim_room) : (reclaim_room + free_floor_);
-        const int64_t room = all ? lent : free_b > keep ? (int64_t) (free_b - keep) : 0;
-        std::string e;
-        ++backing_epoch_;
-        const bool ok = cache_.grow(all ? INT64_MAX : mapped + room, e);
-        count_live();
-        if (!ok || !all)
-            basalt::log::warn(s_.area.c_str(), "VRAM expert tier takes back %.2f of its %.2f GiB lent (%lld MiB free)%s%s",
-                              (double) (cache_.mapped_bytes() - mapped) / 1073741824.0, (double) lent / 1073741824.0, (long long) (free_b >> 20),
-                              ok ? "" : ": ", e.c_str());
-        if (restore_lent && !restore(true)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
         return true;
     }
     const bool tiered_copies = homes_.main == 0 && any_per_expert();
@@ -534,7 +677,7 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
     open_fetch_scratch(/*after_reclaim=*/true);
     if (restore_lent && !restore(true)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
     if (n < want)
-        basalt::log::warn(s_.area.c_str(), "VRAM expert tier takes back %lld of its %lld slots per layer (%lld MiB free)", (long long) n,
+        basalt::log::info(s_.area.c_str(), "VRAM expert tier takes back %lld of its %lld slots per layer (%lld MiB free)", (long long) n,
                           (long long) want, (long long) (free_b >> 20));
     return true;
 }

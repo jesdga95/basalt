@@ -46,12 +46,12 @@ if(BUILD_TESTING)
   # several sessions' windows as one window of segments, and the composition graphs' eviction (header-only, CPU)
   add_executable(batch_window_test tests/model/batch_window_test.cpp)
   target_include_directories(batch_window_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
-  target_link_libraries(batch_window_test PRIVATE warnings)
+  target_link_libraries(batch_window_test PRIVATE model warnings)
   basalt_cpu_test(NAME batch_window_test COMMAND batch_window_test)
   # a composition's graph that finds no device memory: the batch goes on without it (GPU)
   add_executable(batch_graph_memory_test tests/model/batch_graph_memory_test.cu)
   target_include_directories(batch_graph_memory_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  target_link_libraries(batch_graph_memory_test PRIVATE core ${_gpu_runtime_target})
+  target_link_libraries(batch_graph_memory_test PRIVATE model core ${_gpu_runtime_target})
   basalt_gpu_test(NAME batch_graph_memory_test COMMAND batch_graph_memory_test)
   set_tests_properties(batch_graph_memory_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   add_executable(session_copy_parity tests/model/session_copy_parity.cpp)
@@ -125,19 +125,25 @@ if(BUILD_TESTING)
   if(NOT WIN32)
     add_test(NAME model_layering COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_model_layering.sh)
     set_property(TEST model_layering APPEND PROPERTY LABELS cpu)
+    if(BASALT_MODEL_QWEN4EXP OR BASALT_MODEL_MUSEGLIMMER)
+      find_program(_pdl_cuobjdump NAMES cuobjdump HINTS "${CUDAToolkit_BIN_DIR}" NO_CACHE)
+    endif()
     # no load before a programmatic dependent's grid dependency wait reads more than the audited data: the shared
     # and Qwen4 kernels' SASS against tools/pdl_order.allow (no GPU)
     if(BASALT_MODEL_QWEN4EXP)
+      # These targets mix host C++ and CUDA. cuobjdump fails on host-only objects.
+      set(_pdl_objects)
+      foreach(_target IN ITEMS kernels kernels_tile model_qwen4exp_kernels model_qwen4exp_peer model_qwen4exp_peer_tiles)
+        list(APPEND _pdl_objects "$<FILTER:$<TARGET_OBJECTS:${_target}>,INCLUDE,[.]cu[.]o$>")
+      endforeach()
       add_test(NAME pdl_order COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_pdl_order.py
-               --cuobjdump ${CUDAToolkit_BIN_DIR}/cuobjdump
-               $<TARGET_OBJECTS:kernels> $<TARGET_OBJECTS:kernels_tile> $<TARGET_OBJECTS:model_qwen4exp_kernels>
+               --cuobjdump ${_pdl_cuobjdump} ${_pdl_objects}
                COMMAND_EXPAND_LISTS)
       set_property(TEST pdl_order APPEND PROPERTY LABELS cpu)
     endif()
     if(BASALT_MODEL_MUSEGLIMMER)   # Muse Glimmer's own kernels and the shared dense STQ kernels, against the same list
-      find_program(_museglimmer_cuobjdump NAMES cuobjdump HINTS "${CUDAToolkit_BIN_DIR}" NO_CACHE)
       add_test(NAME pdl_order_museglimmer COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_pdl_order.py
-               --cuobjdump ${_museglimmer_cuobjdump} $<TARGET_OBJECTS:museglimmer_kernels>
+               --cuobjdump ${_pdl_cuobjdump} $<TARGET_OBJECTS:museglimmer_kernels>
                $<TARGET_OBJECTS:stq_dense_kernels> COMMAND_EXPAND_LISTS)
       set_property(TEST pdl_order_museglimmer APPEND PROPERTY LABELS cpu)
     endif()

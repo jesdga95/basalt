@@ -299,9 +299,12 @@ __device__ __forceinline__ void commit_drain(const GdnCommitLayers& a, int n, in
     __syncthreads();
     int i = (int) s_c[0], in = (int) s_c[1];
     __syncthreads();
-    CommitPre<MAXT> cur, nxt;
+    __shared__ CommitSmem<MAXT> smem;
+    CommitPre cur, nxt;
+    int buf = 0;
     bool cur_state = i < total && i % per_layer < per_state && !in_place_item(a, i, per_layer);
-    if (cur_state) commit_pre_load(a, per_layer, n, i, cur);
+    if (cur_state) commit_pre_load(a, per_layer, n, i, cur, smem, buf);
+    __syncthreads();
     int unpub = 0;
     // The next claim travels through s_c[slot], and the slot alternates.  With one slot the lead's write of the
     // NEXT claim (below, before this iteration's barrier) could land before a slower warp had read the CURRENT one
@@ -314,9 +317,9 @@ __device__ __forceinline__ void commit_drain(const GdnCommitLayers& a, int n, in
         uint32_t nn = 0;
         if (lead) nn = atomicAdd(claim, 1u);
         const bool next_state = in < total && in % per_layer < per_state && !in_place_item(a, in, per_layer);
-        if (next_state) commit_pre_load(a, per_layer, n, in, nxt);
+        if (next_state) commit_pre_load(a, per_layer, n, in, nxt, smem, buf ^ 1);
         if (cur_state) {
-            commit_pre_run(a, per_layer, n, i, cur);
+            commit_pre_run(a, per_layer, n, i, cur, smem, buf);
         } else if (i % per_layer >= per_state && !in_place_item(a, i, per_layer)) {
             const int l = i / per_layer, j = i - l * per_layer;
             gdn_conv_commit_n(a.state + (size_t) l * a.state_stride + (size_t) S * a.h_v * S,
@@ -334,6 +337,7 @@ __device__ __forceinline__ void commit_drain(const GdnCommitLayers& a, int n, in
         }
         if (flush) unpub = 0;
         __syncthreads();
+        buf ^= 1;
         i = in;
         in = (int) s_c[slot];
         slot ^= 1;
@@ -414,6 +418,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
     const int per_state = a.h_v * (S / 32), per_layer = per_state + conv_blocks, total = commit_total(a, conv_blocks);
     const int must = per_layer * must_layers;
     uint32_t* const claim = ctl->w + (size_t) kCtlWords * 10;
+    __shared__ CommitSmem<MAXT> smem;
     __shared__ int s_i;
     const bool lead = threadIdx.x == 0 && threadIdx.y == 0;
     const int n = min(__ldcg(a.n_keep), MAXT);   // as above: MAXT bounds the rows this grid's commit holds
@@ -430,9 +435,10 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
         if (in_place_item(a, i, per_layer)) continue;   // its window wrote it
         const int l = i / per_layer, j = i - l * per_layer;
         if (j < per_state) {
-            CommitPre<MAXT> p;
-            commit_pre_load(a, per_layer, n, i, p);
-            commit_pre_run(a, per_layer, n, i, p);
+            CommitPre p;
+            commit_pre_load(a, per_layer, n, i, p, smem, 0);
+            __syncthreads();
+            commit_pre_run(a, per_layer, n, i, p, smem, 0);
         } else {
             gdn_conv_commit_n(a.state + (size_t) l * a.state_stride + (size_t) S * a.h_v * S,
                               a.qkv + (size_t) l * a.h_stride, a.C, n,
@@ -496,12 +502,11 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
 // layer by layer) of every segment's first row are dealt out in one sequence, so the blocks stay few however many segments
 // the window has and leave the rest of the device to the work that runs beside the commit.  A block takes every
 // gridDim.x-th item of that sequence and loads its next item while the current one runs.
-template <int MAXT>
 struct SegCommitItem {
     int r = 0, i = 0, n = 0;
     bool state = false;
     GdnCommitLayers a;
-    CommitPre<MAXT> p;   // a segment keeps at most kSegMaxT rows; an eight-row window keeps half the rows
+    CommitPre p;
 };
 
 __device__ __forceinline__ GdnCommitLayers seg_commit_args(const GdnCommitSeg& s, const SegRow& r) {
@@ -529,35 +534,41 @@ __device__ __forceinline__ void seg_commit_settle(const GdnCommitSeg& s, int per
 }
 
 template <int MAXT>
-__device__ __forceinline__ void seg_commit_load(const GdnCommitSeg& s, int per_layer, int per_state, SegCommitItem<MAXT>& it) {
+__device__ __forceinline__ void seg_commit_load(const GdnCommitSeg& s, int per_layer, int per_state, SegCommitItem& it,
+                                                CommitSmem<MAXT>& smem, int buf) {
     const SegRow row = s.rows[it.r];
     it.a = seg_commit_args(s, row);
     it.n = min(row.n_keep, MAXT);
     it.state = it.i % per_layer < per_state;
-    if (it.state) commit_pre_load(it.a, per_layer, it.n, it.i, it.p);
+    if (it.state) commit_pre_load(it.a, per_layer, it.n, it.i, it.p, smem, buf);
 }
 
 template <int MAXT>
 __global__ void __launch_bounds__(32 * RG) gdn_commit_layers_seg_kernel(GdnCommitSeg s, int conv_blocks) {
     const int per_state = s.h_v * (S / 32), per_layer = per_state + conv_blocks, per_row = per_layer * s.n_layers;
-    SegCommitItem<MAXT> cur, nxt;
+    __shared__ CommitSmem<MAXT> smem;
+    SegCommitItem cur, nxt;
+    int buf = 0;
     cur.r = 0;
     cur.i = (int) blockIdx.x;
     seg_commit_settle(s, per_state, per_layer, per_row, cur.r, cur.i);
-    if (cur.r < s.n_rows) seg_commit_load(s, per_layer, per_state, cur);
+    if (cur.r < s.n_rows) seg_commit_load(s, per_layer, per_state, cur, smem, buf);
+    __syncthreads();
     while (cur.r < s.n_rows) {
         nxt.r = cur.r;
         nxt.i = cur.i + (int) gridDim.x;
         seg_commit_settle(s, per_state, per_layer, per_row, nxt.r, nxt.i);
-        if (nxt.r < s.n_rows) seg_commit_load(s, per_layer, per_state, nxt);
+        if (nxt.r < s.n_rows) seg_commit_load(s, per_layer, per_state, nxt, smem, buf ^ 1);
         if (cur.state) {
-            commit_pre_run(cur.a, per_layer, cur.n, cur.i, cur.p);
+            commit_pre_run(cur.a, per_layer, cur.n, cur.i, cur.p, smem, buf);
         } else {
             const int l = cur.i / per_layer, j = cur.i - l * per_layer;
             gdn_conv_commit_n(cur.a.state + (size_t) l * cur.a.state_stride + (size_t) S * cur.a.h_v * S,
                               cur.a.qkv + (size_t) l * cur.a.h_stride, cur.a.C, cur.n,
                               (j - per_state) * 32 * RG + threadIdx.y * 32 + threadIdx.x);
         }
+        __syncthreads();
+        buf ^= 1;
         cur = nxt;
     }
 }

@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/slot_read.cpp - prompt reads a slot's session asks of the engine (batched and short-window
 // reads, pause and loan release), and the reads beside the windows: when, how they split, a chunk of one.
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
+#include "basalt/program/image_loan.hpp"
 #include "prompt_read.hpp"
 #include "session.hpp"
 #include "slot_read.hpp"
@@ -56,7 +57,7 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
     // is open, and a failure on the way down rolls the claim back (the Guard leaves it to read_finish on success)
     const bool claimed = reading_claims.claim(b);
     ReadingClaims::Guard claim_guard{reading_claims, b, claimed};
-    if (!finish_loan_return(true, e)) return 1;   // the new read may reuse the same slots
+    if (!finish_loan_return(true, e, /*allow_reloan=*/true)) return 1;   // the new read may reuse the same slots
     if (const auto pr = privatize_slot(b, r.pos); !pr.ok()) {
         e = pr.message;
         return pr.status == basalt::model::Status::Refused ? 2 : 1;
@@ -317,10 +318,53 @@ bool Engine::read_finish(int b, std::vector<uint32_t>& hist, int64_t& hist_token
 // drafters keep the prompt they learned at its first part, and the read keeps its buffers of its own for that chunk.
 bool Engine::read_pause(std::string& e) {
     sp.set_ple_warm(nullptr, 0, 0, 0);
+    // Keep a single-card prompt loan bound across between-round decode turns so the next chunk reuses
+    // the same layout without refilling and re-evicting the borrowed tail experts.
+    bool lent_in_ram = pf_parts.size() == 1 && !pf_parts[0].lent.empty() && (srcp != &src || src.complement_ready());
+    if (lent_in_ram && srcp == &src) {
+        for (const auto& [expert, slot] : pf_parts[0].lent) {
+            if (!src.has_resident(expert / g.n_expert, expert % g.n_expert)) {
+                lent_in_ram = false;
+                break;
+            }
+        }
+    }
+    const bool keep = keep_between_loan(o.reproducible, o.diag_fixed_experts, o.adapt_swaps, turns, !stages.empty(),
+                                        peer.valid(), !xpeers.empty(), tp.active, o.no_pool, ver.loan_cpu_misses(),
+                                        pf_parts.size(), pf_parts.size() == 1 && !pf_parts[0].lent.empty(),
+                                        pf_parts.size() == 1 && pf_parts[0].own != nullptr, lent_in_ram);
+    if (keep) {
+        sp.set_session(ss);
+        if (mtp_on) mtp.set_ple_session(&ss);
+        return true;
+    }
     return read_release({}, false, e);
 }
 
+// The loan of a read that is over and whose own return failed: nothing but a prompt read would try again, so an image does
+// before it borrows. An open read returns its own.
+bool Engine::prompt_loan_return(std::string& e) {
+    const bool open = !reading_claims.empty();
+    bool owed = false;
+    for (const PfPart& p : pf_parts) owed = owed || basalt::program::prompt_loan_owed(open, p.lent.size(), p.lent_chunk);
+    if (!owed) return true;
+    loan_part_complete_ = false;   // drained first and copied synchronously: a failure keeps the loan for the next try
+    std::string why;
+    if (loan_release({}, true, why)) return true;
+    e = "a prompt's loan is still out: " + why;
+    return false;
+}
+
 bool Engine::read_release(const std::vector<uint32_t>& hist, bool release_own, std::string& e) {
+    const bool ok = loan_release(hist, release_own, e);
+    sp.set_session(ss);
+    if (tp.active) tp.sp.set_session(tp.ss);
+    for (auto& st : stages) st->sp.set_session(st->ss);
+    if (mtp_on) mtp.set_ple_session(&ss);
+    return ok;
+}
+
+bool Engine::loan_release(const std::vector<uint32_t>& hist, bool release_own, std::string& e) {
     PromptRead rd(*this, nullptr, nullptr, 0, -1);
     const bool ok = rd.finish(hist, e, release_own);
     // A failed serving read already ends the engine through the error path; this check is the loan-return path's
@@ -345,10 +389,6 @@ bool Engine::read_release(const std::vector<uint32_t>& hist, bool release_own, s
             basalt::core::end_engine(1);
         }
     }
-    sp.set_session(ss);
-    if (tp.active) tp.sp.set_session(tp.ss);
-    for (auto& st : stages) st->sp.set_session(st->ss);
-    if (mtp_on) mtp.set_ple_session(&ss);
     return ok;
 }
 
@@ -382,6 +422,11 @@ int Session::prefill_running_min_rows() const {
 int64_t Session::prefill_between_min_rows() const {
     std::string why;
     if (beside_ok(why)) return kBesideOnePartRows;
+    return prefill_burst_rows();
+}
+
+// Two chunks or less: between the windows such a read stays one part anyway.
+int64_t Session::prefill_burst_rows() const {
     const int w = prefill_window_rows();
     return 2 * (int64_t) (w > 0 ? w : kBetweenRows);
 }
@@ -403,7 +448,6 @@ bool Engine::read_beside_ok(std::string& why, int b, int64_t from) {
         why = "the model is not on one card";
     else if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) why = "the K/V is in host memory";
     else if (mtp_on) why = "the MTP drafter";
-    else if (adapter_of(b) >= 0) why = "the request's adapter";
     // a first launch on the read's thread would load its kernel there, which can wait on a window that waits on the load
     else if (!kernels_loaded_at_start()) why = "kernels load on first use";
     // a slot that keeps pictures reads through its own table rows (slot_read): one with none reads the identity rows as without vision

@@ -156,7 +156,7 @@ inline bool Verifier::has_solo_set(SessionState* s) const {
 /// that read's mix of each window row, or the mean of its streams (hc_mean), goes to taps + r * ld + k * n_embd.  Set
 /// before the windows are captured.  The last layer of `layers` (the model's last) reads the final norm's mix instead
 /// (the head's read).
-inline void Verifier::set_dflash2_taps(float* taps, int64_t ld, std::vector<int> layers, bool hc_mean) {
+inline void Verifier::set_dflash2_taps(uint16_t* taps, int64_t ld, std::vector<int> layers, bool hc_mean) {
     df_taps_ = taps;
     df_ld_ = ld;
     df_layers_ = std::move(layers);

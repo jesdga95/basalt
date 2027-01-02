@@ -629,7 +629,8 @@ int main(int argc, char** argv) {
     native_case(make_matrix(46, 3072, 4096, 5), 64, false);       // the widths and depths of the model's dense products, up to 64 columns
     native_case(make_matrix(46, 3072, 1536, 6), 64, false);
     native_case(make_matrix(46, 4608, 3072, 7), 64, false);
-    native_case(make_matrix(46, 18432, 3072, 8), 64, false);
+    native_case(make_matrix(46, 18432, 3072, 8), 64, bench);
+    native_case(make_matrix(46, 3072, 12288, 9), 64, bench);
     native_case(make_matrix(46, 256, 4224, 8), 17, false);       // 32-warp / 8-row path with non-multiple-of-32 block tail
     native_case(make_matrix(46, 256, 512, 20), 33, false);       // single-chunk n_in = 512 (< 3-stage prologue) across ct=1,2,4
     native_case(make_matrix(30, 1024, 5120, 4), 33, bench);

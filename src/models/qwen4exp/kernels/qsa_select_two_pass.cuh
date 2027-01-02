@@ -167,11 +167,8 @@ __global__ void __launch_bounds__(128) tp_score1_kernel(const float* __restrict_
 }
 
 // block_topk_kernel's threshold over a list in shared memory: the largest key k such that the weighted entries with
-// a key >= k reach `width`, 8 bits a pass with that kernel's digit rule (the largest digit whose cells at or above it
-// reach the width, else 0).  unit: every entry weighs 1 (the sample); else a listed block weighs R and the tail block
-// n_bid w_tail.  Every thread of the CTA calls it; it ends synchronized.
-__device__ uint32_t tp_select(const uint32_t* __restrict__ key, const int32_t* __restrict__ blk, int n, int width,
-                              bool unit, int64_t n_bid, int w_tail, int* hist, int* s_misc) {
+// a key >= k reach the requested block count. Each entry is one completed block.
+__device__ uint32_t tp_select(const uint32_t* __restrict__ key, int n, int blocks, int* hist, int* s_misc) {
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     uint32_t prefix = 0;
     int above = 0;
@@ -183,12 +180,10 @@ __device__ uint32_t tp_select(const uint32_t* __restrict__ key, const int32_t* _
             const int i = i0 + t;
             const uint32_t k = i < n ? key[i] : 0u;
             const bool hit = i < n && (k & hi_mask) == (prefix & hi_mask);
-            const bool tail = hit && !unit && blk[i] == n_bid;
             const int d = (int) ((k >> shift) & 255u);
-            const int g = hit && !tail ? d : 256;
+            const int g = hit ? d : 256;
             const unsigned grp = __match_any_sync(0xffffffffu, g);   // one add per digit and warp
-            if (g < 256 && lane == __ffs(grp) - 1) atomicAdd(&hist[d], (unit ? 1 : R) * __popc(grp));
-            if (tail) atomicAdd(&hist[d], w_tail);
+            if (g < 256 && lane == __ffs(grp) - 1) atomicAdd(&hist[d], __popc(grp));
         }
         __syncthreads();
         if (warp == 0) {                              // the digit: lane l holds digits 8l .. 8l + 7
@@ -205,7 +200,7 @@ __device__ uint32_t tp_select(const uint32_t* __restrict__ key, const int32_t* _
 #pragma unroll
             for (int j = 7; j >= 0; --j) {
                 const int dd = lane * 8 + j;
-                if (best < 0 && dd >= 1 && cum + v[j] >= width) { best = dd; best_cum = cum; }
+                if (best < 0 && dd >= 1 && cum + v[j] >= blocks) { best = dd; best_cum = cum; }
                 cum += v[j];
             }
             const unsigned m = __ballot_sync(0xffffffffu, best >= 0);
@@ -283,48 +278,33 @@ __device__ __forceinline__ void tp_band_stage(int64_t qi, const float* __restric
         __syncthreads();
     }
     const float P = s_P, Q = s_Q;
-    const int64_t nb = n_bid + 1;
-    const int w_tail = (int) (n_kv - n_bid * R);
+    const int needed = (int) ((width - n_kv % R) / R);
     const float* sc = scores + qi * max_blocks;
     bool full = !(P <= tp::kMaxEps && Q <= tp::kMaxEps);
     float F = -tp_inf();
-    if (!full && nb > tp::kCandCap) {                 // 2. the sample
+    if (!full && n_bid > tp::kCandCap) {              // 2. the sample
         int64_t stride = tp::kSampleStride;
-        while ((nb + stride - 1) / stride > tp::kCandCap) stride *= 2;
-        const int ns = (int) ((nb + stride - 1) / stride);
+        while ((n_bid + stride - 1) / stride > tp::kCandCap) stride *= 2;
+        const int ns = (int) ((n_bid + stride - 1) / stride);
         for (int i = t; i < ns; i += TPB_T) {
             const int64_t b = (int64_t) i * stride;
-            uint32_t k = 0u;                          // no bound, or no cells: the lowest key
-            if (b < n_bid) {
-                float lo, hi, e;
-                if (tp_interval(sc[b], kn[b], P, Q, lo, hi, e)) k = order_key(lo);
-            } else if (w_tail > 0) {
-                k = order_key(sc[b]);
-            }
-            c_key[i] = k;
+            float lo, hi, e;
+            c_key[i] = tp_interval(sc[b], kn[b], P, Q, lo, hi, e) ? order_key(lo) : 0u;
         }
         __syncthreads();
-        const int ks = (int) (2 * ((width + R * stride - 1) / (R * stride)) + 16);
-        const uint32_t fk = tp_select(c_key, c_blk, ns, ks < ns ? ks : ns, true, n_bid, w_tail, hist, s_misc);
+        const int ks = (int) (2 * ((needed + stride - 1) / stride) + 16);
+        const uint32_t fk = tp_select(c_key, ns, ks < ns ? ks : ns, hist, s_misc);
         if (fk != 0u) F = tp_key_float(fk);
     }
     int wf = 0;
     float emax = 0.0f;
     bool bad = false;
     if (!full) {                                      // 3. one read of every block
-        for (int64_t b = t; b < nb; b += TPB_T) {
-            float lo, hi, e = 0.0f, s;
-            int w;
-            if (b < n_bid) {
-                w = R;
-                s = sc[b];
-                if (!tp_interval(s, kn[b], P, Q, lo, hi, e)) { bad = true; continue; }
-            } else {
-                w = w_tail;
-                if (w == 0) continue;
-                s = lo = hi = sc[b];                  // the tail kernel's score: the 3xTF32 row's
-            }
-            if (lo >= F) wf += w;
+        for (int64_t b = t; b < n_bid; b += TPB_T) {
+            float lo, hi, e;
+            const float s = sc[b];
+            if (!tp_interval(s, kn[b], P, Q, lo, hi, e)) { bad = true; continue; }
+            if (lo >= F) ++wf;
             if (hi >= F) {
                 const int pos = atomicAdd(&s_n, 1);
                 if (pos < tp::kCandCap) { c_key[pos] = order_key(s); c_blk[pos] = (int32_t) b; }
@@ -349,15 +329,14 @@ __device__ __forceinline__ void tp_band_stage(int64_t qi, const float* __restric
     }
     __syncthreads();
     const int n = s_n;
-    full = full || s_bad != 0 || n > tp::kCandCap || s_misc[0] < width;
+    full = full || s_bad != 0 || n > tp::kCandCap || s_misc[0] < needed;
     if (!full) {
         // 4. T1, then 5. the window [lo_b, hi_b] that holds the 3xTF32 row's threshold
-        const uint32_t t1k = tp_select(c_key, c_blk, n, (int) width, false, n_bid, w_tail, hist, s_misc);
+        const uint32_t t1k = tp_select(c_key, n, needed, hist, s_misc);
         const float T1 = tp_key_float(t1k), E = s_E;
         const float lo_b = fmaxf(__fsub_rd(T1, E), F), hi_b = __fadd_ru(T1, E);
         for (int i = t; i < n; i += TPB_T) {
             const int64_t b = c_blk[i];
-            if (b >= n_bid) continue;                 // the tail block holds its 3xTF32 score already
             float lo, hi, e;
             tp_interval(tp_key_float(c_key[i]), kn[b], P, Q, lo, hi, e);   // bounded in 3: the same result
             if (hi >= lo_b && lo <= hi_b) {

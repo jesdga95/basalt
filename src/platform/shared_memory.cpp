@@ -1,8 +1,8 @@
 // src/platform/shared_memory.cpp - cross-process kernel-backed shared memory region.
 #include "basalt/platform/shared_memory.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>

@@ -65,7 +65,8 @@ class LogBuffer:
 
 
 class TeeStream:
-    """Wraps sys.stdout/stderr: passes everything through and adds each complete line to the buffer as `src`."""
+    """Wraps sys.stdout/stderr: passes everything through and adds each complete line to the buffer as `src`. The server can
+    outlive the terminal it prints to: what that no longer takes is dropped, never raised in the request that printed it."""
 
     def __init__(self, stream, buffer: LogBuffer, src: str):
         self._stream, self._buffer, self._src = stream, buffer, src
@@ -73,7 +74,10 @@ class TeeStream:
         self._lock = threading.Lock()
 
     def write(self, text):
-        n = self._stream.write(text)
+        try:
+            n = self._stream.write(text)
+        except OSError:
+            n = len(text)
         if isinstance(text, str):
             with self._lock:
                 self._partial += text
@@ -81,6 +85,12 @@ class TeeStream:
             for line in done:
                 self._buffer.add(self._src, line)
         return n
+
+    def flush(self):
+        try:
+            self._stream.flush()
+        except OSError:
+            pass
 
     def __getattr__(self, name):
         return getattr(self._stream, name)

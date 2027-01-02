@@ -159,6 +159,7 @@ bool TpExpertStore::attach(TpWorker& worker, std::string& err) {
     for (int r = 0; r < 2; ++r) p.on_rank(r, worker, [&] { synced[r] = cudaStreamSynchronize(nullptr) == cudaSuccess; });
     if (!synced[0] || !synced[1]) return refuse(err, "the tables did not upload");
     p.server = std::thread([&p] { p.serve(); });
+    p.all_main_on_card = tp_all_main_on_card(p.owner, p.NM, p.NE);
     int64_t n[3] = {0, 0, 0};
     for (const uint8_t o : p.owner) ++n[o];
     basalt::log::info("basalt mistral5", "tensor-mode experts: %lld on GPU %d, %lld on GPU %d, %lld through rank 0's doorbell "
@@ -317,8 +318,8 @@ bool TpExpertStore::reclaim(TpWorker& worker, std::string& err, bool restore) {
         const bool hm = p.mtp_cache[r].valid() && p.mtp_cache[r].segmented();
         const bool hc = p.cache[r].valid() && p.cache[r].segmented();
         if (!hm && !hc) return;
-        const int64_t mm = hm ? p.mtp_cache[r].mapped_bytes() : 0, fm = hm ? p.mtp_cache[r].full_bytes() : 0;
-        const int64_t mc = hc ? p.cache[r].mapped_bytes() : 0, fc = hc ? p.cache[r].full_bytes() : 0;
+        const int64_t mm = hm ? p.mtp_cache[r].mapped_bytes() : 0, fm = hm ? p.mtp_cache[r].full_mapped_bytes() : 0;
+        const int64_t mc = hc ? p.cache[r].mapped_bytes() : 0, fc = hc ? p.cache[r].full_mapped_bytes() : 0;
         const int64_t lent = (fm - mm) + (fc - mc);
         if (lent <= 0) { p.shrunk[r] = false; return; }
         int64_t room = fr[r] > p.floor_bytes ? (int64_t) (fr[r] - p.floor_bytes) : 0;
@@ -379,8 +380,8 @@ uint64_t TpExpertStore::closed_wanted(uint64_t free0, uint64_t free1) const {
     uint64_t need = 0;
     for (int r = 0; r < 2; ++r) {
         int64_t gap = 0;
-        if (p.cache[r].valid() && p.cache[r].segmented()) gap += p.cache[r].full_bytes() - p.cache[r].mapped_bytes();
-        if (p.mtp_cache[r].valid() && p.mtp_cache[r].segmented()) gap += p.mtp_cache[r].full_bytes() - p.mtp_cache[r].mapped_bytes();
+        if (p.cache[r].valid() && p.cache[r].segmented()) gap += p.cache[r].full_mapped_bytes() - p.cache[r].mapped_bytes();
+        if (p.mtp_cache[r].valid() && p.mtp_cache[r].segmented()) gap += p.mtp_cache[r].full_mapped_bytes() - p.mtp_cache[r].mapped_bytes();
         if (gap > 0 && (uint64_t) gap + p.floor_bytes > fr[r])
             need = std::max(need, (uint64_t) gap + p.floor_bytes - fr[r]);
     }
@@ -391,6 +392,7 @@ uint64_t TpExpertStore::generation() const { return impl_->gen; }
 bool TpExpertStore::sparse_down() const { return impl_->sparse_down_on; }
 size_t TpExpertStore::down_off() const { return impl_->down_off; }
 bool TpExpertStore::off_card() const { return impl_->server.joinable(); }
+bool TpExpertStore::all_on_card() const { return impl_->all_main_on_card; }
 bool TpExpertStore::frozen() const { return impl_->cfg.diag_tier_frozen; }
 uint64_t TpExpertStore::free_floor() const { return impl_->floor_bytes; }
 

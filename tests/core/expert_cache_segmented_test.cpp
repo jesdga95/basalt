@@ -5,10 +5,11 @@
 // Needs a CUDA device with virtual memory management (exits 77 without one).
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/platform/clock.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <cuda_runtime.h>
 
-#include <chrono>
 #include <cstdio>
 #include <string>
 #include <thread>

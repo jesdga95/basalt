@@ -35,6 +35,10 @@ void order_loan_return(std::vector<LentEntry>& entries, const std::vector<uint32
 /// Apply only the prefix that has landed since the caller's last successful publication.
 void publish_loan_return(const std::vector<LentEntry>& entries, size_t published, size_t landed,
                          std::vector<int32_t>& residency);
+/// Entries in the first `recorded_batches` batches once their stream is drained: whole batches only.
+size_t loan_return_landed_entries(size_t recorded_batches, size_t entry_count);
+/// Keep only lent entries whose slot is in `[0, live_slots)`; when none stay, the loan's chunk is cleared too.
+void retain_lent_slots_below(std::vector<LentEntry>& lent, int64_t& lent_chunk, int64_t live_slots);
 
 enum class LoanEvent { Pending, Landed, Failed };
 
@@ -47,6 +51,9 @@ struct LoanReturnState {
     bool reserves(size_t expert) const { return !protected_experts.empty() && protected_experts[expert]; }
     void begin(std::vector<LentEntry> lent, size_t n_experts);
     void clear();
+    // Publish the prefix below `landed_count` into `residency` and return the unpublished entries whose slot is in
+    // `[0, live_slots)`; their residency rows stay kNotResident. Ends the return's protected state.
+    std::vector<LentEntry> finish_partial(size_t landed_count, std::vector<int32_t>& residency, int64_t live_slots);
     void begin_window(const std::vector<float>& usage) { before_ = usage; }
     void end_window(const std::vector<float>& usage);
 
@@ -131,5 +138,11 @@ int64_t plan_routed_trades(const float* use, const int32_t* slot, const uint8_t*
 /// slots: `need` bytes must fit in the card's free memory with `reserve` bytes left free after it.  Then no expert
 /// leaves the cache for the read, and the decoding slots compute every expert where they did before it.
 bool own_buffers_fit(uint64_t free_bytes, uint64_t reserve_bytes, uint64_t need_bytes);
+
+/// Leave room above the reserve for other slots' KV growth or a multi-chunk read's layer-grouped staging.
+/// A single chunk in the only slot needs neither.
+inline uint64_t own_headroom(int64_t slots, int64_t tokens, int64_t chunk) {
+    return slots <= 1 && tokens <= chunk ? 128ull << 20 : 1ull << 30;
+}
 
 }  // namespace basalt::models::qwen4exp::serve
