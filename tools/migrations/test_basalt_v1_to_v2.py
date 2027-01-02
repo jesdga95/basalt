@@ -105,9 +105,30 @@ class Migrate(unittest.TestCase):
         self.assertEqual((kv["general.sampling.temp"], kv["general.sampling.top_p"]), (1.0, 0.95))
         self.assertNotIn("general.sampling.presence_penalty", kv)
 
+    def test_close_error_preserves_write_error_and_cleans_staging(self):
+        out = self.t / "new.basalt"
+
+        def fail_write(writer, *args):
+            close = writer.f.close
+
+            def fail_close():
+                close()
+                raise OSError("close failed")
+
+            writer.f.close = fail_close
+            raise OSError("write failed")
+
+        with mock.patch.object(ModelWriter, "add_file", fail_write), self.assertRaisesRegex(OSError, "write failed"):
+            M.migrate(self.v1, out)
+        self.assertEqual(list(self.t.glob("*.partial")), [])
+        self.assertFalse(out.exists())
+
     def test_refusals(self):
         out = self.t / "new.basalt"
         M.migrate(self.v1, out)
+        with mock.patch.object(M, "stage_pack") as stage, self.assertRaisesRegex(SystemExit, "exists"):
+            M.migrate(self.v1, out)
+        stage.assert_not_called()
         with self.assertRaises(SystemExit) as c:
             M.migrate(out, self.t / "again.basalt")
         self.assertIn("version 2", str(c.exception))
@@ -116,7 +137,7 @@ class Migrate(unittest.TestCase):
         self.assertIn("tools/migrations/basalt_v1_to_v2.py", str(c.exception))
         with open(self.v1, "rb") as f:
             self.assertEqual(struct.unpack_from("<I", f.read(12), 8)[0], 1)
-        self.assertFalse((self.t / "again.basalt.partial").exists())
+        self.assertEqual(list(self.t.glob("*.partial")), [])
 
     def _write_v1(self, path: Path, sections: list[tuple[str, bytes]]) -> None:
         saved, model_file.LEGACY_VERSION = model_file.LEGACY_VERSION, 1   # a one-file pack writes the legacy version
