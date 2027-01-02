@@ -116,6 +116,10 @@ int spawn_and_wait(const std::vector<std::string>& argv);
 /// the system ends it - about 5 s at most. The process then ends as it would have. Elsewhere the system cleans up after a signal.
 void on_console_end(void (*fn)());
 
+/// Registers a POSIX `pthread_atfork` child callback so an immortal worker pool can fall back to inline execution
+/// after `fork()` instead of deadlocking on inherited thread state. No-op on Windows.
+void register_atfork_child(void (*fn)());
+
 /// Gives `argv` this process's place. It does not return when it works. -1 with errno set when the program cannot
 /// be run, which is the caller's message. Linux replaces the process; Windows has no exec, so the child is run,
 /// waited on, and this process ends with the child's exit code - which is what makes a wrapper's exit status mean

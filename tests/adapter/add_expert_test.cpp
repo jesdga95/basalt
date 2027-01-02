@@ -11,6 +11,7 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -210,6 +211,38 @@ void test_fp16_special_values() {
 
     size_t bad = 0;
     check(bits_equal(y_ref, y_got, bad), "FP16 zero/subnormal/large special values bit-exact parity");
+
+    // FP16 +/-Inf propagation (0x7C00, 0xFC00) with finite non-zero h and scale=1.0
+    {
+        ad::Place pi;
+        pi.in = 19;
+        pi.out = 19;
+        pi.experts = 1;
+        ad::Factors fi;
+        fi.rank = 2;
+        fi.scale = 1.0f;
+        fi.type = ad::Num::F16;
+        fi.a.resize(static_cast<size_t>(fi.rank) * static_cast<size_t>(pi.in) * 2);
+        fi.b.resize(static_cast<size_t>(fi.rank) * static_cast<size_t>(pi.out) * 2);
+        for (int r = 0; r < fi.rank; ++r) {
+            const uint16_t inf_u = (r == 0) ? 0x7C00u : 0xFC00u;
+            const uint16_t one_u = 0x3C00u;
+            for (int i = 0; i < pi.in; ++i) {
+                const uint16_t ua = (i == 7) ? inf_u : one_u;
+                const uint16_t ub = (i == 13) ? inf_u : one_u;
+                const size_t off = (static_cast<size_t>(r) * static_cast<size_t>(pi.in) + static_cast<size_t>(i)) * 2;
+                std::memcpy(fi.a.data() + off, &ua, 2);
+                std::memcpy(fi.b.data() + off, &ub, 2);
+            }
+        }
+        std::vector<float> hi(static_cast<size_t>(pi.in), 1.0f);
+        std::vector<float> yi_ref(static_cast<size_t>(pi.out), 0.5f);
+        std::vector<float> yi_got = yi_ref;
+        add_expert_baseline(fi, pi, 0, hi.data(), yi_ref.data());
+        ad::add_expert(fi, pi, 0, hi.data(), yi_got.data());
+        size_t bad_inf = 0;
+        check(bits_equal(yi_ref, yi_got, bad_inf), "FP16 +/-Inf bit-exact parity");
+    }
 }
 
 void test_determinism_and_concurrency() {
@@ -348,10 +381,34 @@ int main(int argc, char** argv) {
         }
         // Multiple experts + odd dims + negative scale
         test_case(259, 519, 19, 3, 2, t, -1.25f, rng);
+        // scale == 0.0f
+        test_case(65, 131, 8, 1, 0, t, 0.0f, rng);
         // Large MoE shape (triggers multi-threaded path)
         test_case(2048, 7168, 32, 2, 1, t, 0.5f, rng);
         // Rank > kMaxRank (heap fallback for z[])
         test_case(37, 73, ad::kMaxRank + 4, 1, 0, t, 0.125f, rng);
+    }
+
+    // Defensive negative/zero parameter guards must return without touching y.
+    {
+        ad::Place p;
+        p.in = 16;
+        p.out = 16;
+        p.experts = 1;
+        ad::Factors f;
+        f.rank = 4;
+        f.type = ad::Num::F16;
+        float y[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+        ad::add_expert(f, p, -1, nullptr, y);
+        f.rank = -1;
+        ad::add_expert(f, p, 0, nullptr, y);
+        f.rank = 4;
+        p.in = -1;
+        ad::add_expert(f, p, 0, nullptr, y);
+        p.in = 16;
+        p.out = -1;
+        ad::add_expert(f, p, 0, nullptr, y);
+        check(y[0] == 1.0f && y[1] == 2.0f && y[2] == 3.0f && y[3] == 4.0f, "negative guard no-op");
     }
 
     test_fp16_special_values();
