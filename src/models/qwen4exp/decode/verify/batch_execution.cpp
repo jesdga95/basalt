@@ -476,9 +476,7 @@ int Verifier::batch_head_keep(int S) const {
         const SamplerParams& sp = slot_sp_[(size_t) last_rows_[t]];
         if (sp.logit_bias != nullptr) return 0;
         if (sp.n_drawn > 0) return 0;
-        if (bh_d_ != nullptr && sp.penalty_last_n > 0 &&
-            (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f))
-            return 0;
+        if (bh_d_ != nullptr && penalized(sp)) return 0;
         const bool greedy = sp.greedy || sp.temperature <= 0.0f;
         if (greedy) {
             any_greedy = true;
