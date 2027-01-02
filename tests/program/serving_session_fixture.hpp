@@ -44,6 +44,11 @@ struct Session final : basalt::model::ModelSession {
     bool copy_drafts_on = false;
     int64_t limit_from = -1;
     int max_seen_window = 0;
+    int alone_rows_ = 0;   // the grid while no slot decodes; 0: window_rows_
+    int cut_rows_ = 0;     // a chunk that is asked before one of its layers ends at the next multiple of it; 0: chunks run whole
+    static constexpr int kLayers = 4;
+    std::function<void(int layer)> on_layer;
+    std::vector<std::pair<int64_t, int>> reads;   // each chunk's first position and the rows it read
     int64_t step_tokens_ = basalt::model::kStepTokens;
     std::atomic<int> beside_calls{0};
     std::atomic<int> beside_begin_calls{0};
@@ -97,9 +102,23 @@ struct Session final : basalt::model::ModelSession {
     int max_greedy_lookup_window() const override { return max_greedy_lookup; }
     bool copy_drafts() const override { return copy_drafts_on; }
     int window_limit(int64_t pos) const override { return limit_from >= 0 && pos >= limit_from ? max_win : 0; }
+    int prefill_alone_rows() const override { return alone_rows_ > 0 ? alone_rows_ : window_rows_; }
+    bool prefill_alone_cuts() const override { return cut_rows_ > 0; }
+    /// The rows a chunk reads: all of them, or those before the boundary inside it when `yield` asks before a layer.
+    int run_layers(const basalt::model::PrefillRequest& r) const {
+        const int home = cut_rows_ > 0 ? cut_rows_ - (int) (r.pos % cut_rows_) : r.n_tokens;
+        int rows = r.n_tokens;
+        for (int layer = 0; layer < kLayers; ++layer) {
+            if (r.yield && home < rows && r.yield->requested(home, r.n_tokens)) r.yield->tokens = rows = home;
+            if (on_layer) on_layer(layer);
+        }
+        return rows;
+    }
     Result prefill_chunk(const basalt::model::PrefillRequest& r) override {
+        const int rows = run_layers(r);
+        reads.emplace_back(r.pos, rows);
         counts.full_reads += r.pos == 0;
-        counts.read_tokens += r.n_tokens;
+        counts.read_tokens += rows;
         const int64_t stop = r.pos + r.n_tokens + std::max<int64_t>(r.rows_after, 0);
         if (!can_resume(r.pos, stop)) return {Status::Error, "the read needs rows left short"};
         if (leaves_rows) whole_from = std::max<int64_t>(stop - kWindow, 0);
@@ -113,8 +132,8 @@ struct Session final : basalt::model::ModelSession {
                 basalt::model::beside_take(basalt::model::beside_slice_cost(r.n_tokens, 2, 8, r.pos));
             }
         }
-        auto result = feed(r.tokens, r.n_tokens, r.pos);
-        if (result.ok() && r.progress) r.progress(r.n_tokens);
+        auto result = feed(r.tokens, rows, r.pos);
+        if (result.ok() && r.progress) r.progress(rows);
         if (on_read) on_read();
         return result;
     }

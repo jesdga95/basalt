@@ -74,6 +74,9 @@ public:
     /// The layers with routed experts in the chunk about to start, 0.. in order: the tokens each one takes. With a layer
     /// split, the card's own layers, in its order (the first is the model's layer tier_lo(card)).
     virtual void chunk_layers(const std::vector<int>& tokens) = 0;
+    /// The running chunk ends early: the tokens each of its layers takes from the next one on. No layer past them is read
+    /// ahead any more. Between two layers only.
+    virtual void shorten(const std::vector<int>& tokens) = 0;
     /// A prompt starts: what the last one's chunks routed says nothing about this one's (the copies ahead pick by it).
     virtual void forget_rows() {}
     /// Gives the copy-ahead buffer back to the card; the workspace reads on without copies ahead. False: it held none.

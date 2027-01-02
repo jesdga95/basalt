@@ -55,10 +55,15 @@ def main():
     ap.add_argument("engine")
     ap.add_argument("model")
     ap.add_argument("--grid", type=int, choices=(4096, 8192), default=8192, help="expected solo admission grid size")
+    ap.add_argument("--tokens", type=int, default=32773, help="tokens of the long prompt")
+    ap.add_argument("--ask-at", type=int, default=8192,
+                    help="the reported position that sends BYIELD: before the grid's first boundary, the read must stop there")
     args, extra = ap.parse_known_args()
+    if args.tokens <= args.grid + 4096:
+        ap.error("--tokens must leave the read a rest worth giving way for")
     if extra and extra[0] == "--":
         extra = extra[1:]
-    prompt = [5] * 4096 + [9, 12] + [6] * 28672 + [9, 13, 5]
+    prompt = [5] * 4096 + [9, 12] + [6] * (args.tokens - 4101) + [9, 13, 5]
     short = [10] * 200 + [9, 13, 5]
     with tempfile.TemporaryDirectory(prefix="deepseek_admission_") as tmp:
         log = Path(tmp) / "engine.log"
@@ -71,7 +76,7 @@ def main():
             asked, at = False, -1
             while True:
                 f = eng.read().split()
-                if f[0] == "PP" and int(f[1]) >= 8192 and not asked:
+                if f[0] in ("PP", "PL") and int(f[1]) >= args.ask_at and not asked:
                     eng.send("BYIELD 1")
                     asked = True
                 elif f[0] == "YIELDED":
@@ -82,6 +87,7 @@ def main():
                 elif f[0] == "BADM":
                     assert f[1:] == ["1", "0"] and asked and 8192 <= at < len(prompt) - 1, (f, at)
                     assert at % args.grid == 0, at
+                    assert args.ask_at >= args.grid or at == args.grid, at
                     break
             print(f"secondary admission yielded at {at}", flush=True)
             tokens = resume_beside_short(eng, prompt, short, at)

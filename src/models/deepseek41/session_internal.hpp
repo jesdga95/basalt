@@ -228,10 +228,13 @@ public:
     std::vector<CardKv> kv_unmapped_by_card() const override;
     // A slot's prompt reads in chunks of the canonical grid. The prompt path shares the expert tier, the CPU pool and the
     // second cards' shares with the windows, so every chunk reads on the serving thread and the windows run between chunks.
-    // While no other slot is decoding, keep the wider kHomeChunk grid (8192) so solo reads on slots >= 1 do not stream
-    // RAM experts twice as often while still honouring BYIELD boundaries.
+    // While no other slot is decoding, a wider grid streams the experts off the card less often and still gives way to a
+    // shorter request (BYIELD) at every multiple of kHomeChunk: its chunks are that wide, or kMaxChunk where the tier leaves
+    // experts in the file (prefillp::alone_chunk) and a chunk can end at the boundary inside it (prefill_alone_cuts). A second
+    // card's part of a chunk is planned for all its rows, so there a chunk runs whole.
     int prefill_window_rows() const override { return prefillp::kGridChunk; }
-    int prefill_alone_rows() const override { return prefillp::kHomeChunk; }
+    int prefill_alone_rows() const override;    // session_prompt.cpp
+    bool prefill_alone_cuts() const override;   // session_prompt.cpp
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
 
     // ---- batch windows (docs/architecture/batching.md): several sessions' windows in one pass through the weights, on this

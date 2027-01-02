@@ -131,6 +131,7 @@ public:
     bool init(std::string& err, bool peer_windows);
     bool prime_files(int il, int rows, std::string& err) override;
     void chunk_layers(const std::vector<int>& tokens) override;
+    void shorten(const std::vector<int>& tokens) override;
     void forget_rows() override {
         for (auto& layer : rows_seen_) std::fill(layer.begin(), layer.end(), 0u);
     }
@@ -219,6 +220,7 @@ private:
                     void* input_ready_event = nullptr);
     bool finish_share(Share& s, void* stream, std::string& err);
     void plan_peer();
+    bool start_single_ahead();
     bool start_ahead();
     void release_done(bool wait_oldest);
     bool wait_ready(int64_t seq, std::string& err);
@@ -229,7 +231,7 @@ private:
     bool routed_ahead(int il, int T, const float* x, const float* w, float* out, cudaStream_t st,
                       std::string& err, cudaEvent_t input_ready);
     cudaError_t stop_prefetch();
-    void prefetch_loop(int nl);
+    void prefetch_loop();
     // prefill_ffn.cpp
     bool iq_layer(const ExpertLayer& el) const;
     int iq_vram_slice_tokens(int T) const;
@@ -318,6 +320,7 @@ private:
     std::mutex pf_mu_;
     std::condition_variable pf_cv_;
     int64_t pf_ready_ = 0, pf_released_ = 0;   // ring pieces read; pieces whose copies are done
+    int pf_layers_ = 0;                        // layers the reader brings; under pf_mu_ while it runs
     bool pf_on_ = false, pf_stop_ = false, pf_failed_ = false;
     uint8_t* ring_ = nullptr;                  // the tier's PromptHost ring
     int64_t ring_pieces_ = 0;

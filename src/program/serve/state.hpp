@@ -152,6 +152,8 @@ public:
     int init_protocol();
     void note_free_vram();
     int announce();
+    int last_yielded_slot = -1;
+    int64_t last_yielded_at = -1;
     // ---- start and end
     virtual int init_before_input() = 0;
     virtual int init_after_input() = 0;

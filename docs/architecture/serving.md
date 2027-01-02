@@ -125,6 +125,11 @@ chunk's end (BYIELD), on any adapter with a chunk grid, more than one slot and t
 cooperative reads such a read gets the turn on the terms of a fresh read (slots running, a model that reads between rounds,
 at least `prefill_between_min_rows` or a window of rows left), and like a fresh read's turn it lets control commands wait.
 
+`ModelSession::prefill_alone_cuts()` opts an adapter with a wide lone grid into ending a chunk early. `PrefillRequest::yield`
+then looks for the read's `BYIELD` line without taking it, and the adapter may return at a boundary inside the chunk with the
+state of a chunk that ended there. The read parks at that position as it does at a chunk's end, and the park takes the line.
+The prompt workspaces stay until `end_prompt()`. Chunks with pictures run whole.
+
 ## Restored conversation buffers
 
 A parked image and the slot's checkpoints hold the same running states: a park and a restore share those bytes instead

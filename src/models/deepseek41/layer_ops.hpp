@@ -85,6 +85,16 @@ public:
     virtual bool enable_batch_dual(std::string& err) { (void) err; return false; }
     virtual void disable_batch_dual() {}
     virtual void set_batch_slot(int slot) { (void) slot; }
+    /// A chunk that may end early at position `cut` (-1: none), before one of the layers up to cut_layers(): attention_batch
+    /// keeps what its later rows replace, and cut_batch gives layers [0, layers) the state of a chunk that ended there.
+    virtual void keep_batch(int64_t cut) { (void) cut; }
+    virtual int cut_layers() const { return 0; }
+    virtual bool cut_batch(int layers, void* stream, std::string& err) {
+        (void) stream;
+        if (layers <= 0) return true;
+        err = "deepseek41: this layer ops implementation cannot end a prompt chunk early";
+        return false;
+    }
     /// Pre-allocates the card's small pinned expert staging buffers before any card's ExpertTier pins host RAM.
     virtual bool ensure_staging(std::string& err) { (void) err; return true; }
     /// The expert tier (VRAM slots and the pinned RAM copy), opened on first use; null when this implementation has none.

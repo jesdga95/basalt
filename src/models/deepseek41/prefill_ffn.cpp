@@ -189,6 +189,16 @@ void PrefillFfnImpl::chunk_layers(const std::vector<int>& tokens) {
     if (!has_stq_) recent_.resize(tokens.size());
 }
 
+void PrefillFfnImpl::shorten(const std::vector<int>& tokens) {
+    run_layers_ = (int) tokens.size();
+    layer_tokens_ = tokens;
+    {
+        std::lock_guard<std::mutex> lk(pf_mu_);
+        pf_layers_ = std::min(pf_layers_, run_layers_);
+    }
+    pf_cv_.notify_all();
+}
+
 static bool stage_ok(cudaError_t rc, std::string& err) {
     if (rc == cudaSuccess) return true;
     err = std::string("deepseek41: staging prompt experts: ") + cudaGetErrorString(rc);
@@ -206,7 +216,7 @@ bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
         ahead_ = false;
         ahead_primed_ = true;
         if (!peer_windows_ && !has_stq_ && tier_ && (int64_t) T * g_.n_used >= prefillp::kAheadPairs && !chunk_all_vram_iq(T)) {
-            ahead_ = start_ahead();
+            ahead_ = start_single_ahead();
             if (ahead_) {
                 const int lim =
                     (has_share() && (int64_t) T * (int64_t) g_.n_embd * 4 >= (128ll << 20)) ? 0 : -1;
@@ -237,7 +247,7 @@ bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
 // Give the next layer's first groups a head start while attention runs. Only pinned RAM can supply an early copy.
 bool PrefillFfnImpl::stage_next(int il, std::string& err) {
     const int next = il + 1 - tier_lo_;
-    if (!tier_ || (size_t) next >= recent_.size()) return true;
+    if (!tier_ || next >= run_layers_ || (size_t) next >= recent_.size()) return true;
     if (all_vram_iq(il + 1, layer_tokens_[(size_t) next])) return true;
     const ExpertLayer& layer = m_.pack().experts[(size_t) (il + 1)];
     const int count = prefillp::EarlyExperts::limit(layer_tokens_[(size_t) next], layer.has_per_expert());
@@ -289,7 +299,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         ahead_ = false;
         if (!ed && !peer_windows_ && !has_stq_ && tier_ && (int64_t) T * K >= prefillp::kAheadPairs &&
             !chunk_all_vram_iq(T))
-            ahead_ = start_ahead();
+            ahead_ = start_single_ahead();
     }
     if (!ed && !layer_is_exl3(el) && !ahead_ && all_vram_iq(il, T)) {
         ahead_primed_ = false;

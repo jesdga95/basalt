@@ -6,9 +6,11 @@
 namespace basalt::model {
 
 struct PrefillYield {
-    /// Called before another chunk is queued. True asks for a resumable return, not a cancellation.
+    /// Called with the rows a return would leave read and the chunk's rows, before another chunk is queued or inside a chunk
+    /// that can end early (ModelSession::prefill_alone_cuts). True asks for a resumable return, not a cancellation.
     std::function<bool(int, int)> requested;
-    /// Filled only after every queued row, running state and draft context has committed and workspaces are returned.
+    /// The rows read, filled only once they, the running state and the draft context have committed. The workspaces are
+    /// returned too, except those of a grid's chunk, which end_prompt() returns.
     int tokens = 0;
     int chunk_rows = 0;
 };
