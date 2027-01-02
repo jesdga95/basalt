@@ -189,11 +189,10 @@ public:
     /// A card that cannot hold two whole layers of experts beside a chunk's buffers stages each layer in groups of `group_`
     /// experts (by expert number): a group's pairs run while the next group is copied in, each writing its own rows of the
     /// output, so the sums are those of a whole layer. Every pass is one chunk then. 0: whole layers.
+    /// A pass copies nearly all experts in for its one chunk, so a read of at most kGroupFrom rows goes the way it does without groups.
     int group() const { return group_; }
-    bool group_met() const { return group_met_; }
-    /// Whether a short read of this start can be a routed one.
-    bool routes() const { return acts_ && routed_fits(); }
     static constexpr int kStageGroup = 64;
+    static constexpr int kGroupFrom = 1024;
     /// Pack paired-head SDSA indexer key and query panels into dead w_->go scratch (zero extra VRAM).
     bool prepare_idx_panels(const SdsaCache& c, int64_t pos_end, const float* qf, int rows, int heads,
                             uint32_t*& k_panels, float*& q_panels, cudaStream_t st);

@@ -422,10 +422,11 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     const bool direct_staging = boundary_ < 0 && std::any_of(direct_.begin(), direct_.end(), [](char d) { return d != 0; });
     int most = most_off();
     off_host_.assign((size_t) NL * NE, nullptr);
-    // A read that pays as a routed one needs little staging. Any other is staged in groups where two whole layers do not fit.
+    // A read that pays as a routed one needs little staging. Any other but a short one is staged in groups where two whole layers do not fit.
     group_ = 0;
     uint64_t room = 0;   // the most the buffers can have: all that is free and every copy's bytes
     const auto grouped = [&] {
+        if (rows <= kGroupFrom) return true;
         if (!choose_group(pass_chunks, most, room, err)) return false;
         if (group_ > 0) staged_layers = 0;
         return true;
