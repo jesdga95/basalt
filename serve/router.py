@@ -608,14 +608,29 @@ class Router(RouterQueue, RouterStatus):
         return "not loaded"
 
     def _unload_pool(self, primary, svc, idle_for) -> str:
-        replicas = (svc,) if idle_for is not None else self.pools[primary]
+        pool = self.pools[primary]
+        replicas = (svc,) if idle_for is not None else pool
+
+        def update_active():
+            if primary in self.active and not any(r.loaded() for r in pool):
+                self.active.pop(primary)
+            self.cv.notify_all()
+
         with self.cv:
             if self.swap or self._unloading or (primary in self.active and self.busy[primary]) or any(
                     t.svc is primary for t in self.queue):
                 return "busy"
-            if idle_for is not None and not svc.loaded() and (self.cache is None or svc not in self.cache):
-                return "not loaded"
-            self._unloading = primary
+            gone = idle_for is not None and not svc.loaded()
+            if not gone:
+                self._unloading = primary
+            elif primary in self.active:
+                update_active()  # the last process may have exited before its timer ran
+        if gone:
+            if self.cache is not None:
+                with self.park_lock:
+                    if svc in self.cache:
+                        self.prune()
+            return "not loaded"
         results = []
         handled = set()
         try:
@@ -637,10 +652,8 @@ class Router(RouterQueue, RouterStatus):
             return "unloaded" if "unloaded" in results else "not loaded"
         finally:
             with self.cv:
-                if all(not r.loaded() for r in self.pools[primary]):
-                    self.active.pop(primary, None)
                 self._unloading = None
-                self.cv.notify_all()
+                update_active()
 
     def vram(self, reserve_mib):
         """POST /v1/vram: the reserve is the machine's, so every loaded model applies it, and a model loaded later too.
