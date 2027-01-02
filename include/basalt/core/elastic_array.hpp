@@ -10,6 +10,8 @@
 #include <unordered_set>
 #include <vector>
 
+struct HostKvCopyTestAccess;
+
 namespace basalt::core {
 
 class ElasticArray {
@@ -90,6 +92,7 @@ public:
     bool host_vmm() const { return host_vmm_; }
 
 private:
+    friend struct ::HostKvCopyTestAccess;
     struct Page;
     bool ensure_extents(uint64_t n, uint64_t keep_free, std::string& err, void* stream, KvReservoir* reservoir,
                         uint64_t* freed_physical);

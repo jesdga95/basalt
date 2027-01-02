@@ -101,6 +101,13 @@ void warm_select(CpuWarm& c) {
         for (int j = 0; j < m; ++j) {
             const int e = top[j];
             if (c.res0[e] >= 0 || (c.res1 != nullptr && c.res1[e] >= 0)) continue;   // a GPU holds it
+            bool on_xpeer = false;
+            for (const int32_t* xr : c.xres)
+                if (xr != nullptr && xr[e] >= 0) {
+                    on_xpeer = true;
+                    break;
+                }
+            if (on_xpeer) continue;
             score[e] += w[j] / sum;
         }
     }

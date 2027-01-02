@@ -16,6 +16,9 @@
 #include "models/mistral5/pack.hpp"
 #include "models/mistral5/tp_experts.hpp"
 #include "models/mistral5/tp_worker.hpp"
+
+struct HostKvCopyTestAccess;
+struct SaveReusingCellsTestAccess;
 #include "models/mistral5/vision.hpp"
 
 #include <cstdint>
@@ -226,6 +229,8 @@ public:
     void tp_recover_or_exit(int wait_ms);
 
 private:
+    friend struct ::HostKvCopyTestAccess;
+    friend struct ::SaveReusingCellsTestAccess;
     struct KSplitJob {
         uint64_t stage_off = 0;
         void* dst0 = nullptr;

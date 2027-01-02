@@ -6,6 +6,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import NamedTuple
 
+from serve.prompt import ContextOverflow
+
 
 class ImageInfo(NamedTuple):
     tokens: int
@@ -26,9 +28,12 @@ current = ContextVar("image_report", default=None)
 def reporting(count):
     data, infos = [], []
     token = current.set(Report(data, infos))
-    refused_source = None
+    refused_source, full = None, False
     try:
         yield
+    except ContextOverflow:                  # the pictures left over were not looked at
+        full = True
+        raise
     except ValueError:
         if not infos and len(data) < count:  # only the source being read failed
             refused_source = len(data)
@@ -37,7 +42,7 @@ def reporting(count):
         current.reset(token)
         for i in range(count):
             info = infos[i] if i < len(infos) else None
-            refused = i == refused_source or (i < len(infos) and info is None)
+            refused = i == refused_source or (i < len(infos) and info is None and not full)
             for line in image_debug_lines(i + 1, data[i] if i < len(data) else None, info, refused):
                 print(line, flush=True)
 
@@ -81,19 +86,19 @@ def record_batch(keys, named, results, parsed):
                 note(None)
 
 
-def _image_size(data: bytes) -> tuple[int, int] | None:
+def image_size(data: bytes) -> tuple[int, int] | None:
     try:
         import io
         from PIL import Image
         with Image.open(io.BytesIO(data)) as im:
-            return im.size[::-1] if im.format == "JPEG" and im.getexif().get(274) in (5, 6, 7, 8) else im.size
+            return im.size[::-1] if im.format in ("JPEG", "MPO") and im.getexif().get(274) in (5, 6, 7, 8) else im.size
     except Exception:  # noqa: BLE001
         return None
 
 
 def image_debug_lines(n: int, data: bytes | None, info: ImageInfo | None, refused: bool = False) -> list[str]:
     """One image's --debug line (and low-detail warning when the canvas keeps under half its pixels)."""
-    size = _image_size(data) if data is not None else None
+    size = image_size(data) if data is not None else None
     canvas = info.fit if info else None
     shown = f"{canvas[0]}x{canvas[1]}" if canvas else "?"
     tokens = str(info.tokens) if info is not None else "?"

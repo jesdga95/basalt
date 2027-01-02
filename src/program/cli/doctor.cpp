@@ -109,7 +109,7 @@ Finding check_video(const std::string& version, const std::string& path, const s
         return {false, "video input: " + version + (path.empty() ? "" : " from " + path), false, "video"};
     const std::string reason = why.empty() ? "FFmpeg's libraries did not load" : why;
     return {false,
-            "video input is off (" + reason + "): install FFmpeg 6, 7, 8 or 9 to read video "
+            "video input is off (" + reason + "): install a shared FFmpeg 6, 7, 8 or 9 build to read video "
             "(docs/platforms.md#ffmpeg-for-video); images and text work without it",
             true, "video"};
 }

@@ -98,7 +98,18 @@ int run_host_vmm_limit_test() {
         MappedVram slotted_exhausted{0, card_slots};
         slotted_exhausted.add(0, 64ull << 20, true, 64ull << 20);
         slotted_exhausted.add(1, 1200ull << 20, true, 1200ull << 20);
-        check(!slotted_exhausted.has_headroom(), "card with slots triggers rollback when free CUDA hits 64 MiB");
+        check(!slotted_exhausted.has_headroom(), "card with slots triggers rollback when free VRAM hits 64 MiB");
+
+        // Other programs on the card take the process's budget to nothing while the card has room.
+        MappedVram no_budget{0, card_slots};
+        no_budget.add(0, 0, true, 65ull << 20);
+        check(no_budget.has_headroom(), "card with slots is judged by NVML, not by what CUDA leaves the process");
+        no_budget.add(1, 1200ull << 20, true, 1200ull << 20);
+        check(no_budget.has_headroom(), "a peer card with room leaves that verdict");
+
+        MappedVram no_budget_nvml_less{0, card_slots};
+        no_budget_nvml_less.add(0, 0, false, 0);
+        check(!no_budget_nvml_less.has_headroom(), "without NVML the card with slots keeps the CUDA floor");
 
         MappedVram peer_low{0, card_slots};
         peer_low.add(0, 300ull << 20, true, 300ull << 20);
@@ -167,6 +178,21 @@ int run_host_vmm_limit_test() {
         // With avail = 37 MiB (gran = 1 MiB): fits = 37 - 32 = 5 MiB > max_spare (4 MiB) but < min_large (6 MiB).
         check(pinned_arena_vmm_bound(room, margin + 37 * mib, mib, min_large, spare_bytes, max_spare) == room,
               "tightened roof whose post-spare pack budget cannot fit any eligible expert keeps original roof");
+    }
+
+    // Partial pinning: a registration budget smaller than the span pays for the leading slices; the rest stays pageable.
+    {
+        const uint64_t b = 5 * gib(1);
+        const std::vector<uint64_t> bounds{0, gib(1), 2 * gib(1), 3 * gib(1), 4 * gib(1), 5 * gib(1)};
+        check(ram_pin_capped_slices(bounds, b, 4096, b) == 5, "a full budget registers every slice");
+        check(ram_pin_capped_slices(bounds, b, 4096, 3 * gib(1)) == 3, "a partial budget registers the slices it pays for");
+        check(ram_pin_capped_slices(bounds, b, 4096, 3 * gib(1) + 4096) == 3, "a slice straddling the cap is not registered");
+        check(ram_pin_capped_slices(bounds, b, 4096, 0) == 0, "no budget registers nothing");
+        check(ram_pin_capped_slices({0, 2 * gib(1), gib(1)}, b, 4096, b) == 1,
+              "cuts that are not contiguous stop the registration at the prefix they cover");
+        check(ram_pin_capped_slices({0, 4096, 2 * gib(1)}, gib(1), 4096, 2 * gib(1)) == 1, "a cut past the span is not registered");
+        check(ram_pin_capped_slices({}, b, 4096, b) == 0 && ram_pin_capped_slices({0, 4096}, b, 0, b) == 0,
+              "no cuts or no page size registers nothing");
     }
 
     std::printf("host_vmm_limit_test: ok (%d checks)\n", checks);
