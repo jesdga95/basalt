@@ -98,6 +98,8 @@ struct MtpWeights {
 
 /// The refusal of --adapter with --gpu-mode tensor, whose pair holds the projections in halves.
 inline constexpr const char* kNoAdapters = "--adapter: this model's --gpu-mode tensor takes no adapter";
+/// The tensor pair uses TpExpertStore, which does not track lookups for profile learning.
+inline constexpr const char* kNoTensorProfileSave = "--expert-profile-save is not supported with --gpu-mode tensor";
 
 struct Sizing;
 class TierExperts;

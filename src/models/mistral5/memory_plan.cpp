@@ -359,6 +359,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         return;
     }
     if (tensor) {
+        if (!req.expert_profile_save.empty()) {
+            p.why = kNoTensorProfileSave;
+            return;
+        }
         if (!req.adapters.empty()) {
             p.why = kNoAdapters;
             return;

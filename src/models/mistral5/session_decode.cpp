@@ -3,11 +3,14 @@
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/expert_cache.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/profile_learning.hpp"
 #include "basalt/core/tier_reports.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/mx_vhead.hpp"
+#include "basalt/log.hpp"
 #include "models/mistral5/experts.hpp"
 
 #include <algorithm>
@@ -19,6 +22,10 @@ namespace bk = basalt::kernels;
 
 void Session::between_requests() {
     if (!m_.tp2() && m_.experts()) m_.experts()->new_request();
+    const auto& opt = m_.flags();
+    if (core::profile_save_due(!opt.expert_profile_save.empty(), opt.expert_profile_save_min,
+                               profile_saved_at_, std::chrono::steady_clock::now()))
+        save_profile("periodic");
 }
 
 void Session::end_prompt() {
@@ -220,6 +227,46 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     stale_ = false;
     cells_valid_ = r.pos + r.n_tokens;
     return {};
+}
+
+void Session::end_serving() {
+    if (!m_.flags().expert_profile_save.empty()) save_profile("exit");
+}
+
+void Session::save_profile(const char* why) {
+    // Slot zero saves the shared tier after the last request finishes. All slots use the same stream.
+    core::ExpertTier* tier = m_.tier();
+    TierExperts* experts = m_.experts();
+    if (!tier || !experts) return;
+    std::string sync_err;
+    if (cudaStreamSynchronize(stream_) != cudaSuccess || !experts->finish_profile(stream_, sync_err) ||
+        cudaStreamSynchronize(stream_) != cudaSuccess) {
+        basalt::log::warn("basalt serve", "the expert profile was not saved: %s",
+                          sync_err.empty() ? "the session stream failed" : sync_err.c_str());
+        return;
+    }
+    const int64_t lookups = tier->lookups() + tier->offloaded();
+    if (lookups == saved_lookups_) return;
+    profile_saved_at_ = std::chrono::steady_clock::now();
+    // Fully resident windows bypass lookup(). The map may already have sampled some of their routes.
+    if (!experts->note_routes()) {
+        basalt::log::warn("basalt serve", "the expert profile was not saved: cannot read resident expert counts");
+        return;
+    }
+    const int total_layers = g_.n_moe + (g_.mtp_layers > 0 ? 1 : 0);
+    std::vector<std::pair<int32_t, int32_t>> pairs;
+    pairs.reserve((size_t) total_layers * g_.n_expert);
+    tier->append_profile(pairs);
+    const auto& path = m_.flags().expert_profile_save;
+    std::string err;
+    if (pairs.size() != (size_t) total_layers * g_.n_expert) {
+        basalt::log::warn("basalt serve", "the expert profile was not saved: incomplete layer coverage");
+    } else if (core::write_expert_profile(path, m_.flags().paths.front(), total_layers, g_.n_expert, pairs, err)) {
+        saved_lookups_ = lookups;
+        basalt::log::info("basalt serve", "expert profile saved to %s (%s)", path.c_str(), why);
+    } else {
+        basalt::log::warn("basalt serve", "the expert profile was not saved: %s", err.c_str());
+    }
 }
 
 model::Result Session::set_logit_bias(const float* bias) {

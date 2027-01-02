@@ -86,6 +86,7 @@ struct ExpertTierSpec {
     /// computing `plan_homes`'s `ram_cap` (`core::policy::split_ram_share`). 0/0: the tier owns every MoE layer.
     int profile_layers = 0;
     int profile_layer_lo = 0;
+    int profile_tail_layers = 0;   ///< unused layers whose startup order this tier also saves (an inactive drafter)
     /// CPU uses that earn a slot (policy::count_use) for every placement; 0: the repeat-miss rule with RAM holding all
     /// experts (and on spilling layer-split stages whose victim_half_life and admit_margin already gate promotions),
     /// and kPromoteUses on other spilling tiers.

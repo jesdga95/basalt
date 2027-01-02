@@ -399,8 +399,16 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
         lreq.expert_profile_save = o.expert_profile_save;
         lreq.expert_profile_save_min = o.expert_profile_save_min;
         uint64_t bytes = 0;
-        if (lreq.expert_profile.empty() && basalt::platform::file_size(o.expert_profile_save, bytes) && bytes > 0)
-            lreq.expert_profile = o.expert_profile_save;
+        const bool save_exists = basalt::platform::file_size(o.expert_profile_save, bytes) && bytes > 0;
+        if (save_exists) {
+            if (lreq.expert_profile.empty()) {
+                basalt::log::info("basalt serve", "loading learned expert profile %s", o.expert_profile_save.c_str());
+                lreq.expert_profile = o.expert_profile_save;
+            } else {
+                basalt::log::info("basalt serve", "using explicit expert profile %s (overrides %s)",
+                                  lreq.expert_profile.c_str(), o.expert_profile_save.c_str());
+            }
+        }
     }
     if (!basalt::model::resolve_shipped_profile(model_file.meta(), adapter, basalt::platform::install_root() + "/data/profiles",
                                                 lreq.expert_profile, err))

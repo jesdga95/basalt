@@ -21,6 +21,7 @@ struct HostKvCopyTestAccess;
 struct SaveReusingCellsTestAccess;
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/adapter/apply.hpp"
+#include "basalt/platform/clock.hpp"
 #include "models/mistral5/draft_batch_collect.hpp"
 #include "models/mistral5/model.hpp"
 #include "models/mistral5/places.hpp"
@@ -206,6 +207,7 @@ public:
 
     // session_decode.cpp
     model::Result decode_window(const model::DecodeRequest& r) override;
+    void end_serving() override;
     model::Result set_logit_bias(const float* bias) override;
     model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
     model::Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override;
@@ -383,6 +385,7 @@ private:
     void* alloc(size_t bytes, bool& ok);
     bool settle(int64_t pos, std::string& err);
     void running_view(core::RunningState& st) const;
+    void save_profile(const char* why);
     /// The cells of `positions` positions backed (and the state with the first): false with `err`, `refused` when the
     /// pool or the card is short (nothing changed).
     bool ensure(int64_t positions, bool& refused, std::string& err, bool* host_pressure = nullptr);
@@ -567,6 +570,8 @@ private:
     int64_t cells_valid_ = 0;                 // positions with completed cells in VRAM
     uintptr_t restored_image_ = 0;            // kv.data() of the image last restored into this slot
     int64_t restored_tokens_ = 0;             // prefix still matching that restored image
+    std::chrono::steady_clock::time_point profile_saved_at_ = std::chrono::steady_clock::now();
+    int64_t saved_lookups_ = 0;
     int64_t cs_ = 0;                          // the KV cell stride (single-array path)
     uint8_t* cells_ = nullptr;                // the KV cells' range: position p's at cells_ + p * cs_
     int64_t idx_cs_ = 0;                      // optional split indexer cell stride (0 when interleaved in cells_)

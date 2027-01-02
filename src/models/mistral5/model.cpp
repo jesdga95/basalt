@@ -274,6 +274,8 @@ bool Mistral5Model::moe(const std::string& b, int layer, core::LoadPlan& reads, 
 model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan& reads,
                                   std::vector<std::unique_ptr<model::ModelSession>>&) {
     if (req.paths.empty()) return {model::Status::Error, "mistral5: no model path"};
+    if (req.gpus.mode == program::GpuMode::Tensor && !req.expert_profile_save.empty())
+        return {model::Status::Error, core::refuse_settings(kNoTensorProfileSave)};
     std::string err;
     const std::string& path = req.paths.front();
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "mistral5: " + err};
@@ -531,6 +533,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     s.pool_affinity = req.pool_affinity;
     s.pool_affinity_given = req.pool_affinity_given;
     s.expert_profile = req.expert_profile;
+    s.learn_profile = !req.expert_profile_save.empty();
     s.admit_uses = kAdmitUses;
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
@@ -542,6 +545,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     if (g.mtp_layers > 0 && layers == g.n_moe) {   // no drafter: the profile still ranks the drafter's layer too, which the tier drops
         s.profile_layers = g.n_moe + 1;
         s.profile_layer_lo = 0;
+        if (s.learn_profile) s.profile_tail_layers = 1;
     }
     s.lend_segment = 128ull << 20;   // a long prompt borrows part of the copies (PromptPath::begin)
     if (sizing.kv_host_bytes > 0) {

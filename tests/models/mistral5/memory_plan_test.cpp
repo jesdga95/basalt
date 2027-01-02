@@ -305,6 +305,14 @@ int main() {
         t.host_available = available;
         basalt::model::MemoryPlan text, image, missing, multi, tight;
         plan_memory(t, text);
+        t.req.expert_profile_save = "learned.prof";
+        basalt::model::MemoryPlan saving;
+        plan_memory(t, saving);
+        if (saving.why != kNoTensorProfileSave) {
+            std::fprintf(stderr, "tensor profile save refusal: %s\n", saving.why.c_str());
+            ++failures;
+        }
+        t.req.expert_profile_save.clear();
         t.req.vision = true;
         plan_memory(t, image);
         t.req.sessions = 2;
