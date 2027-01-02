@@ -49,6 +49,15 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   ([the model page](../models/mistral5.md#prompt-and-decode)). A prompt chunk's DeltaProduct scan sums a row's dot products of
   the state in a different order from a window's scan (all of a row's dots together, the steps' coupling from the rows' inner
   products), so a prompt's states and a window's differ in the last FP32 bits; both are within 1e-6 of an FP64 reference.
+- **System prompt's checkpoint:** By default a read stops at the end of the system prompt. With
+  `--prompt-cache-root-in-pass` (one slot, not tensor-parallel mode, a text prompt with more than 128 tokens to read up to
+  that end, not with `--reproducible`) a read in chunks runs over it, and the checkpoint keeps the state the pass computed up
+  to that row. The chunk that holds the row scans it with the FP32 recurrence in two pieces; where the chunk would otherwise
+  be scanned on the tensor cores, the first chat's last bits differ from a read without the flag. Where the read runs as
+  decode windows, a window ends at that row. A chat that resumes runs its own rows in other passes than a full read, so its
+  state and logits are rounded differently. Measured on Basalt-Ada, RTX 4090, KLD against the full read from the top 20: with
+  13 further rows 0.0066, where a split read gives 0.0015 (46 chats); with 493 or more 0.0086 against 0.0088, no difference
+  measured (166 chats).
 - **Indexer:** the scores that choose each row's best 2,048 keys use the FP8 indexer keys the release specifies; the attention
   itself reads the FP8 key and value rows. Above 262,144 visible keys, eligible groups of 128 prompt
   queries estimate a cutoff per row from a sample. Above 524,288 keys a single 32-query panel also qualifies.

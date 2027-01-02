@@ -175,7 +175,16 @@ Flow Request::read_prompt() {
         const int64_t cut = ses.text_turn_cut(user_at);
         if (cut != user_at) user_at = cut > std::max(at, root_at) && cut != document_at ? cut : -1;
     }
-    std::vector<int64_t> stops{root_at, document_at, lag_user ? -1 : user_at, media_prefix_at, media_at, turn_at, n - 1};
+    // The end of the system prompt needs no stop of its own where the model saves its state on the way (a read that runs as
+    // decode windows ends one there by itself).  Only with --prompt-cache-root-in-pass.  A part of kWindowReadMax rows or
+    // fewer keeps the stop, and so does --reproducible: a chat that resumes at the checkpoint then reads its rows in the same
+    // pieces as this one.
+    root_inside = runtime_.o.prompt_cache_root_in_pass && root_at - at > kWindowReadMax && root_at < (turn_at > 0 ? turn_at : n - 1) &&
+                          ppl == nullptr && !runtime_.o.reproducible && runtime_.o.batch == 1 &&
+                          runtime_.req_imgs.empty() && runtime_.slot_session(0).checkpoints_inside()
+                      ? root_at
+                      : -1;
+    std::vector<int64_t> stops{root_inside > 0 ? -1 : root_at, document_at, lag_user ? -1 : user_at, media_prefix_at, media_at, turn_at, n - 1};
     stops.insert(stops.end(), stride_at.begin(), stride_at.end());
     stops.insert(stops.end(), shared_at.begin(), shared_at.end());
     std::sort(stops.begin(), stops.end());

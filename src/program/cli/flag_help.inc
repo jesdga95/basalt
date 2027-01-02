@@ -55,6 +55,8 @@
 "  --eos-ids LIST       the end-of-turn token ids for --stop-eos (default the pack's); implies it\n"
 "  --prompt-cache-root N  --serve: checkpoint a prompt's first turn boundary when it is at least N tokens\n"
 "                       long (default 2048, 0 = never)\n"
+"  --prompt-cache-root-in-pass  take the system prompt's checkpoint inside the read instead of stopping the read\n"
+"                       there: a sooner first token, but a resumed chat matches a full read less closely\n"
 "  --stall-seconds N    --serve: end the engine when a request's heartbeat stops for N s and restart it,\n"
 "                       rather than leave a stuck kernel holding the GPU (default 60, 0 = never).  A\n"
 "                       prompt layer reading experts from the SSD can take longer than a decode step\n"

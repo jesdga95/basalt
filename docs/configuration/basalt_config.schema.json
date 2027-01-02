@@ -179,6 +179,7 @@
     "stop-eos": {"type": "boolean", "description": "Stop at an end-of-turn token."},
     "eos-ids": {"type": ["string", "number"], "description": "The end-of-turn tokens."},
     "prompt-cache-root": {"type": ["string", "number"], "description": "Checkpoint the end of the system prompt when it is at least this long."},
+    "prompt-cache-root-in-pass": {"type": "boolean", "description": "Mistral 5, one slot: the read of the first turn runs over the end of the system prompt and the checkpoint keeps the state computed up to it. The first token of a new chat comes sooner; a chat that resumes there after a long first turn with a short message differs a little more from a full read. No effect with `--reproducible`, or with 128 tokens or fewer to read up to that end. Off: the read stops at that point."},
     "stall-seconds": {"type": ["string", "number"], "description": "End the engine when a served request's heartbeat (a token, a prompt chunk, a verify window) stops for this long, so the server starts it again instead of a stuck kernel holding the GPU. Raise it on a pack whose prompt layers read experts from the SSD: such a layer can take longer than a decode step, and at the default it is ended mid-read (#1076)."},
     "max-new": {"type": ["string", "number"], "description": "Tokens to generate."},
     "max-context": {"type": ["string", "number"], "description": "Longest context. Every slot reaches it. The KV cache grows with it."},
