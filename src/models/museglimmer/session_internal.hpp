@@ -105,6 +105,7 @@ struct Shared {
     void* batch_dev_h = nullptr;                                         // pinned host mirror for batch_dev (kStage ring slots)
     cudaEvent_t batch_ev[kStage] = {};                                   // completion events for batch_dev_h ring slots
     uint64_t batch_stage_n = 0;
+    bool batch_stage_broken = false;  // no safe reuse if a failed submission could not be drained
     size_t batch_dev_bytes = 0;
     size_t batch_dev_grp_off = 0;
     size_t batch_dev_dmeta_off = 0;
