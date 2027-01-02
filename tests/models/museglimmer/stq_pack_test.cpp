@@ -89,6 +89,11 @@ struct StqTensor {
 
 const StqTensor kW16 = {"blk.0.attn_output.weight", 192, 24, 0, 6912};
 const StqTensor kW18 = {"blk.0.ffn_down.weight", 217, 44, 8192, 12032};
+/// W18 PAIR1 ids 224..227 sit inside the dense EXL3 type block (224..240): 226 = n 62 and 227 = n 64 must open as PAIR1.
+///   W18 n=62: 128*256*62/128 + 768 = 15872 + 768 = 16640
+///   W18 n=64: 128*256*64/128 + 768 = 16384 + 768 = 17152
+const StqTensor kW18n62 = {"blk.0.ffn_down.weight", 226, 62, 8192, 16640};
+const StqTensor kW18n64 = {"blk.0.ffn_gate.weight", 227, 64, 32768, 17152};
 
 /// The meta of a minimal valid Muse Glimmer pack (one layer, 256-wide embeddings, two heads of 128, 256 tokens)
 /// holding the given STQ tensors and declaring the given meta.stq codebook.
@@ -173,12 +178,18 @@ int main(int argc, char** argv) {
     // synthetic packs: open_pack's strict codebook validation, unconditionally
     TempDir d;
     const std::vector<const StqTensor*> w16{&kW16}, w18{&kW18}, mixed{&kW16, &kW18};
+    const std::vector<const StqTensor*> w18_62{&kW18n62}, w18_64{&kW18n64};
     const Scenario scenarios[] = {
         // accepted: the codebook names exactly the windows the pack's tensors hold
         {"W16-only pack, pair1-w16-v1", w16, "pair1-w16-v1", tokens_for("pair1-w16-v1", true), true, true},
         {"W18-only pack, pair1-w18-v1", w18, "pair1-w18-v1", tokens_for("pair1-w18-v1", false), false, true},
         {"mixed W16+W18 pack, pair1-w16+w18-v1", mixed, "pair1-w16+w18-v1", tokens_for("pair1-w16+w18-v1", true),
          true, true},
+        // W18 PAIR1 ids 224..227 fall inside the dense EXL3 type block: 226 (n 62) and 227 (n 64) stay PAIR1
+        {"W18 n=62 (type 226) pack, pair1-w18-v1", w18_62, "pair1-w18-v1", tokens_for("pair1-w18-v1", false), false,
+         true},
+        {"W18 n=64 (type 227) pack, pair1-w18-v1", w18_64, "pair1-w18-v1", tokens_for("pair1-w18-v1", false), false,
+         true},
         // refused: the stq.layout header disagrees with meta.stq
         {"W16 pack, layout codebook pair1-w18-v1", w16, "pair1-w16-v1", tokens_for("pair1-w18-v1", false), true,
          false},
@@ -230,6 +241,24 @@ int main(int argc, char** argv) {
             check(!err.empty(), "the refusal carries an error");
             if (!err.empty()) std::printf("  refused: %s\n", err.c_str());
         }
+    }
+
+    // negative control: a non-PAIR1 id inside the dense 224..240 block is still refused (type 240 = 224 + 16, dk2 16)
+    {
+        const StqTensor kNotAdmitted = {"blk.0.ffn_down.weight", 240, 0, 0, 8192};
+        const std::vector<const StqTensor*> refused{&kNotAdmitted};
+        const std::string path = write_model(
+            d.path / "dense_id_240.basalt",
+            {{"meta", build_meta(refused, "pair1-w16-v1")},
+             {"gguf", std::string(256, '\0')},
+             {"stq", std::string(8192, '\0')},
+             {"stq.layout", build_layout(refused, tokens_for("pair1-w16-v1", true), true)}});
+        mg::Pack p;
+        std::string err;
+        const bool ok = mg::open_pack(path, p, err);
+        check(!ok && err.find("k2 16 not admitted") != std::string::npos,
+              "a non-PAIR1 dense id in the 224..240 block (type 240, dk2 16) is still refused");
+        if (!err.empty()) std::printf("  refused (expected): %s\n", err.c_str());
     }
 
     // synthetic STQ drafter packs: trunk-format independence (NVFP4, MXFP8, STQ), slab packing, and memory accounting

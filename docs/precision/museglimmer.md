@@ -188,8 +188,8 @@ verification path unchanged:
 
 Dense EXL3 (`mul1` codebook) packs store any of the trunk's dense projections (`attn_qgkv`, `attn_output`, `ffn_gate`,
 `ffn_up`, `ffn_down`) and the output head (`output.weight`) as EXL3 trellis matrices in the pack's `exl3` section; the
-rest stay in their own formats (NVFP4, or `STQ_PAIR1` in a mixed pack). Type ids are 224 + k2; the loader admits k2 8 and 12 only (4.0 and 6.0 bits per weight) and refuses any
-other k2 in the 224..240 block when the pack opens. k2 is per tensor, so gate, up and down may mix bitrates. An 8-bit
+rest stay in their own formats (NVFP4, or `STQ_PAIR1` in a mixed pack). Type ids are 224 + k2; the loader admits k2 8 and 12 only (types 232 and 236; 4.0 and 6.0 bits per weight) and refuses any
+other non-PAIR1 type in the 226..240 block when the pack opens; ids 224..227 are W18 `STQ_PAIR1` rates (n 58..64) and are kept as PAIR1. k2 is per tensor, so gate, up and down may mix bitrates. An 8-bit
 (MXFP8) pack holds no dense EXL3 tensor.
 
 - **Layout:** each matrix is a pair-major trellis `[rows/32][K/16][2][4 k2]` u32 (two output tiles per entry, not flat

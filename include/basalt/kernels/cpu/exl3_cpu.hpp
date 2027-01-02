@@ -166,8 +166,9 @@ inline size_t stq_pair_vec_bytes(int64_t n_embd, int64_t n_ff) noexcept { return
 // attn-gate, k, v) and svh[rows] fp16.
 // Type id kDenseExl3TypeBase + k2; the single admission predicate admits k2 in {8,12} only (the rates the packer emits:
 // even, so the CPU refs map them to EXL3 CPU types 160+k2, and rate_words 8*k2 <= 96 fits the 4*96-word staging
-// buffers). Opening a pack refuses any other k2 in the 224..240 block with a clear error. 224..240 is free upstream:
-// exl3_supported is 162..176 and stq_pair_supported 192..227 (W18 ends at 227), and neither predicate is widened here.
+// buffers). The admitted dense ids are 232 and 236 (224+8, 224+12), both above the W18 PAIR1 range (217..227):
+// ids 224..227 are W18 PAIR1 types and skip the dense check (pack.cpp), which refuses any other non-PAIR1 type in
+// the 226..240 block with a clear error. exl3_supported (162..176) and stq_pair_supported (192..227) are not widened.
 inline constexpr int kDenseExl3TypeBase = 224;
 
 /// Whether `type` is an admitted dense EXL3 mul1 type (224 + k2): only k2 in {8,12}.

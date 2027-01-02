@@ -295,7 +295,8 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             return false;
         }
         int n = 0;
-        if (stq_pair_type(r.type, n)) {
+        const bool pair1 = stq_pair_type(r.type, n);
+        if (pair1) {
             if (section != "stq") {
                 err = path + ": STQ_PAIR1 tensor " + name + " must live in section stq, got " + section;
                 return false;
@@ -340,8 +341,10 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             else
                 has_stq_w16 = true;
         }
-        const int k2 = basalt::kernels::cpu::dense_exl3_k2(r.type);
-        const int dk2 = r.type >= basalt::kernels::cpu::kDenseExl3TypeBase + 2 &&
+        // W18 PAIR1 ids 224..227 sit inside the 224..240 dense block: the PAIR1 branch above owns them and they skip
+        // the dense refusal and the dense handling.
+        const int k2 = pair1 ? 0 : basalt::kernels::cpu::dense_exl3_k2(r.type);
+        const int dk2 = !pair1 && r.type >= basalt::kernels::cpu::kDenseExl3TypeBase + 2 &&
                                 r.type <= basalt::kernels::cpu::kDenseExl3TypeBase + 16
                             ? r.type - basalt::kernels::cpu::kDenseExl3TypeBase : 0;
         if (dk2 != 0 && k2 == 0) {   // in the 224..240 block but not admitted: refuse with the reason
