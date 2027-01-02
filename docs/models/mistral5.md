@@ -179,8 +179,10 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   a conversation needs it (a peer primary only when its card supports lazy VMM backing for the KV array). The
   engine checks that the full context fits at startup. Fixed placements and expert homes still reserve the full amount.
   Extra copies can speed up decode, but reclaiming their space for a long prompt can delay the first token.
-- **Host KV (`--kv-resident host`):** keeps the small indexer keys in VRAM and backs the larger SDSA KV rows in pinned host
-  RAM mapped via NVIDIA host NUMA VMM, staging them incrementally during prompt prefill. At `--max-context 1048576` with
+- **Host KV (`--kv-resident host`)** keeps the indexer keys and a 4-way set-associative cache of 16,384 rows per layer
+  in VRAM. Each slot uses about 67 MiB for the row cache with FP8 or INT8 (83 MiB with MTP), or 37 MiB with NVFP4
+  (41 MiB with MTP). The full SDSA KV rows live in pinned host RAM
+  mapped via NVIDIA host NUMA VMM. The engine stages them incrementally during prompt prefill. At `--max-context 1048576` with
   `--kv fp8`, this shrinks the KV pool from `5,581` to `1,361 MiB` (`-4.12 GiB`), freeing VRAM for more resident expert homes
   (e.g., `133` -> `185` experts/layer on a 32 GiB card). Tradeoff: reads over PCIe add latency during long-context prefill
   and decode (~`10%` prefill and ~`14–31%` decode slower depending on placement and context length), so use it when you need

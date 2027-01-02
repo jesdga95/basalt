@@ -349,6 +349,9 @@ private:
     std::vector<Session*> sessions_;
 };
 
+/// The MTP cache uses NVFP4 with an NVFP4 target and BF16 otherwise.
+constexpr KvFmt mtp_format(KvFmt kv) { return kv == KvFmt::Nvfp4 ? kv : KvFmt::Bf16; }
+
 /// A K/V format by the name --kv gives it.
 constexpr const char* kv_name(KvFmt kv) {
     return kv == KvFmt::Nvfp4 ? "nvfp4" : kv == KvFmt::Fp8 ? "fp8" : "int8";
