@@ -412,7 +412,7 @@ class Tokenizer:
                 out.extend(self._encode_run(text, pos, start, cuts))
             out.append(self.special_tokens[m.group(0)])
             pos = m.end()
-            if keep and len(marks) < self.KEPT_MARKS:
+            if keep and start < pos and len(marks) < self.KEPT_MARKS:
                 marks.append((pos, len(out)))
         if pos < len(text):
             out.extend(self._encode_run(text, pos, len(text), cuts))
