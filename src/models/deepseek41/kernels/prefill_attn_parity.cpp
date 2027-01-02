@@ -18,6 +18,7 @@ struct Case {
     bool masked_ids;
     std::vector<int> win_n;
     bool fp16 = false;   ///< the caches' fp16 rows instead of the packed ones
+    bool zero_limit = false;   ///< comp_limit = 0: every selected compressed tile is all-invalid
 };
 
 std::vector<double> reference(const Case& c, const std::vector<float>& q, const std::vector<float>& win,
@@ -101,6 +102,7 @@ Result run(const Case& c, uint32_t seed, bool bench, const char* name) {
     std::vector<int32_t> sel((size_t) c.T * std::max(c.n_sel, 1)), limit(c.T), wstart(c.T), pos(c.T), wn(c.win_n);
     for (int t = 0; t < c.T; ++t) {
         limit[t] = c.masked_ids ? c.n_comp * 3 / 4 : c.n_comp;
+        if (c.zero_limit) limit[t] = 0;
         wstart[t] = (int) (g() % 1000);
         pos[t] = 3000 + (int) (g() % 50000);
         for (int i = 0; i < c.n_sel; ++i) {
@@ -176,6 +178,7 @@ int main() {
         {"short sel T2", {2, 200, 128, 300, false, {128, 20}}},
         {"window only T4", {4, 0, 128, 10, false, {128, 5, 77, 1}}},
         {"nothing visible T2", {2, 64, 128, 100, true, {0, 3}}},
+        {"all masked sel T2", {2, 64, 128, 100, true, {128, 5}, false, true}},
     };
     for (auto& r : rows) {
         const auto res = run(r.c, 100 + (uint32_t) (&r - &rows[0]), false, r.name);

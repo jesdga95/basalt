@@ -204,6 +204,7 @@ modes it runs.
 - A next turn that starts with the held tokens (or the checkpoint) reads only the new tail. After a long read gives way and its
   request goes away, a shorter prompt may need to read part or all of the held tokens again. `pp=N/Mc` in
   the `done` line shows how many tokens were kept.
+- Prompt sparse attention uses fp16-input tensor-core MMA, prefetches the next compressed key tile, interleaves the softmax head reductions with a score-tile stride of 33, and shares one sincos per RoPE pair-step. Decode attention is unchanged.
 
 ## Tool calls
 
