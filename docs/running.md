@@ -353,8 +353,8 @@ After explicit sleep, inference, automatic model swaps and `/load` return `503` 
 continues to wake on the next request. An external GPU owner must wait for sleep's `200` before taking the cards and
 release the cards before waking. `/wake` restores the model, its expert cache and its sidecar before replying
 `200 {"status": "awake"}`. It can reload if the process ended; a failed wake retains the external ownership hold.
-With several configured models the hold covers the router, and wake returns to the model that was explicitly slept. With
-[several models loaded](configuration/models.md#several-models-loaded-at-once), `/sleep` and `/wake` cover every loaded model.
+The hold covers the router. `/wake` restores the [models explicitly put to sleep](configuration/models.md#several-models-loaded-at-once).
+After a partial wake, `/sleep` checks every loaded model again before confirming release.
 
 ### One model: `POST /sleep` and `POST /wake` with `{"model": NAME}`
 

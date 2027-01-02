@@ -246,6 +246,12 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
             ++n_peer_hits;
         } else {
             lk.dev[i] = nullptr;
+            // A prompt's last few rows can use the window path. Map the pack on the first lent home it needs.
+            if (!file_ && !homes_out_.empty() && !pinned(layer, e)) {
+                auto view = platform::MappedFile::open_ro(s_.path, &err);
+                if (!view) return false;
+                file_ = std::move(*view);
+            }
             lk.host[i] = blob_of(layer, e);
             lk.again[i] = s_.admit_uses > 0 ? core::policy::count_use(uses_[idx], s_.admit_uses)
                                             : core::policy::repeat_miss(last_miss_[idx], token_, core::policy::kPromoteWindow);

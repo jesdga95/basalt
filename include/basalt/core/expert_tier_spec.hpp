@@ -124,6 +124,8 @@ struct ExpertTierSpec {
     /// Bytes of each segment the base arena of copies is mapped in, so a prompt or the caches can borrow part of it
     /// (ExpertTier::lend) and the rest keep their experts; 0: one allocation, which only lend_all gives up.
     uint64_t lend_segment = 0;
+    /// Map single-card homes in segments too. A temporary loan can restore their original bytes from the pack.
+    bool segment_homes = false;
     /// A prompt can read direct-file experts still mapped beside its workspace.
     bool keep_direct = false;
     bool shared_direct = false;

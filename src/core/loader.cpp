@@ -416,13 +416,13 @@ bool Loader::unbuffered() const { return impl_->all_direct && impl_->buffered_by
 bool Loader::staging_pinned() const { return !impl_->workers.empty() && impl_->pinned; }
 void Loader::set_fail_pinned_staging(bool fail) { impl_->fail_pinned = fail; }
 
-bool page_cache_fits(uint64_t file_bytes, uint64_t extra_host_bytes,
-                     uint64_t available_bytes, uint64_t cgroup_limit_bytes) {
+bool page_cache_fits(uint64_t file_bytes, uint64_t extra_host_bytes, uint64_t available_bytes,
+                     uint64_t cgroup_limit_bytes, uint64_t margin_bytes) {
     if (file_bytes < kPageCacheMinBytes) return false;
     if (extra_host_bytes > UINT64_MAX - file_bytes) return false;
     const uint64_t sum = file_bytes + extra_host_bytes;
-    if (kPageCacheMarginBytes > UINT64_MAX - sum) return false;
-    const uint64_t need = sum + kPageCacheMarginBytes;
+    if (margin_bytes > UINT64_MAX - sum) return false;
+    const uint64_t need = sum + margin_bytes;
     return available_bytes >= need && cgroup_limit_bytes >= need;
 }
 
@@ -440,7 +440,8 @@ bool should_keep_page_cache(uint64_t file_bytes, uint64_t extra_host_bytes,
     const uint64_t cg_lim = hm.cgroup_limit == ~uint64_t{0}
                                 ? hm.cgroup_limit
                                 : (hm.cgroup_limit > cg_res ? hm.cgroup_limit - cg_res : 0);
-    return extra_host_bytes <= avail && page_cache_fits(file_bytes, extra_host_bytes, ram, cg_lim);
+    return extra_host_bytes <= avail && page_cache_fits(file_bytes, extra_host_bytes, ram, cg_lim,
+                                                        page_cache_margin(platform::total_physical_memory()));
 }
 
 namespace {
@@ -519,6 +520,7 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
             if (it.host != nullptr) plan_host_bytes += conv_out_bytes(it.conv, it.bytes);
         }
     }
+    plan_host_bytes -= std::min(plan_host_bytes, plan.committed_host_bytes);
     bool allow_direct = true;
     uint64_t avail_bytes = 0;
     if (should_keep_page_cache(plan_file_bytes, plan_host_bytes, &avail_bytes)) {
