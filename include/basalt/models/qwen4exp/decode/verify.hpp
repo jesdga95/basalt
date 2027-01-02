@@ -25,6 +25,7 @@
 #include <cstdio>
 
 #include "basalt/core/expert_source.hpp"
+#include "basalt/core/l2_policy.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"

@@ -92,6 +92,7 @@ private:
     cudaEvent_t ev_opt_ = nullptr;         ///< recorded behind an optimistic commit
     bool pdl_rec_ = false;   // record_window may use programmatic dependent launch
     bool pdl_off_ = false;                 ///< ... a window failed to capture with it: the later ones go without
+    L2PersistGuard l2_vault_;              ///< L2 persisting policy window pinning arena_ on cs_
     // batch windows (see init_slots)
     std::vector<SessionState*> slots_;
     struct GdnFold;
