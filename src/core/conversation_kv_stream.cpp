@@ -97,7 +97,11 @@ bool conversation_kv_stream_restore(ConversationKvRead& kv, const std::vector<Co
     // Checked, not `(void)`: a failed restoration leaves the caller on the wrong card, and that is a failure of
     // this call, not a detail to drop. On an already-failing return the first error stands.
     const auto restore_caller = [&]() {
-        return !have_caller || cudaSetDevice(caller_device) == cudaSuccess;
+        if (!have_caller) return true;
+        // Even selecting the current device can initialize its context when the read had no bytes.
+        int current = -1;
+        if (cudaGetDevice(&current) == cudaSuccess && current == caller_device) return true;
+        return cudaSetDevice(caller_device) == cudaSuccess;
     };
     // Everything the sink needs and everything that could fault mid-copy, checked before the first write: exact
     // payload sizes, a destination for every byte, page geometry whose arithmetic cannot overflow, and a device
