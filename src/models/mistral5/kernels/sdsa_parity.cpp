@@ -587,6 +587,33 @@ void run_microbenches(cudaStream_t st) {
     bench("sdsa_attend rows=128 nk=2048 fp8", 50, 128.0 * 2048.0 * kv_row_bytes(KvFmt::Fp8), [&] { sdsa_attend(d_q, ld_q, d_pos, d_sel, 128, kHeads, kTop, scale, cache, n_keys, d_att_scr, d_out, st); });
     bench("sdsa_attend_rows rows=128 nk=2048 fp8", 50, 128.0 * 2048.0 * kv_row_bytes(KvFmt::Fp8), [&] { sdsa_attend_rows(d_q, ld_q, d_pos, d_sel, 128, kHeads, kTop, scale, cache, d_out, st); });
 
+    // Replay the same sparse selection from mapped host memory. Report logical KV bytes, including cache hits.
+    SdsaCache mapped = cache;
+    const size_t bytes = (size_t) n_keys * kv_row_bytes(cache.fmt);
+    void* backing = nullptr;
+    ck(cudaHostAlloc(&backing, bytes, cudaHostAllocMapped), "mapped KV");
+    std::memset(backing, 0, bytes);
+    ck(cudaHostGetDevicePointer((void**) &mapped.kv, backing, 0), "mapped KV pointer");
+    ck(cudaMemcpy(d_sel, sel_h.data(), sel_h.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "restore selection");
+    SdsaCache hot = mapped;
+    hot.tail_data = zeros<uint8_t>(kv_tail_data_bytes(cache.fmt));
+    hot.tail_tags = zeros<int32_t>(kKvTailTagInts);
+    for (int rows : {1, 4}) {
+        const auto attend = [&](const SdsaCache& c) {
+            sdsa_attend_q8_1(d_q, ld_q, d_pos, d_sel, rows, kHeads, kTop, scale, c, n_keys, d_att_scr, d_q8, st);
+        };
+        const double traffic = (double) rows * kTop * kv_row_bytes(cache.fmt);
+        const std::string label = "sdsa_q8_1 mapped fp8 rows=" + std::to_string(rows);
+        bench((label + " uncached").c_str(), 100, traffic, [&] { attend(mapped); });
+        bench((label + " cold + reset").c_str(), 100, traffic, [&] {
+            ck(cudaMemsetAsync(hot.tail_tags, 0xff, kv_tail_tag_bytes(), st), "clear tags");
+            attend(hot);
+        });
+        bench((label + " warm").c_str(), 100, traffic, [&] { attend(hot); });
+    }
+    cudaFree(hot.tail_tags);
+    cudaFree(hot.tail_data);
+    cudaFreeHost(backing);
     cudaEventDestroy(ev0);
     cudaEventDestroy(ev1);
     for (void* p : {(void*) cache.kv, (void*) cache.idx, (void*) d_q, (void*) d_qf, (void*) d_qw, (void*) d_sc,
@@ -671,6 +698,7 @@ void test_attend_stress(cudaStream_t st) {
 }
 
 #include "sdsa_parity_panels.inc"
+#include "sdsa_parity_tail_cache.inc"
 #include "sdsa_parity_tiny.inc"
 #include "sdsa_parity_segs.inc"
 }  // namespace
@@ -699,6 +727,7 @@ int main(int argc, char** argv) {
         test_idx_selection(st, do_bench);
         test_attend_and_q8_parity(st); test_attend_h8_parity(st); test_attend_stress(st);
         test_attend_tiny_weights(st);
+        for (int heads : {8, 16}) test_tail_cache_4way(st, heads);
         if (do_bench) { run_microbenches(st); bench_idx_topk_depth(st); bench_idx_panels(st); }
     }
     ck(cudaStreamDestroy(st), "cudaStreamDestroy");

@@ -517,7 +517,10 @@ class Hy4FlashBf16Test(unittest.TestCase):
         s1 = g1.write(self.t / "sharded-00001-of-00002.gguf")
         s2 = g2.write(self.t / "sharded-00002-of-00002.gguf")
         out = self.t / "sharded.basalt"
-        convert.convert_bf16(self.args(gguf=[str(s1)], out=str(out)))
+        pool = S.worker_pool(2)
+        with mock.patch.object(S, "worker_pool", return_value=pool), mock.patch.object(pool, "shutdown", wraps=pool.shutdown) as stop:
+            convert.convert_bf16(self.args(gguf=[str(s1)], out=str(out)))
+        stop.assert_called_once_with(wait=True, cancel_futures=True)
         self.assertTrue(verify_pack.verify(str(out), [str(s1), str(s2)], 2))
 
         # Invalid --dfly must be rejected before Pool creation / heavy conversion work starts.

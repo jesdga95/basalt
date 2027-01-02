@@ -184,7 +184,7 @@ int check_one_hot(Mode mode) {
     weights[4 + 24 + 7] = 0x1e;
     const int column[T] = {0, 8, 23, 31, 32, 40, 55, 63};
     const float want[T] = {1, -6, -3, 6, 24, -4, -32, 4};
-    uint8_t packed[T][68] = {};
+    alignas(32) uint8_t packed[T][68] = {};
     const void* act[T];
     float got[T] = {};
     float* out[T];
@@ -201,6 +201,40 @@ int check_one_hot(Mode mode) {
             std::printf("NVFP4 %s column %d: got %g, expected %g\n", mode_name(mode), column[t], got[t], 0.1f * want[t]);
             ++bad;
         }
+    return bad;
+}
+
+// All scale bytes, including bit 7, and all signed activation bytes. The encoder emits [-127,127];
+// a raw -128 cannot be negated in int8, so check the AVX2 result against the decoded weight.
+int check_avx2_scale_bytes() {
+    constexpr int n = 64, rows = 256, T = 8;
+    alignas(32) uint8_t weights[rows][36] = {};
+    float w[rows][n];
+    const auto* traits = ggml_get_type_traits(GGML_TYPE_NVFP4);
+    for (int r = 0; r < rows; ++r) {
+        std::fill_n(weights[r], 4, (uint8_t)r);
+        std::fill_n(weights[r] + 4, 32, (uint8_t)0xf7);
+        traits->to_float(weights[r], w[r], n);
+    }
+    alignas(32) uint8_t packed[T][68] = {};
+    const void* act[T];
+    float got[T][rows] = {};
+    float* out[T];
+    for (int t = 0; t < T; ++t) {
+        packed[t][1] = packed[t][35] = 0x3c;  // fp16 scales of 1
+        act[t] = packed[t];
+        out[t] = got[t];
+    }
+    int bad = 0;
+    for (int a = -128; a < 128; ++a) {
+        for (int t = 0; t < T; ++t)
+            packed[t][2 + (t / 4) * 34 + (t % 4) * 8] = (uint8_t)a;
+        run_mode(Mode::Avx2Base, false, weights[0], 36, 0, n, act, T, out, 0, rows);
+        for (int t = 0; t < T; ++t)
+            for (int r = 0; r < rows; ++r)
+                if (got[t][r] != .1f * (a * w[r][t * 8])) ++bad;
+    }
+    std::printf("NVFP4 AVX2 scale and activation bytes: %d mismatches\n", bad);
     return bad;
 }
 
@@ -345,6 +379,7 @@ int main() {
         bad += check_one_hot(m);
         bad += check_extremes(m);
     }
+    bad += check_avx2_scale_bytes();
     bad += check_native_softcap(GGML_TYPE_Q8_0);
     bad += check_native_softcap(GGML_TYPE_NVFP4);
     return bad ? 1 : 0;

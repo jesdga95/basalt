@@ -219,7 +219,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
             pc.io_h[R + r] = v.w.positions[(size_t) r];
         }
         pc.rows = v.w.rows;
-        pc.any_head = std::any_of(v.head, v.head + v.n, [](int h) { return h > 0; });
+        pc.any_head = batch_has_head(v);
         pc.head = pc.any_head ? v.w.rows : 0;
         pc.commit = ds_ && !no_context(v);
         if (pc.commit)
@@ -327,7 +327,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         key.push_back((uint64_t) rg_glob);
         key.push_back((uint64_t) ngrp_win);
         key.push_back((uint64_t) ngrp_glob);
-        key.push_back((uint64_t) commit);
+        key.push_back(batch_graph_flags(v, commit));
     }
     if (commit) {   // the drafter context's positions (batch_commit, in the graph)
         int32_t* h = ds_->cpos_h;
@@ -374,9 +374,10 @@ bool Session::batch_end(std::optional<cudaError_t> synced) {
 bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     mirrored_ = 0;
     view_ = &v;
+    const int head = batch_has_head(v) ? v.w.rows : 0;
     bool ok = true;
-    if (m_.cut().split()) ok = split_window(v.w.rows, v.w.rows, sh_->blog, 0, err);
-    else body(v.w.rows, v.w.rows, sh_->blog);
+    if (m_.cut().split()) ok = split_window(v.w.rows, head, sh_->blog, 0, err);
+    else body(v.w.rows, head, sh_->blog);
     if (ok && ds_ && !no_context(v)) batch_commit(v);   // every segment's rows into its session's rings (batch_draft.cpp)
     view_ = nullptr;
     return ok;

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <set>
 
 namespace basalt::adapter::detail {
@@ -90,9 +91,15 @@ std::vector<Step> vector_steps(const Header& h, const File& file, const Places& 
     const std::string mode = file.mode.empty() ? hint : file.mode;
     require(mode == "add" || mode == "project",
             mode.empty() ? "a control vector needs mode=add or mode=project" : "mode " + shown(mode) + ", expected add or project");
-    std::map<int, int> residual;
-    for (size_t i = 0; i < places.list.size(); ++i)
-        if (places.list[i].kind == Place::Kind::Residual) residual[places.list[i].layer] = (int) i;
+    std::map<std::pair<int, int>, int> residual;
+    std::map<int, std::vector<int>> residual_widths;
+    for (size_t i = 0; i < places.list.size(); ++i) {
+        if (places.list[i].kind != Place::Kind::Residual) continue;
+        const int layer = places.list[i].layer;
+        const int width = places.list[i].out;
+        residual.emplace(std::make_pair(layer, width), (int) i);
+        residual_widths[layer].push_back(width);
+    }
     require(!residual.empty(), "this model takes no control vector");
     std::vector<Step> steps;
     for (const Tensor& t : h.tensors) {
@@ -102,14 +109,22 @@ std::vector<Step> vector_steps(const Header& h, const File& file, const Places& 
                 shown(t.name) + " is not supported in a control vector");
         const int layer = std::stoi(digits);
         if (file.first_layer >= 0 && (layer < file.first_layer || layer > file.last_layer)) continue;
-        const auto at = residual.find(layer);
-        require(at != residual.end(), shown(t.name) + ": the model takes no vector after this layer");
-        const int width = places.list[(size_t) at->second].out;
+        const auto widths = residual_widths.find(layer);
+        require(widths != residual_widths.end(), shown(t.name) + ": the model takes no vector after this layer");
         std::vector<uint64_t> dims = t.dims;
         while (dims.size() > 1 && dims.back() == 1) dims.pop_back();   // a writer may pad a direction with unit dims
         require(dims.size() <= 2, shown(t.name) + ": " + std::to_string(dims.size()) + " dims, a direction has 1 or 2");
-        require(dims[0] == (uint64_t) width, shown(t.name) + ": made for another model (" + std::to_string(dims[0]) + " wide; this model's is " +
-                                                 std::to_string(width) + ")");
+        const auto at = dims[0] <= (uint64_t) std::numeric_limits<int>::max() ? residual.find({layer, (int) dims[0]}) : residual.end();
+        if (at == residual.end()) {
+            std::string expected;
+            for (size_t i = 0; i < widths->second.size(); ++i) {
+                if (i > 0) expected += " or ";
+                expected += std::to_string(widths->second[i]);
+            }
+            require(false, shown(t.name) + ": made for another model (" + std::to_string(dims[0]) + " wide; this model's is " +
+                               expected + ")");
+        }
+        const int width = places.list[(size_t) at->second].out;
         const uint64_t several = dims.size() == 2 ? dims[1] : 1;
         require(several == 1 || (mode == "project" && several <= (uint64_t) kMaxRank),
                 shown(t.name) + ": " + std::to_string(several) + " directions, which take mode=project and are at most " + std::to_string(kMaxRank));

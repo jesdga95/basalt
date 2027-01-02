@@ -61,7 +61,8 @@ void write(const fs::path& path, const std::vector<std::pair<std::string, std::s
 struct Synthetic {
     DsModel m;
     std::vector<Matrix> mats;
-    std::vector<float> vector = dstest::randn(kAttnEmbd, 9);   // the last adapter: added to the residual streams
+    std::vector<float> vector = dstest::randn(kAttnEmbd, 9);   // added to each residual stream (5120-wide)
+    std::vector<float> joint_u0, joint_u1;                     // orthonormal 20480-wide joint 4-stream basis
     cudaStream_t st = nullptr;
 
     void tensor(const std::string& name, int type, const void* data, size_t bytes) {
@@ -114,6 +115,26 @@ struct Synthetic {
         const fs::path v = dir / "vector.gguf";
         write(v, {{"general.architecture", "controlvector"}}, {{"direction.0", {(uint64_t) kAttnEmbd}, vector}});
         named.push_back({"vector", {{v.string(), 1.f, -1, -1, "add"}}});
+        const size_t J = (size_t) kHcMult * kAttnEmbd;
+        joint_u0 = dstest::randn(J, 14);
+        double n0 = 0;
+        for (float f : joint_u0) n0 += (double) f * f;
+        n0 = std::sqrt(n0);
+        for (float& f : joint_u0) f = (float) ((double) f / n0);
+        joint_u1 = dstest::randn(J, 15);
+        double dot = 0;
+        for (size_t i = 0; i < J; ++i) dot += (double) joint_u0[i] * joint_u1[i];
+        for (size_t i = 0; i < J; ++i) joint_u1[i] = (float) ((double) joint_u1[i] - dot * joint_u0[i]);
+        double n1 = 0;
+        for (float f : joint_u1) n1 += (double) f * f;
+        n1 = std::sqrt(n1);
+        for (float& f : joint_u1) f = (float) ((double) f / n1);
+        std::vector<float> jboth = joint_u0;
+        jboth.insert(jboth.end(), joint_u1.begin(), joint_u1.end());
+        const fs::path jv = dir / "joint_vector.gguf";
+        write(jv, {{"general.architecture", "controlvector"}, {"controlvector.mode_hint", "project"}},
+              {{"direction.0", {(uint64_t) J, 2}, jboth}});
+        named.push_back({"joint_vector", {{jv.string()}}});
         bool ok = m.bank_.read(m.places(), named, err);
         std::string missing;
         if (ok && (m.bank_.holds(0, 1, false, missing) || missing.find("runs layer 0 without the factors of adapter blk.0.attn_kv") == std::string::npos)) {
@@ -437,14 +458,55 @@ int run() {
     const std::vector<float> streams = dstest::randn((size_t) kRows * kHcMult * E, 13);
     std::vector<float> steered = streams;
     for (size_t i = 0; i < steered.size(); ++i) steered[i] += s.vector[i % E];
+    const int ad_vec = (int) s.mats.size(), ad_joint = ad_vec + 1;
     for (const bool window : {true, false}) {
         dstest::Dev<float> d(streams);
-        ops.set_adapter((int) s.mats.size());
-        ops.stage_adapters(all((int) s.mats.size()), s.st);
+        ops.set_adapter(ad_vec);
+        ops.stage_adapters(all(ad_vec), s.st);
         if (window) ops.adapt_window(0, At::Stream, d.p, d.p, kRows, s.st);
         else ops.adapt_chunk(0, At::Stream, d.p, d.p, kRows, s.st);
         dstest::check(cudaStreamSynchronize(s.st), "the streams' step");
         v.expect(dstest::compare(d.down(), steered).rms_rel < 1e-6, "a vector on every residual stream");
+    }
+    const size_t J = (size_t) kHcMult * E;
+    std::vector<float> joint_steered = streams;
+    for (int t = 0; t < kRows; ++t) {
+        double c0 = 0, c1 = 0;
+        const size_t base = (size_t) t * J;
+        for (size_t i = 0; i < J; ++i) {
+            c0 += (double) s.joint_u0[i] * streams[base + i];
+            c1 += (double) s.joint_u1[i] * streams[base + i];
+        }
+        for (size_t i = 0; i < J; ++i)
+            joint_steered[base + i] = (float) ((double) streams[base + i] - c0 * s.joint_u0[i] - c1 * s.joint_u1[i]);
+    }
+    for (const bool window : {true, false}) {
+        dstest::Dev<float> d(streams);
+        ops.set_adapter(ad_joint);
+        ops.stage_adapters(all(ad_joint), s.st);
+        if (window) ops.adapt_window(0, At::Stream, d.p, d.p, kRows, s.st);
+        else ops.adapt_chunk(0, At::Stream, d.p, d.p, kRows, s.st);
+        dstest::check(cudaStreamSynchronize(s.st), "the joint 4-stream residual step");
+        v.expect(dstest::compare(d.down(), joint_steered).rms_rel < 1e-6, "a joint 20480-wide projection on 4 streams");
+    }
+    {
+        std::vector<int32_t> mixed_rows(kRows, -1);
+        std::vector<float> mixed_ref = streams;
+        for (int t = 0; t < kRows; ++t) {
+            const size_t base = (size_t) t * J;
+            if (t % 3 == 0) {
+                mixed_rows[(size_t) t] = ad_vec;
+                std::copy_n(steered.begin() + (ptrdiff_t) base, J, mixed_ref.begin() + (ptrdiff_t) base);
+            } else if (t % 3 == 1) {
+                mixed_rows[(size_t) t] = ad_joint;
+                std::copy_n(joint_steered.begin() + (ptrdiff_t) base, J, mixed_ref.begin() + (ptrdiff_t) base);
+            }
+        }
+        dstest::Dev<float> d(streams);
+        ops.stage_adapters(mixed_rows, s.st);
+        ops.adapt_window(0, At::Stream, d.p, d.p, kRows, s.st);
+        dstest::check(cudaStreamSynchronize(s.st), "mixed narrow and joint residual window");
+        v.expect(dstest::compare(d.down(), mixed_ref).rms_rel < 1e-6, "mixed window of 5120-wide, 20480-wide, and base rows");
     }
     // Shared AttnBatch rebind across two sessions: exact pointer reuse and bitwise parity with switching adapters.
     {
