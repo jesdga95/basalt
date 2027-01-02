@@ -638,8 +638,8 @@ void ram_guard_reclaim_view(const void* base, uint64_t bytes, const std::string&
 /// covers (a long conversation's image), so that it is not refused over pages the OS can reclaim.
 void ram_guard_reclaim_now();
 
-/// Gives the view back between requests on WSL2, whose host does not receive the guest's reclaimable view pages.
-void ram_guard_reclaim_between_requests();
+/// Gives the view back after an idle interval on WSL2, whose host does not receive the guest's reclaimable view pages.
+void ram_guard_reclaim_idle();
 
 /// Whether the OS file cache could keep the `read_bytes` the expert file is read for, beside
 /// `arena_bytes` of RAM held by the engine's own copy of the experts and `margin` for everything else, with `avail`

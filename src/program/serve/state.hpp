@@ -508,6 +508,7 @@ public:
     void take_input(std::string& out);   // in_mu held
     uint64_t requests_taken = 0;
     bool request_active = false;
+    bool idle_reclaim_pending = false;
     std::deque<uint64_t> pending_stops;
     std::deque<std::string> in_lines{};
     bool in_eof{};

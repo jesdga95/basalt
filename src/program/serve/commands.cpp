@@ -198,7 +198,7 @@ Flow Runtime::dispatch() {
             if (!batch_on()) {
                 stats_peer_slots();
                 slot_session(0).between_requests();
-                basalt::platform::ram_guard_reclaim_between_requests();
+                idle_reclaim_pending = true;
             }
             return Flow::next;
         }
@@ -218,6 +218,15 @@ Flow Runtime::dispatch() {
         // lose goes to disk, then the idle conversations whose time is up leave VRAM, one at a time while no line
         // waits
         bool got = try_next_line(line), parking = true;
+        if (!got && idle_reclaim_pending && !asleep) {
+            const int r = next_idle_line(1000);
+            if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
+            got = r == 1;
+            if (!got) {
+                idle_reclaim_pending = false;
+                basalt::platform::ram_guard_reclaim_idle();
+            }
+        }
         int park_wait_ms = 0;   // >0: the wait is open only until a conversation ripens for parking, and for that long
         if (!got && !asleep && expire_idle_conversations()) stats_tick(true);   // after the read: a turn already waiting keeps its KV
         if (!got && !asleep) prefault_during_idle();
@@ -399,7 +408,7 @@ Flow Runtime::dispatch() {
     const Flow flow = run_request();
     if (flow == Flow::next && !batch_on()) {
         slot_session(0).between_requests();
-        basalt::platform::ram_guard_reclaim_between_requests();
+        idle_reclaim_pending = true;
     }
     return flow;
 }

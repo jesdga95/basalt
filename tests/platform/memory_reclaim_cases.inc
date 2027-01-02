@@ -114,7 +114,7 @@ int guard_reclaim_cases() {
     report("read, the file cache before reclaim", cache_before, !wsl || cache_before > 0.9);
 
     ram_guard_reclaim_view(base, bytes, path);
-    ram_guard_reclaim_between_requests();
+    ram_guard_reclaim_idle();
     double given = before;
     for (int i = 0; i < 60; ++i) {
         start_ram_guard(near_floor());
@@ -129,7 +129,7 @@ int guard_reclaim_cases() {
 #endif
     report("handed to the guard and reclaimed", given, !measured || (expect_reclaim ? given < 0.1 : given > 0.9));
     const double cache_given = cached();
-    report("after between-requests reclaim, the file cache", cache_given, !wsl || cache_given < 0.1);
+    report("after idle reclaim, the file cache", cache_given, !wsl || cache_given < 0.1);
     report("given back, the bytes read as written", -1.0, intact());
 
     ram_guard_reclaim_view(nullptr, 0);

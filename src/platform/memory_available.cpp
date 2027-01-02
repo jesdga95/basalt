@@ -768,7 +768,7 @@ void ram_guard_reclaim_now() {
 #endif
 }
 
-void ram_guard_reclaim_between_requests() {
+void ram_guard_reclaim_idle() {
 #if !defined(_WIN32)
     static const bool wsl = host_os_name() == "WSL2";
     if (wsl) reclaim_view_now(true);
