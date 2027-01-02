@@ -6,6 +6,7 @@ are one call each, so a server update touches at most those few lines. The page 
 """
 from __future__ import annotations
 
+import copy
 import json
 import threading
 import time
@@ -26,7 +27,8 @@ def _truncate(value: str) -> tuple[str, bool]:
 
 
 def _clip_for_dump(obj, budget: list[int], seen: set[int]):
-    """Copy only the prefix needed for `budget[0]` JSON chars, capping oversized strings before encoding.
+    """Copy only the prefix needed for `budget[0]` JSON chars, capping oversized strings before encoding. The copy shares
+    no container with `obj`, which may be changed or dropped afterwards.
 
     Every Unicode codepoint encodes to at least one JSON character with `ensure_ascii=False` (plus two quotes),
     and each container opening/closing brace or non-container scalar emits at least one character. Subtracting
@@ -51,10 +53,8 @@ def _clip_for_dump(obj, budget: list[int], seen: set[int]):
         budget[0] -= 1
         try:
             out = {}
-            changed = False
             for k, v in obj.items():
                 if budget[0] <= 0:
-                    changed = True
                     break
                 if type(k) is str:
                     need = len(k) + 2
@@ -72,12 +72,9 @@ def _clip_for_dump(obj, budget: list[int], seen: set[int]):
                 else:
                     budget[0] -= 1
                     nk = k
-                nv = _clip_for_dump(v, budget, seen)
-                if nv is not v:
-                    changed = True
-                out[nk] = nv
+                out[nk] = _clip_for_dump(v, budget, seen)
             budget[0] -= 1
-            return out if changed else obj
+            return out
         finally:
             seen.remove(oid)
     if kind is list or kind is tuple:
@@ -88,17 +85,12 @@ def _clip_for_dump(obj, budget: list[int], seen: set[int]):
         budget[0] -= 1
         try:
             out = []
-            changed = False
             for item in obj:
                 if budget[0] <= 0:
-                    changed = True
                     break
-                nv = _clip_for_dump(item, budget, seen)
-                if nv is not item:
-                    changed = True
-                out.append(nv)
+                out.append(_clip_for_dump(item, budget, seen))
             budget[0] -= 1
-            return out if changed else obj
+            return out
         finally:
             seen.remove(oid)
     budget[0] -= 1
@@ -226,23 +218,29 @@ class Monitor:
         self.records = deque(maxlen=RECORDS)
         self.trace = threading.local()                  # .record: this request's record (thread per connection)
         self.lock = svc.status_lock
+        self.offered = ([], [])                         # the last request's tools and their list: a chat resends them
 
     # ------------------------------------------------------------------ lifecycle
     def begin(self, path: str, req: dict):
+        # the caller waits here: the request's text is written once it is answered (finish), or for a reader before that
+        text = cut = view = None
         try:
-            text, cut = _dump_bounded(req, indent=2)
-        except (TypeError, ValueError):
+            view = _clip_for_dump(req, [CHARS + 1], set())
+        except ValueError:
             text, cut = _truncate(repr(req))
+        tools, offered = self.offered
+        if req.get("tools") != tools:
+            self.offered = (copy.deepcopy(req.get("tools")), offered := _offered(req.get("tools")))
         fmt = req.get("response_format")
         record = {"id": uuid.uuid4().hex[:12], "path": path, "model": req.get("model") or self.svc.model,
                   "started_at": time.time(), "finished_at": None, "state": "queued",
                   "stream": bool(req.get("stream")),
                   "response_format": fmt.get("type") if isinstance(fmt, dict) else None,
-                  "input": text, "input_truncated": cut,
+                  "input": text, "input_truncated": cut, "_view": view,
                   "output": "", "output_truncated": False,
                   "reasoning": "", "reasoning_truncated": False,
                   "response": "", "response_truncated": False,
-                  "tools": _offered(req.get("tools")),
+                  "tools": offered,
                   "tool_calls": [], "tool_calls_truncated": False, "_slots": {},
                   "error": None, "http_status": None, "usage": {}, "timings": {},
                   "wallclock_s": None, "first_token_s": None,
@@ -315,6 +313,7 @@ class Monitor:
         record = getattr(self.trace, "record", None)
         if record is None:
             return
+        self._write_input(record)
         with self.lock:
             record.pop("_pending_tool", None)
             self._flush(record, final=True)
@@ -507,7 +506,19 @@ class Monitor:
         return out
 
     @staticmethod
+    def _write_input(record: dict) -> None:
+        view = record["_view"]
+        if view is not None:
+            try:
+                text = _dump_bounded(view, indent=2)
+            except (TypeError, ValueError):
+                text = _truncate(repr(view))
+            record["input"], record["input_truncated"] = text
+            record["_view"] = None                      # last: another thread writes the same text or finds it there
+
+    @staticmethod
     def _detail(record: dict) -> dict:
+        Monitor._write_input(record)
         out = {key: value for key, value in record.items() if not key.startswith("_")}
         read = record.get("_pending_tool")
         if read and record["finished_at"] is None and not record["error"]:

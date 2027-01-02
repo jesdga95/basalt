@@ -1,4 +1,5 @@
 """The request monitor: capture of prompts, answers and CoT for /api-monitor."""
+import collections
 import json
 import unittest
 import urllib.error
@@ -664,7 +665,33 @@ class MonitorTest(unittest.TestCase):
         mon = _monitor()
         rec = mon.begin("/v1/chat/completions", req)
         self.assertEqual(len(req["messages"][0]["content"]), original_len)
-        self.assertEqual((rec["input"], rec["input_truncated"]), full(req, indent=2))
+        # The text is written for the first reader, from a copy: what the handler does to the request later is not in it.
+        self.assertEqual((rec["input"], rec["input_truncated"]), (None, None))
+        want = full(req, indent=2)
+        req["messages"].clear()
+        detail = mon.detail(rec)
+        self.assertEqual((detail["input"], detail["input_truncated"]), want)
+        odd = mon.begin("/v1/chat/completions", {"model": "test-model", "messages": [b"bytes"]})
+        first = mon.detail(odd)["input"]
+        self.assertIn("b'bytes'", first)
+        self.assertEqual(mon.detail(odd)["input"], first)
+        mon.finish()
+        ring = collections.OrderedDict()
+        ring["self"] = ring
+        looped = mon.begin("/v1/chat/completions", {"model": "test-model", "extra": ring})
+        self.assertIn("OrderedDict", mon.detail(looped)["input"])
+        mon.finish()
+        tools = [{"type": "function", "function": {"name": "a"}}]
+        mon.begin("/v1/chat/completions", {"model": "test-model", "tools": tools})
+        mon.finish()
+        tools.clear()                                           # the kept list is a copy of the caller's
+        self.assertFalse(mon.detail(mon.begin("/v1/chat/completions", {"model": "test-model", "tools": []}))["tools"])
+        mon.finish()
+        unread = mon.begin("/v1/chat/completions", {"model": "test-model", "n": 1})
+        mon.finish()                                            # no reader: written at the end, and the copy let go
+        self.assertEqual((json.loads(unread["input"]), unread["input_truncated"], unread["_view"]),
+                         ({"model": "test-model", "n": 1}, False, None))
+        self.assertIs(mon.summary(unread)["input_truncated"], False)
         mon.finish()
 
         cyc = {"model": "test-model"}
