@@ -271,7 +271,7 @@ bool KernelOps::ensure_staging(std::string& err) {
         *c.h_join = 0;
         const size_t join_off = ((size_t) routed * g_.n_embd * 4 + 255) & ~(size_t) 255;
         c.d_peer_join = (uint32_t*) ((uint8_t*) c.ex_rows + join_off);
-        if (cudaMemset(c.d_peer_join, 0, 64) != cudaSuccess) {
+        if (cudaMemset(c.d_peer_join, 0, st.rows - join_off) != cudaSuccess) {
             err = "deepseek41: cannot zero peer join word";
             return false;
         }
@@ -329,8 +329,11 @@ bool KernelOps::ensure_tier(std::string& err) {
         return false;
     }
     if (!t->open(r, h_rows_, *reads, err)) return false;
-    for (const auto& peer : t->peers()) {
-        if (peer && peer->enable_p2p_output(dev_, ex_rows_, d_peer_join_)) {
+    const size_t join_words =
+        (staging().rows - (((size_t) routed * g_.n_embd * 4 + 255) & ~(size_t) 255)) / sizeof(uint32_t);
+    for (size_t pi = 0; pi < t->peers().size(); ++pi) {
+        const auto& peer = t->peers()[pi];
+        if (peer && pi < join_words && peer->enable_p2p_output(dev_, ex_rows_, d_peer_join_ + pi)) {
             basalt::log::info("basalt deepseek41", "peer GPU %d: direct P2P expert output scatter enabled", peer->device());
         }
     }

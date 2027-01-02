@@ -169,6 +169,7 @@ private:
         const float* peer_acc = nullptr;         // non-null when PeerShare reduced into [T, n_embd] on main
         int layer = -1;                          // whose (the tier's layer): the share of that card joins it
         prefill::PeerShare* peer_share = nullptr;
+        std::vector<prefill::PeerShare*> peer_shares;   // every share that ran (split homes: one per second card)
         void* peer_stream = nullptr;
         std::thread cpu_thread;
         void join() {
@@ -176,9 +177,20 @@ private:
         }
         ~Share() {
             join();
-            if (peer && peer_share) {
-                std::string ignored;
-                (void) peer_share->join(peer_stream, ignored);
+            if (peer) {
+                bool joined = true;
+                auto settle = [&](prefill::PeerShare* sh) {
+                    if (!sh) return;
+                    std::string jerr;
+                    if (!sh->join(peer_stream, jerr)) {
+                        joined = false;
+                        basalt::log::error("basalt deepseek41", "prompt share cleanup join failed: %s", jerr.c_str());
+                    }
+                };
+                for (auto* sh : peer_shares) settle(sh);
+                if (peer_shares.empty()) settle(peer_share);
+                // a join that failed may have left its wait uninstalled: establish completion before buffers are reused
+                if (!joined && peer_stream) (void) cudaStreamSynchronize((cudaStream_t) peer_stream);
                 peer = false;
             }
         }

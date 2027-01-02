@@ -150,6 +150,12 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
         s.peer = true;
         s.layer = tl;
         s.peer_share = active_share(tl);
+        if (tier_ && tier_->peer_split().on()) {
+            for (int c = 0; c < tier_->peer_share_count(); ++c)
+                if (auto* sh = tier_->share_card(c)) s.peer_shares.push_back(sh);
+        } else if (s.peer_share) {
+            s.peer_shares.push_back(s.peer_share);
+        }
         s.peer_stream = stream;
     }
     if (s.prefix_rows && s.peer_acc) at = s.cpu_at + T;
@@ -182,8 +188,20 @@ bool PrefillFfnImpl::finish_share(Share& s, void* stream, std::string& err) {
         return false;
     }
     if (s.peer) {
+        bool joined = true;
+        std::string jerr;
+        if (tier_ && tier_->peer_split().on()) {
+            for (int c = 0; c < tier_->peer_share_count(); ++c)
+                if (auto* sh = tier_->share_card(c))
+                    if (!sh->join(stream, jerr) && joined) { joined = false; err = jerr; }
+        } else if (!active_share(s.layer)->join(stream, jerr)) {
+            joined = false;
+            err = jerr;
+        }
+        if (!joined) return false;  // keep the share state: ~Share retries the joins before buffers are reused
         s.peer = false;
-        if (!active_share(s.layer)->join(stream, err)) return false;
+        s.peer_share = nullptr;
+        s.peer_shares.clear();
     }
     if (s.cpu.pair.empty()) return true;
     const size_t rows = s.cpu.pair.size(), n = (size_t) g_.n_embd;
@@ -504,6 +522,23 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
         !start_peer(il, T, x, w, by, peer, (int64_t) tok_n, end, map_h, peer_acc, st, err, input_ready))
         return false;
     if (il + 1 - tier_lo_ < run_layers_) prepare_peer(il + 1);
+    const int tl_cur = il - tier_lo_;
+    bool peer_started = !peer.empty();
+    auto settle_peers = [&]() {   // failure exits settle the started shares before the prompt buffers are reused
+        if (!peer_started) return;
+        peer_started = false;
+        auto settle = [&](prefill::PeerShare* sh) {
+            if (!sh) return;
+            std::string ignored;
+            (void) sh->join(st, ignored);
+            if (void* ev = sh->done_event()) cudaEventSynchronize((cudaEvent_t) ev);
+        };
+        if (tier_ && tier_->peer_split().on()) {
+            for (int c = 0; c < tier_->peer_share_count(); ++c) settle(tier_->share_card(c));
+        } else {
+            settle(active_share(tl_cur));
+        }
+    };
 
     // Precompute every group's sub-range bounds and upload tok_all_, map_ and bnd_all_ together before the loop so the
     // compute stream never stalls behind copy_'s H2D prefetches mid-layer or right before weighted_sum_tokens.
@@ -546,7 +581,6 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
     const bool use_iq = iq_layer(el);
     const bool zero_copy = use_iq || direct_weights(el, g_);
     const bool defer_next = !peer.empty() && peer_acc != nullptr && (int64_t) T * (int64_t) g_.n_embd * 4 >= (128ll << 20);
-    const int tl_cur = il - tier_lo_;
     // On large-token layers where copy_ has slack, hold the next layer's H2D copies behind PeerShare::done_event() so
     // the reduced return transfer into main-card memory gets uncontested PCIe RX bandwidth.
     const int lim_layer = defer_next ? tl_cur : -1;
@@ -557,7 +591,7 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
 
     for (int g = 0; g < G; ++g) {
         while (issued_ <= consumed_)
-            if (!issue_next(err)) return false;
+            if (!issue_next(err)) { settle_peers(); return false; }
         Stage& D = dstage_[consumed_ % kAheadDesc];
         const int e0 = g * kStageExperts;
         cudaStreamWaitEvent(st, D.copied, 0);
@@ -615,12 +649,39 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
         cudaEventRecord(D.done, st);
         ++consumed_;
         while (can_issue_next(lim_layer))
-            if (!issue_next(err)) return false;
+            if (!issue_next(err)) { settle_peers(); return false; }
     }
-    if (!peer.empty() && !active_share(tl_cur)->join(st, err)) return false;
+    if (!peer.empty()) {
+        bool joined = true;
+        std::string jerr;
+        auto settle_one = [&](prefill::PeerShare* sh) {
+            if (!sh) return;
+            if (!sh->join(st, jerr)) {
+                const bool first = joined;
+                if (first) { joined = false; err = jerr; }
+                // a failed join may leave its GPU wait uninstalled: sync the completion event before buffers are reused
+                if (void* ev = sh->done_event()) {
+                    if (cudaEventSynchronize((cudaEvent_t) ev) != cudaSuccess && first)
+                        err = "deepseek41: synchronizing a failed prompt share join failed";
+                }
+            }
+        };
+        if (tier_ && tier_->peer_split().on()) {
+            for (int c = 0; c < tier_->peer_share_count(); ++c) settle_one(tier_->share_card(c));
+        } else {
+            settle_one(active_share(tl_cur));
+        }
+        peer_started = false;
+        if (!joined) return false;
+    }
     if (defer_next) {
-        if (void* ev = active_share(tl_cur)->done_event())
+        if (tier_ && tier_->peer_split().on()) {
+            for (int c = 0; c < tier_->peer_share_count(); ++c)
+                if (auto* sh = tier_->share_card(c))
+                    if (void* ev = sh->done_event()) cudaStreamWaitEvent(copy_, (cudaEvent_t) ev, 0);
+        } else if (void* ev = active_share(tl_cur)->done_event()) {
             cudaStreamWaitEvent(copy_, (cudaEvent_t) ev, 0);
+        }
         const int next_lim =
             (tl_cur + 1 < run_layers_ &&
              (int64_t) layer_tokens_[(size_t) (tl_cur + 1)] * (int64_t) g_.n_embd * 4 >= (128ll << 20))

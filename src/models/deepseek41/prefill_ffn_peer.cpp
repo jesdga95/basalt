@@ -65,40 +65,75 @@ bool PrefillFfnImpl::start_peer(int il, int T, const float* x, const float* w, c
     peer_acc = nullptr;
     const int K = g_.n_used;
     const int tl = il - tier_lo_;   // the card's tier knows its layers from 0
-    prefill::PeerShare* sh = active_share(tl);
-    if (!sh) {
+    // Split homes: every second card holds residents of every layer, so each card's share runs its own
+    // residents (RAM experts stay with the block owner's share); peer-side reduction is single-share only.
+    const bool split_on = tier_ && tier_->peer_split().on();
+    const int n_sh = split_on ? tier_->peer_share_count() : 1;
+    const int block_card = tier_ ? tier_->peer_card_index(tl) : 0;
+    if (!split_on && !active_share(tl)) {
         err = "deepseek41: missing peer share";
         return false;
     }
-    std::vector<std::vector<int32_t>> tok(peer.size()), pair_idx(peer.size());
-    std::vector<prefill::PeerShare::Expert> ex;
+    std::vector<core::ExpertTier::Source> srcs(peer.size());
+    for (size_t i = 0; i < peer.size(); ++i) srcs[i] = tier_->locate(tl, peer[i]);
+    auto owner_of = [&](size_t i) -> int {
+        if (!split_on) return 0;
+        return srcs[i].peer ? tier_->home_card(tl, peer[i]) : block_card;
+    };
+    // Row offsets group by share: each share writes its experts' rows sequentially from its own dst base.
     end = at;
-    for (size_t i = 0; i < peer.size(); ++i) {
-        const int e = peer[i];
-        const core::ExpertTier::Source src = tier_->locate(tl, e);
-        for (int32_t p : by[(size_t) e]) {
-            tok[i].push_back(p / K);
-            pair_idx[i].push_back(p);
-            map_h[(size_t) p] = (int32_t) end++;
+    for (int c = 0; c < n_sh; ++c)
+        for (size_t i = 0; i < peer.size(); ++i) {
+            if (owner_of(i) != c) continue;
+            for (int32_t p : by[(size_t) peer[i]]) map_h[(size_t) p] = (int32_t) end++;
         }
-        prefill::PeerShare::Expert x1;
-        x1.blob = src.peer ? src.peer : src.pinned;
-        x1.on_peer = src.peer != nullptr;
-        x1.tok = tok[i].data();
-        x1.pair = pair_idx[i].data();
-        x1.n = (int) tok[i].size();
-        ex.push_back(x1);
-    }
     float* const dst = rows_ + (size_t) at * (size_t) g_.n_embd;
     prefill::PeerShare::Reduce red;
     red.w_main = w;
     red.w_count = (int64_t) T * K;
     red.acc_dst = dst;
-    if (!sh->run(share_layer(il), x, T, ex, dst, stream, err, w ? &red : nullptr, input_ready_event)) return false;
-    if (red.active) {
-        peer_acc = dst;
-        for (size_t i = 0; i < peer.size(); ++i)
-            for (int32_t p : by[(size_t) peer[i]]) map_h[(size_t) p] = -1;
+    int64_t share_at = at;
+    std::vector<prefill::PeerShare*> submitted;
+    for (int c = 0; c < n_sh; ++c) {
+        prefill::PeerShare* sh = split_on ? tier_->share_card(c) : active_share(tl);
+        if (!sh) continue;
+        std::vector<std::vector<int32_t>> tok(peer.size()), pair_idx(peer.size());
+        std::vector<prefill::PeerShare::Expert> ex;
+        int64_t share_rows = 0;
+        for (size_t i = 0; i < peer.size(); ++i) {
+            const int e = peer[i];
+            if (owner_of(i) != c) continue;
+            share_rows += (int64_t) by[(size_t) e].size();
+            for (int32_t p : by[(size_t) e]) {
+                tok[i].push_back(p / K);
+                pair_idx[i].push_back(p);
+            }
+            prefill::PeerShare::Expert x1;
+            x1.blob = srcs[i].peer ? srcs[i].peer : srcs[i].pinned;
+            x1.on_peer = srcs[i].peer != nullptr;
+            x1.tok = tok[i].data();
+            x1.pair = pair_idx[i].data();
+            x1.n = (int) tok[i].size();
+            ex.push_back(x1);
+        }
+        if (ex.empty()) continue;
+        const bool use_red = !split_on && w != nullptr;
+        float* const dst_c = rows_ + (size_t) share_at * (size_t) g_.n_embd;
+        if (!sh->run(share_layer(il), x, T, ex, dst_c, stream, err, use_red ? &red : nullptr, input_ready_event)) {
+            for (auto* done : submitted) {   // settle shares already started before the caller reuses the buffers
+                std::string jerr;
+                (void) done->join(stream, jerr);   // a failed join may leave its GPU wait uninstalled: sync the event too
+                if (void* ev = done->done_event()) cudaEventSynchronize((cudaEvent_t) ev);
+            }
+            return false;
+        }
+        submitted.push_back(sh);
+        share_at += share_rows;
+        if (use_red && red.active) {
+            peer_acc = dst;
+            for (size_t i = 0; i < peer.size(); ++i)
+                for (int32_t p : by[(size_t) peer[i]]) map_h[(size_t) p] = -1;
+        }
     }
     return true;
 }
@@ -142,16 +177,29 @@ void PrefillFfnImpl::prepare_peer(int il) {
     prefill::PeerShare* sh = active_share(tl);
     if (!sh) return;
     const std::vector<int> order = peer_order(tl);
-    std::vector<prefill::PeerShare::Expert> ex;
-    ex.reserve(order.size());
-    for (int e : order) {
-        const core::ExpertTier::Source src = tier_->locate(tl, e);
-        prefill::PeerShare::Expert x1;
-        x1.blob = src.peer ? src.peer : src.pinned;
-        x1.on_peer = src.peer != nullptr;
-        ex.push_back(x1);
+    const bool split_on = tier_ && tier_->peer_split().on();
+    const int n_sh = split_on ? tier_->peer_share_count() : 1;
+    const int block_card = tier_ ? tier_->peer_card_index(tl) : 0;
+    for (int c = 0; c < n_sh; ++c) {
+        prefill::PeerShare* sh_c = split_on ? tier_->share_card(c) : sh;
+        if (!sh_c) continue;
+        std::vector<prefill::PeerShare::Expert> ex;
+        for (int e : order) {
+            const core::ExpertTier::Source src = tier_->locate(tl, e);
+            if (split_on) {
+                if (src.peer) {
+                    if (tier_->home_card(tl, e) != c) continue;
+                } else if (c != block_card) {
+                    continue;
+                }
+            }
+            prefill::PeerShare::Expert x1;
+            x1.blob = src.peer ? src.peer : src.pinned;
+            x1.on_peer = src.peer != nullptr;
+            ex.push_back(x1);
+        }
+        if (!ex.empty()) sh_c->prepare(share_layer(il), ex);
     }
-    if (!ex.empty()) sh->prepare(share_layer(il), ex);
 }
 
 // Of the RAM experts `ram` (highest ids first, `rows` each), how many the second card takes beside its own experts. In a

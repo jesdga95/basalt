@@ -141,6 +141,12 @@ adaptive placement (116 main copies, loans and promotions active) stay within no
 | Frozen, zero loans (`--expert-cache 4000`) | banded -> striped (`42.9%/34.2% -> 34.6%/42.6%`, CPU `22.8%`) | 2.8059 -> 2.8021 | 0.99867 (0.99553 to 1.00182) | 0.22673 -> 0.22663 | -0.00010 (-0.00166 to +0.00146) | 85.68% -> 85.75% | +0.06 pp (-0.12 to +0.25) |
 | Default adaptive | banded -> striped (`55.7%/42.3% -> 36.9%/61.2%`, CPU `1.7% -> 1.6%`) | 2.8072 -> 2.8093 | 1.00074 (0.99779 to 1.00371) | 0.22848 -> 0.22687 | -0.00160 (-0.00306 to -0.00015) | 85.62% -> 85.68% | +0.06 pp (-0.13 to +0.26) |
 
+Split peer homes (every second card holds a share of every layer rather than a block of layers) move each expert's compute
+between the second cards, which rounds as any placement change does. Against the same base (100 chunks, 25,500 rows at `T = 3`,
+`--kv fp8`, `--expert-cache 2560 --diag-tier-frozen`, three cards in peer mode): PPL 3.3862 -> 3.3835 (ratio 0.99919, 95% CI
+0.99606 to 1.00219), KLD mean 0.40034 -> 0.40047 (paired +0.00014, 95% CI -0.00178 to +0.00199), top-1 80.19% -> 80.33%
+(+0.13 points, 95% CI -0.11 to +0.39): within noise.
+
 On one card, letting an STQ pack's main card homes give way to more used RAM experts of the same size also moves experts between the
 CPU and the card. Fixed against moving homes, on the same base, chunks and `T`, with the 1214 STQ 2.75 bpw pack, `--kv fp8` and
 nothing in the file, both KLD differences stay within noise, and Top-1 shows no drop beyond noise. The base is the 1017 checkpoint, so

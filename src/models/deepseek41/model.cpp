@@ -269,6 +269,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.kv_floor_one_conv = kv_pool_[(size_t) card].floor_one_conv;
     s.peer_reserve_mib = tiers_.peer_reserve_mib;
     s.peer_reserves_mib = tiers_.peer_reserves_mib;
+    s.peer_split = gpus_.cards.size() > 2;  // with several second cards, each holds a share of every layer's homes
     s.expert_cache = tiers_.expert_cache;
     s.resident_budget = tiers_.resident_budget;
     if (cards() == 1) {

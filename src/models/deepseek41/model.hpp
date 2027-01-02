@@ -178,6 +178,8 @@ public:
     int device() const { return device_; }
     /// The cards the run splits its layers over: 1, or 2 with gpu-mode split.
     int cards() const { return cut_ > 0 ? 2 : 1; }
+    /// The second cards of a peer run (0 without one).
+    int peer_count() const { return gpus_.mode == program::GpuMode::Peer ? (int) gpus_.cards.size() - 1 : 0; }
     /// True only on a single-GPU non-split, non-peer run.
     bool single_gpu() const { return cut_ == 0 && gpus_.mode == program::GpuMode::One && gpus_.cards.size() <= 1; }
     /// The card that runs layer `l` and owns its caches (0 with one card).
