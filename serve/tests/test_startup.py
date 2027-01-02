@@ -24,6 +24,7 @@ from serve.frontend import ChatTemplate
 from serve.prompt import ADAPTER_KEY
 from serve.router import Router
 from serve.service import Service
+from serve.start_checks import check_settings
 from serve.startup import Registry, Shared
 from serve.util.lazy import Lazy
 from serve.util.parallel import parallel_map
@@ -399,6 +400,18 @@ class BackgroundChecks(unittest.TestCase):
         with mock.patch("serve.engine.modelfile.model_config", return_value={"args": [], "engine_bin": "/e/basalt"}):
             with self.assertRaisesRegex(server.ModelError, "no card"):
                 server.check_model(self.a(), [], [], [], set(), plan)
+
+    def test_pool_weights_shape_is_checked_against_the_pool(self):
+        plans = [{"devices": [0], "cards": [{"smi": 0, "visible": 0}], "notes": []},
+                 {"devices": [1], "cards": [{"smi": 1, "visible": 1}], "notes": []}]
+        with mock.patch("serve.engine.modelfile.model_config", return_value={"args": [], "engine_bin": "/e/basalt"}):
+            with self.assertRaisesRegex(server.ModelError, "pool-weights names 1 counts for 2 pool cards"):
+                server.check_model(self.a(gpu_mode="pool", pool_weights_cards=[6]), [], [], [], set(), plans)
+            with self.assertRaisesRegex(server.ModelError, "pool-weights names 3 counts for 2 pool cards"):
+                server.check_model(self.a(gpu_mode="pool", pool_weights_cards=[6, 1, 2]), [], [], [], set(), plans)
+        # outside pool mode the settings check itself refuses, on the mock/plan paths too
+        with self.assertRaisesRegex(ValueError, "pool-weights is a pool-mode option"):
+            check_settings(self.a(gpu="0,1", gpu_mode="peer", pool_weights_cards=[6, 1]), [], [])
 
     def test_an_unknown_engine_flag_fails_that_model(self):
         with self.assertRaisesRegex(server.ModelError, "--nope is not an engine flag"):

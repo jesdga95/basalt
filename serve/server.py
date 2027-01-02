@@ -606,6 +606,10 @@ def main() -> int:
             try:
                 configs = replica_configs(cfgs[i])
                 replicas = [build_model(m, cfg, logs, multi or len(configs) > 1, known) for cfg in configs]
+                for wi, replica in enumerate(replicas):   # routing weights ride on the service (router._grant)
+                    w = ((cfgs[i] or {}).get("pool_weights") or [])
+                    if wi < len(w):
+                        replica.pool_weight = w[wi]
                 warn_without_conversation_cache(replicas)
                 s = replicas[0]
                 pool = replicas if len(replicas) > 1 else []
