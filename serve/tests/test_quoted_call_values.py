@@ -1,4 +1,5 @@
 """String arguments preserve quoted calls, heredocs and repeated parameter markers."""
+import itertools
 import json
 import unittest
 
@@ -136,12 +137,26 @@ class QuotedCallValues(unittest.TestCase):
 
     def test_missing_tool_call_closer_preserves_parsed_arguments(self):
         text = f"{CALL_START}\n{FUNC_START}write_file>\n{PARAM_START}content>\nhello\n{PARAM_END}\n{FUNC_END}"
-        parser = OutputParser(thinking=False, tools=[SCHEMA], stream_tools=True)
-        events = parser.feed(text) + parser.finish()
-        calls = [e.call for e in events if e.kind == "tool_call"]
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0].name, "write_file")
-        self.assertEqual(calls[0].arguments, {"content": "hello"})
+        for stream, size in itertools.product((False, True), (1, 7, len(text))):
+            with self.subTest(stream=stream, size=size):
+                parser = OutputParser(thinking=False, tools=[SCHEMA], stream_tools=stream)
+                events = [e for i in range(0, len(text), size) for e in parser.feed(text[i:i + size])] + parser.finish()
+                self.assertEqual([(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call"],
+                                 [("write_file", {"content": "hello"})])
+                self.assertFalse(any(e.kind == "content" for e in events))
+
+    def test_an_unstreamed_call_that_lacks_more_than_its_closer_stays_text(self):
+        def call(value):
+            return f"{CALL_START}\n{FUNC_START}write_file>\n{PARAM_START}content>\n{value}\n{PARAM_END}\n{FUNC_END}"
+        cut = f"{CALL_START}\n{FUNC_START}write_file>\n{PARAM_START}content>\na {FUNC_END}"
+        for text in (cut, call("one") + "\n" + call("two"), call("one") + "\nI will wait.", call("one") + f"\nUse {PARAM_START}x",
+                     CALL_START + "\nSure: " + call("one")[len(CALL_START):]):
+            for size in (1, 7, len(text)):
+                with self.subTest(text=text, size=size):
+                    parser = OutputParser(thinking=False, tools=[SCHEMA], stream_tools=False)
+                    events = [e for i in range(0, len(text), size) for e in parser.feed(text[i:i + size])] + parser.finish()
+                    self.assertEqual({e.kind for e in events}, {"content"})
+                    self.assertEqual("".join(e.text for e in events), text)
 
     def test_hold_back_matches_reference_across_edge_cases(self):
         def ref_hold_back(text, tags):

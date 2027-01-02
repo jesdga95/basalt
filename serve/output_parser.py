@@ -844,6 +844,18 @@ class OutputParser(CodeTracker):
         unfinished with no "tool_call").  `capped`: the token cap ended the output, so an unterminated call is cut,
         not text, and is dropped as the other dialects' parsers drop one."""
         out = self.feed("", final=True)
+        if self.state == "call" and not self.stream_tools and not capped:
+            self._scan_tail, self._param_has_end, self._param_wait_tags = None, True, False
+            self._scan(final=True)
+            if self.ss == "done" and self.call_close.startswith(self.buf[self.sp:].strip()):
+                try:                            # nothing but (a part of) </tool_call> is missing: a call
+                    call = parse_tool_call(self.buf, self.schemas.get(self.scall.name), self.call_close, self.call_open)
+                except ValueError:
+                    pass
+                else:
+                    self.buf = ""
+                    self._reset_scan()
+                    return out + [Event("tool_call", call=call)]
         if self.state == "call" and self.stream_tools and self.scall is not None:
             if self.ss == "done":               # only </tool_call> is missing
                 try:

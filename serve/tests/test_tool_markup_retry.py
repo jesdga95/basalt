@@ -192,6 +192,13 @@ class Retry(unittest.TestCase):
         self.assertNotIn("tool_markup_retry", done)
         self.assertNotIn("unread_tool_markup", done)
 
+    def test_a_call_that_lacks_only_its_closer_is_taken_as_it_is(self):
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                engine, text, calls, done, _ = self.run_reply([CALL[:-len("\n</tool_call>")], "no call"], stream_tools=stream)
+                self.assertEqual((len(engine.prompts), calls, text), (1, ["bash"], ""))
+                self.assertNotIn("tool_markup_retry", done)
+
     def test_a_fenced_example_is_not_retried(self):
         example = "the format is:\n```xml\n" + CALL + "\n```\nDone."
         engine, text, calls, done, _ = self.run_reply([example])
