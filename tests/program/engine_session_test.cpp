@@ -27,7 +27,7 @@ void check(bool ok, const std::string& what, const std::string& got = "") {
 // The stand-in: `--serve ok` logs a warning and an error line, then serves; `--serve die` logs an error line and exits;
 // `--serve lossy` starts as an engine with --route-tail-skip 7 does. `--serve continuous` serves requests in slot 0.
 int stand_in(const std::string& mode) {
-    if (mode == "continuous") {
+    if (mode == "continuous" || mode == "windows") {
         std::printf("INFO batch_slots=1 continuous=1\nREADY 4096 stop\n");
         std::fflush(stdout);
         int run = 0;
@@ -42,7 +42,10 @@ int stand_in(const std::string& mode) {
             // A missed CRLF terminator must fail the test instead of waiting for a BDONE that never comes.
             if (++run == 3) std::printf("BADM 0 0\r\nERR read past BADM\n");
             else if (line.rfind("BGEN 0 1 ", 0) == 0) std::printf("BADM 0 0\n");
-            else std::printf("BADM 0 1\nBT 0 8\nBT 0 9\nBDONE 0 3 stop 20.0 0 2 2%s\n", run == 1 ? " 27 30 4" : "");
+            else if (mode == "windows") {
+                // Nine logged windows, including the suffix. EOS cuts the final emission short.
+                std::printf("BADM 0 1\nBT 0 8 9 10 11 12 13 14 15\nBDONE 0 9 stop 20.0 1 170 9\n");
+            } else std::printf("BADM 0 1\nBT 0 8\nBT 0 9\nBDONE 0 3 stop 20.0 0 2 2%s\n", run == 1 ? " 27 30 4" : "");
             std::fflush(stdout);
         }
         return 0;
@@ -115,7 +118,7 @@ int main(int argc, char** argv) {
         if (argc >= 4 && std::strcmp(argv[2], "windows") == 0) {
             for (int i = 4; i + 1 < argc; ++i)
                 if (std::strcmp(argv[i], "--draft-log") == 0) std::filesystem::copy_file(argv[3], argv[i + 1]);
-            return stand_in("continuous");
+            return stand_in("windows");
         }
         return stand_in(argv[2]);
     }
@@ -238,12 +241,17 @@ int main(int argc, char** argv) {
             check(e.request("", 8, {1, 2, 3}, d) && d.hits == 27 && d.lookups == 30,
                   "BDONE gives the slot's expert counts", d.err);
             check(d.reused == 2 && d.read_n == 1, "a continuing slot keeps the prompt counts from DONE");
+            check(d.complete_window_log(2) && !d.complete_window_log(1) && !d.complete_window_log(3),
+                  "BDONE counts the admission window once and rejects partial or duplicated logs");
             check(e.request("", 8, {1, 2, 3}, d) && d.hits == 0 && d.lookups == 0,
                   "a short BDONE carries no expert counts", d.err);
             check(d.reused == 0 && d.read_n == 3, "a fresh prompt resets reuse");
             check(e.request("", 1, {1, 2, 3}, d) && d.hits == 4 && d.lookups == 5,
                   "CRLF admission end keeps DONE's expert counts", d.err);
             check(d.reused == 2 && d.read_n == 1, "a slot ending at admission keeps the prompt counts from DONE");
+            check(d.complete_window_log(1) && !d.complete_window_log(0) && !d.complete_window_log(2),
+                  "a slot ending at admission uses the window count from DONE");
+            check(basalt::program::Done{}.complete_window_log(2), "older engines allow nonempty draft logs");
         }
         e.stop();
         std::filesystem::remove(log);

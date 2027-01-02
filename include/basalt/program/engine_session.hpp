@@ -19,6 +19,11 @@ struct Done {
     long long hits = 0, lookups = 0;            ///< the VRAM tier's lookups and how many of them it served
     double prompt_ms = 0, decode_ms = 0, wall_s = 0, first_token_s = -1;
     std::string finish;
+    long long reported_windows = -1;   ///< serial DONE or cumulative BDONE, absent on older engines
+
+    bool complete_window_log(long long rows) const {
+        return rows > 0 && (reported_windows < 0 || rows == reported_windows);
+    }
 };
 
 /// Token bursts use seconds from the batch's start, as do submission and completion.

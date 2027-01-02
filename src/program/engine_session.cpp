@@ -31,6 +31,7 @@ double secs(Clock::time_point a, Clock::time_point b) { return std::chrono::dura
 void read_prompt_counts(Done& d, const std::vector<std::string>& fields) {
     if (fields.size() > 8) d.reused = std::atoll(fields[8].c_str());
     if (fields.size() > 14) d.read_n = std::atoll(fields[14].c_str());
+    if (fields.size() > 16) d.reported_windows = std::atoll(fields[16].c_str());
 }
 
 void read_expert_counts(Done& d, const std::vector<std::string>& fields, size_t first) {
@@ -242,6 +243,7 @@ bool Engine::slot_request(const std::string& keys, long long max_new, const std:
             d.decode_ms += std::atof(f[4].c_str());
             d.accepted += std::atoll(f[5].c_str());
             d.offered += std::atoll(f[6].c_str());
+            d.reported_windows = std::atoll(f[7].c_str());   // includes the admission windows
             read_expert_counts(d, f, 8);
             if (d.generated == 0 || !successful_finish(d.finish)) { d.err = "failed slot: " + d.finish; return false; }
             d.ok = true;

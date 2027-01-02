@@ -451,7 +451,11 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
                 basalt::log::warn("basalt-bench", "the draft log has %zu request blocks for %d requests: window statistics skipped",
                              blocks.size(), n_requests);
             }
-            for (size_t k = 0; k < order.size(); ++k) results[order[k]].win = window_stats(blocks[k]);
+            for (size_t k = 0; k < order.size(); ++k) {
+                Result& r = results[order[k]];
+                // A truncated final block can have a valid request header but only some of its windows.
+                if (r.d.complete_window_log((long long) blocks[k].size())) r.win = window_stats(blocks[k]);
+            }
         }
     }
     return std::nullopt;
