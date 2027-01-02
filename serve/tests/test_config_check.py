@@ -51,6 +51,18 @@ class ConfigCheck(unittest.TestCase):
         errors = self.check({"version": 2, "server": {"port": "abc"}, "models": [{"model": "m"}]})
         self.assertEqual(errors, [{"path": "--port", "message": "invalid int value: 'abc'"}])
 
+    def test_a_vram_wait_the_server_refuses_is_named_with_its_flag(self):
+        # `min-free-vram-wait: -1` ends a start in the same words the check gives, so it does not wait for one
+        for value in (-1, "nan", "inf"):
+            with self.subTest(value=value):
+                self.assertEqual(self.check({"version": 2, "engine": {"min-free-vram-wait": value},
+                                             "models": [{"model": "m"}]}),
+                                 [{"path": "--min-free-vram-wait", "message": "must be 0 (no limit) or more seconds"}])
+        for value in (0, 45.5):
+            with self.subTest(value=value):
+                self.assertEqual(self.check({"version": 2, "engine": {"min-free-vram-wait": value},
+                                             "models": [{"model": "m"}]}), [])
+
     def test_a_value_of_the_wrong_kind_in_the_file(self):
         errors = self.check({"version": 2, "server": {"port": [1, 2]}, "models": [{"model": "m"}, {"model": ""}]})
         self.assertEqual([e["path"] for e in errors], ["server.port", "models[1]"])

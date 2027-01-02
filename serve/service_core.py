@@ -392,6 +392,7 @@ class ServiceCore:
         self.idle_unload_s = 0
         self.idle_sleep_s = 0
         self.min_free_vram_mib = 0
+        self.min_free_vram_wait_s = 15.0                     # seconds a load waits for it; 0 waits without a limit
         self.before_load = None
         self.vram_reserve = None                         # last POST /v1/vram reserve (None: the start's)
         self._vram_override_applied = False              # what the process has, independent of requests while asleep

@@ -493,6 +493,8 @@ def parse_settings(ap: argparse.ArgumentParser, cli: list[str], server_argv=(), 
                        ("--cost-cache-write", "cost_cache_write"), ("--cost-cache-hit", "cost_cache_hit")):
         if any(w == flag or w.startswith(flag + "=") for w in cli):
             a.pricing_cli.add(attr)
+    if not (a.min_free_vram_wait >= 0 and math.isfinite(a.min_free_vram_wait)):
+        ap.error("argument --min-free-vram-wait: must be 0 (no limit) or more seconds")
     if a.vision_cache_mib < 0:
         ap.error("--vision-cache-mib must be nonnegative")
     if a.vision == "":                                     # a bare --vision
