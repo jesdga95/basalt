@@ -274,6 +274,7 @@ private:
     cudaEvent_t ev_sh2_ = nullptr;
     cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr;
     cudaEvent_t ev_rg_ = nullptr;   ///< the router's launch, which also dotted the shared expert's gate input
+    basalt::core::send_stats::ExecEvents send_exec_;   ///< this verifier's send-stats exec event pair: per-instance, so tensor-parallel peers on one host thread never clobber each other's measurement
     cudaStream_t qs_[3] = {nullptr, nullptr, nullptr};   // a QSA layer's branches
     cudaEvent_t qev_[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
     cudaStream_t ring_hi_ = nullptr;   // the MoE ring's stream at the greatest priority

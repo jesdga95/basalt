@@ -4,6 +4,7 @@
 #include "gdn_fold.hpp"
 #include "basalt/adapter/bank.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/core/send_stats.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
@@ -205,17 +206,26 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
             const OnDevice on1(tp_peer_->device_);
             tp_peer_->order_after_commit();
             if (tp_peer_->h_plan_err_ != nullptr) *(volatile uint32_t*) tp_peer_->h_plan_err_ = 0;
+            if (basalt::core::send_stats::enabled()) basalt::core::send_stats::exec_begin(tp_peer_->send_exec_, tp_peer_->cs_);
             const cudaError_t le1 = cudaGraphLaunch(tp_peer_->exec_bm_[tp_peer_->bkey(tp_peer_->last_cap_)], tp_peer_->cs_);
             if (le1 != cudaSuccess) {
                 err = std::string("verify: batch launch (tp2 rank 1): ") + cudaGetErrorString(le1);
+                // the peer's measurement is open (its exec_begin ran); rank 0 never began
+                if (basalt::core::send_stats::enabled()) basalt::core::send_stats::exec_abort(tp_peer_->send_exec_);
                 return false;
             }
             (void) cudaStreamQuery(tp_peer_->cs_);
         }
+        if (basalt::core::send_stats::enabled()) basalt::core::send_stats::exec_begin(send_exec_, cs_);
         const cudaError_t le0 = cudaGraphLaunch(exec_bm_[bkey(last_cap_)], cs_);
         if (le0 != cudaSuccess) {
             tp_peer_->release_gpu_waits(5000);
             err = std::string("verify: batch launch (tp2 rank 0): ") + cudaGetErrorString(le0);
+            // both peers' measurements are open: neither will reach its drain
+            if (basalt::core::send_stats::enabled()) {
+                basalt::core::send_stats::exec_abort(tp_peer_->send_exec_);
+                basalt::core::send_stats::exec_abort(send_exec_);
+            }
             return false;
         }
         (void) cudaStreamQuery(cs_);
@@ -227,6 +237,11 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
                 tp_peer_->ar_handoff();
                 (void) cudaStreamSynchronize(cs_);
                 { const OnDevice on1(tp_peer_->device_); (void) cudaStreamSynchronize(tp_peer_->cs_); }
+                // both peers launched and both measurements are open: the window is discarded with the error
+                if (basalt::core::send_stats::enabled()) {
+                    basalt::core::send_stats::exec_abort(tp_peer_->send_exec_);
+                    basalt::core::send_stats::exec_abort(send_exec_);
+                }
                 return false;
             }
             std::memcpy(tp_peer_->h_ple_, h_ple_, (size_t) last_cap_ * (size_t) g.n_embd * sizeof(float));
@@ -238,12 +253,24 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
             // ple_defer failure above does, so the next window does not launch beside a finished-but-unwaited one
             (void) cudaStreamSynchronize(cs_);
             { const OnDevice on1(tp_peer_->device_); (void) cudaStreamSynchronize(tp_peer_->cs_); }
+            // both measurements are open: neither will reach its drain
+            if (basalt::core::send_stats::enabled()) {
+                basalt::core::send_stats::exec_abort(tp_peer_->send_exec_);
+                basalt::core::send_stats::exec_abort(send_exec_);
+            }
             return false;
         }
         if (taps_hook_) {
             const std::function<void()> f = std::move(taps_hook_);
             taps_hook_ = nullptr;
             f();
+        }
+        if (basalt::core::send_stats::enabled()) {   // send side: the window work is queued; close both peers' measurements
+            {
+                const OnDevice on1(tp_peer_->device_);
+                basalt::core::send_stats::exec_end(tp_peer_->send_exec_, tp_peer_->cs_);
+            }
+            basalt::core::send_stats::exec_end(send_exec_, cs_);
         }
         progress_at("verify batch (tp2): waiting for GPUs to finish the window", R);
         const cudaError_t se0 = cudaStreamSynchronize(cs_);
@@ -253,6 +280,18 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
             se1 = cudaStreamSynchronize(tp_peer_->cs_);
         }
         ms_stage_run += ms_since(run0);
+        // send side: a successful drain resolves that peer's exec sample - staged now, committed by window_end only
+        // after the checks below - and a failed drain abandons the measurement, counting it dropped.  Each peer owns
+        // its events, so each resolves or aborts its own.
+        if (basalt::core::send_stats::enabled()) {
+            if (se0 == cudaSuccess) basalt::core::send_stats::exec_resolve(send_exec_);
+            else basalt::core::send_stats::exec_abort(send_exec_);
+            {
+                const OnDevice on1(tp_peer_->device_);
+                if (se1 == cudaSuccess) basalt::core::send_stats::exec_resolve(tp_peer_->send_exec_);
+                else basalt::core::send_stats::exec_abort(tp_peer_->send_exec_);
+            }
+        }
         if (!window_intact(err)) return false;
         if (basalt::kernels::tp_sync_timed_out(*tp_sync_) || basalt::kernels::tp_sync_timed_out(*tp_peer_->tp_sync_)) {
             err = "tensor mode: an all-reduce between the cards timed out in this window; the link resets before the next one";
@@ -265,6 +304,9 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
             return false;
         }
         if (!ar_plan_intact(err)) return false;
+        // every check passed: close the send-stats window once for the pair - the window counters count logical
+        // windows, not the two peers - committing the exec samples both peers staged.
+        if (basalt::core::send_stats::enabled()) basalt::core::send_stats::window_end();
         if (prof_on_) collect_profile();
         ++windows;
         ++tp_peer_->windows;
@@ -288,10 +330,15 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
     set_head_keep(0);   // the slots sample with their own parameters: every row exact
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
     const Clock::time_point run0 = Clock::now();
+    // a layer-split window's first stage (layer 0) starts the window's staging; later stages keep what it staged
+    if (basalt::core::send_stats::enabled()) basalt::core::send_stats::exec_begin(send_exec_, cs_, lb_ == 0);
     const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(last_cap_)], cs_);
     if (le != cudaSuccess) {
         if (dm) { release_gpu_waits(5000); (void) peer_released(); }
         err = std::string("verify: batch launch: ") + cudaGetErrorString(le);
+        // the window cannot run: invalidate the open measurement so the drop is counted here, not by the next
+        // exec_begin's safety net (the same invalidation the failed-drain path runs)
+        if (basalt::core::send_stats::enabled()) basalt::core::send_stats::exec_abort(send_exec_);
         return false;
     }
     // the fold's ticket is published at the launch; any failure from here leaves its slots indeterminate
@@ -310,6 +357,7 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
         if (!ss_->ple.table->gather_batch(ple_defer_keys_.data(), n, h_ple_, err)) {
             ar_handoff();   // the window runs on stale rows and is discarded with the error
             (void) cudaStreamSynchronize(cs_);
+            if (basalt::core::send_stats::enabled()) basalt::core::send_stats::exec_abort(send_exec_);
             return false;
         }
     }
@@ -333,12 +381,14 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
                     err = "verify batch: layer " + std::to_string(l) + " never rang (" +
                           (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")" +
                           released_note(release_status) + peer_released();
+                    if (basalt::core::send_stats::enabled()) basalt::core::send_stats::exec_abort(send_exec_);
                     return false;
                 }
             }
             if (now - a > std::chrono::seconds(20)) {
                 err = "verify batch: timed out at layer " + std::to_string(l) + released_note(release_gpu_waits(5000)) +
                       peer_released();
+                if (basalt::core::send_stats::enabled()) basalt::core::send_stats::exec_abort(send_exec_);
                 return false;
             }
         }
@@ -367,8 +417,13 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
             raise_flag(h_flagB_, want);
         }
         raise_flag(h_flag_, want);
+        if (basalt::core::send_stats::enabled()) {   // send side: the CPU's feed latency (ring -> flag) and this layer's plan volume
+            basalt::core::send_stats::feed_layer(static_cast<int64_t> (ms_since(b) * 1e6));
+            basalt::core::send_stats::expert_plan(sink_.counts[0], sink_.counts[1], sink_.counts[2]);
+        }
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
-        ms_pool += ms_since(b);
+        const double pool_ms = ms_since(b);
+        ms_pool += pool_ms;
     }
     // the sampling is queued behind the window's graph before the host waits for it: the picks' launches overlap the graph's
     // tail instead of following its wait (the stream orders them; a window that fails is discarded whole, its picks with it)
@@ -376,8 +431,17 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
     std::string head_err;   // even a failed head must wait for the window and its peers before the fold ends
     const bool head_ok = !tail_sample || sample_rows(R, head_err, false);
     progress_at("verify batch: waiting for the GPU to finish the window", R);
+    if (basalt::core::send_stats::enabled()) basalt::core::send_stats::exec_end(send_exec_, cs_);
     const cudaError_t se = cudaStreamSynchronize(cs_);
     ms_stage_run += ms_since(run0);
+    // On a failed drain the terminal event never completes, so resolving would block on it (hang until the stall
+    // watchdog) and record a bogus sample: a successful drain resolves the window's exec sample - staged now, but
+    // committed by window_end only after the checks below - and a failed drain abandons the measurement, counting
+    // it dropped so it is neither reported nor leaked into the next window.
+    if (basalt::core::send_stats::enabled()) {
+        if (se == cudaSuccess) basalt::core::send_stats::exec_resolve(send_exec_);
+        else basalt::core::send_stats::exec_abort(send_exec_);
+    }
     const bool dm_ok = !dm || dm_end(err);
     if (!window_intact(err) || !dm_ok) return false;
     if (!head_ok) { err = head_err; return false; }
@@ -388,6 +452,9 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
     }
     if (!ar_plan_intact(err)) return false;
     if (fold_ != nullptr && !fold_window_check(err)) return false;   // check mode: a difference fails the window
+    // every check passed: the LAST stage (the one reaching the final layer) closes the window - a layer-split
+    // window's stages all staged into this one window on this host thread, and only the final stage commits it
+    if (basalt::core::send_stats::enabled() && le_ >= g.n_layers) basalt::core::send_stats::window_end();
     fold_end.ok = true;
     if (prof_on_) collect_profile();
     ++windows;
