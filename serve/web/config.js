@@ -153,11 +153,11 @@ const BTConfig = typeof document === "undefined" ? null : (function () {
     draw();
   }
   // the edit on the file as it is now; where both changed the same lines the person picks. True when the draft took the change
-  let merging = null;
+  let merging = null, validating = null;
   async function merge(side) {
     if (busy || (side ? !over || merging : over)) return false;
     const request = {};
-    merging = request;
+    validating = null; merging = request;
     const text = draft, card = adding, p = card && card.card.p;
     const current = () => merging === request && shown && text === draft;
     let answers = side ? [...picks, side] : [];
@@ -242,6 +242,7 @@ const BTConfig = typeof document === "undefined" ? null : (function () {
     changed(at, e.isComposing);
   }
   function changed(at, composing) {
+    validating = null;
     if (!over) merging = adding = null;
     done = new Set(); say("");
     if (composing) {                                        // an input method is at work in the field: its lines as they stand
@@ -261,16 +262,18 @@ const BTConfig = typeof document === "undefined" ? null : (function () {
   // what the server says about the draft; true while nothing is wrong and it is still the text that was asked about
   async function ask() {
     clearTimeout(checking);
-    const text = draft;
+    const text = draft, request = {};
+    validating = request;
+    const current = () => validating === request && shown && text === draft;
     if (!dirty()) { check = null; moved = false; draw(); return false; }
     try {
       const got = await post("check", { text });
-      if (text !== draft) return false;
+      if (!current()) return false;
       check = got;
       if (got.revision !== file.revision) { await merge(); return false; }
       draw();
       return !wrong();
-    } catch (e) { if (text === draft) { say(e.message, true); draw(); } return false; }
+    } catch (e) { if (current()) { say(e.message, true); draw(); } return false; }
   }
   async function save() {
     if (busy || over) return;
@@ -486,7 +489,7 @@ const BTConfig = typeof document === "undefined" ? null : (function () {
     if (dirty()) { draft = file.text; file.revision = null; }
     moved = false; over = check = salty = want = adding = carried = null; picks = []; past = []; ahead = []; done = new Set(); say("");
     clearInterval(timer); clearTimeout(checking);
-    merging = null; shown = false; host.hidden = true;
+    validating = merging = null; shown = false; host.hidden = true;
     document.body.classList.remove("cfg-on"); page().forEach(el => { el.inert = false; });
     if (reopen) BTChat.toggle(); else if (from) BTChat.focus(from); else document.querySelector('#top [data-k="config"]')?.focus();
   }
