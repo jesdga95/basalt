@@ -643,6 +643,12 @@ inline std::vector<int> cpu_small_experts(const std::vector<int>& used, const st
     return take;
 }
 
+/// Whether the STQ/EXL3 routed path may compute a share of its experts on the CPU pool: one card, no second card,
+/// not reproducible, a real pool. The MMQ path keeps adaptive_cpu_allowed's !has_stq gate.
+inline bool stq_cpu_share_allowed(int cards, bool peer, bool reproducible, int workers) {
+    return cards == 1 && !peer && !reproducible && workers != 1;
+}
+
 struct CpuExpertRows {
     int64_t pairs;
     int new_inputs;   // distinct tokens not already needed by smaller experts
@@ -710,6 +716,129 @@ inline int cpu_prefill_take(const CpuPrefillRates& r, const std::vector<CpuExper
         }
     }
     return best;
+}
+
+/// STQ CPU-share budget: the CPU pool of a layer runs beside the layer's routed GPU span (Phase 1/1b/2, measured
+/// between an event recorded at routed_stq entry and one recorded right after the Phase 2 loop, so the host join is
+/// excluded). The take is priced against a fraction of a recent measured routed GPU span (EMA): 0.75 keeps the CPU
+/// thread well inside the attention+ffn window the host join has before weighted_sum must be queued. The constants
+/// below are the rule's own: a fixed budget (`fixed_s > 0`) is returned directly, also before any span exists;
+/// otherwise factor x EMA clamped to [min_s, max_s] (0.012 to 0.050 s, 12-50 ms), and 0.020 s before any
+/// span exists.
+inline constexpr double kStqShareBudgetFactor = 0.75;
+inline constexpr double kStqShareBudgetMinS = 0.012;
+inline constexpr double kStqShareBudgetMaxS = 0.050;
+inline constexpr double kStqShareBudgetDefaultS = 0.020;
+inline double stq_cpu_share_budget(double gpu_span_s, double factor = kStqShareBudgetFactor, double min_s = kStqShareBudgetMinS,
+                                   double max_s = kStqShareBudgetMaxS, double fixed_s = 0.0) {
+    if (fixed_s > 0.0) return fixed_s;
+    if (!(gpu_span_s > 0.0)) return kStqShareBudgetDefaultS;
+    return std::clamp(factor * gpu_span_s, min_s, max_s);
+}
+
+/// Prices `take` candidates of `work` (in plan_stq_cpu_share's ascending-rows order): the serial pool makespan of
+/// their CPU jobs, sum over experts of ceil(pairs/max_t)*batch_base_s + pairs*batch_row_s, plus one read+quant per
+/// distinct input token (work[i].new_inputs counts tokens not needed by an earlier candidate). `x_row_bytes` is one
+/// token's input row (n_embd * 4). Returns seconds (0 for take 0 or unusable rates).
+inline double stq_cpu_share_cost_s(const CpuPrefillRates& r, const std::vector<CpuExpertRows>& work, int take,
+                                   double x_row_bytes) {
+    if (r.link0 <= 0.0 || r.max_t <= 0 || take <= 0) return 0.0;
+    const int n = (int) std::min<size_t>(work.size(), (size_t) take);
+    const double input_s = x_row_bytes / r.link0 + r.quant_tok_s;
+    double serial = 0.0;
+    for (int i = 0; i < n; ++i) {
+        const auto& expert = work[(size_t) i];
+        const int64_t c = expert.pairs;
+        const int64_t batches = (c + r.max_t - 1) / r.max_t;
+        serial += (double) batches * r.batch_base_s + (double) c * r.batch_row_s +
+                  (double) expert.new_inputs * input_s;
+    }
+    return serial;
+}
+
+/// STQ CPU-share take: the longest prefix of `work` (ascending rows order) whose priced pool makespan
+/// (stq_cpu_share_cost_s) fits `budget_s` and whose pair rows fit `max_cpu_rows`; at most `max_k` candidates
+/// (keep-one-GPU guard: max_k = N-1 when every active expert is a candidate). The loop breaks at the first
+/// candidate that does not fit (ascending-rows order means later candidates cost at least as much by row count).
+inline int stq_cpu_share_take(const CpuPrefillRates& r, const std::vector<CpuExpertRows>& work, double x_row_bytes,
+                              int max_cpu_rows, double budget_s, size_t max_k) {
+    if (r.link0 <= 0.0 || r.max_t <= 0 || (r.batch_base_s <= 0.0 && r.batch_row_s <= 0.0) || max_cpu_rows <= 0 ||
+        budget_s <= 0.0 || work.empty() || max_k == 0)
+        return 0;
+    const size_t N = std::min(work.size(), max_k);
+    const double input_s = x_row_bytes / r.link0 + r.quant_tok_s;
+    int take = 0;
+    int64_t taken_rows = 0;
+    double serial = 0.0;
+    for (size_t i = 0; i < N; ++i) {
+        const auto& expert = work[i];
+        const int64_t c = expert.pairs;
+        if (c < 0) continue;
+        if (taken_rows + c > max_cpu_rows) break;
+        const int64_t batches = (c + r.max_t - 1) / r.max_t;
+        const double cost = (double) batches * r.batch_base_s + (double) c * r.batch_row_s +
+                            (double) expert.new_inputs * input_s;
+        if (serial + cost > budget_s) break;
+        serial += cost;
+        taken_rows += c;
+        take = (int) (i + 1);
+    }
+    return take;
+}
+
+/// One active expert of an STQ/EXL3 layer as the CPU-share planner sees it.
+struct StqShareExpert {
+    int id = 0;
+    int64_t rows = 0;      ///< pair rows routed to it this layer
+    uint64_t bytes = 0;    ///< its blob bytes
+    bool dev = false, pinned = false, peer = false;   ///< tier residency (locate(): mutually exclusive)
+};
+
+/// The STQ/EXL3 routed path's CPU-share plan over a layer's active experts. Candidates are the pinned-RAM experts only
+/// (`pinned && !dev && !peer`: the ones routed_stq H2D-copies today), ordered ascending by pair rows (ties by id).
+/// `work[i]` prices candidate `order[i]`: its pair rows and the distinct tokens not already needed by an earlier
+/// candidate. `main_rows` counts every active non-candidate's rows; `main_bytes` the blob bytes of the active
+/// non-candidate experts the main card still copies (not dev, not peer); `blob` is the candidates' mean blob bytes.
+/// Pure and deterministic (CUDA-free; prefill_plan_test drives it).
+struct StqSharePlan {
+    std::vector<int> order;
+    std::vector<CpuExpertRows> work;
+    int64_t main_rows = 0;
+    double main_bytes = 0.0;
+    double blob = 0.0;
+};
+
+inline StqSharePlan plan_stq_cpu_share(const std::vector<StqShareExpert>& active,
+                                       const std::vector<std::vector<int32_t>>& by, int n_used, int T) {
+    StqSharePlan p;
+    std::vector<const StqShareExpert*> cand;
+    for (const StqShareExpert& a : active) {
+        if (a.pinned && !a.dev && !a.peer) {
+            cand.push_back(&a);
+        } else {
+            p.main_rows += a.rows;
+            if (!a.dev && !a.peer) p.main_bytes += (double) a.bytes;
+        }
+    }
+    std::sort(cand.begin(), cand.end(), [](const StqShareExpert* a, const StqShareExpert* b) {
+        return a->rows != b->rows ? a->rows < b->rows : a->id < b->id;
+    });
+    std::vector<uint8_t> seen((size_t) std::max(T, 0), 0);
+    uint64_t bytes = 0;
+    for (const StqShareExpert* a : cand) {
+        const auto& pairs = by[(size_t) a->id];
+        int inputs = 0;
+        for (int32_t q : pairs) {
+            auto& hit = seen[(size_t) (q / n_used)];
+            if (!hit) ++inputs;
+            hit = 1;
+        }
+        p.order.push_back(a->id);
+        p.work.push_back({(int64_t) pairs.size(), inputs});
+        bytes += a->bytes;
+    }
+    p.blob = cand.empty() ? 0.0 : (double) bytes / (double) cand.size();
+    return p;
 }
 
 }  // namespace basalt::models::deepseek41::prefillp

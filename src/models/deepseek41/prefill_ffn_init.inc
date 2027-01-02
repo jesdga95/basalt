@@ -123,6 +123,12 @@ bool PrefillFfnImpl::init(std::string& err, bool peer_windows) {
             ok = ok && cudaStreamCreateWithFlags(&dq_st_, cudaStreamNonBlocking) == cudaSuccess &&
                  cublasCreate(&blas_) == CUBLAS_STATUS_SUCCESS;
         }
+        for (int i = 0; i < 2; ++i)
+            ok = ok && cudaEventCreate(&share_start_ev_[i]) == cudaSuccess && cudaEventCreate(&share_end_ev_[i]) == cudaSuccess;
+        if (!dq_st_)
+            ok = ok && cudaStreamCreateWithFlags(&dq_st_, cudaStreamNonBlocking) == cudaSuccess;
+        if (!blas_)
+            ok = ok && cublasCreate(&blas_) == CUBLAS_STATUS_SUCCESS;
     }
     ok = ok && pin(h_ids_, E * 4);
     for (int i = 0; i < 2; ++i) {
@@ -244,6 +250,7 @@ void PrefillFfnImpl::detach() {
     }
     for (int i = 0; i < 2; ++i)
         if (h_done_[i]) cudaEventSynchronize(h_done_[i]);
+    for (int i = 0; i < 2; ++i) share_span_armed_[i] = false;
     for (const auto& o : pf_out_) pf_events_.push_back(o.first);
     pf_out_.clear();
     pf_ready_ = 0;

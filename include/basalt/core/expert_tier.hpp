@@ -7,6 +7,7 @@
 #include <algorithm>
 
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/core/expert_fmt_select.hpp"
 #include "basalt/core/expert_map.hpp"
 #include "basalt/core/expert_tier_spec.hpp"
 #include "basalt/core/model_file.hpp"
@@ -342,6 +343,10 @@ public:
     /// Pass as shared_pool to share one CPU worker budget across split stages.
     const std::shared_ptr<kernels::cpu::ExpertPool>& pool_shared() const { return pool_; }
     const kernels::cpu::NativeFmt& fmt(int layer) const { return fmt_[(size_t) layer]; }
+    /// The CPU format of expert `expert` of `layer`: its own entry on a v8 per-expert layer, else the layer's format.
+    const kernels::cpu::NativeFmt& fmt(int layer, int expert) const {
+        return cpu_expert_fmt(fmt_, fmt_at_, n_expert_, layer, expert, has_per_expert(layer));
+    }
 
     /// The VRAM slots open now, every layer's.
     int64_t slots() const { return live_base() + ext_live_slots(); }

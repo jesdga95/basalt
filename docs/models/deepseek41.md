@@ -195,6 +195,14 @@ modes it runs.
   other slots' windows between chunks, or continues after a picture, is back at the limit of 64. The count follows the
   machine's times, the output does not depend on it. The buffer (128 expert blobs) is taken last, only when it fits beside the margin a prompt leaves free:
   then the log says `copies ahead`, and `no copies ahead` when it did not fit. Not with a peer card, and not while the pack's experts are read from the file.
+- On a single discrete card with routed STQ/EXL3 experts pinned in RAM, prompt chunks of at least 128 tokens can
+  compute a priced prefix of the layer's small routed experts on the CPU pool in a thread beside the GPU's Phase-2
+  copies, instead of copying and multiplying them on the card. By default the take fits a budget of 0.75 x an
+  exponential average of the layer's measured routed GPU span, clamped to 12 to 50 ms (0.020 s before any span
+  exists). The share runs when there is one card, no second card, no
+  `--reproducible` and a worker pool other than 1; in that case the wide 12,288-row CPU prompt buffers are allocated
+  at start. Which experts the share takes follows routing and the budget, so it moves the prompt's rounding
+  ([precision](../precision/deepseek41.md#stq-prompt-cpu-share)).
 - Short prompts and chunk tails under 48 tokens run through batched decode windows beside the hot VRAM expert tier without
   lending it (`lends=0`), avoiding tier eviction and refill overhead on short multi-turn or agentic follow-ups.
 - The engine reads experts that neither a card nor the RAM tier holds from the pack file. On Linux it bypasses the OS

@@ -1,6 +1,7 @@
 // src/models/deepseek41/prompt_host.hpp - the host memory prompts and images take at their peak, allocated once at start.
 #pragma once
 
+#include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/vision/preprocess.hpp"
 #include "models/deepseek41/pack.hpp"
 
@@ -42,7 +43,8 @@ public:
     uint8_t* stage[2] = {};             ///< [kStageExperts][slot] each, pinned: a short read's two launches
     int share_rows = 0;                 ///< capacity in distinct inputs and in output pairs
     float* hrows = nullptr;             ///< [share_rows][n_embd] distinct inputs, then CPU outputs, pinned and mapped
-    uint8_t* act = nullptr;             ///< [share_rows][kNativeActBytes] the CPU's quantized inputs
+    uint8_t* act = nullptr;             ///< [share_rows][act_stride] the CPU's quantized inputs
+    size_t act_stride = kernels::cpu::kNativeActBytes;   ///< bytes per token's activation row (EXL3 F32 rows are wider)
     struct GpuDeviceRates {
         int device = -1;
         double link0 = 0.0;

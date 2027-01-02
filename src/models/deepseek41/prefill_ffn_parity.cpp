@@ -238,6 +238,7 @@ int main() {
     std::vector<uint8_t> staged(stride * NB, 0);
     for (int b = 0; b < NB; ++b) std::memcpy(staged.data() + stride * b, ex[(size_t) b].blob.data(), L.bytes);
     dstest::test_cpu_rows(v, st, H, FF, kLimit, staged.data(), stride);
+    dstest::test_cpu_rows_exl3(v, st, H, FF, kLimit);
     Dev<uint8_t> blobs(staged);
 
     // rows per expert (expert 2 takes none), tokens in a mixed order

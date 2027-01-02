@@ -244,5 +244,6 @@ Pass `--log-colors {auto,on,off}` (CLI or config) or set `BASALT_LOG_COLORS` (`a
 | `BASALT_QSA_UNION_CAP` | Qwen4-35B-A3B and Flash-Next prompt reads: cap of the sparse-attention union kernel in blocks, 1 up to its limit. For sweeps; the output is deterministic for a cap. |
 | `BASALT_QSA_DUMP` | Path: append each prompt chunk's sparse-attention selection to this file, to compare with another implementation. |
 | `BASALT_EXP_DRAFT_COST` | `1`: batch rounds price their draft rows in the draft cost model. An experiment switch. |
+| `BASALT_STQ_CPU_SHARE_LOG` | Set to any value to log each DeepSeek-V4.1 prompt layer's STQ CPU-share plan (experts taken, bytes, CPU estimate) as it is made. Unset: the per-layer line is not written. |
 
 Build-time variables (`BASALT_MODELS` and the other CMake options) are in [building](../building.md).

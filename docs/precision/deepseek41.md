@@ -105,6 +105,16 @@ limit passes over an expert whose copy to the main card is already under way, so
 compared with the parent build, whose rule ignores the copies: mean KLD 0.398248 to 0.400129, paired +0.001881 (95% CI -0.000261 to
 +0.004093), top-1 80.33% to 80.34% (+0.02 points, -0.20 to +0.24), PPL ratio 0.99976 (0.99648 to 1.00298).
 
+### STQ prompt CPU share
+
+On one card with routed STQ/EXL3 experts pinned in RAM, prompt chunks of at least 128 tokens can move a priced prefix of
+the layer's small experts to the CPU pool beside the card. Those experts then round as CPU experts do (`q15`
+activations, fp16 dequant and GEMM) instead of the card's FP16 GEMM, so the split moves the prompt's rounding. It
+follows routing and the CPU budget, so a slower CPU can take a different set; `--reproducible` keeps the share off.
+
+Measured: prefill at 8k, 32k and 131k tokens reaches 4129.0, 6914.4 and 8162.0 t/s (+24.9, +19.7 and +12.0% against the
+live-chunk baseline). A steady 16,384-token chunk's routed FFN takes 986.0 or 1022.7 ms against 1215.3 or 1233 ms.
+
 ### Prompt skip
 
 Past layer 20, a row reads only its own 127-position window and layer 20's compressed rows. A row more than 2,668 positions from the

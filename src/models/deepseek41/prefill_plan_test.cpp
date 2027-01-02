@@ -705,6 +705,168 @@ int main() {
     CHECK(!adaptive_cpu_allowed(1, false, false, true, 2));
     CHECK(!adaptive_cpu_allowed(1, false, false, false, 1));
 
+    // STQ/EXL3 routed-path CPU share: the gate is its own predicate (adaptive_cpu_allowed's !has_stq rule stays for
+    // the MMQ path): one card, no second card, not reproducible, a real pool.
+    CHECK(stq_cpu_share_allowed(1, false, false, 0));
+    CHECK(stq_cpu_share_allowed(1, false, false, 2));
+    CHECK(!stq_cpu_share_allowed(1, true, false, 2));
+    CHECK(!stq_cpu_share_allowed(2, false, false, 2));
+    CHECK(!stq_cpu_share_allowed(1, false, true, 2));
+    CHECK(!stq_cpu_share_allowed(1, false, false, 1));
+
+    // plan_stq_cpu_share: only pinned-RAM experts are candidates (ascending rows, id tiebreak); work prices the distinct
+    // tokens each candidate needs beyond the earlier ones; main_rows/main_bytes carry the rest of the active set.
+    {
+        const int n_used = 6, T = 16;
+        const std::vector<StqShareExpert> active = {
+            {0, 900, 9000000ull, /*dev=*/true, false, false},
+            {1, 10, 9000000ull, false, true, false},
+            {2, 4, 8000000ull, false, true, false},
+            {3, 10, 10000000ull, false, true, false},
+            {4, 300, 9500000ull, false, false, false},   // file-backed
+            {5, 50, 9200000ull, false, false, true},     // peer card's
+        };
+        std::vector<std::vector<int32_t>> by((size_t) 6);
+        by[0] = {0, 6};
+        by[1] = {0, 6, 12};       // tokens 0, 1, 2
+        by[2] = {6, 60};          // tokens 1, 10
+        by[3] = {12, 18, 12};     // tokens 2, 3, 2
+        by[4] = {18, 24};
+        by[5] = {30, 36};
+        const StqSharePlan plan = plan_stq_cpu_share(active, by, n_used, T);
+        CHECK(plan.order == (std::vector<int>{2, 1, 3}));
+        CHECK(plan.work.size() == 3);
+        if (plan.work.size() == 3) {
+            CHECK(plan.work[0].pairs == 2 && plan.work[0].new_inputs == 2);
+            CHECK(plan.work[1].pairs == 3 && plan.work[1].new_inputs == 2);   // token 1 already seen in id 2
+            CHECK(plan.work[2].pairs == 3 && plan.work[2].new_inputs == 1);   // token 2 seen; the duplicate counted once
+        }
+        CHECK(plan.main_rows == 1250);
+        CHECK(plan.main_bytes == 9.5e6);
+        CHECK(plan.blob == (8.0e6 + 9.0e6 + 1.0e7) / 3.0);
+        for (int id : plan.order) CHECK(id != 0 && id != 4 && id != 5);
+
+        const double row_b = 5120.0 * 4.0;
+        const StqSharePlan empty = plan_stq_cpu_share({}, {}, n_used, T);
+        CHECK(empty.order.empty() && empty.work.empty() && empty.blob == 0.0);
+        CpuPrefillRates no_rates;
+        CHECK(cpu_prefill_take(no_rates, empty.work, empty.main_rows, empty.main_bytes, empty.blob, row_b, row_b,
+                               kCpuShareRows, false, 8) == 0);
+        const std::vector<StqShareExpert> no_pinned = {
+            {0, 900, 9000000ull, true, false, false},
+            {4, 300, 9500000ull, false, false, false},
+            {5, 50, 9200000ull, false, false, true},
+        };
+        const StqSharePlan none = plan_stq_cpu_share(no_pinned, by, n_used, T);
+        CHECK(none.order.empty() && none.blob == 0.0 && none.main_rows == 1250);
+
+        // Pricing: ~113 pinned candidates (rows 1..24 then 32..120) plus one file-backed expert. The link-bound rate
+        // set takes the cheap head and leaves the expensive tail; a slow CPU takes nothing.
+        std::vector<int> row_list;
+        for (int r = 1; r <= 24; ++r) row_list.push_back(r);
+        for (int r = 32; r <= 120; ++r) row_list.push_back(r);
+        std::vector<StqShareExpert> many;
+        std::vector<std::vector<int32_t>> many_by(row_list.size() + 1);
+        for (size_t e = 0; e < row_list.size(); ++e) {
+            const int rows = row_list[e];
+            many.push_back({(int) e, rows, 9000000ull, false, true, false});
+            for (int t = 0; t < rows; ++t) many_by[e].push_back(t * n_used);
+        }
+        const int file_id = (int) row_list.size();
+        many.push_back({file_id, 4000, 9000000ull, false, false, false});
+        many_by[(size_t) file_id] = {0, 6, 12};
+        const StqSharePlan mp = plan_stq_cpu_share(many, many_by, n_used, /*T=*/128);
+        CHECK((int) mp.order.size() == (int) row_list.size());
+        CpuPrefillRates r;
+        r.link0 = 28.4e9;
+        r.rows0 = 2.5e6;
+        r.batch_base_s = 170e-6;
+        r.batch_row_s = 6e-6;
+        r.quant_tok_s = 0.2e-6;
+        r.max_t = 8;
+        const int take = cpu_prefill_take(r, mp.work, mp.main_rows, mp.main_bytes, mp.blob, row_b, row_b,
+                                          kCpuShareRows, false, /*small_rows=*/8);
+        CHECK(take > 0 && take < (int) mp.order.size());
+        CpuPrefillRates slow = r;
+        slow.batch_base_s = 50e-3;
+        CHECK(cpu_prefill_take(slow, mp.work, mp.main_rows, mp.main_bytes, mp.blob, row_b, row_b, kCpuShareRows,
+                               false, /*small_rows=*/8) == 0);
+
+        // Budgeted STQ take: budget clamps from the measured GPU span; the take is the longest ascending-rows prefix
+        // whose priced pool makespan fits the budget and the row cap.
+        CHECK(stq_cpu_share_budget(0.0) == 0.020);
+        CHECK(stq_cpu_share_budget(0.010) == 0.012);
+        CHECK(stq_cpu_share_budget(0.040) == 0.030);
+        CHECK(stq_cpu_share_budget(0.200) == 0.050);
+        // The flag-explicit form equals the defaulted rule: factor 0.75, clamp 12-50 ms, no override.
+        CHECK(stq_cpu_share_budget(0.040, 0.75, 12 / 1000.0, 50 / 1000.0, 0.0) == 0.75 * 0.040);
+        CHECK(stq_cpu_share_budget(0.0, 0.75, 12 / 1000.0, 50 / 1000.0, 0.0) == 0.020);
+        // A custom factor scales the derived budget; custom clamps bound it from below and above.
+        CHECK(stq_cpu_share_budget(0.040, 0.5, 12 / 1000.0, 50 / 1000.0, 0.0) == 0.020);
+        CHECK(stq_cpu_share_budget(0.040, 0.5, 25 / 1000.0, 50 / 1000.0, 0.0) == 0.025);
+        CHECK(stq_cpu_share_budget(0.200, 0.75, 12 / 1000.0, 40 / 1000.0, 0.0) == 0.040);
+        // A fixed budget overrides the rule, with or without a span, and is not clamped.
+        CHECK(stq_cpu_share_budget(0.040, 0.75, 0.012, 0.050, 0.030) == 0.030);
+        CHECK(stq_cpu_share_budget(0.0, 0.75, 0.012, 0.050, 0.030) == 0.030);
+        CHECK(stq_cpu_share_budget(0.040, 0.75, 0.012, 0.050, 0.060) == 0.060);
+
+        CpuPrefillRates hr;
+        hr.link0 = 30e9;
+        hr.batch_base_s = 2e-4;
+        hr.batch_row_s = 1e-5;
+        hr.quant_tok_s = 0.0;
+        hr.max_t = 8;
+        const double xb = 20480.0;
+        std::vector<CpuExpertRows> hw;
+        for (int i = 0; i < 39; ++i) hw.push_back({1, 1});
+        for (int i = 0; i < 10; ++i) hw.push_back({12, 10});
+        for (int i = 0; i < 10; ++i) hw.push_back({60, 50});
+        const double c4 = stq_cpu_share_cost_s(hr, hw, stq_cpu_share_take(hr, hw, xb, 100000, 0.004, hw.size()), xb);
+        const int take4 = stq_cpu_share_take(hr, hw, xb, 100000, 0.004, hw.size());
+        CHECK(take4 > 0 && take4 < (int) hw.size());
+        CHECK(c4 <= 0.004);
+        CHECK(stq_cpu_share_cost_s(hr, hw, take4 + 1, xb) > 0.004);
+        const int take30 = stq_cpu_share_take(hr, hw, xb, 100000, 0.030, hw.size());
+        CHECK(take30 > take4);
+        const double c30 = stq_cpu_share_cost_s(hr, hw, take30, xb);
+        CHECK(c30 <= 0.030);
+        CHECK(stq_cpu_share_cost_s(hr, hw, take30 + 1, xb) > 0.030);
+        CHECK(stq_cpu_share_take(hr, hw, xb, 45, 1.0, hw.size()) == 39);   // 39 pairs of smalls; the 12-row next exceeds 45
+        CHECK(stq_cpu_share_take(hr, hw, xb, 100000, 1.0, 3) <= 3);
+        CHECK(stq_cpu_share_take(hr, hw, xb, 100000, 1.0, 0) == 0);
+        CpuPrefillRates hr_bad = hr;
+        hr_bad.link0 = 0.0;
+        CHECK(stq_cpu_share_take(hr_bad, hw, xb, 100000, 1.0, hw.size()) == 0);
+        hr_bad = hr;
+        hr_bad.max_t = 0;
+        CHECK(stq_cpu_share_take(hr_bad, hw, xb, 100000, 1.0, hw.size()) == 0);
+        hr_bad = hr;
+        hr_bad.batch_base_s = 0.0;
+        hr_bad.batch_row_s = 0.0;
+        CHECK(stq_cpu_share_take(hr_bad, hw, xb, 100000, 1.0, hw.size()) == 0);
+        CHECK(stq_cpu_share_take(hr, hw, xb, 100000, 0.0, hw.size()) == 0);
+        CHECK(stq_cpu_share_take(hr, hw, xb, 100000, 1e-12, hw.size()) == 0);
+
+        // Widening control on a 3/16/60-row mix with link-bound rates and a 0.052 s span: the 0.039 s budget reaches
+        // past the old <=8-row head into the 9-24-row bucket and stops on the priced makespan.
+        CpuPrefillRates w2;
+        w2.link0 = 28.4e9;
+        w2.batch_base_s = 1.902e-4;
+        w2.batch_row_s = 1.35e-5;
+        w2.quant_tok_s = 4.7e-7;
+        w2.max_t = 8;
+        std::vector<CpuExpertRows> w2w;
+        for (int i = 0; i < 40; ++i) w2w.push_back({3, 3});
+        for (int i = 0; i < 10; ++i) w2w.push_back({16, 15});
+        for (int i = 0; i < 10; ++i) w2w.push_back({60, 55});
+        const double w2_budget = stq_cpu_share_budget(0.052);
+        CHECK(w2_budget == 0.039);
+        const int take_w2 = stq_cpu_share_take(w2, w2w, xb, 12288, w2_budget, w2w.size());
+        CHECK(take_w2 > 40);
+        CHECK(stq_cpu_share_cost_s(w2, w2w, take_w2, xb) <= w2_budget);
+        CHECK(stq_cpu_share_cost_s(w2, w2w, take_w2 + 1, xb) > w2_budget);
+    }
+
     // CPU+GPU prefill pricing
     {
         CpuPrefillRates r;

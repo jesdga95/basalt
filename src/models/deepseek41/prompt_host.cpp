@@ -74,9 +74,14 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
         has_stq |= stq;
         all_stq &= stq;
     }
+    // EXL3 CPU activations are the token's floats (act_bytes = 4 * n_embd) and the pool strides rows by this.
+    size_t stride = std::max<size_t>(kernels::cpu::kNativeActBytes, has_stq ? n * sizeof(float) : 0);
+    act_stride = (stride + 63) / 64 * 64;
     const size_t stage_cap = all_stq ? 1 : (size_t) prefillp::kStageExperts;
-    const bool wide_cpu = prefillp::adaptive_cpu_allowed(m.cards(), m.tiers().gpus.cards.size() > 1, has_stq,
-                                                        m.tiers().reproducible, m.tiers().pool_workers) &&
+    const bool wide_cpu = (prefillp::adaptive_cpu_allowed(m.cards(), m.tiers().gpus.cards.size() > 1, has_stq,
+                                                           m.tiers().reproducible, m.tiers().pool_workers) ||
+                            prefillp::stq_cpu_share_allowed(m.cards(), m.tiers().gpus.cards.size() > 1,
+                                                             m.tiers().reproducible, m.tiers().pool_workers)) &&
                           !core::any_integrated_device();
     auto pin = [&](auto*& p, size_t bytes, unsigned flags) {
         if (bytes == 0) return true;
@@ -94,7 +99,7 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
     // Each distinct input serves at least one pair. Quantize all inputs before overwriting them with outputs.
     auto cpu_buffers = [&](int rows) {
         if (pin(hrows, (size_t) rows * n * sizeof(float), kPortable)) {
-            act = (uint8_t*) platform::alloc_aligned(kernels::cpu::kNativeActBytes * (size_t) rows, 64);
+            act = (uint8_t*) platform::alloc_aligned(act_stride * (size_t) rows, 64);
             if (act) {
                 share_rows = rows;
                 return true;
@@ -113,7 +118,7 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
         err = "deepseek41: out of host memory for the prompt path's buffers";
         return false;
     }
-    bytes_ = pinned_ + kernels::cpu::kNativeActBytes * (size_t) share_rows;
+    bytes_ = pinned_ + act_stride * (size_t) share_rows;
     // pages written once now, so the free memory the tier reads already lacks them
     auto take = [&](auto& v, size_t count) {
         v.assign(count, 0);
