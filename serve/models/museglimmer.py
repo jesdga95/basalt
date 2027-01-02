@@ -286,6 +286,12 @@ class GlimmerParser:
                 and self.recipient != self.forced_tool and self.call is None
                 and not self.block_called and not self.buf.strip())
 
+    def continues_reasoning(self) -> bool:
+        """True when held text without a header follows a reasoning message, so ending here would leave no answer."""
+        text = self.buf.strip()
+        return (self.state == "header" and self._after_eom == "reasoning" and bool(text)
+                and not text.startswith(("to=", ROLE)))
+
     def _bare_call(self, out: list) -> bool:
         """An empty message with an explicit `to=TOOL` header whose schema clearly permits `{}`: emit a `{}` call."""
         if not self._explicit_to or not self._can_emit_call():

@@ -200,6 +200,7 @@ at the end of a reply. Rewinding discards the copy from the first rewritten posi
 The dialect (`serve/models/museglimmer.py`) follows the template, including `Current date`, but keeps literal `<|`, `<image>`
 and `<video>` intact where the template adds spaces. `<|start|>assistant to=self<|message|>` holds reasoning, `to=user` the
 answer and `to=commentary` an update. After `<|eom|>`, text without a new header continues the same text channel.
+If a reply stops there after reasoning, the server asks for an answer.
 For `to=NAME`, the parser turns `<atem:function_calls>`, `<atem:invoke name="...">` and `<atem:parameter name="...">` into JSON
 arguments, reading non-string values as JSON per schema. The grammar guards calls from a header naming an offered tool or
 a message opening with `<atem`. Tags, closing tags included, cannot lose a colon or break off into `<|message|>`. Values exclude
