@@ -1,4 +1,5 @@
 #include "gqa_attn_parity.hpp"
+#include "basalt/kernels/cuda_launch.hpp"
 #include "basalt/kernels/pdl.hpp"
 
 namespace gqa_attn_parity_test {
@@ -848,6 +849,134 @@ void nvfp4_decode_extra_checks(int& fails) {
         std::printf("nvfp4 cache: PDL-enabled producer-to-decode parity bitwise plain (%ld/%ld PDL launches, cap=4096,8192): %s\n",
                     total_pdl, expected_pdl, (pdl_ok && total_pdl == expected_pdl) ? "yes" : "NO");
         if (!pdl_ok || total_pdl != expected_pdl) ++fails;
+        // Long-context cap=16384 (n_chunks=512 > 4*64): verifies large-SM upstream PDL skip (pdl_count=1 for partial
+        // waves, 2 for full waves / smaller GPUs) stays bitwise identical to plain launch under poisoned buffers.
+        {
+            const int64_t cap = 16384;
+            const size_t n = (size_t) cap * NKV * HD;
+            const size_t scr_floats = basalt::kernels::gqa_decode_scratch_floats(cap, Tmax, NH);
+            float* dscr = dev<float>(scr_floats);
+            auto fill4 = [&](const basalt::kernels::KvInt8& f, size_t ne) {
+                ck(cudaMemset(f.k, 0x35, ne / 2), "pdl16 k");
+                ck(cudaMemset(f.v, 0x24, ne / 2), "pdl16 v");
+                ck(cudaMemset(f.ks, 0x30, ne / 16), "pdl16 ks");
+                ck(cudaMemset(f.vs, 0x30, ne / 16), "pdl16 vs");
+            };
+            const basalt::kernels::KvInt8 f4_plain = alloc4(n), f4_pdl = alloc4(n);
+            fill4(f4_plain, n);
+            fill4(f4_pdl, n);
+            ck(cudaDeviceSynchronize(), "pdl16 init sync");
+            const int sms = basalt::kernels::cuda_launch::device_sms(st);
+            bool pdl16_ok = true;
+            long total16 = 0, expect16 = 0;
+            for (const int T : {1, 5, 16}) {
+                const int tiles = (T * (NH / NKV) + 15) / 16;
+                const int ntl = tiles > 1 ? 2 : 1;
+                const int64_t ctas = (int64_t) 64 * NKV * ((tiles + ntl - 1) / ntl);
+                const bool skip_mma = sms > 0 && ctas < (int64_t) (ntl == 1 ? 4 : 2) * sms;
+                const long want = skip_mma ? 1 : 2;
+                for (const int64_t p0 : {0, 31, 32, 16368}) {
+                    std::vector<int32_t> pos((size_t) T * 3);
+                    for (int t = 0; t < T; ++t) pos[(size_t) t * 3] = pos[(size_t) t * 3 + 1] = pos[(size_t) t * 3 + 2] = (int32_t) (p0 + t);
+                    ck(cudaMemcpyAsync(dpos, pos.data(), pos.size() * 4, cudaMemcpyHostToDevice, st), "pdl16 pos");
+                    basalt::kernels::attn_qk_prepare(dqf, dk, dv, dn, dn, 1e-6f, rope, dpos, T, NH, NKV, dqo, nullptr, nullptr, p0, st,
+                                                     256, true, 0, nullptr, f4_plain);
+                    basalt::kernels::gqa_decode_attn(dqo, nullptr, nullptr, NH, NKV, p0, T, dscr, cap, do1, st, nullptr, f4_plain);
+                    ck(cudaMemsetAsync(dqo, 0x7f, (size_t) T * NH * HD * 4, st), "pdl16 poison q");
+                    ck(cudaMemsetAsync(dscr, 0x7f, scr_floats * 4, st), "pdl16 poison scr");
+                    ck(cudaMemsetAsync(do2, 0x7f, (size_t) T * NH * HD * 4, st), "pdl16 poison out");
+                    {
+                        basalt::kernels::pdl_count() = 0;
+                        basalt::kernels::PdlScope scope(true, true);
+                        basalt::kernels::attn_qk_prepare(dqf, dk, dv, dn, dn, 1e-6f, rope, dpos, T, NH, NKV, dqo, nullptr, nullptr, p0,
+                                                         st, 256, true, 0, nullptr, f4_pdl);
+                        basalt::kernels::gqa_decode_attn(dqo, nullptr, nullptr, NH, NKV, p0, T, dscr, cap, do2, st, nullptr, f4_pdl);
+                        if (basalt::kernels::pdl_count() != want) pdl16_ok = false;
+                        total16 += basalt::kernels::pdl_count();
+                        expect16 += want;
+                    }
+                    ck(cudaStreamSynchronize(st), "pdl16 sync");
+                    std::vector<float> a((size_t) T * NH * HD), b((size_t) T * NH * HD);
+                    ck(cudaMemcpy(a.data(), do1, a.size() * 4, cudaMemcpyDeviceToHost), "pdl16 a");
+                    ck(cudaMemcpy(b.data(), do2, b.size() * 4, cudaMemcpyDeviceToHost), "pdl16 b");
+                    if (std::memcmp(a.data(), b.data(), a.size() * 4) != 0) pdl16_ok = false;
+                }
+            }
+            // 1-KV-head DevDecSegs (grid=64 CTAs) exercises the skip branch even on 36-SM GPUs for both NTL=1 and
+            // NTL=2, plus first-in-scope PdlScope(true, true) to verify pdl_consume_plain() keeps merge on PDL.
+            constexpr int NH1 = 6, NKV1 = 1;
+            const int64_t p1 = 16383;
+            const size_t n1 = (size_t) cap * NKV1 * HD;
+            const basalt::kernels::KvInt8 f4_1p = alloc4(n1), f4_1d = alloc4(n1);
+            fill4(f4_1p, n1);
+            fill4(f4_1d, n1);
+            basalt::kernels::AttnBatchMeta hmeta{};
+            hmeta.n = 1;
+            hmeta.row0[1] = 1;
+            hmeta.tile0[1] = 1;
+            hmeta.pos0[0] = (int32_t) p1;
+            basalt::kernels::AttnSegKv hkv{nullptr, nullptr, f4_1d, {}};
+            basalt::kernels::AttnBatchMeta* dmeta = nullptr;
+            basalt::kernels::AttnSegKv* dkv = nullptr;
+            ck(cudaMalloc(&dmeta, sizeof hmeta), "pdl16 meta");
+            ck(cudaMalloc(&dkv, sizeof hkv), "pdl16 kv");
+            ck(cudaMemcpy(dmeta, &hmeta, sizeof hmeta, cudaMemcpyHostToDevice), "pdl16 cmeta");
+            ck(cudaMemcpy(dkv, &hkv, sizeof hkv, cudaMemcpyHostToDevice), "pdl16 ckv");
+            const int32_t pos1[3] = {(int32_t) p1, (int32_t) p1, (int32_t) p1};
+            ck(cudaMemcpyAsync(dpos, pos1, sizeof pos1, cudaMemcpyHostToDevice, st), "pdl16 pos1");
+            basalt::kernels::attn_qk_prepare(dqf, dk, dv, dn, dn, 1e-6f, rope, dpos, 1, NH1, NKV1, dqo, nullptr, nullptr, p1, st,
+                                             256, true, 0, nullptr, f4_1p);
+            basalt::kernels::gqa_decode_attn(dqo, nullptr, nullptr, NH1, NKV1, p1, 1, dscr, cap, do1, st, nullptr, f4_1p);
+            ck(cudaStreamSynchronize(st), "pdl16 ref1 sync");
+            std::vector<float> ref1((size_t) NH1 * HD), got1((size_t) NH1 * HD);
+            ck(cudaMemcpy(ref1.data(), do1, ref1.size() * 4, cudaMemcpyDeviceToHost), "pdl16 ref1");
+            for (const int ntl : {1, 2}) {
+                const bool skip_dev = sms > 0 && 64 < (ntl == 1 ? 4 : 2) * sms;
+                const long want_dev = skip_dev ? 1 : 2;
+                ck(cudaMemsetAsync(dqo, 0x7f, (size_t) NH1 * HD * 4, st), "pdl16 poison q1");
+                ck(cudaMemsetAsync(dscr, 0x7f, scr_floats * 4, st), "pdl16 poison scr1");
+                ck(cudaMemsetAsync(do2, 0x7f, (size_t) NH1 * HD * 4, st), "pdl16 poison out1");
+                {
+                    basalt::kernels::pdl_count() = 0;
+                    basalt::kernels::PdlScope scope(true, true);
+                    basalt::kernels::attn_qk_prepare(dqf, dk, dv, dn, dn, 1e-6f, rope, dpos, 1, NH1, NKV1, dqo, nullptr, nullptr, p1,
+                                                     st, 256, true, 0, nullptr, f4_1d);
+                    basalt::kernels::gqa_decode_attn_segs_dev(dqo, NH1, NKV1, 1, 1, dmeta, dkv, 1, true, true, dscr, cap, do2, st,
+                                                              nullptr, nullptr, ntl);
+                    if (basalt::kernels::pdl_count() != want_dev) pdl16_ok = false;
+                    total16 += basalt::kernels::pdl_count();
+                    expect16 += want_dev;
+                }
+                ck(cudaStreamSynchronize(st), "pdl16 dev1 sync");
+                ck(cudaMemcpy(got1.data(), do2, got1.size() * 4, cudaMemcpyDeviceToHost), "pdl16 got1");
+                if (std::memcmp(ref1.data(), got1.data(), ref1.size() * 4) != 0) pdl16_ok = false;
+                // First-in-scope decode call: pdl_consume_plain() must consume first_plain so merge still uses PDL (count == 1).
+                ck(cudaMemsetAsync(dscr, 0x7f, scr_floats * 4, st), "pdl16 poison scr2");
+                ck(cudaMemsetAsync(do2, 0x7f, (size_t) NH1 * HD * 4, st), "pdl16 poison out2");
+                {
+                    basalt::kernels::pdl_count() = 0;
+                    basalt::kernels::PdlScope scope(true, true);
+                    basalt::kernels::gqa_decode_attn_segs_dev(dqo, NH1, NKV1, 1, 1, dmeta, dkv, 1, true, true, dscr, cap, do2, st,
+                                                              nullptr, nullptr, ntl);
+                    if (basalt::kernels::pdl_count() != 1) pdl16_ok = false;
+                    total16 += basalt::kernels::pdl_count();
+                    expect16 += 1;
+                }
+                ck(cudaStreamSynchronize(st), "pdl16 dev2 sync");
+                ck(cudaMemcpy(got1.data(), do2, got1.size() * 4, cudaMemcpyDeviceToHost), "pdl16 got2");
+                if (std::memcmp(ref1.data(), got1.data(), ref1.size() * 4) != 0) pdl16_ok = false;
+            }
+            cudaFree(dmeta);
+            cudaFree(dkv);
+            free4(f4_1p);
+            free4(f4_1d);
+            free4(f4_plain);
+            free4(f4_pdl);
+            cudaFree(dscr);
+            std::printf("nvfp4 cache: long-ctx cap=16384 PDL-skip parity bitwise plain (%ld/%ld PDL launches, sms=%d): %s\n",
+                        total16, expect16, sms, (pdl16_ok && total16 == expect16) ? "yes" : "NO");
+            if (!pdl16_ok || total16 != expect16) ++fails;
+        }
         cudaStreamDestroy(st);
         cudaFree(dqf);
         cudaFree(dk);

@@ -584,13 +584,18 @@ inline bool nv4_kv_aligned(const KvInt8& q) {
 template <int HD, int Ntl>
 void launch_decode_mma(dim3 grid, size_t dyn_smem, cudaStream_t s, bool i8, bool f4, const float* q, int n_head, int n_kv,
                        const DecSegs& segs, int n_chunks, float scale, float* scratch) {
-    const auto run = [&](auto kernel) {
-        launch_pdl(kernel, grid, dim3(128), dyn_smem, s, q, n_head, n_kv, segs, n_chunks, scale, scratch);
+    const auto run = [&](auto kernel, bool skip_pdl = false) {
+        if (skip_pdl) {
+            pdl_consume_plain();
+            kernel<<<grid, dim3(128), dyn_smem, s>>>(q, n_head, n_kv, segs, n_chunks, scale, scratch);
+        } else {
+            launch_pdl(kernel, grid, dim3(128), dyn_smem, s, q, n_head, n_kv, segs, n_chunks, scale, scratch);
+        }
     };
     if constexpr (HD == 256) {
         if (f4) {
             ensure_nv4_carveout<Ntl, DecSegs>(decode_mma_kernel<256, true, true, Ntl, DecSegs>, s);
-            run(decode_mma_kernel<256, true, true, Ntl, DecSegs>);
+            run(decode_mma_kernel<256, true, true, Ntl, DecSegs>, nv4_skip_pdl(grid, n_chunks, Ntl, s));
             return;
         }
     }

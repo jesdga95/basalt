@@ -132,20 +132,25 @@ void gqa_decode_attn_segs_dev(const float* q, int n_head, int n_kv, int rows, in
         }
     }
     const size_t dyn_smem = need_dyn ? smem2 : 0;
-    const auto run = [&](auto kernel) {
-        launch_pdl(kernel, grid, dim3(128), dyn_smem, s, q, n_head, n_kv, segs, n_chunks, scale, scratch);
+    const auto run = [&](auto kernel, bool skip_pdl = false) {
+        if (skip_pdl) {
+            pdl_consume_plain();
+            kernel<<<grid, dim3(128), dyn_smem, s>>>(q, n_head, n_kv, segs, n_chunks, scale, scratch);
+        } else {
+            launch_pdl(kernel, grid, dim3(128), dyn_smem, s, q, n_head, n_kv, segs, n_chunks, scale, scratch);
+        }
     };
     if (ntl == 2) {
         if (i8 && f4) {
             ensure_nv4_carveout<2, DevDecSegs>(decode_mma_kernel<256, true, true, 2, DevDecSegs>, s);
-            run(decode_mma_kernel<256, true, true, 2, DevDecSegs>);
+            run(decode_mma_kernel<256, true, true, 2, DevDecSegs>, nv4_skip_pdl(grid, n_chunks, 2, s));
         }
         else if (i8) run(decode_mma_kernel<256, true, false, 2, DevDecSegs>);
         else run(decode_mma_kernel<256, false, false, 2, DevDecSegs>);
     } else {
         if (i8 && f4) {
             ensure_nv4_carveout<1, DevDecSegs>(decode_mma_kernel<256, true, true, 1, DevDecSegs>, s);
-            run(decode_mma_kernel<256, true, true, 1, DevDecSegs>);
+            run(decode_mma_kernel<256, true, true, 1, DevDecSegs>, nv4_skip_pdl(grid, n_chunks, 1, s));
         }
         else if (i8) run(decode_mma_kernel<256, true, false, 1, DevDecSegs>);
         else run(decode_mma_kernel<256, false, false, 1, DevDecSegs>);

@@ -7,6 +7,7 @@
 #include "gqa_decode.cuh"
 #include "gqa_mma.cuh"
 
+#include "basalt/kernels/cuda_launch.hpp"
 #include "basalt/kernels/kv_cells.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
@@ -128,36 +129,50 @@ __device__ __forceinline__ void nv4_stage_plane(uint8_t (&dst)[CHUNK][kNv4Row], 
     }
 }
 
-// Pack the selected nibble (low when `sh == 0`, high when `sh == 4`) of bytes `a` (into low nibble) and `b` (into high nibble).
-__device__ __forceinline__ unsigned nv4_pack_nibble_pair(unsigned a, unsigned b, int sh, int lsh) {
-    return ((a >> sh) & 0x0Fu) | ((b << lsh) & 0xF0u);
+// Decode two E2M1 code bytes (each a pair of adjacent dims) scaled by their broadcast fp16x2 group scales.
+__device__ __forceinline__ void nv4_e2m1x2_pair_scale(unsigned b0_in, unsigned b1_in, unsigned sc0, unsigned sc1,
+                                                      unsigned& d0, unsigned& d1) {
+    asm("{\n"
+        ".reg .b8 a0, a1, a2, a3, c0, c1, c2, c3;\n"
+        ".reg .b32 t0, t1;\n"
+        "mov.b32 {a0, a1, a2, a3}, %2;\n"
+        "mov.b32 {c0, c1, c2, c3}, %3;\n"
+        "cvt.rn.f16x2.e2m1x2 t0, a0;\n"
+        "cvt.rn.f16x2.e2m1x2 t1, c0;\n"
+        "mul.rn.f16x2 %0, t0, %4;\n"
+        "mul.rn.f16x2 %1, t1, %5;\n"
+        "}\n"
+        : "=r"(d0), "=r"(d1)
+        : "r"(b0_in), "r"(b1_in), "r"(sc0), "r"(sc1));
 }
 
 // Decode one 64-dim block (8 tiles of 8 dims, 4 NVFP4 scale groups) of V for cells kk + {2c, 2c+1, 2c+8, 2c+9} and
-// accumulate P V into `acc[0..7]` on mma.m16n8k16.
+// accumulate P V into `acc[0..7]` on mma.m16n8k16. Even/odd `g` decode adjacent rows and exchange via XOR-4 shuffle +
+// byte_perm, halving V SMEM byte loads and scale conversions with zero bit-shift nibble packing.
 __device__ __forceinline__ void nv4_pv_block64(const uint8_t (&vr)[CHUNK][kNv4Row], int kk, int d_block64, int g, int c,
                                                unsigned a0, unsigned a1, unsigned a2, unsigned a3, float (*acc)[4]) {
-    const int r0 = kk + 2 * c, r1 = r0 + 1, r8 = r0 + 8, r9 = r0 + 9;
+    const int odd = g & 1, gp = g >> 1;
+    const int r0 = kk + 2 * c + odd, r8 = r0 + 8;
     const int sc_off = 128 + d_block64 * 4;
-    const uint32_t s0 = nv4_load_u32(&vr[r0][sc_off]);
-    const uint32_t s1 = nv4_load_u32(&vr[r1][sc_off]);
-    const uint32_t s8 = nv4_load_u32(&vr[r8][sc_off]);
-    const uint32_t s9 = nv4_load_u32(&vr[r9][sc_off]);
-    unsigned sc01[4], sc89[4];
-    e4m3x4_f16x2(__byte_perm(s0, s1, 0x5140u), sc01[0], sc01[1]);
-    e4m3x4_f16x2(__byte_perm(s0, s1, 0x7362u), sc01[2], sc01[3]);
-    e4m3x4_f16x2(__byte_perm(s8, s9, 0x5140u), sc89[0], sc89[1]);
-    e4m3x4_f16x2(__byte_perm(s8, s9, 0x7362u), sc89[2], sc89[3]);
-    const int sh = (g & 1) * 4;
-    const int lsh = 4 - sh;
-    const int c_base = d_block64 * 32 + (g >> 1);
+    uint32_t slo0, shi0, slo8, shi8;
+    e4m3x4_f16x2(nv4_load_u32(&vr[r0][sc_off]), slo0, shi0);
+    e4m3x4_f16x2(nv4_load_u32(&vr[r8][sc_off]), slo8, shi8);
+    const unsigned sc0[4] = {__byte_perm(slo0, slo0, 0x1010u), __byte_perm(slo0, slo0, 0x3232u),
+                             __byte_perm(shi0, shi0, 0x1010u), __byte_perm(shi0, shi0, 0x3232u)};
+    const unsigned sc8[4] = {__byte_perm(slo8, slo8, 0x1010u), __byte_perm(slo8, slo8, 0x3232u),
+                             __byte_perm(shi8, shi8, 0x1010u), __byte_perm(shi8, shi8, 0x3232u)};
+    // Even lanes take {local.lo, peer.lo}, odd lanes {peer.hi, local.hi}.
+    const unsigned pv_perm = odd ? 0x3276u : 0x5410u;
+    const int c_base = d_block64 * 32 + gp;
 #pragma unroll
     for (int n = 0; n < 8; ++n) {
         const int off = c_base + n * 4;
-        const unsigned cb0 = nv4_pack_nibble_pair(vr[r0][off], vr[r1][off], sh, lsh);
-        const unsigned cb1 = nv4_pack_nibble_pair(vr[r8][off], vr[r9][off], sh, lsh);
-        const unsigned b0 = nv4_e2m1x2_scale(cb0, sc01[n >> 1]);
-        const unsigned b1 = nv4_e2m1x2_scale(cb1, sc89[n >> 1]);
+        unsigned h0, h1;
+        nv4_e2m1x2_pair_scale(vr[r0][off], vr[r8][off], sc0[n >> 1], sc8[n >> 1], h0, h1);
+        const unsigned p0 = __shfl_xor_sync(0xffffffffu, h0, 4);
+        const unsigned p1 = __shfl_xor_sync(0xffffffffu, h1, 4);
+        const unsigned b0 = __byte_perm(h0, p0, pv_perm);
+        const unsigned b1 = __byte_perm(h1, p1, pv_perm);
         mma16816(acc[n], a0, a1, a2, a3, b0, b1);
     }
 }
@@ -577,6 +592,17 @@ void ensure_nv4_carveout(Kernel kernel, cudaStream_t s = nullptr) {
     } else {
         basalt::log::warn("basalt", "gqa decode nvfp4: carveout setup failed: %s", cudaGetErrorString(err));
     }
+}
+
+// Early PDL launch can concentrate a partial wave of long-lived scan CTAs on the first available SMs.
+// Estimate scan length from capacity so the decision is stable across graph replays.  Keep PDL for the merge.
+inline bool nv4_skip_pdl(dim3 grid, int n_chunks, int ntl, cudaStream_t s) {
+    if (n_chunks <= 4 * (int) grid.x) return false;
+    const int sms = cuda_launch::device_sms(s);
+    if (sms <= 0) return false;
+    const int64_t ctas = (int64_t) grid.x * grid.y * grid.z;
+    const int max_per_sm = (ntl == 1) ? 4 : 2;
+    return ctas < (int64_t) max_per_sm * sms;
 }
 
 }  // namespace
