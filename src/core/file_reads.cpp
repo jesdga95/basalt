@@ -14,7 +14,7 @@ namespace {
 
 constexpr uint32_t kPiece = 256u << 10;  // split even a single routed expert across the issuing threads
 constexpr int kDepth = 96;               // pieces in flight: dst-aligned pieces hold no staging buffer to wait behind
-constexpr int kPrefetchDepth = 8;        // lower in-flight depth for speculative prefetch so cancel aborts quickly without saturating NVMe
+constexpr int kPrefetchDepth = 4;        // lower unpromoted depth (1 MiB) to bound miss-tail waste; jumps to full depth on promote
 // Where a few large reads outrun many small ones: the staged piece and the pieces in flight, which bound the staging RAM,
 // and the most whole pages one read lands in place, a routed expert at once.
 constexpr uint32_t kLargePiece = 4u << 20;
@@ -82,7 +82,7 @@ void FileReads::start(const std::vector<Blob>& blobs) {
         ready_ = true;
         done_ = false;
         demand_pending_.store(true, std::memory_order_release);
-        if (prefetch_running_ && direct_open_) direct_.wake();
+        if ((prefetch_running_ || demand_running_) && direct_open_) direct_.wake();
     }
     cv_.notify_all();
     started_ = true;
@@ -109,6 +109,8 @@ uint64_t FileReads::start_prefetch(const std::vector<Blob>& blobs) {
         for (const Blob& b : item.blobs)
             if (b.state) b.state->store(State::Pending, std::memory_order_relaxed);
         prefetch_queue_.push_back(std::move(item));
+        prefetch_pending_.store(true, std::memory_order_release);
+        if ((demand_running_ || prefetch_running_) && direct_open_) direct_.wake();
     }
     cv_.notify_all();
     return gen;
@@ -139,6 +141,7 @@ void FileReads::cancel_prefetch() {
         for (const Blob& b : dropped.blobs)
             if (b.state) b.state->store(State::Failed, std::memory_order_release);
     }
+    prefetch_pending_.store(false, std::memory_order_release);
     if (prefetch_running_) {
         prefetch_cancel_all_.store(true, std::memory_order_release);
         if (direct_open_) direct_.wake();
@@ -228,6 +231,7 @@ bool FileReads::take_demand(std::vector<Blob>& out) {
     std::lock_guard<std::mutex> g(mu_);
     if (!ready_) return false;
     ready_ = false;
+    demand_running_ = true;
     demand_pending_.store(false, std::memory_order_release);
     out = std::move(batch_);
     return true;
@@ -238,6 +242,7 @@ void FileReads::finish_demand(bool ok) {
         std::lock_guard<std::mutex> g(mu_);
         ok_ = ok;
         done_ = true;
+        demand_running_ = false;
     }
     cv_.notify_all();
 }
@@ -247,25 +252,31 @@ void FileReads::run() {
     for (;;) {
         cv_.wait(lk, [&] { return quit_ || ready_ || !prefetch_queue_.empty(); });
         if (quit_) return;
+        if (direct_open_) {
+            lk.unlock();
+            read_direct_loop();
+            lk.lock();
+            continue;
+        }
         if (ready_) {
             ready_ = false;
+            demand_running_ = true;
             demand_pending_.store(false, std::memory_order_release);
-            const bool use_direct = direct_open_;
             std::vector<Blob> cur = std::move(batch_);
             lk.unlock();
-            const bool ok = use_direct ? read_direct(cur, false, 0) : read_buffered(cur, false, 0);
+            const bool ok = read_buffered(cur, false, 0);
             lk.lock();
             ok_ = ok;
             done_ = true;
+            demand_running_ = false;
             cv_.notify_all();
         } else if (!prefetch_queue_.empty()) {
             PrefetchItem item = std::move(prefetch_queue_.front());
             prefetch_queue_.pop_front();
+            prefetch_pending_.store(!prefetch_queue_.empty(), std::memory_order_release);
             prefetch_running_ = true;
-            const bool use_direct = direct_open_;
             lk.unlock();
-            if (use_direct) (void) read_direct(item.blobs, true, item.gen);
-            else (void) read_buffered(item.blobs, true, item.gen);
+            (void) read_buffered(item.blobs, true, item.gen);
             lk.lock();
             prefetch_running_ = false;
             if (prefetch_done_gen_.load(std::memory_order_relaxed) < item.gen)
@@ -319,18 +330,32 @@ bool FileReads::read_buffered(const std::vector<Blob>& blobs, bool speculative, 
 // whole pages between them land in place, in as few reads as they fit.
 // A blob is ready only if all its pieces land.
 // A piece the direct read fails goes through the file cache.
-bool FileReads::read_direct(const std::vector<Blob>& blobs, bool speculative, uint64_t prefetch_gen) {
+void FileReads::read_direct_loop() {
     struct Progress {
         size_t pending = 0;
         bool ok = true;
     };
+    const bool aligned = direct_.needs_alignment();
+
+    bool s_active = false;
+    uint64_t s_gen = 0;
+    std::vector<Blob> s_blobs;
+    std::vector<Progress> s_progress;
+    size_t s_next = 0;
+    int s_in_flight = 0;
+
+    bool d_active = false;
+    std::vector<Blob> d_blobs;
+    std::vector<Progress> d_progress;
+    size_t d_next = 0;
+    int d_in_flight = 0;
+    bool d_ok = true;
+
     const auto is_canceled = [&](size_t idx) {
-        if (!speculative) return false;
         if (prefetch_cancel_all_.load(std::memory_order_acquire)) return true;
-        const Blob& b = blobs[idx];
+        const Blob& b = s_blobs[idx];
         return b.cancel && b.cancel->load(std::memory_order_acquire);
     };
-    const bool aligned = direct_.needs_alignment();
     const auto enqueue_blobs = [&](const std::vector<Blob>& src, std::vector<Piece>& dst_pieces,
                                    std::vector<Progress>& dst_prog, bool is_spec) {
         dst_prog.assign(src.size(), Progress{});
@@ -357,27 +382,33 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs, bool speculative, ui
             }
         }
     };
-    std::vector<Progress> progress;
-    enqueue_blobs(blobs, pieces_, progress, speculative);
-    bool ok = true;
-    const auto landed = [&](const Piece& p, bool success) {
-        Progress& b = progress[p.blob];
+
+    const auto landed_spec = [&](const Piece& p, bool success) {
+        Progress& b = s_progress[p.blob];
         b.ok = b.ok && success;
-        ok = ok && success;
-        if (--b.pending == 0) complete(blobs[p.blob], b.ok);
+        if (--b.pending == 0) complete(s_blobs[p.blob], b.ok);
     };
-    const auto by_cache = [&](const Piece& p) {
-        if (is_canceled(p.blob)) { landed(p, false); return; }
-        landed(p, platform::pread_all(fd_, p.dst, p.copy, p.at + p.skip));
+    const auto by_cache_spec = [&](const Piece& p) {
+        if (is_canceled(p.blob)) { landed_spec(p, false); return; }
+        landed_spec(p, platform::pread_all(fd_, p.dst, p.copy, p.at + p.skip));
+    };
+    const auto finish_prefetch_if_done = [&]() {
+        if (s_active && s_in_flight == 0 && s_next >= pieces_.size()) {
+            const uint64_t done_gen = s_gen;
+            s_active = false;
+            s_gen = 0;
+            s_blobs.clear();
+            pieces_.clear();
+            {
+                std::lock_guard<std::mutex> g(mu_);
+                prefetch_running_ = false;
+                if (prefetch_done_gen_.load(std::memory_order_relaxed) < done_gen)
+                    prefetch_done_gen_.store(done_gen, std::memory_order_release);
+            }
+            cv_.notify_all();
+        }
     };
 
-    // Optional demand batch interleaved while a speculative prefetch batch is running.
-    bool d_active = false;
-    std::vector<Blob> d_blobs;
-    std::vector<Progress> d_progress;
-    size_t d_next = 0;
-    int d_in_flight = 0;
-    bool d_ok = true;
     const auto landed_demand = [&](const Piece& p, bool success) {
         Progress& b = d_progress[p.blob];
         b.ok = b.ok && success;
@@ -396,8 +427,9 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs, bool speculative, ui
             finish_demand(dok);
         }
     };
+
     const auto maybe_adopt_demand = [&]() {
-        if (!speculative || d_active) return;
+        if (d_active) return;
         if (!take_demand(d_blobs)) return;
         d_active = true;
         d_ok = true;
@@ -406,10 +438,33 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs, bool speculative, ui
         enqueue_blobs(d_blobs, demand_pieces_, d_progress, false);
         finish_demand_if_done();
     };
+    const auto maybe_adopt_prefetch = [&]() {
+        if (s_active) return;
+        if (d_active && d_next < demand_pieces_.size()) return;
+        if (demand_pending_.load(std::memory_order_acquire)) return;
+        if (!prefetch_pending_.load(std::memory_order_acquire)) return;
+        PrefetchItem item;
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            if (ready_ || prefetch_queue_.empty()) {
+                prefetch_pending_.store(!prefetch_queue_.empty(), std::memory_order_release);
+                return;
+            }
+            item = std::move(prefetch_queue_.front());
+            prefetch_queue_.pop_front();
+            prefetch_pending_.store(!prefetch_queue_.empty(), std::memory_order_release);
+            prefetch_running_ = true;
+        }
+        s_active = true;
+        s_gen = item.gen;
+        s_blobs = std::move(item.blobs);
+        s_next = 0;
+        s_in_flight = 0;
+        enqueue_blobs(s_blobs, pieces_, s_progress, true);
+        finish_prefetch_if_done();
+    };
 
     const size_t stage = stage_bytes(piece_);
-    size_t next = 0;
-    int in_flight = 0;
     int piece_of[kDepth] = {};   // of the first depth_ entries, as in the arrays below
     bool active[kDepth] = {};
     bool slot_is_demand[kDepth] = {};
@@ -418,17 +473,26 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs, bool speculative, ui
     int free_buf[kDepth];
     int available = depth_;
     for (int i = 0; i < depth_; ++i) free_buf[i] = i;
+
     const auto refill = [&]() {
-        maybe_adopt_demand();
-        const bool promoted = speculative && prefetch_gen > 0 &&
-                              prefetch_promoted_gen_.load(std::memory_order_acquire) >= prefetch_gen;
-        const int spec_cap = (!speculative || promoted) ? depth_ : std::min(depth_, kPrefetchDepth);
-        while (available > 0) {
+        for (;;) {
+            maybe_adopt_demand();
+            if (!d_active || d_next >= demand_pieces_.size()) maybe_adopt_prefetch();
+            // Always retire canceled unsubmitted speculative pieces promptly so cancel_prefetch() never stalls.
+            while (s_active && s_next < pieces_.size() && is_canceled(pieces_[s_next].blob))
+                landed_spec(pieces_[s_next++], false);
+            finish_prefetch_if_done();
+            if (!s_active && (!d_active || d_next >= demand_pieces_.size())) maybe_adopt_prefetch();
+
+            const bool promoted = s_active && s_gen > 0 &&
+                                  prefetch_promoted_gen_.load(std::memory_order_acquire) >= s_gen;
             const bool have_demand = d_active && d_next < demand_pieces_.size();
-            const bool allow_spec = !speculative || promoted || !d_active;
-            const bool have_primary = allow_spec && next < pieces_.size() &&
-                                      (in_flight + d_in_flight) < spec_cap;
-            if (!have_demand && !have_primary) break;
+            const bool new_demand = demand_pending_.load(std::memory_order_acquire);
+            const bool allow_spec = s_active && (promoted || (!have_demand && !new_demand));
+            const int spec_limit = promoted ? depth_ : std::min(depth_, kPrefetchDepth);
+            const int spec_room_max = allow_spec ? std::max(0, spec_limit - s_in_flight) : 0;
+            const bool have_spec = allow_spec && s_next < pieces_.size() && spec_room_max > 0;
+            if (available == 0 || (!have_demand && !have_spec)) break;
 
             platform::ReadRequest requests[kDepth];
             size_t batch_idx[kDepth];
@@ -444,26 +508,39 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs, bool speculative, ui
                 batch_dem[count] = true;
                 ++count;
             }
-            const int room_primary = std::min(available - (int) count,
-                                              spec_cap - (in_flight + d_in_flight + (int) count));
-            int p_added = 0;
-            while (allow_spec && p_added < room_primary && next < pieces_.size()) {
-                if (is_canceled(pieces_[next].blob)) {
-                    // Keep primary piece indices contiguous in a batch so partial submit_batch rewind never re-lands a skipped piece.
-                    if (p_added > 0) break;
-                    landed(pieces_[next++], false);
+            // If all demand pieces just entered this batch and no fresh demand arrived, opportunistically overlap spec tail.
+            if (!s_active && (!d_active || d_next >= demand_pieces_.size()) && !demand_pending_.load(std::memory_order_acquire))
+                maybe_adopt_prefetch();
+            const bool promoted_now = s_active && s_gen > 0 &&
+                                      prefetch_promoted_gen_.load(std::memory_order_acquire) >= s_gen;
+            const bool allow_spec_now = s_active && (promoted_now ||
+                                                     ((!d_active || d_next >= demand_pieces_.size()) &&
+                                                      !demand_pending_.load(std::memory_order_acquire)));
+            const int spec_cap_now = promoted_now ? depth_ : std::min(depth_, kPrefetchDepth);
+            const int room_spec = allow_spec_now
+                                      ? std::min(available - (int) count, std::max(0, spec_cap_now - s_in_flight))
+                                      : 0;
+            int s_added = 0;
+            while (allow_spec_now && s_added < room_spec && s_next < pieces_.size()) {
+                if (is_canceled(pieces_[s_next].blob)) {
+                    // Keep spec piece indices contiguous in a batch so partial submit_batch rewind never re-lands a skipped piece.
+                    if (s_added > 0) break;
+                    landed_spec(pieces_[s_next++], false);
                     continue;
                 }
                 const int buf = free_buf[available - 1 - (int) count];
-                const Piece& pc = pieces_[next];
+                const Piece& pc = pieces_[s_next];
                 uint8_t* into = pc.direct ? pc.dst : stage_ + (size_t) buf * stage;
                 requests[count] = {pc.at, into, pc.length, (uint64_t) buf};
-                batch_idx[count] = next++;
+                batch_idx[count] = s_next++;
                 batch_dem[count] = false;
                 ++count;
-                ++p_added;
+                ++s_added;
             }
-            if (count == 0) break;
+            if (count == 0) {
+                finish_prefetch_if_done();
+                break;
+            }
             const size_t queued = direct_.submit_batch(requests, count, err);
             for (size_t j = 0; j < queued; ++j) {
                 const int buf = free_buf[--available];
@@ -471,26 +548,35 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs, bool speculative, ui
                 slot_is_demand[buf] = batch_dem[j];
                 active[buf] = true;
                 if (batch_dem[j]) ++d_in_flight;
-                else ++in_flight;
+                else ++s_in_flight;
             }
             if (queued < count) {
-                size_t next_d = SIZE_MAX, next_p = SIZE_MAX;
+                size_t next_d = SIZE_MAX, next_s = SIZE_MAX;
                 for (size_t j = queued + 1; j < count; ++j) {
                     if (batch_dem[j] && next_d == SIZE_MAX) next_d = batch_idx[j];
-                    else if (!batch_dem[j] && next_p == SIZE_MAX) next_p = batch_idx[j];
+                    else if (!batch_dem[j] && next_s == SIZE_MAX) next_s = batch_idx[j];
                 }
                 if (next_d != SIZE_MAX) d_next = next_d;
-                if (next_p != SIZE_MAX) next = next_p;
+                if (next_s != SIZE_MAX) s_next = next_s;
                 if (batch_dem[queued]) by_cache_demand(demand_pieces_[batch_idx[queued]]);
-                else by_cache(pieces_[batch_idx[queued]]);
+                else by_cache_spec(pieces_[batch_idx[queued]]);
                 finish_demand_if_done();
+                finish_prefetch_if_done();
             }
         }
         finish_demand_if_done();
+        finish_prefetch_if_done();
     };
-    refill();
+
     platform::Completion done[kDepth];
-    while (in_flight > 0 || d_in_flight > 0) {
+    for (;;) {
+        refill();
+        if (d_in_flight == 0 && s_in_flight == 0) {
+            maybe_adopt_demand();
+            if (!d_active) maybe_adopt_prefetch();
+            if (!d_active && !s_active) break;
+            continue;
+        }
         const int n = direct_.wait(done, kDepth, -1);
         if (n <= 0) {
             {
@@ -504,15 +590,16 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs, bool speculative, ui
                         by_cache_demand(demand_pieces_[(size_t) piece_of[buf]]);
                         --d_in_flight;
                     } else {
-                        by_cache(pieces_[(size_t) piece_of[buf]]);
-                        --in_flight;
+                        by_cache_spec(pieces_[(size_t) piece_of[buf]]);
+                        --s_in_flight;
                     }
                     active[buf] = false;
                 }
             }
             while (d_active && d_next < demand_pieces_.size()) by_cache_demand(demand_pieces_[d_next++]);
             finish_demand_if_done();
-            while (next < pieces_.size()) by_cache(pieces_[next++]);
+            while (s_active && s_next < pieces_.size()) by_cache_spec(pieces_[s_next++]);
+            finish_prefetch_if_done();
             break;
         }
         for (int c = 0; c < n; ++c) {
@@ -524,25 +611,24 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs, bool speculative, ui
             const Piece& p = is_dem ? demand_pieces_[(size_t) piece_of[buf]] : pieces_[(size_t) piece_of[buf]];
             active[buf] = false;
             if (is_dem) --d_in_flight;
-            else --in_flight;
-            if (!is_dem && is_canceled(p.blob)) landed(p, false);
+            else --s_in_flight;
+            if (!is_dem && is_canceled(p.blob)) landed_spec(p, false);
             else if (done[c].ok && p.direct && done[c].bytes == p.length) {
                 if (is_dem) landed_demand(p, true);
-                else landed(p, true);
+                else landed_spec(p, true);
             } else if (done[c].ok && !p.direct && done[c].bytes >= p.skip + p.copy) {
                 std::memcpy(p.dst, stage_ + (size_t) buf * stage + p.skip, p.copy);
                 if (is_dem) landed_demand(p, true);
-                else landed(p, true);
+                else landed_spec(p, true);
             } else {
                 if (is_dem) by_cache_demand(p);
-                else by_cache(p);
+                else by_cache_spec(p);
             }
             free_buf[available++] = buf;
         }
         finish_demand_if_done();
-        refill();
+        finish_prefetch_if_done();
     }
-    return ok;
 }
 
 }  // namespace basalt::core

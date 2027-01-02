@@ -336,14 +336,13 @@ inline void route_tokens_with_lookahead(const DsModel& m, int il, int next_il, c
     } else {
         route_tokens(m, il, x, bias, T, ra, logits, ids, rw, st);
         kernels::RouterArgs ra_next = ra;
-        ra_next.k = k_ahead;
         ra_next.prior = 0.0f;
         ra_next.held = {};
         if (gate_next->type == 30)
             kernels::router_logits_bf16(x, (const uint16_t*) gate_next->ptr, T, ra_next, logits_ahead, st);
         else
             kernels::router_logits(x, (const float*) gate_next->ptr, T, ra_next, logits_ahead, st);
-        kernels::router_select(logits_ahead, bias_next, T, ra_next, ahead_ids, nullptr, st);
+        kernels::router_select_ahead(logits_ahead, bias_next, T, ra_next, k_ahead, ahead_ids, st);
     }
 }
 

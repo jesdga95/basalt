@@ -87,7 +87,7 @@ private:
         size_t blob = 0;
     };
     void run();
-    bool read_direct(const std::vector<Blob>& blobs, bool speculative, uint64_t prefetch_gen = 0);
+    void read_direct_loop();
     bool read_buffered(const std::vector<Blob>& blobs, bool speculative, uint64_t prefetch_gen = 0);
     bool take_demand(std::vector<Blob>& out);
     void finish_demand(bool ok);
@@ -115,7 +115,9 @@ private:
     std::atomic<uint64_t> prefetch_promoted_gen_{0};
     std::atomic<bool> prefetch_cancel_all_{false};
     std::atomic<bool> demand_pending_{false};
+    std::atomic<bool> prefetch_pending_{false};
     bool ready_ = false, done_ = true, ok_ = true, quit_ = false;
+    bool demand_running_ = false;
     bool prefetch_running_ = false;
     bool direct_open_ = false;
     bool started_ = false;        ///< caller side: a batch is out

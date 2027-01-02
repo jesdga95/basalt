@@ -190,6 +190,9 @@ void ExpertTier::begin_token(int n_tokens) {
     const int half_life = core::policy::look_half_life(s_.victim_half_life, homes_, frozen());
     if (!looks_.empty() && core::policy::crosses(token_, (uint64_t) n_tokens, (uint64_t) half_life))
         for (uint16_t& u : looks_) u >>= 1;
+    const uint64_t step = (uint64_t) std::max(n_tokens, 1);
+    if (ahead_throttled_mode_ && token_ >= ahead_next_probe_token_)
+        ahead_next_probe_token_ = token_ + step + 16;
     token_ += (uint64_t) n_tokens;
     claims_ = 0;
     claim_cap_ = s_.claims_per_row > 0 ? s_.claims_per_row * std::max(n_tokens, 1) : (int) kMaxPending;
@@ -199,6 +202,10 @@ void ExpertTier::begin_token(int n_tokens) {
 
 void ExpertTier::forget_use() {
     cancel_ahead();
+    ahead_ema_hit_ = 1.0f;
+    ahead_ema_obs_ = 0;
+    ahead_throttled_mode_ = false;
+    ahead_next_probe_token_ = 0;
     prompt_hits_.clear();
     prompt_until_.clear();
     std::fill(looks_.begin(), looks_.end(), (uint16_t) 0);

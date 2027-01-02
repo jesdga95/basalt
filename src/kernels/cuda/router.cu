@@ -116,7 +116,7 @@ router_logits_kernel(const float* __restrict__ x, const W* __restrict__ gate, in
 // Fused dual-router logits: blocks [0, n_expert) compute layer L's logits (bit-exact to router_logits_kernel),
 // blocks [n_expert, 2 * n_expert) compute layer L+1's speculative lookahead logits from the same input x.
 template <typename W, int NV = 0>
-__global__ void __launch_bounds__(kLogitThreads)
+__global__ void __launch_bounds__(kLogitThreads, 2)
 router_logits_dual_kernel(const float* __restrict__ x, const W* __restrict__ gate, const W* __restrict__ gate_next,
                           int n_embd, int n_expert, int n_tokens,
                           float* __restrict__ logits, float* __restrict__ logits_next) {
@@ -124,9 +124,10 @@ router_logits_dual_kernel(const float* __restrict__ x, const W* __restrict__ gat
     const bool is_next = (int) blockIdx.x >= n_expert;
     const int row = is_next ? (int) blockIdx.x - n_expert : (int) blockIdx.x;
     const int t0 = (int) blockIdx.y * kMaxTok;
+    const int embd = NV ? NV * 4 * kLogitThreads : n_embd;
     const W* g = is_next ? gate_next : gate;
     float* out = is_next ? logits_next : logits;
-    router_logits_row<W, NV>(g + (size_t) row * n_embd, x + (size_t) t0 * n_embd, n_embd, min(kMaxTok, n_tokens - t0),
+    router_logits_row<W, NV>(g + (size_t) row * embd, x + (size_t) t0 * embd, embd, min(kMaxTok, n_tokens - t0),
                              out + (size_t) t0 * n_expert, n_expert, row, red);
 }
 
@@ -634,8 +635,8 @@ void router_logits_impl(const float* x, const W* gate, int n_tokens, const Route
 }
 
 template <bool kPrior>
-__global__ void router_select_dual_kernel(const float* __restrict__ logits, const float* __restrict__ bias,
-                                          const float* __restrict__ logits_next, const float* __restrict__ bias_next,
+__global__ void router_select_dual_kernel(const float* logits, const float* __restrict__ bias,
+                                          const float* logits_next, const float* __restrict__ bias_next,
                                           int n_tokens, int n_expert, int k, int k_ahead, float scale, int gate,
                                           int32_t* __restrict__ ids, float* __restrict__ weights,
                                           int32_t* __restrict__ ahead_ids, ResidentTabs held, float prior) {
@@ -651,6 +652,17 @@ __global__ void router_select_dual_kernel(const float* __restrict__ logits, cons
         router_select_token<false, false, true>(logits_next + (size_t) t * n_expert, bias_next, n_expert, k, scale, gate,
                                                 ahead_ids + (size_t) t * k_ahead, nullptr, sh, ResidentTabs{}, 0.f, k_ahead);
     }
+}
+
+__global__ void router_select_ahead_kernel(const float* logits_next, const float* __restrict__ bias_next,
+                                           int n_expert, int k, int k_ahead, float scale, int gate,
+                                           int32_t* __restrict__ ahead_ids) {
+    pdl_wait();
+    pdl_launch_dependents();
+    __shared__ SelectScratch sh;
+    const int t = (int) blockIdx.x;
+    router_select_token<false, false, true>(logits_next + (size_t) t * n_expert, bias_next, n_expert, k, scale, gate,
+                                            ahead_ids + (size_t) t * k_ahead, nullptr, sh, ResidentTabs{}, 0.f, k_ahead);
 }
 
 template <typename W>
@@ -808,6 +820,18 @@ void router_select(const float* logits, const float* bias, int n_tokens, const R
     else
         launch_pdl(router_select_kernel<false>, dim3(n_tokens), dim3(n_thread), 0, st, logits, bias, a.n_expert, a.k, a.weight_scale,
                    (int) a.gate, ids, weights, a.held, 0.0f);
+    if (!stream) cudaStreamSynchronize(nullptr);
+}
+
+void router_select_ahead(const float* logits_ahead, const float* bias_next, int n_tokens,
+                         const RouterArgs& a, int k_ahead, int32_t* ahead_ids, void* stream) {
+    if (n_tokens <= 0) return;
+    if (a.n_expert < 1 || a.n_expert > kMaxExpert || a.k < 1 || a.k > 16 || a.k > a.n_expert ||
+        k_ahead < 1 || k_ahead > a.k)
+        basalt::throw_invalid("router_select_ahead: unsupported geometry");
+    const int n_thread = (a.n_expert + 31) & ~31;
+    launch_pdl(router_select_ahead_kernel, dim3(n_tokens), dim3(n_thread), 0, (cudaStream_t) stream,
+               logits_ahead, bias_next, a.n_expert, a.k, k_ahead, a.weight_scale, (int) a.gate, ahead_ids);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 

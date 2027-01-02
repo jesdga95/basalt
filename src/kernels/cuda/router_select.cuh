@@ -96,7 +96,39 @@ __device__ void router_select_token(const float* __restrict__ logits, const floa
         }
         return;
     }
+    __shared__ float a_sum[kMaxExpert / 32];
+    __shared__ float a_sq[kMaxExpert / 32];
+    __shared__ int a_cnt[kMaxExpert / 32];
+    const bool fin = kAheadMeanGate && (e < n_expert) && isfinite(b);
+    if constexpr (kAheadMeanGate) {
+        float vs = fin ? b : 0.f;
+        int vc = fin ? 1 : 0;
+#pragma unroll
+        for (int o = 16; o; o >>= 1) {
+            vs += __shfl_xor_sync(0xffffffffu, vs, o);
+            vc += __shfl_xor_sync(0xffffffffu, vc, o);
+        }
+        if (lane == 0) {
+            a_sum[warp] = vs;
+            a_cnt[warp] = vc;
+        }
+    }
     __syncthreads();
+    int tot_cnt = 0;
+    float mu = 0.f;
+    if constexpr (kAheadMeanGate) {
+        float tot_sum = 0.f;
+        for (int w = 0; w < nw; ++w) {
+            tot_sum += a_sum[w];
+            tot_cnt += a_cnt[w];
+        }
+        mu = tot_cnt > 0 ? tot_sum / (float) tot_cnt : 0.f;
+        const float d = fin ? (b - mu) : 0.f;
+        float vq = d * d;
+#pragma unroll
+        for (int o = 16; o; o >>= 1) vq += __shfl_xor_sync(0xffffffffu, vq, o);
+        if (lane == 0) a_sq[warp] = vq;
+    }
     int my_rank = k;
     if (cand) {
         int rank = 0;
@@ -114,15 +146,23 @@ __device__ void router_select_token(const float* __restrict__ logits, const floa
     __syncthreads();
     if constexpr (kAheadMeanGate) {
         if (my_rank < k_emit) {
+            float tot_sq = 0.f;
+            for (int w = 0; w < nw; ++w) tot_sq += a_sq[w];
+            const float sigma = tot_cnt >= 2 ? sqrtf(tot_sq / (float) tot_cnt) : 0.f;
             bool keep = false;
             if (k == 1) {
-                keep = isfinite(sh.sel[0]);
+                keep = isfinite(sh.sel[0]) &&
+                       (n_expert == 1 || (tot_cnt >= 2 && sigma > 0.f && (sh.sel[0] - mu) >= kRouterAheadSpanSigma * sigma));
             } else {
                 const float b_hi = sh.sel[0], b_lo = sh.sel[k - 1];
-                if (isfinite(b_hi) && isfinite(b_lo) && b_hi > b_lo) {
-                    float sum = 0.f;
-                    for (int r = 0; r < k; ++r) sum += sh.sel[r] - b_lo;
-                    keep = (sh.sel[my_rank] - b_lo) * (float) k >= sum;
+                if (isfinite(b_hi) && isfinite(b_lo) && b_hi > b_lo && tot_cnt >= 2 && sigma > 0.f) {
+                    const float span = b_hi - b_lo;
+                    if (span >= kRouterAheadSpanSigma * sigma) {
+                        float sum = 0.f;
+                        for (int r = 0; r < k; ++r) sum += sh.sel[r] - b_lo;
+                        const float margin = sh.sel[my_rank] - b_lo;
+                        keep = (margin * (float) k >= sum) && (margin >= kRouterAheadMarginSigma * sigma);
+                    }
                 }
             }
             ids[my_rank] = keep ? e : -1;

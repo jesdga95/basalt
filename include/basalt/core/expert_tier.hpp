@@ -398,6 +398,7 @@ public:
     int64_t ahead_issued() const { return ahead_issued_; }
     int64_t ahead_hits() const { return ahead_hits_; }
     int64_t ahead_inflight_hits() const { return ahead_inflight_hits_; }
+    int64_t ahead_throttled() const { return ahead_throttled_; }
     /// True when every expert of every layer in this tier currently resides on the main card.
     bool all_on_main() const;
     /// The experts only the file holds.

@@ -247,27 +247,48 @@ bool test_lookahead_mean_gate() {
     auto host_ahead = [](const float* logits, const float* bias, const RouterArgs& a, int k_ahead) {
         const int n = a.n_expert;
         std::vector<float> b(n);
+        double sum_all = 0.0;
+        int cnt = 0;
         for (int e = 0; e < n; ++e) {
             const float s = (a.gate == RouterGate::SqrtSoftplus)
                                 ? std::sqrt(logits[e] > 20.f ? logits[e] : std::log1p(std::exp(logits[e])))
                                 : (a.gate == RouterGate::Sigmoid ? 1.f / (1.f + std::exp(-logits[e])) : logits[e]);
             const float v = bias ? s + bias[e] : s;
             b[e] = std::isnan(v) ? -INFINITY : v;
+            if (std::isfinite(b[e])) {
+                sum_all += (double) b[e];
+                ++cnt;
+            }
         }
+        const float mu = cnt > 0 ? (float) (sum_all / (double) cnt) : 0.f;
+        double sum_sq = 0.0;
+        for (int e = 0; e < n; ++e)
+            if (std::isfinite(b[e])) {
+                const float d = b[e] - mu;
+                sum_sq += (double) (d * d);
+            }
+        const float sigma = cnt >= 2 ? std::sqrt((float) (sum_sq / (double) cnt)) : 0.f;
         std::vector<int> idx(n);
         std::iota(idx.begin(), idx.end(), 0);
         std::stable_sort(idx.begin(), idx.end(), [&](int x, int y) { return b[x] > b[y]; });
         std::vector<int32_t> out(k_ahead, -1);
         if (a.k == 1) {
-            if (std::isfinite(b[idx[0]])) out[0] = idx[0];
+            if (std::isfinite(b[idx[0]]) &&
+                (n == 1 || (cnt >= 2 && sigma > 0.f && (b[idx[0]] - mu) >= kRouterAheadSpanSigma * sigma)))
+                out[0] = idx[0];
             return out;
         }
         const float b_hi = b[idx[0]], b_lo = b[idx[a.k - 1]];
-        if (std::isfinite(b_hi) && std::isfinite(b_lo) && b_hi > b_lo) {
-            float sum = 0.f;
-            for (int r = 0; r < a.k; ++r) sum += b[idx[r]] - b_lo;
-            for (int r = 0; r < k_ahead; ++r)
-                if ((b[idx[r]] - b_lo) * (float) a.k >= sum) out[r] = idx[r];
+        if (std::isfinite(b_hi) && std::isfinite(b_lo) && b_hi > b_lo && cnt >= 2 && sigma > 0.f) {
+            const float span = b_hi - b_lo;
+            if (span >= kRouterAheadSpanSigma * sigma) {
+                float sum = 0.f;
+                for (int r = 0; r < a.k; ++r) sum += b[idx[r]] - b_lo;
+                for (int r = 0; r < k_ahead; ++r) {
+                    const float margin = b[idx[r]] - b_lo;
+                    if (margin * (float) a.k >= sum && margin >= kRouterAheadMarginSigma * sigma) out[r] = idx[r];
+                }
+            }
         }
         return out;
     };
@@ -300,7 +321,7 @@ bool test_lookahead_mean_gate() {
         };
         const std::vector<float> x(D, 1.f), g0((size_t) NE * D, 0.f);
         Dev<float> dx(x), dg0(g0), dl(NE), dla(NE), dw(K);
-        Dev<int32_t> di(K), dia(KA);
+        Dev<int32_t> di(K), dia(KA), dia_sep(KA);
         for (const auto& c : cases) {
             std::vector<float> bnext(NE, c.name[0] == 'a' ? NAN : (c.name[0] == 'f' ? 3.f : -10.f));
             for (int r = 0; r < K; ++r) bnext[7 + r * 3] = c.top[r];
@@ -308,6 +329,12 @@ bool test_lookahead_mean_gate() {
             router_with_lookahead(dx.p, dg0.p, nullptr, dg0.p, db.p, 1, a, KA, dl.p, dla.p, di.p, dia.p, dw.p, nullptr);
             if (cudaGetLastError() != cudaSuccess) return false;
             const auto got = dia.down(KA);
+            // Also verify standalone router_select_ahead (used by mixed BF16/FP32 fallback) matches bit-for-bit.
+            router_select_ahead(dla.p, db.p, 1, a, KA, dia_sep.p, nullptr);
+            if (cudaGetLastError() != cudaSuccess || dia_sep.down(KA) != got) {
+                std::printf("router_select_ahead mismatch on %s\n", c.name);
+                return false;
+            }
             int kept = 0;
             for (int r = 0; r < KA; ++r) {
                 if (got[r] >= 0) ++kept;
@@ -326,6 +353,22 @@ bool test_lookahead_mean_gate() {
                 router_with_lookahead(dx.p, dg0.p, nullptr, dg0.p, dba.p, 1, a, KA, dl.p, dla.p, di.p, dia.p, dw.p, nullptr);
                 if (cudaGetLastError() != cudaSuccess || dia.down(KA) != got) {
                     std::printf("lookahead_mean_gate affine invariance failed on %s\n", c.name);
+                    return false;
+                }
+            }
+        }
+        // Low-span / uncertain token: top-k tightly bunched relative to full-layer sigma must emit 0.
+        {
+            std::vector<float> bflat(NE);
+            for (int e = 0; e < NE; ++e) bflat[e] = -2.0f + 4.0f * (float) e / (float) NE;
+            for (int r = 0; r < K; ++r) bflat[r] = 2.50f - 0.03f * (float) r;
+            Dev<float> db(bflat);
+            router_with_lookahead(dx.p, dg0.p, nullptr, dg0.p, db.p, 1, a, KA, dl.p, dla.p, di.p, dia.p, dw.p, nullptr);
+            if (cudaGetLastError() != cudaSuccess) return false;
+            const auto got = dia.down(KA);
+            for (int r = 0; r < KA; ++r) {
+                if (got[r] != -1) {
+                    std::printf("lookahead_mean_gate low-span emitted r=%d id=%d\n", r, got[r]);
                     return false;
                 }
             }
@@ -370,6 +413,12 @@ bool test_lookahead_mean_gate() {
                     }
                     const auto la = dla.down((size_t) T * ne);
                     const auto ag = dia.down((size_t) T * KA);
+                    Dev<int32_t> dia_sep((size_t) T * KA);
+                    router_select_ahead(dla.p, dbn.p, T, a, KA, dia_sep.p, nullptr);
+                    if (cudaGetLastError() != cudaSuccess || dia_sep.down((size_t) T * KA) != ag) {
+                        std::printf("router_select_ahead BF16 parity mismatch ne=%d nd=%d T=%d\n", ne, nd, T);
+                        return false;
+                    }
                     for (int t = 0; t < T; ++t) {
                         const auto want = host_ahead(la.data() + (size_t) t * ne, bn.data(), a, KA);
                         for (int r = 0; r < KA; ++r)
@@ -401,6 +450,12 @@ bool test_lookahead_mean_gate() {
                     }
                     const auto la = dla.down((size_t) T * ne);
                     const auto ag = dia.down((size_t) T * KA);
+                    Dev<int32_t> dia_sep((size_t) T * KA);
+                    router_select_ahead(dla.p, dbn.p, T, a, KA, dia_sep.p, nullptr);
+                    if (cudaGetLastError() != cudaSuccess || dia_sep.down((size_t) T * KA) != ag) {
+                        std::printf("router_select_ahead BF16 parity mismatch ne=%d nd=%d T=%d\n", ne, nd, T);
+                        return false;
+                    }
                     for (int t = 0; t < T; ++t) {
                         const auto want = host_ahead(la.data() + (size_t) t * ne, bn.data(), a, KA);
                         for (int r = 0; r < KA; ++r)

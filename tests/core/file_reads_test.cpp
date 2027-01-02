@@ -564,6 +564,40 @@ int main() {
             CHECK(std::memcmp(mpbuf[2].data(), adata.data() + (2u << 20), mpbuf[2].size()) == 0);
             CHECK(std::memcmp(md.data(), adata.data() + 4096, md.size()) == 0);
         }
+
+        // 8. Tail-drain overlap: demand batch followed immediately by speculative prefetch (both direct and buffered),
+        //    plus a second demand batch arriving while speculative prefetch is still draining, and cancel mid-tail.
+        for (const FileCache cache : {FileCache::Bypass, FileCache::Use}) {
+            FileReads tr;
+            CHECK(tr.open(apath, afd, err, cache));
+            FileReads::ReadState dst_a[2]{}, dst_b{}, pst_t[3]{};
+            std::atomic<bool> tcancel[3]{};
+            std::vector<uint8_t> da0(1u << 20, 0), da1(1u << 20, 0), db0(512u << 10, 0);
+            std::vector<uint8_t> tp[3];
+            std::vector<FileReads::Blob> tpblobs;
+            for (int i = 0; i < 3; ++i) {
+                tp[i].assign(1u << 20, 0);
+                tpblobs.push_back({(uint64_t) (i + 2) * (1u << 20), tp[i].size(), tp[i].data(), &pst_t[i], &tcancel[i]});
+            }
+            tr.start({{0, da0.size(), da0.data(), &dst_a[0]}, {1u << 20, da1.size(), da1.data(), &dst_a[1]}});
+            const uint64_t tg = tr.start_prefetch(tpblobs);
+            CHECK(tg > 0);
+            CHECK(tr.wait(err));
+            CHECK(dst_a[0].load() == FileReads::State::Ready && dst_a[1].load() == FileReads::State::Ready);
+            CHECK(std::memcmp(da0.data(), adata.data(), da0.size()) == 0);
+            CHECK(std::memcmp(da1.data(), adata.data() + (1u << 20), da1.size()) == 0);
+            // Second demand batch arrives while tail-overlapped prefetch may still be draining.
+            tcancel[1].store(true, std::memory_order_release);
+            tr.promote_prefetch(tg);
+            tr.start({{8192, db0.size(), db0.data(), &dst_b}});
+            CHECK(tr.wait(err));
+            tr.wait_prefetch(tg);
+            CHECK(dst_b.load() == FileReads::State::Ready);
+            CHECK(std::memcmp(db0.data(), adata.data() + 8192, db0.size()) == 0);
+            CHECK(pst_t[0].load() == FileReads::State::Ready && pst_t[2].load() == FileReads::State::Ready);
+            CHECK(std::memcmp(tp[0].data(), adata.data() + (2u << 20), tp[0].size()) == 0);
+            CHECK(std::memcmp(tp[2].data(), adata.data() + (4u << 20), tp[2].size()) == 0);
+        }
     }
 
     basalt::platform::close_fd(afd);
