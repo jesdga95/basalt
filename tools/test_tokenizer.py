@@ -199,6 +199,44 @@ class PieceMemo(unittest.TestCase):
         memo.encode("short")
         self.assertTrue(memo._piece_ids)
 
+    def test_keep_only_reusable_prefix_of_a_long_last_turn(self):
+        memo, fresh = make(*self.data), make(*self.data)
+        fresh.KEPT_MIN = 1 << 60
+        head = "<|im_start|>" + "shared prefix " * 180 + "<|im_end|>"
+        for suffix in ("x", "y", "x"):
+            text = head + "a" * 80 + suffix * 10000
+            plain = [(len(head) + 60, len(head) + 100)]
+            cuts = [len(head) + 30]
+            self.assertEqual(memo.encode(text, True, plain, cuts), fresh.encode(text, True, plain, cuts))
+            kept, _, spans, boundaries, marks, ids = memo._kept[0]
+            self.assertEqual(kept, text[:len(head) + memo._longest_special])
+            self.assertEqual((spans, boundaries), ([], []))
+            self.assertEqual(marks[-1], (len(head), len(ids)))
+            self.assertEqual(memo._resume(text, memo._special_re, plain, cuts)[0], ids)
+        self.assertEqual(len(memo._kept), 1)
+
+    def test_edits_before_a_capped_mark_recheck_spans_and_cuts(self):
+        memo, fresh = make(*self.data), make(*self.data)
+        memo.KEPT_MARKS, fresh.KEPT_MIN = 4, 1 << 60
+        turn = "hello world " * 50 + "<|im_end|>"
+        text = turn * 20
+        edge = 4 * len(turn)
+        for pos in (edge + 1, edge - 10, 5, edge):
+            plain = [(pos, pos + 2), (edge + 3000, edge + 3001)]
+            cuts = [pos + 1, edge + 2000]
+            self.assertEqual(memo.encode(text, True, plain, cuts), fresh.encode(text, True, plain, cuts))
+            kept, _, spans, boundaries, marks, ids = memo._kept[0]
+            end, count = marks[-1]
+            self.assertEqual((len(kept), len(ids)), (end + memo._longest_special, count))
+            self.assertEqual(spans, [(a, b) for a, b in plain if a < end])
+            self.assertEqual(boundaries, [c for c in cuts if c < end])
+
+    def test_piece_memo_keeps_immutable_ids(self):
+        memo = make(*self.data)
+        memo.encode("hello world")
+        self.assertTrue(memo._piece_ids)
+        self.assertTrue(all(isinstance(v, tuple) for v in memo._piece_ids.values()))
+
     def test_cached_lists_not_aliased(self):
         memo = make(*self.data)
         a = memo.encode("hello world")
