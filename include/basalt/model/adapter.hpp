@@ -469,6 +469,8 @@ public:
     virtual int64_t prompt_fold_read_limit() const { return INT64_MAX; }
     /// With prompt folding on: true when a slot's forced prompt rows ask for no head (their picks are never used).
     virtual bool prompt_fold_headless() const { return false; }
+    /// With prompt folding on: whether positions [at, at + rows) may fold into decode windows without changing arithmetic.
+    virtual bool prompt_fold_at(int64_t at, int64_t rows) const { (void) at; (void) rows; return true; }
     /// Rows the first decode window of a request may hold when it reads a prompt's tail (the rows past a turn checkpoint).
     /// A session returning more than 1 reads `history` and draws by window row, also when only next_token is asked.
     virtual int first_window_rows() const { return 1; }
@@ -507,6 +509,10 @@ public:
     /// session that makes its drafts in turn may stop before the first draft `need` rules out (when set): no window
     /// would verify it, so only its time is at stake.
     virtual Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need);
+    /// Whether the drafts returned by the last draft_end() were drawn from a proposal distribution
+    /// (so verification may keep row 0 by the p/q check instead of drawing directly from the target).
+    /// std::nullopt means unknown; callers keep the conservative lookup guard when sampling.
+    virtual std::optional<bool> last_drafts_drawn() const { return std::nullopt; }
     /// Rows row0..row0+n of the last decoded window: picks[t]'s log probability and the row's `top` likeliest tokens,
     /// kernels::kLogprobStride floats a row to the host `out` (basalt/kernels/logprobs.hpp).
     virtual Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out);

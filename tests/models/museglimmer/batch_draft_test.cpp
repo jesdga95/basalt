@@ -102,6 +102,8 @@ int main(int argc, char** argv) {
         {954, 7963, 323, 11698, 373}, {954, 7963, 323, 6996, 373, 310}, {26, 589, 3168, 373}, {702, 1574, 954, 6996, 323, 290, 6996}};
     std::vector<model::ModelSession*> s;
     for (auto& p : started.sessions) s.push_back(p.get());
+    check((s[0]->idle_copy_limit() == 0) == tensor && (s[0]->prompt_fold_window() == 1) == tensor,
+          "an idle slot's end is copied and a short prompt folds into the windows, except in tensor mode");
     int32_t next[2 * kSlots] = {};
     int64_t pos[2 * kSlots] = {};
     for (int i = 0; i < 2 * kSlots; ++i) {

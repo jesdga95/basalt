@@ -175,7 +175,7 @@ public:
     ConversationCache(size_t budget, size_t slots, bool value_eviction = false)
         : budget_(budget), slots_(slots), value_eviction_(value_eviction) {}
     bool enabled() const { return budget_ != 0 && slots_ != 0; }
-    size_t bytes() const { return bytes_ + reuse_.bytes(); }
+    size_t bytes() const { return bytes_ + retained_bytes_; }
     std::shared_ptr<std::atomic<size_t>> prefault_counter();
     size_t prefault_bytes() const;
     size_t prefault_room() const;
@@ -231,11 +231,13 @@ public:
     /// The image parks either way, only slower to bring back; without this count the difference is invisible.
     size_t lock_skipped_bytes() const { return skipped_; }
 
-    // Retain restored K/V (including later split stages) for this session without evicting parked conversations.
+    // Retain restored K/V (including later split stages) for `owner` without evicting parked conversations.
+    // Multiple sessions retain independently; pressure drops the oldest retained set first.
     void retain(std::vector<ConversationKv>&& kv, int64_t tokens,
                 std::vector<std::vector<ConversationKv>>&& stage_kv = {}, const void* owner = nullptr);
-    // Also limits what `owner` still shares with the parked image it was restored from (lend).
     void limit_reuse(int64_t first_dirty, const void* owner = nullptr);
+    /// Drop every session's optional retained K/V buffers (e.g. under host RAM pressure before spilling to disk).
+    void drop_retained();
     /// `owner` was restored from `image`, which goes back to the cache for other requests: until limit_reuse says
     /// otherwise, the session's cells and the image's K/V are the same bytes.
     void lend(SavedConversation& image, const void* owner);
@@ -244,11 +246,12 @@ public:
     /// image may still serve another conversation.
     bool reclaim_loan(const void* owner, const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
                       const std::vector<ConversationCheckpoint>& checkpoints, uint64_t adapter);
-    // Buffers retained for another session are dropped, never passed to this session's capture.
-    void drop_reuse_unless(const void* owner);
     ConversationKvReuse take_reuse(const void* owner = nullptr);
     const ConversationKvReuse* peek_reuse(const void* owner) const;
-    size_t retained_bytes() const { return reuse_.bytes(); }
+    size_t retained_bytes() const { return retained_bytes_; }
+    /// Exact bytes of oldest retained K/V that make_room(incoming, held) drops before evicting parked entries,
+    /// or SIZE_MAX when `incoming` cannot fit without evicting parked entries or exceeding budget.
+    size_t retained_dropped_for(size_t incoming, size_t held = 0) const;
     bool can_fit(size_t incoming, size_t held = 0) const;
 
     template<class Token>
@@ -393,7 +396,7 @@ private:
                            const std::vector<ConversationImageKey>& images,
                            const std::vector<ConversationCheckpoint>& checkpoints, uint64_t adapter);
     /// All budgeted and idle-slot parks, plus retained K/V admitted into the remaining space.
-    size_t accounted_bytes() const { return bytes_ + reuse_.bytes(); }
+    size_t accounted_bytes() const { return bytes_ + retained_bytes_; }
     std::shared_ptr<std::atomic<size_t>> prefault_reserved_;
     /// Every K/V range of an image, segment by segment: the buffers a restore copies back into the device.
     template <class Fn>
@@ -410,8 +413,13 @@ private:
     }
     /// Page-lock an image's K/V up to `cap_of_()`, or unlock its previously locked ranges. Returns this park's LockFigures.
     LockFigures lock_image(const SavedConversation& e, bool on);
-    // A retained set destroyed instead of handed back to a session.
-    void drop_reuse() { freed_ += reuse_.bytes(); reuse_ = {}; }
+    struct RetainedReuse {
+        const void* owner = nullptr;
+        ConversationKvReuse reuse;
+        size_t bytes = 0;
+    };
+    void drop_oldest_retained();
+    void drop_retained_owner(const void* owner);
     void drop_image(SavedConversation& gone, size_t recycle_limit, bool replace_pool = true);
     // Remove an entry's accounting and unlock its ranges on any kind of departure.
     void forget(const SavedConversation& e);
@@ -436,8 +444,8 @@ private:
     bool spill_ = false;
     std::vector<SavedConversation> spilled_;
     ConversationSegmentPool segment_pool_;
-    ConversationKvReuse reuse_;
-    const void* reuse_owner_ = nullptr;
+    std::deque<RetainedReuse> retained_;   // oldest first; one entry per session owner
+    size_t retained_bytes_ = 0;
     struct Loan {
         uint64_t image = 0;            // SavedConversation::loan
         int64_t unchanged_tokens = 0;  // the session has rewritten its cells from here on

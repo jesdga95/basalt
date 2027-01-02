@@ -74,6 +74,14 @@ bool SessionRuntime::capture(basalt::core::SavedConversation& image, const std::
     return true;
 }
 
+// The tier must hold the whole image, but host RAM only pays for growth beyond the buffers already here.
+// Shedding may drop retained K/V between attempts, so check this session's credit again on each retry.
+size_t SessionRuntime::park_capture_need(size_t peak, size_t warm_credit) {
+    const auto* reuse = conversations->peek_reuse(&session());
+    const size_t credit = reuse ? reuse->bytes() : warm_credit;
+    return peak - std::min(peak, credit) + park_prefault_inflight_bytes();
+}
+
 bool SessionRuntime::slot_park_fits(size_t bytes, std::vector<ConvCheckpoint>& cks, bool merge_solo, size_t warm_credit,
                                     std::optional<size_t>* tier_charge) {
     if (tier_charge) tier_charge->reset();
@@ -357,7 +365,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     const size_t fresh_cells = session().cells_capture_bytes(positions, nullptr);
     size_t cell_peak = session().cells_capture_bytes(positions, conversations->peek_reuse(&session()));
     if (cell_peak == SIZE_MAX) {
-        conversations->limit_reuse(0);
+        conversations->limit_reuse(0, &session());
         cell_peak = fresh_cells;
     }
     const size_t base = session().running_bytes() + cell_peak +
@@ -375,7 +383,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     if (const auto* reuse = conversations->peek_reuse(&session())) {
         const size_t new_ram = allocation - std::min(allocation, reuse->bytes());
         if ((ram_on && !conversations->keeps_reuse(estimate, held, warm_credit)) || !capture_admit(new_ram, floor)) {
-            conversations->limit_reuse(0);
+            conversations->limit_reuse(0, &session());
             release_park_heap();
             const size_t extra = cell_peak > fresh_cells ? cell_peak - fresh_cells : 0;
             cell_peak = fresh_cells;
@@ -475,15 +483,11 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     }
     if (!to_disk && !ram_room) return true;
     // Try the RAM tier after dropping its optional reserve, then the disk tier's guard floor.
-    auto capture_need = [&]() {
-        const size_t credit = warm_credit + reuse_credit();
-        return allocation - std::min(allocation, credit) + park_prefault_inflight_bytes();
-    };
-    if (!capture_admit(capture_need(), to_disk ? guard : floor)) {
+    if (!capture_admit(park_capture_need(allocation, warm_credit), to_disk ? guard : floor)) {
         shed_park_pool();
         warm_credit = 0;
     }
-    const size_t need = capture_need();
+    const size_t need = park_capture_need(allocation, warm_credit);
     // RAM short for the RAM tier: the disk tier takes it, its image held only until the writer has it (pool_park)
     if (!to_disk && disk_wants && !capture_admit(need, floor) && disk.fits(estimate, disk_queue_cap()) &&
         disk.takes(estimate, disk_queue_cap()) && capture_admit(need, guard))
