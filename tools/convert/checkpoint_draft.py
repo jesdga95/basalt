@@ -9,7 +9,7 @@ import re
 import numpy as np
 
 import model_sections as S
-from checkpoint_file import E2M1, E4M3, Checkpoint, _round_bf16, bounded_imap, fp8_block_dequant
+from checkpoint_file import E2M1, E4M3, VALUES_PER_JOB, Checkpoint, _round_bf16, bounded_imap, fp8_block_dequant
 
 
 class _PleView:
@@ -168,6 +168,16 @@ def _ple_nvfp4_job(args):
 
 
 # ------------------------------------------------------------------ the drafter (MTP layer) from the checkpoint
+def _bf16_finite(u16: np.ndarray) -> bool:
+    """Check the BF16 exponent in bounded chunks without widening the matrix to float32."""
+    flat = u16.reshape(-1)
+    exponent = np.uint16(0x7F80)
+    for start in range(0, flat.size, VALUES_PER_JOB):
+        if (flat[start:start + VALUES_PER_JOB] & exponent).max() == exponent:
+            return False
+    return True
+
+
 class CheckpointMtp:
     """The draft layer's sections (`mtp/dense`, its index, `mtp/experts`) from the checkpoint's own `mtp.*` tensors, in the
     layout model_sections.Mtp writes from a fetched directory: every tensor but the experts by name, each at a multiple of
@@ -224,7 +234,7 @@ class CheckpointMtp:
         p, off, dt, shape, nb = self.ck.t[name]
         if dt == "BF16":
             out = np.fromfile(p, dtype="<u2", count=nb // 2, offset=off).reshape(shape)
-            if not np.isfinite(S._bf16_to_f32(out)).all():
+            if not _bf16_finite(out):
                 raise S.ConvertError(f"{name} has a non-finite value")
             return out
         base = name[:-len(".weight")] if name.endswith(".weight") else name
@@ -232,21 +242,16 @@ class CheckpointMtp:
             sc = np.asarray(self.ck.values(base + ".weight_scale_inv"), np.float32)
             codes = np.fromfile(p, dtype=np.uint8, count=nb, offset=off).reshape(shape)
             x = fp8_block_dequant(codes, sc, np.arange(shape[0]), shape[1])
-            if not np.isfinite(x).all():
-                raise S.ConvertError(f"{name} has a non-finite value")
-            out = _round_bf16(x)
-            if not np.isfinite(S._bf16_to_f32(out)).all():
-                raise S.ConvertError(f"{name} overflows BF16")
-            return out
-        if dt == "F32":
+        elif dt == "F32":
             x = np.fromfile(p, dtype="<f4", count=nb // 4, offset=off).reshape(shape)
-            if not np.isfinite(x).all():
-                raise S.ConvertError(f"{name} has a non-finite value")
-            out = _round_bf16(x)
-            if not np.isfinite(S._bf16_to_f32(out)).all():
-                raise S.ConvertError(f"{name} overflows BF16")
-            return out
-        raise S.ConvertError(f"{name} is {dt}; the drafter's tensors are read from BF16, F32 or block FP8")
+        else:
+            raise S.ConvertError(f"{name} is {dt}; the drafter's tensors are read from BF16, F32 or block FP8")
+        if not np.isfinite(x).all():
+            raise S.ConvertError(f"{name} has a non-finite value")
+        out = _round_bf16(x)
+        if not _bf16_finite(out):
+            raise S.ConvertError(f"{name} overflows BF16")
+        return out
 
     @staticmethod
     def dense_name(name: str) -> str:
@@ -267,13 +272,13 @@ class CheckpointMtp:
             else:
                 u16 = u16.reshape(u16.shape[0], -1)
                 rows, cols = u16.shape
-                f = S._bf16_to_f32(u16)
-                if not np.isfinite(f).all():
+                if not _bf16_finite(u16):
                     raise S.ConvertError(f"{name} has a non-finite value")
                 if short in S.MTP_Q8:
-                    raw, kind = S.q8_0(f), "q8_0"
+                    raw, kind = S.q8_0(S._bf16_to_f32(u16)), "q8_0"
                 else:
                     raw, kind = u16.tobytes(), "bf16"
+            del u16
             pad = (-off) % 256
             if pad:
                 yield b"\0" * pad
@@ -281,6 +286,7 @@ class CheckpointMtp:
             yield raw
             self.dense_lines.append(f"{short} {kind} {rows} {cols} {off} {len(raw)}")
             off += len(raw)
+            del raw
         self.dense_bytes = off
 
     def dense_index(self) -> bytes:
