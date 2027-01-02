@@ -242,7 +242,7 @@ void Verifier::size_window(int64_t n_vocab, const ModelGeometry& g, int64_t max_
 
 // On one card dm_init builds the tail even when every expert starts resident. Uniform NVFP4 never needs
 // the peer-coverage fallback, so after a loan every row still writes directly into parts_ (record_moe).
-static bool device_window(const ModelGeometry& g, int64_t k, int rows) {
+bool Verifier::device_window(const ModelGeometry& g, int64_t k, int rows) {
     using namespace basalt::kernels;
     if (basalt::models::qwen4exp::shape_index() != basalt::models::qwen4exp::kA3bShape ||
         rows < 2 || rows > kVerifyDmMaxRows || k <= 0 || k > kDmCap / rows || diagnostics().zero_doorbell)

@@ -16,7 +16,7 @@ using basalt::model::Status;
 
 // ---- the cells and the running state
 
-Result Session::kv_back(int64_t positions) { return e_.slot_kv_back(b_, positions); }
+Result Session::kv_back(int64_t positions) { return e_.slot_kv_back(b_, positions, true); }
 
 void Session::kv_trim(int64_t positions) {
     if (positions == 0) {

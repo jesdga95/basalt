@@ -320,7 +320,7 @@ class Parse(unittest.TestCase):
         call = ('<atem:function_calls>\n<atem:invoke name="get_weather">\n'
                 '<atem:parameter name="city">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls>' + EOT)
         for opener, kind, body in ((" to=commentary", "content", "Checking."), (" to=self", "reasoning", "Plan.")):
-            for sep in (" ", ""):
+            for sep in ((" ", "", START + ROLE + " ") if kind == "reasoning" else (" ", "")):
                 reply = opener + MESSAGE + body + sep + "to=get_weather" + MESSAGE + call
                 for chunk in (None, 1, 3, 7):
                     self.assertEqual(
@@ -329,11 +329,60 @@ class Parse(unittest.TestCase):
                         (opener, sep, chunk),
                     )
 
+    def test_explicit_tool_header_whitespace_at_every_split(self):
+        call = ('<atem:function_calls>\n<atem:invoke name="get_weather">\n'
+                '<atem:parameter name="city">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls>')
+        for gap in (" ", "  ", "\n\t  "):
+            reply = written(" to=self" + MESSAGE + "Plan." + START + ROLE + gap + "to=get_weather" + MESSAGE + call + EOT)
+            for cut in range(len(reply) + 1):
+                p = GlimmerParser(True, WEATHER)
+                events = p.feed(reply[:cut]) + p.feed(reply[cut:]) + p.finish()
+                self.assertEqual([e for e in merged(events) if e[0] != "args"],
+                                 [("reasoning", "Plan."), ("call", "get_weather", {"city": "Paris"})], (gap, cut))
+
+    def test_explicit_tool_prefix_lookback_is_bounded(self):
+        from serve.models.museglimmer import _BARE_HEADER_MAX
+
+        role, head = M_START + ROLE, "to=get_weather"
+        room = _BARE_HEADER_MAX - len(role + head)
+        for gap in (room, room + 1):
+            prefix = role + " " * gap
+            reply = " to=self" + M_MESSAGE + prefix + head + M_MESSAGE
+            p = GlimmerParser(True, WEATHER)
+            events = []
+            for ch in reply:
+                events.extend(p.feed(ch))
+                self.assertLessEqual(len(p.buf), _BARE_HEADER_MAX)
+            expected = [] if gap == room else [("reasoning", START + ROLE + " " * room)]
+            self.assertEqual(merged(events), expected)
+            self.assertEqual(merged(GlimmerParser(True, WEATHER).feed(reply)), expected)
+            self.assertEqual(p.state, "call")
+
+    def test_recap_cannot_interrupt_thinking_with_an_unselected_tool(self):
+        parser = GlimmerParser(True, WEATHER + [{"name": "other"}])
+        parser.forced_tool = "other"
+        body = "Think. to=get_weather" + MESSAGE + "Recap."
+        events = parser.feed(written(" to=self" + MESSAGE + body + EOT))
+        self.assertEqual(merged(events + parser.finish()), [("reasoning", body)])
+
+    def test_recap_stays_in_thought_until_message_end(self):
+        for prefix in ("\n\nassistant", "<assistant", "Think.", "Ask the assistant",
+                       START + "user" + MESSAGE + "Turn." + START + "assistant"):
+            body = prefix + " to=user" + MESSAGE + "Recap. to=commentary" + MESSAGE + "Still thinking."
+            for tools in (None, WEATHER):
+                for chunk in (None, *range(1, len(body) + 1)):
+                    reply = " to=self" + MESSAGE + body
+                    self.assertEqual(merged(parse(reply + EOT, chunk, tools)), [("reasoning", body)])
+                    for start in ("", START + "assistant"):
+                        answer = EOM + start + " to=user" + MESSAGE + "Done." + EOT
+                        self.assertEqual(merged(parse(reply + answer, chunk, tools)),
+                                         [("reasoning", body), ("content", "Done.")])
+
     def test_bare_header_switches_text_and_reasoning_recipients(self):
         reply = (" to=self" + MESSAGE + "Think."
-                 + " to=commentary" + MESSAGE + "Working."
+                 + EOM + " to=commentary" + MESSAGE + "Working."
                  + "to=self" + MESSAGE + "More."
-                 + " to=user" + MESSAGE + "Done." + EOT)
+                 + EOM + " to=user" + MESSAGE + "Done." + EOT)
         for chunk in (None, 1, 3, 7):
             self.assertEqual(
                 merged(parse(reply, chunk)),
@@ -374,9 +423,9 @@ class Parse(unittest.TestCase):
         reply = (" to=commentary" + MESSAGE + "Checking."
                  + " to=get_weather constrain=json" + MESSAGE + call
                  + " to=self constrain=json" + MESSAGE + "Think."
-                 + " to=commentary constrain=json" + MESSAGE + "Almost."
+                 + EOM + " to=commentary constrain=json" + MESSAGE + "Almost."
                  + " to=self constrain=json" + MESSAGE + "Again."
-                 + " to=user constrain=json" + MESSAGE + "Done." + EOT)
+                 + EOM + " to=user constrain=json" + MESSAGE + "Done." + EOT)
         for chunk in (None, 1, 3, 7):
             self.assertEqual(
                 [x for x in merged(parse(reply, chunk, WEATHER)) if x[0] != "args"],
@@ -477,35 +526,35 @@ class Parse(unittest.TestCase):
     def test_bare_header_length_limit_matches_full_and_streaming(self):
         from serve.models.museglimmer import _BARE_HEADER_MAX
 
-        prefix = "to=user constrain="
+        prefix = "to=self constrain="
         exact_n = _BARE_HEADER_MAX - len(prefix) - len(MESSAGE)
         # Exact limit (with and without leading space): recognized identically whole and chunked.
         for lead in ("", " "):
-            reply = " to=self" + MESSAGE + "plan." + lead + prefix + "a" * exact_n + MESSAGE + "answer" + EOT
+            reply = " to=user" + MESSAGE + "plan." + lead + prefix + "a" * exact_n + MESSAGE + "answer" + EOT
             for chunk in (None, 1, 3, 7):
                 self.assertEqual(
                     merged(parse(reply, chunk, WEATHER)),
-                    [("reasoning", "plan."), ("content", "answer")],
+                    [("content", "plan."), ("reasoning", "answer")],
                     (lead, chunk),
                 )
-        # One character past limit (with and without leading space): stays reasoning identically whole and chunked.
+        # One character past limit stays in the original message.
         for lead in ("", " "):
             over = lead + prefix + "a" * (exact_n + 1) + MESSAGE + "answer"
-            reply = " to=self" + MESSAGE + "plan." + over + EOT
+            reply = " to=user" + MESSAGE + "plan." + over + EOT
             for chunk in (None, 1, 3, 7):
                 self.assertEqual(
                     merged(parse(reply, chunk, WEATHER)),
-                    [("reasoning", "plan." + over)],
+                    [("content", "plan." + over)],
                     (lead, chunk),
                 )
         # Review counterexample: 500-char constrain value exceeds the 512-char core cap in both modes.
-        review_reply = " to=self" + MESSAGE + "plan. to=user constrain=" + "a" * 500 + MESSAGE + "answer" + EOT
-        self.assertEqual(merged(parse(review_reply, 1, WEATHER)), merged(parse(review_reply, None, WEATHER)))
+        over = "plan. to=self constrain=" + "a" * 500 + MESSAGE + "answer"
         # An overlong false bare header does not mask a valid short bare header after it.
-        after = " to=a-" + "b" * 500 + "-to=user" + MESSAGE + "ok"
-        reply_after = " to=self" + MESSAGE + "plan." + after + EOT
+        before = "plan. to=a-" + "b" * 500 + "-"
         for chunk in (None, 1, 3, 7):
-            self.assertEqual(merged(parse(reply_after, chunk, WEATHER)), merged(parse(reply_after, None, WEATHER)), chunk)
+            self.assertEqual(merged(parse(" to=user" + MESSAGE + over + EOT, chunk, WEATHER)), [("content", over)])
+            reply = " to=user" + MESSAGE + before + "to=self" + MESSAGE + "ok" + EOT
+            self.assertEqual(merged(parse(reply, chunk, WEATHER)), [("content", before), ("reasoning", "ok")])
         # The streaming holdback buffer stays strictly bounded at _BARE_HEADER_MAX.
         p = GlimmerParser(True, WEATHER)
         for ch in " to=self" + M_MESSAGE + "plan. to=user constrain=" + "a" * 2000:
