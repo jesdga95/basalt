@@ -882,4 +882,102 @@ static void test_failed_read_names_error() {
     f.close();
 }
 
+#if defined(__linux__)
+/// Synthetic sysfs tree covering physical NVMe, partitioned disks, unencrypted md raid0/raid1/linear (whole and
+/// partitioned, including partition slaves), and rejections (parity raid5, dm-crypt, md over dm, virtual, empty, loop).
+static void test_sysfs_direct_physical_block() {
+    namespace fs = std::filesystem;
+    const fs::path root = fs::path(temp_path() + ".sysfs");
+    struct Cleanup { fs::path p; ~Cleanup() { std::error_code ec; fs::remove_all(p, ec); } } cleanup{root};
+    const auto write_text = [](const fs::path& p, const char* s) {
+        fs::create_directories(p.parent_path());
+        std::ofstream f(p);
+        f << s;
+        check((bool) f, "write fake sysfs file");
+    };
+    const fs::path blk = root / "block";
+    fs::create_directories(blk);
+    const auto link_dev = [&](const char* dev_id, const char* rel_target) {
+        fs::create_directories((blk / rel_target).lexically_normal());
+        fs::create_symlink(rel_target, blk / dev_id);
+    };
+
+    // Physical NVMe drives and a partition on nvme0n1
+    link_dev("259:0", "../devices/pci0000:00/nvme0n1");
+    write_text(root / "devices/pci0000:00/nvme0n1/dev", "259:0\n");
+    link_dev("259:1", "../devices/pci0000:00/nvme1n1");
+    write_text(root / "devices/pci0000:00/nvme1n1/dev", "259:1\n");
+    link_dev("259:2", "../devices/pci0000:00/nvme0n1/nvme0n1p1");
+    write_text(root / "devices/pci0000:00/nvme0n1/nvme0n1p1/partition", "1\n");
+
+    // Unencrypted md raid0 over 2 physical NVMe drives + partition md0p1
+    link_dev("9:0", "../devices/virtual/block/md0");
+    write_text(root / "devices/virtual/block/md0/dev", "9:0\n");
+    write_text(root / "devices/virtual/block/md0/md/level", "raid0\n");
+    write_text(root / "devices/virtual/block/md0/slaves/nvme0n1/dev", "259:0\n");
+    write_text(root / "devices/virtual/block/md0/slaves/nvme1n1/dev", "259:1\n");
+    link_dev("259:10", "../devices/virtual/block/md0/md0p1");
+    write_text(root / "devices/virtual/block/md0/md0p1/partition", "1\n");
+
+    // Unencrypted md raid1 over a disk partition (nvme0n1p1) and linear over physical drive
+    link_dev("9:1", "../devices/virtual/block/md1");
+    write_text(root / "devices/virtual/block/md1/md/level", "raid1\n");
+    write_text(root / "devices/virtual/block/md1/slaves/nvme0n1p1/dev", "259:2\n");
+    link_dev("9:2", "../devices/virtual/block/md2");
+    write_text(root / "devices/virtual/block/md2/md/level", "linear\n");
+    write_text(root / "devices/virtual/block/md2/slaves/nvme0n1/dev", "259:0\n");
+
+    // Rejections: parity raid5, dm-crypt, md raid0 over dm, virtual loop, empty md slaves, self-loop md
+    link_dev("9:5", "../devices/virtual/block/md5");
+    write_text(root / "devices/virtual/block/md5/md/level", "raid5\n");
+    write_text(root / "devices/virtual/block/md5/slaves/nvme0n1/dev", "259:0\n");
+
+    link_dev("253:0", "../devices/virtual/block/dm-0");
+    fs::create_directories(root / "devices/virtual/block/dm-0/dm");
+
+    link_dev("9:6", "../devices/virtual/block/md6");
+    write_text(root / "devices/virtual/block/md6/md/level", "raid0\n");
+    write_text(root / "devices/virtual/block/md6/slaves/dm-0/dev", "253:0\n");
+
+    link_dev("7:0", "../devices/virtual/block/loop0");
+
+    link_dev("9:7", "../devices/virtual/block/md7");
+    write_text(root / "devices/virtual/block/md7/md/level", "raid0\n");
+    fs::create_directories(root / "devices/virtual/block/md7/slaves");
+
+    link_dev("9:8", "../devices/virtual/block/md8");
+    write_text(root / "devices/virtual/block/md8/md/level", "raid0\n");
+    write_text(root / "devices/virtual/block/md8/slaves/md8/dev", "9:8\n");
+
+    const std::string sroot = blk.string();
+    using basalt::platform::detail::is_direct_physical_block_in;
+    check(is_direct_physical_block_in(259, 0, sroot.c_str()), "physical nvme must qualify");
+    check(is_direct_physical_block_in(259, 2, sroot.c_str()), "physical nvme partition must qualify");
+    check(is_direct_physical_block_in(9, 0, sroot.c_str()), "unencrypted md raid0 over physical nvme must qualify");
+    check(is_direct_physical_block_in(259, 10, sroot.c_str()), "partition on unencrypted md raid0 must qualify");
+    check(is_direct_physical_block_in(9, 1, sroot.c_str()), "unencrypted md raid1 over partition slave must qualify");
+    check(is_direct_physical_block_in(9, 2, sroot.c_str()), "unencrypted md linear over physical nvme must qualify");
+    check(!is_direct_physical_block_in(9, 5, sroot.c_str()), "parity md raid5 must be rejected");
+    check(!is_direct_physical_block_in(253, 0, sroot.c_str()), "dm device must be rejected");
+    check(!is_direct_physical_block_in(9, 6, sroot.c_str()), "md over dm slave must be rejected");
+    check(!is_direct_physical_block_in(7, 0, sroot.c_str()), "virtual loop device must be rejected");
+    check(!is_direct_physical_block_in(9, 7, sroot.c_str()), "md with empty slaves must be rejected");
+    check(!is_direct_physical_block_in(9, 8, sroot.c_str()), "cyclic md slave graph must be rejected");
+    check(!is_direct_physical_block_in(999, 999, sroot.c_str()), "missing sysfs entry must be rejected");
+    constexpr auto direct = ReadScheduling::InlineOnPhysical;
+    check(is_direct_physical_block_in(259, 0, sroot.c_str(), direct), "inline policy must keep physical NVMe");
+    check(is_direct_physical_block_in(259, 2, sroot.c_str(), direct), "inline policy must keep physical partitions");
+    check(!is_direct_physical_block_in(9, 0, sroot.c_str(), direct), "inline policy must keep shards on md");
+    check(!is_direct_physical_block_in(259, 10, sroot.c_str(), direct), "inline policy must keep shards on md partitions");
+
+    // Every member must resolve, even when other drives in the array qualify.
+    const fs::path member = root / "devices/virtual/block/md0/slaves/extra";
+    fs::create_directories(member);
+    check(!is_direct_physical_block_in(9, 0, sroot.c_str()), "md with an incomplete slave entry must be rejected");
+    write_text(member / "dev", "253:0\n");
+    check(!is_direct_physical_block_in(9, 0, sroot.c_str()), "md with mixed physical and dm slaves must be rejected");
+    std::cout << "direct_file_async: passed Linux sysfs direct-physical block classification (19 cases)\n";
+}
+#endif
+
 #include "direct_file_async_main.inc"

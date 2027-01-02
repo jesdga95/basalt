@@ -158,16 +158,29 @@ void dsa_indexer_topk_merge(const float* iq, const float* iweights, const uint8_
     cudaStream_t st = (cudaStream_t) stream;
     if (idx_dim == 128 && idx_heads <= 64) {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
-        const int n_ty = (n_tokens + kIdxTcTok - 1) / kIdxTcTok;
-        const int xblocks = n_ty <= 1 ? 140 : n_ty <= 4 ? 70 : 32;
-        if (fp8) {
-            bk::launch_pdl(dsa_indexer_score_tc128_kernel<true>, dim3(xblocks, n_ty), dim3(kIdxTcThreads), 0, st,
-                           iq, iweights, idx_k_cache, pos, n_tokens, idx_heads, top_k, win_size, scores_buf,
-                           scores_stride);
+        if (n_tokens == 1) {
+            const int xblocks = 140;
+            if (fp8) {
+                bk::launch_pdl(dsa_indexer_score_tc128_kernel<true, true>, dim3(xblocks, 1), dim3(kIdxTcThreads), 0, st,
+                               iq, iweights, idx_k_cache, pos, n_tokens, idx_heads, top_k, win_size, scores_buf,
+                               scores_stride);
+            } else {
+                bk::launch_pdl(dsa_indexer_score_tc128_kernel<false, true>, dim3(xblocks, 1), dim3(kIdxTcThreads), 0, st,
+                               iq, iweights, idx_k_cache, pos, n_tokens, idx_heads, top_k, win_size, scores_buf,
+                               scores_stride);
+            }
         } else {
-            bk::launch_pdl(dsa_indexer_score_tc128_kernel<false>, dim3(xblocks, n_ty), dim3(kIdxTcThreads), 0, st,
-                           iq, iweights, idx_k_cache, pos, n_tokens, idx_heads, top_k, win_size, scores_buf,
-                           scores_stride);
+            const int n_ty = (n_tokens + kIdxTcTok - 1) / kIdxTcTok;
+            const int xblocks = n_ty <= 1 ? 140 : n_ty <= 4 ? 70 : 32;
+            if (fp8) {
+                bk::launch_pdl(dsa_indexer_score_tc128_kernel<true, false>, dim3(xblocks, n_ty), dim3(kIdxTcThreads), 0,
+                               st, iq, iweights, idx_k_cache, pos, n_tokens, idx_heads, top_k, win_size, scores_buf,
+                               scores_stride);
+            } else {
+                bk::launch_pdl(dsa_indexer_score_tc128_kernel<false, false>, dim3(xblocks, n_ty), dim3(kIdxTcThreads), 0,
+                               st, iq, iweights, idx_k_cache, pos, n_tokens, idx_heads, top_k, win_size, scores_buf,
+                               scores_stride);
+            }
         }
 #else
         const int xblocks = n_tokens <= 2 ? 128 : 64;

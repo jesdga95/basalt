@@ -150,19 +150,35 @@ void KernelOps::adapt(int il, std::initializer_list<std::pair<At, float*>> to, c
     const adapter::Bank& bank = *m_.adapters();
     std::vector<adapter::Step> steps;
     for (const auto& [at, y] : to) steps.push_back({place_of(il, at), y, bank.places().list[(size_t) place_of(il, at)].out});
-    const int streams = to.begin()->first == At::Stream ? kHcMult : 1;
+    const bool is_stream = to.begin()->first == At::Stream;
+    const int streams = is_stream ? kHcMult : 1;
     adapter::window(bank, dev_, steps, x, adapter::Num::F32, adapter::Num::F32, rows * streams, sc_->ad_rows, sc_->ad_z[region], stream, streams);
+    if (is_stream) {
+        std::vector<adapter::Step> joint;
+        for (const auto& [at, y] : to)
+            joint.push_back({place_of(il, At::StreamJoint), y, bank.places().list[(size_t) place_of(il, At::StreamJoint)].out});
+        adapter::window(bank, dev_, joint, x, adapter::Num::F32, adapter::Num::F32, rows, sc_->ad_rows, sc_->ad_z[region], stream, 1);
+    }
 }
 
 void KernelOps::adapt_chunk(int il, At at, const float* x, float* y, int64_t rows, void* stream) {
     if (!adapts_chunk(il, at)) return;
-    const adapter::Place& p = m_.adapters()->places().list[(size_t) place_of(il, at)];
-    if (at == At::Stream) rows *= kHcMult;
     const int64_t most = batch_ ? kAttnBatchRows : m_.batch_rows();
-    for (int64_t t = 0; t < rows; t += most) {
-        const adapter::Step s{place_of(il, at), y + t * p.out, p.out};
-        adapter::chunk(*m_.adapters(), dev_, adapter_, {&s, 1}, x + t * p.in, adapter::Num::F32, adapter::Num::F32, std::min(most, rows - t),
-                       batch_ ? batch_->adapter_scratch() : sc_->ad_z[2], stream);
+    const auto run_place = [&](At place_at, int64_t n_rows) {
+        const int place = place_of(il, place_at);
+        if (m_.adapters()->host(place, adapter_) == nullptr) return;
+        const adapter::Place& p = m_.adapters()->places().list[(size_t) place];
+        for (int64_t t = 0; t < n_rows; t += most) {
+            const adapter::Step s{place, y + t * p.out, p.out};
+            adapter::chunk(*m_.adapters(), dev_, adapter_, {&s, 1}, x + t * p.in, adapter::Num::F32, adapter::Num::F32,
+                           std::min(most, n_rows - t), batch_ ? batch_->adapter_scratch() : sc_->ad_z[2], stream);
+        }
+    };
+    if (at == At::Stream) {
+        run_place(At::Stream, rows * kHcMult);
+        run_place(At::StreamJoint, rows);
+    } else {
+        run_place(at, rows);
     }
 }
 

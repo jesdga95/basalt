@@ -568,6 +568,7 @@ bool FileExpertSource::plan_cache_complement(
                 read_bytes += it.bytes;
                 load_plan.add(it);
             }
+        if (allocation.allocation_pinned()) load_plan.committed_host_bytes += read_bytes;
     }
     pending_complement_ = PendingComplement{0, false, note, pin_t0, alloc_s, read_bytes, lend, n_slots,
                                             lend_from_slot, additional_gpu_pairs.size(), arena != nullptr && pin,
