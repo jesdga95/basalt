@@ -43,6 +43,7 @@ public:
     struct Config {
         int dev0 = 0;
         int dev1 = 1;
+        std::vector<int> peer_devs;
         int n_layers = 0;        ///< 28 (no MTP) or 29 (with MTP as last layer)
         int n_moe = 0;           ///< 28 main routed layers
         int n_expert = 512;
@@ -92,6 +93,10 @@ public:
 
     /// Prefill helpers: current residency & RAM blob views.
     const uint8_t* resident_dev(int rank, int l, int e) const;
+    const std::vector<int>& peer_devs() const;
+    int peer_card_index(int l) const;
+    const uint8_t* peer_resident_dev(int l, int e) const;
+    const uint8_t* peer_resident_dev(int ci, int l, int e) const;
     const uint8_t* host_blob(int l, int e) const;
     bool host_pinned(int l, int e) const;
 

@@ -1,11 +1,13 @@
 #pragma once
 
+#include "prompt_tp2_peer.hpp"
 #include "prompt_tp2_helpers.hpp"
 
 namespace basalt::models::mistral5 {
 
 struct TpPrompt {
     tp_pf::TpRankPf rk[2];
+    tp_pf::TpPeerPrompt peer_pf;
     int32_t* io_h = nullptr;    // portable pinned [2 * kMaxChunk + kMaxPass * 2 * verify_rows]
     int32_t* mtp_io_h = nullptr;
     std::vector<int> pass_rows;

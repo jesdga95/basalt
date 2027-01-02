@@ -75,7 +75,7 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
                 else if (ex->resident_dev(1, l, e)) ++c1;
             }
             for (int e = 0; e < NE; ++e) {
-                if (ex->resident_dev(0, l, e) || ex->resident_dev(1, l, e)) continue;
+                if (ex->resident_dev(0, l, e) || ex->resident_dev(1, l, e) || ex->peer_resident_dev(l, e)) continue;
                 if (c0 <= c1) { ++c0; ++st0; }
                 else          { ++c1; ++st1; }
             }
@@ -232,6 +232,7 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
         dn[r].assign((size_t) NL * NE, nullptr);
         mask[r].assign((size_t) NL * NE, 0);
     }
+    const bool use_peer_pf = tp_->peer_pf.begin(rows_);
     for (int l = 0; l < NL; ++l) {
         int c0 = 0, c1 = 0, k0 = 0, k1 = 0;
         const uint64_t bb = m_.pack().experts[(size_t) l].blob_bytes;
@@ -254,6 +255,7 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
         // Pass 2: balance remaining RAM experts across R0 and R1 (exact 256/256 total when both <= 256 resident).
         for (int e = 0; e < NE; ++e) {
             if (ex->resident_dev(0, l, e) || ex->resident_dev(1, l, e)) continue;
+            if (use_peer_pf && ex->peer_resident_dev(l, e)) continue;
             const int r = (c0 <= c1) ? 0 : 1;
             int& kr = (r == 0) ? k0 : k1;
             if (r == 0) ++c0; else ++c1;
@@ -301,6 +303,7 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
 bool TpPromptPath::end(std::string& err) {
     if (!began_) return true;
     began_ = false;
+    tp_->peer_pf.end();
     TpWorker& worker = m_.tp_worker();
     auto cleanup = [&](int r) {
         cudaStreamSynchronize(m_.stream(r));
