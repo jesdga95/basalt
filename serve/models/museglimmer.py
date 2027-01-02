@@ -87,6 +87,16 @@ def _is_word(ch: str) -> bool:
     return ch.isascii() and (ch.isalnum() or ch == "_")
 
 
+def _tool_prefix(buf: str, head: int, end: int) -> int:
+    """Include the explicit role and its whitespace if the whole pending header fits the lookback."""
+    at = buf.rfind(M_START, max(0, end - _BARE_HEADER_MAX), head)
+    if at >= 0:
+        prefix = buf[at:head]
+        if prefix.rstrip() == M_START + ROLE or (head == end and (M_START + ROLE).startswith(prefix)):
+            return at
+    return head
+
+
 def _find_bare_header(buf: str, after: int, tools_only: dict | set[str] | None) -> int:
     """Start index of the earliest bare header at/after `after` whose `to=...<|message|>` core is at most
     `_BARE_HEADER_MAX` characters (matching `_bare_tail`'s incremental lookback contract), or -1."""
@@ -99,7 +109,7 @@ def _find_bare_header(buf: str, after: int, tools_only: dict | set[str] | None) 
         # Count the spelled-out marker even though the detokenizer sends it as one character.
         core_len = h.end() - h.start() + len(MESSAGE) - 1 - (1 if buf[h.start()].isspace() else 0)
         if core_len <= _BARE_HEADER_MAX:
-            return h.start()
+            return _tool_prefix(buf, h.start(), h.end() - 1) if tools_only is not None else h.start()
         pos = h.start() + 1
     return -1
 
@@ -406,8 +416,6 @@ class GlimmerParser:
         if tools_only is not None and self.forced_tool is not None:
             tools_only = tools_only.keys() & {self.forced_tool}
         if after >= 0 and (h := _find_bare_header(self.buf, after, tools_only)) >= 0:
-            if tools_only is not None and self.buf.endswith(M_START + ROLE, 0, h):
-                h -= len(M_START + ROLE)
             ends.append((h, -1))       # a bare header: the message ends here, the header stays for _header
         if not ends:
             return -1, 0
@@ -428,10 +436,7 @@ class GlimmerParser:
         keep = _bare_tail(self.buf, self._prev_word)
         if self.recipient == "self" and self.tools:
             # Hold a possible role prefix until we know whether the recipient is a tool.
-            end = len(self.buf) - keep
-            at = self.buf.rfind(M_START, max(0, end - len(M_START + ROLE)), end)
-            if at >= 0 and (M_START + ROLE).startswith(self.buf[at:end]):
-                keep = len(self.buf) - at
+            keep = len(self.buf) - _tool_prefix(self.buf, len(self.buf) - keep, len(self.buf))
         if len(self.buf) > keep:
             chunk = self.buf[:len(self.buf) - keep]
             out.append(Event(kind, _unmark(chunk)))

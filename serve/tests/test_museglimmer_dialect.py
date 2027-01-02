@@ -329,6 +329,35 @@ class Parse(unittest.TestCase):
                         (opener, sep, chunk),
                     )
 
+    def test_explicit_tool_header_whitespace_at_every_split(self):
+        call = ('<atem:function_calls>\n<atem:invoke name="get_weather">\n'
+                '<atem:parameter name="city">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls>')
+        for gap in (" ", "  ", "\n\t  "):
+            reply = written(" to=self" + MESSAGE + "Plan." + START + ROLE + gap + "to=get_weather" + MESSAGE + call + EOT)
+            for cut in range(len(reply) + 1):
+                p = GlimmerParser(True, WEATHER)
+                events = p.feed(reply[:cut]) + p.feed(reply[cut:]) + p.finish()
+                self.assertEqual([e for e in merged(events) if e[0] != "args"],
+                                 [("reasoning", "Plan."), ("call", "get_weather", {"city": "Paris"})], (gap, cut))
+
+    def test_explicit_tool_prefix_lookback_is_bounded(self):
+        from serve.models.museglimmer import _BARE_HEADER_MAX
+
+        role, head = M_START + ROLE, "to=get_weather"
+        room = _BARE_HEADER_MAX - len(role + head)
+        for gap in (room, room + 1):
+            prefix = role + " " * gap
+            reply = " to=self" + M_MESSAGE + prefix + head + M_MESSAGE
+            p = GlimmerParser(True, WEATHER)
+            events = []
+            for ch in reply:
+                events.extend(p.feed(ch))
+                self.assertLessEqual(len(p.buf), _BARE_HEADER_MAX)
+            expected = [] if gap == room else [("reasoning", START + ROLE + " " * room)]
+            self.assertEqual(merged(events), expected)
+            self.assertEqual(merged(GlimmerParser(True, WEATHER).feed(reply)), expected)
+            self.assertEqual(p.state, "call")
+
     def test_recap_cannot_interrupt_thinking_with_an_unselected_tool(self):
         parser = GlimmerParser(True, WEATHER + [{"name": "other"}])
         parser.forced_tool = "other"
