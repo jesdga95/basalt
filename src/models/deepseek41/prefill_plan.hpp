@@ -69,10 +69,36 @@ inline int64_t far_below(int64_t stop, int n_layers, int skip_layer, int window)
 inline int64_t whole_from(int64_t stop, int window) { return stop > window ? stop - window : 0; }
 inline bool may_save(int64_t pos, int64_t whole) { return pos >= whole; }
 inline bool may_decode(int64_t pos, int64_t whole) { return pos == 0 || pos >= whole; }
+/// --prompt-replay: the layers from the skip layer on run only a read's last `rows` rows, and the `rewind` positions their
+/// window rings can step back, with their windows clipped there. The first position they run; 0 = off, or where the exact cut
+/// (`exact`, far_below) already starts as late.
+inline int64_t replay_from(int64_t stop, int64_t rows, int64_t rewind, int64_t exact) {
+    if (rows <= 0) return 0;
+    const int64_t from = stop - rows - rewind;
+    return from > std::max<int64_t>(exact, 0) ? from : 0;
+}
+/// The floor of those layers' windows after a piece at `pos0` that skips up to `from` (0 or not past pos0: it skips nothing).
+/// The rows behind a floor were never written, so no window may reach back over it.
+inline int64_t replay_floor(int64_t floor, int64_t pos0, int64_t from) { return from > pos0 ? from : std::min(floor, pos0); }
+/// whole_from() of a read with a floor: a state is saved only a full window past it (a restore drops the floor), and the
+/// `rewind` positions its rings may step back.
+inline int64_t whole_from(int64_t stop, int window, int64_t floor, int64_t rewind) {
+    return std::max(whole_from(stop, window), floor > 0 ? floor + window - 1 + rewind : 0);
+}
+/// Under a floor a step back in place goes no further than the floor and `deepest`: before that the unclipped layers' rings
+/// hold later rows. `held`: the furthest position written. Without a floor nothing is refused here.
+inline bool may_step_back(int64_t pos, int64_t held, int64_t floor, int64_t deepest) {
+    return floor <= 0 || pos == 0 || pos >= held || pos >= std::max(floor, deepest);
+}
+/// A decode step at `pos`. Under a floor it may also step back in place below `whole`, once the rows held reach `whole`.
+inline bool may_go(int64_t pos, int64_t held, int64_t whole, int64_t floor, int64_t deepest) {
+    return may_step_back(pos, held, floor, deepest) && (may_decode(pos, whole) || (floor > 0 && pos < held && held >= whole));
+}
 /// `held`: the positions read. A read given up before its stop goes on from there only as far as that stop or past it:
-/// before `whole`, a forward read keeps the first read's window margin.
-inline bool may_resume(int64_t pos, int64_t held, int64_t stop, int64_t whole, int window) {
-    return may_decode(pos, whole) || (pos >= held && whole_from(stop, window) >= whole);
+/// before `whole`, a forward read keeps the first read's window margin. `rows` and `rewind`: replay_from()'s, under a floor;
+/// the new read is then measured by the floor it would set itself (rows 0: none).
+inline bool may_resume(int64_t pos, int64_t held, int64_t stop, int64_t whole, int window, int64_t rows = 0, int64_t rewind = 0) {
+    return may_decode(pos, whole) || (pos >= held && whole_from(stop, window, replay_from(stop, rows, rewind, 0), rewind) >= whole);
 }
 
 // A direct read can land in a pinned slot if both ends round out inside the expert
@@ -252,7 +278,7 @@ inline uint64_t dual_extra_bytes(const Dims& d, int chunk) {
     const uint64_t n = (uint64_t) d.n_embd;
     const uint64_t K = (uint64_t) d.n_used;
     const uint64_t xq_tok = std::max<uint64_t>(n * 36 / 32, (n / 64) * 80);
-    const uint64_t attn_slot = 4ull * (5 + 512 + 1);  // d_pos_buf (5) + ids (kTopK) + idn (1)
+    const uint64_t attn_slot = 4ull * (7 + 512 + 1);  // d_pos_buf (7) + ids (kTopK) + idn (1)
     const uint64_t per_tok = 4ull * (5 * n + (uint64_t) d.hc_coef * 3 + 16 + K * (n + 2)) + xq_tok + attn_slot;
     const uint64_t fixed = 4ull * (2 * (uint64_t) d.n_expert + 16);  // bnd_all1
     return per_tok * c + fixed;

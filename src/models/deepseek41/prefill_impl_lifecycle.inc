@@ -113,6 +113,9 @@
         // back one window more than the one before: rows further from the prompt's last token than that need nothing else
         const int yl = skip_layer();
         cut_ = yl > 0 && rows_after >= 0 ? prefillp::far_below(pos0 + n + rows_after, g_.n_layers, yl, kWindow) : 0;
+        cut_ = std::max(cut_, replay_from_);
+        replayed_ = replay_from_ > 0;
+        replay_from_ = 0;
         left_rows_ = cut_ > pos0;
         return run_rows(tokens, nullptr, n, pos0, hist, err, callbacks, next_tokens, next_n);
     }
@@ -120,6 +123,7 @@
                         const model::PrefillCallbacks& callbacks) override {
         cancel_ahead();
         cut_ = 0;
+        replayed_ = false;
         left_rows_ = false;
         return run_rows(nullptr, rows, n, pos0, hist, err, callbacks);
     }

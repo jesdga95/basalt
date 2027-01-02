@@ -218,7 +218,11 @@ public:
     // session_state.cpp
     void kv_trim(int64_t positions) override;
     bool can_resume(int64_t pos, int64_t stop) const override {
-        return prefillp::may_resume(pos, (int64_t) hist_.size(), stop, whole_from_, kWindow);
+        constexpr int rewind = kWindowSlots - kWindow;
+        const int64_t top = ring_top(), deepest = top - rewind;
+        return prefillp::may_step_back(pos, top, replay_floor_, deepest) &&   // the last two: only under --prompt-replay's floor
+               (prefillp::may_go(pos, top, whole_from_, replay_floor_, deepest) ||
+                prefillp::may_resume(pos, (int64_t) hist_.size(), stop, whole_from_, kWindow, replay_floor_ > 0 ? kWindow : 0, rewind));
     }
     std::string kv_pool_line() const override;
     int kv_fits_after(int64_t positions, const ModelSession& freed) override;
@@ -474,6 +478,23 @@ private:
     int64_t whole_from_ = 0;   ///< the first position to save at or go back to, after a read that left rows short (prefillp::whole_from)
     int64_t kv_valid_ = 0;     ///< upper bound on valid KV cells in VRAM (zeroed by kv_trim(0) so stale checkpoints cannot mount past it)
     std::vector<std::pair<Session*, int64_t>> batch_cells_;
+    int64_t replay_floor_ = 0;   ///< --prompt-replay: windows from layer replay_layer_ on start here at the earliest
+    int replay_layer_ = 0;
+    int64_t ring_top_ = 0;   ///< the furthest position written since the start or a restore, as far as the window rings remember
+    int64_t ring_top() const { return std::max(ring_top_, (int64_t) hist_.size()); }
+    bool may_go(int64_t pos) {   // a decode step
+        ring_top_ = ring_top();   // before a step back shortens what is held
+        return prefillp::may_go(pos, ring_top_, whole_from_, replay_floor_, ring_top_ - (kWindowSlots - kWindow));
+    }
+    void set_replay_floor(int64_t floor) {
+        if (floor == 0 && replay_floor_ > 0) whole_from_ = 0;   // back at the start, or restored: no replayed row is held
+        if (floor > 0 && floor < replay_floor_)   // rows from before it lower it, and with it where a state is saved from
+            whole_from_ = prefillp::whole_from(0, kWindow, floor, kWindowSlots - kWindow);
+        if (floor == 0 || floor > replay_floor_) ring_top_ = 0;   // a new sequence, or a read whose replay rewrites every ring slot
+        replay_floor_ = floor;
+        for (int c = 0; c < nc_; ++c)
+            if (op_[(size_t) c]) op_[(size_t) c]->window_floor(floor, replay_layer_);
+    }
     static constexpr const char* kSkippedRows = "deepseek41: a prompt read skipped window rows that this position needs";
     float *x_ = nullptr, *x2_ = nullptr, *cur_ = nullptr, *normed_ = nullptr, *attn_out_ = nullptr, *moe_out_ = nullptr,
           *sh_out_ = nullptr, *ffn_sum_ = nullptr, *coef_a_ = nullptr, *coef_f_[2] = {nullptr, nullptr},

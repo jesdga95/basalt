@@ -116,6 +116,22 @@ read's end (20 × 127 + 128) therefore stops at layer 20's compressor. `--no-pro
 - After skipping rows toward a read's end, state can be saved and a reply decoded from 128 positions before that end onward. A read
   that gave way sooner can go on only to that end or a later one.
 
+### Prompt replay
+
+`--prompt-replay` (off by default, **changes output**) shortens the prompt skip: layers 20 to 39 run only a read's last 128
+positions (their window), and 8 more that the window rings can step back, with their windows clipped there. Every earlier row
+stops at layer 20's compressor. DeepSeek's technical report replays 128 positions in its own prefill and simulates that in
+post-training.
+
+- State is saved only from one position before a replayed read's end on, so that a restored state's window rings can still
+  step back. Within a session, a rewind in place goes back at most 8 positions from the furthest one written,
+  and not past the replay's start; anything further restores a saved state.
+- A slot can copy another slot's checkpoint directly only where that slot could save one, so after a replayed read an earlier
+  checkpoint comes from the conversation cache in RAM (`--conversation-cache-mib`), or the prefix is read again.
+- Conversations saved on disk with the flag are not resumed by a server without it, nor the other way round.
+- The drafter's features of a replayed read come from the same rows at every layer it taps; its window holds only replayed rows.
+- Its quality and speed cost is not measured on this engine yet.
+
 ## Verify windows
 
 DSpark's routed experts affect the proposals. The loader copies the selected MXFP4 or IQ2_XXS rows as stored. IQ2_XXS

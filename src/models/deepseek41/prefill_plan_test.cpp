@@ -3,6 +3,7 @@
 #include "models/deepseek41/prefill_reads.hpp"
 
 #include <cstdio>
+#include <limits>
 
 using namespace basalt::models::deepseek41::prefillp;
 
@@ -324,6 +325,32 @@ int main() {
         CHECK(resumes(8192, 8192, kStop) && resumes(8192, 8192, kStop + 5000));
         CHECK(!resumes(8192, 8192, kStop - 1) && !resumes(8192, 8192, 8200));
         CHECK(!may_decode(8192, whole) && may_decode(kStop, whole) && may_decode(0, whole) && may_decode(8192, 0));
+        // --prompt-replay: off, then the last N rows and 8 the rings step back, and no later than the exact cut
+        CHECK(replay_from(kStop, 0, 8, cut) == 0 && replay_from(kStop, 128, 8, cut) == kStop - 136);
+        CHECK(replay_from(kStop, 2660, 8, cut) == 0 && replay_from(kStop, 2659, 8, cut) == cut + 1);
+        CHECK(replay_from(100, 128, 8, -2568) == 0);   // a read shorter than the replay runs every row
+        const int64_t from = kStop - 136;
+        CHECK(replay_floor(0, 0, from) == from);                 // a piece that skips sets the floor
+        CHECK(replay_floor(from, from + 40, from) == from);      // a later piece of the read keeps it
+        CHECK(replay_floor(from, from - 40, 0) == from - 40);    // rows run from before the floor lower it: nothing behind them
+        CHECK(replay_floor(0, 500, 0) == 0 && replay_floor(from, 0, 0) == 0);
+        CHECK(whole_from(kStop, kWin, from, 8) == kStop - 1);    // a full window and the rewind past the floor
+        CHECK(may_step_back(kStop - 2, kStop, from, kStop - 8) && may_step_back(kStop - 8, kStop, from, kStop - 8));   // in place
+        CHECK(!may_step_back(kStop - 9, kStop, from, kStop - 8) && !may_step_back(from, kStop, from, kStop - 8));
+        // a second step back is bounded by the furthest row written, not by what is left after the first
+        CHECK(!may_step_back(kStop - 15, kStop - 7, from, kStop - 8));
+        // decoding has moved on 10 rows: the read's stop is out of the rings' reach too
+        CHECK(!may_step_back(kStop - 1, kStop + 10, from, kStop + 2) && may_step_back(kStop + 2, kStop + 10, from, kStop + 2));
+        CHECK(!may_step_back(from - 1, from + 2, from, 0) && may_step_back(1, kStop, 0, kStop - 8));   // no floor: no ring bound
+        // a decode step: in place below `whole` only under a floor, and only once the read got there
+        CHECK(may_go(kStop - 8, kStop, kStop - 1, from, kStop - 8) && !may_go(kStop - 8, kStop, kStop - 1, 0, kStop - 8));
+        CHECK(!may_go(from + 40, from + 40, kStop - 1, from, from + 32) && !may_go(from + 36, from + 40, kStop - 1, from, from + 32));
+        // a replayed read given up goes on to its own stop or a later one, not to a sooner one
+        const auto replayed = [&](int64_t stop) { return may_resume(from + 40, from + 40, stop, kStop - 1, kWin, 128, 8); };
+        CHECK(replayed(kStop) && replayed(kStop + 5000) && !replayed(kStop - 1) && !replayed(from + 41));
+        CHECK(may_resume(from + 40, from + 40, std::numeric_limits<int64_t>::max(), kStop - 1, kWin, 128, 8));   // a picture
+        CHECK(whole_from(0, kWin, from - 40, 8) == from - 40 + kWin + 7);   // where a lowered floor lets a state be saved
+        CHECK(whole_from(kStop, kWin, 0, 8) == whole && whole_from(kStop, kWin, cut, 8) == whole);
     }
     Dims d;
     d.n_embd = 5120; d.n_used = 6; d.n_expert = 256; d.n_ff_exp = 2304; d.engram_cols = 8 * 256;

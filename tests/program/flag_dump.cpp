@@ -59,7 +59,8 @@ void dump_common(const CommonOptions& o) {
     put("seed", o.seed); put("top_k", o.top_k); put("top_p", o.top_p);
     put("temperature", o.temperature); put("native_shards", o.native_shards); put("pool_workers", o.pool_workers);
     put("pool_affinity", o.pool_affinity); put("resident_budget", o.resident_budget); put("expert_cache", o.expert_cache);
-    put("peer_reserve_mib", o.peer_reserve_mib); put("no_prompt_skip", o.no_prompt_skip); put("kv", o.kv);
+    put("peer_reserve_mib", o.peer_reserve_mib); put("no_prompt_skip", o.no_prompt_skip);
+    put("prompt_replay", o.prompt_replay); put("kv", o.kv);
     put("peer_reserve_given", o.peer_reserve_given);
     put("kv_resident", o.kv_resident); put("ple_io", o.ple_io); put("ple_io_given", o.ple_io_given); put("diag_rows", o.diag_rows);
     put("engram_cache_rows", o.engram_cache_rows);

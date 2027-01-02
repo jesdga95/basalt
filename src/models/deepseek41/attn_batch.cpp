@@ -65,7 +65,7 @@ Sizes sizes(CacheFormat f, int adapter_rank) {
     return z;
 }
 // per token of the chunk: positions, window bounds, both visible-row limits, top-k ids and count, candidates and count
-constexpr size_t kTokenBytes = 4 * (5 + kTopK + 1 + kMaxCandBlocks + 1);
+constexpr size_t kTokenBytes = 4 * (7 + kTopK + 1 + kMaxCandBlocks + 1);
 
 class Impl final : public AttnBatch {
 public:
@@ -160,6 +160,13 @@ public:
 
     float* adapter_scratch() const override { return ad_z_; }
 
+    void window_floor(int64_t floor, int layer) override {
+        if (floor != floor_)
+            for (ChunkSlot& sl : slots_) sl.chunk_n = 0;   // the clipped bounds are of the old floor: the next call uploads again
+        floor_ = floor;
+        floor_layer_ = layer;
+    }
+
     void rebind(const AttnCaches& caches) override {
         detach();
         c_ = caches;
@@ -227,8 +234,8 @@ private:
             p = (int32_t*) v;
             return true;
         };
-        bool ok = alloc_dev(sl.d_pos_buf, 5 * C * 4) && alloc_dev(sl.ids, C * kTopK * 4) && alloc_dev(sl.idn, C * 4) &&
-                  cudaHostAlloc((void**) &sl.h_pos, 5 * C * 4, cudaHostAllocPortable) == cudaSuccess &&
+        bool ok = alloc_dev(sl.d_pos_buf, 7 * C * 4) && alloc_dev(sl.ids, C * kTopK * 4) && alloc_dev(sl.idn, C * 4) &&
+                  cudaHostAlloc((void**) &sl.h_pos, 7 * C * 4, cudaHostAllocPortable) == cudaSuccess &&
                   cudaEventCreateWithFlags(&sl.pos_copied, cudaEventDisableTiming) == cudaSuccess;
         if (ok) {
             sl.d_pos = sl.d_pos_buf;
@@ -271,13 +278,16 @@ private:
             n[t] = p - start[t] + 1;
             l1[t] = p + 1;
             l2[t] = (p + 1) / 2;
+            const int32_t cs = p >= floor_ ? (int32_t) std::max<int64_t>(start[t], floor_) : start[t];
+            pos[5 * T + t] = cs;
+            pos[6 * T + t] = p - cs + 1;
         }
         sl.d_pos = sl.d_pos_buf;
         sl.d_start = sl.d_pos + T;
         sl.d_n = sl.d_start + T;
         sl.d_lim[0] = sl.d_n + T;
         sl.d_lim[1] = sl.d_lim[0] + T;
-        cudaMemcpyAsync(sl.d_pos_buf, sl.h_pos, (size_t) 5 * (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+        cudaMemcpyAsync(sl.d_pos_buf, sl.h_pos, (size_t) 7 * (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, st);
         cudaEventRecord(sl.pos_copied, st);
         sl.pos_live = true;
         sl.chunk_pos0 = pos0;
@@ -422,12 +432,14 @@ private:
             return false;
         }
         const ChunkSlot& sl = slots_[slot_];
-        const int32_t *d_pos = sl.d_pos + s0, *d_start = sl.d_start + s0, *d_n = sl.d_n + s0;
+        const bool clip = floor_ > 0 && il >= floor_layer_;   // the second pair of window bounds starts at the floor
+        const int32_t *d_pos = sl.d_pos + s0, *d_start = (clip ? sl.d_pos + 5 * (size_t) sl.chunk_n : sl.d_start) + s0,
+                      *d_n = (clip ? sl.d_pos + 6 * (size_t) sl.chunk_n : sl.d_n) + s0;
         const int32_t* d_lim = ratio ? sl.d_lim[ratio == 2 ? 1 : 0] + s0 : nullptr;
         const int64_t p0 = pos0 + s0, pos_last = p0 + S - 1;
         uint8_t* ring = (*c_.ring)[(size_t) il];
 
-        const int64_t lo = std::max<int64_t>(0, p0 - (kWindow - 1));
+        const int64_t lo = std::max<int64_t>({0, p0 - (kWindow - 1), clip && p0 >= floor_ ? floor_ : 0});
         window_stage_copy(ring, (uint8_t*) stage_, kStageSlots, lo, (int) (p0 - lo), c_.format, stream);
         kv_window_stage(kvraw_, (const float*) kvn->ptr, d_pos, S, g_.rms_eps, c_.freq[kind], (uint8_t*) stage_, kStageSlots, ring,
                         std::max(0, S - kWindowSlots), c_.format, stream);
@@ -514,6 +526,8 @@ private:
     int cap_, max_pos_;
     ChunkSlot slots_[2];
     int slot_ = 0;
+    int64_t floor_ = 0;
+    int floor_layer_ = 0;
     Fixed fixed_[2];
     void* stage_ = nullptr;
     std::vector<void*> allocs_;
