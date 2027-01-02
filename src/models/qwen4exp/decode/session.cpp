@@ -106,25 +106,28 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     s.qsa_buf_arena = take(qsa_buffers_bytes(g, max_cells));
 
     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
-    // Disk-backed KV streaming (when --kv-disk is set and slots < total pages): one shared backing store for all
-    // QSA layers of the single active conversation.  INT8 (codes + scales), FP16 (unquantized K/V) or NVFP4 (inline
-    // scales) have a disk store; the format follows the flags.
+    // Disk-backed KV streaming (when --kv-disk is set and slots < total logical pages): one shared backing store for
+    // all QSA layers and all concurrent batch slots on this device. INT8, FP16 or NVFP4.
     if (!qsa_kv_disk_dir().empty() && g.n_qsa_layers() > 0 && qsa_kv_resident() > 0) {
         const QsaShapes shapes = qsa_shapes(g);
+        const int n_shared = std::max(qsa_kv_shared_slots(), 1);
         const int64_t pages = (max_cells + shapes.page_size - 1) / shapes.page_size;
         const int64_t slots = (std::max(qsa_kv_resident(), qsa_kv_resident_min()) + shapes.page_size - 1) / shapes.page_size;
         const int fmt = qsa_kv_int8() ? basalt::kernels::kKvInt8
                                       : (qsa_kv_fp4() ? basalt::kernels::kKvQ4 : basalt::kernels::kKvF16);
-        if (slots < pages && basalt::kernels::kv_disk_format(fmt)) {
+        if (slots < pages * (int64_t) n_shared && basalt::kernels::kv_disk_format(fmt)) {
             s.kv_disk = new basalt::kernels::KvDiskBacking();
+            s.owns_kv_disk = true;
+            s.kv_disk_slot = 0;
             std::string kerr;
             // staging holds one verify window's misses: the run's window rows x 514 blocks (kv_stream.hpp)
             if (!s.kv_disk->init(qsa_kv_disk_dir(), (int) s.qsa_alloc, pages, shapes, kerr,
                                  basalt::kernels::kKvDiskDefaultRingBlocks,
-                                 basalt::kernels::kv_disk_staging_blocks(shapes, qsa_kv_window_rows()), fmt)) {
+                                 basalt::kernels::kv_disk_staging_blocks(shapes, qsa_kv_window_rows()), fmt, n_shared)) {
                 basalt::log::error("basalt", "kv_disk: init failed: %s", kerr.c_str());
                 delete s.kv_disk;
                 s.kv_disk = nullptr;
+                s.owns_kv_disk = false;
                 delete[] s.qsa_states;
                 s.qsa_states = nullptr;
                 return 0;
@@ -175,7 +178,10 @@ uint64_t slot_state_bytes(const ModelGeometry& g, int64_t max_cells, int64_t lay
     const int64_t gdn_n = std::max<int64_t>((layer_hi - layer_lo) - std::max<int64_t>(q_hi - q_lo, 0), 0);
     uint64_t n = 0;
     n += align_up((uint64_t) gdn_n * gdn_state_floats(g) * 4, SESSION_STATE_ALIGN);
-    if (g.n_qsa_layers() > 0) n += align_up((uint64_t) q_n * qsa_state_bytes(g, max_cells, false, 0, elastic_kv), SESSION_STATE_ALIGN);
+    const bool shared_borrow = qsa_kv_shared_slots() > 1;
+    if (g.n_qsa_layers() > 0)
+        n += align_up((uint64_t) q_n * qsa_state_bytes(g, max_cells, false, 0, elastic_kv, shared_borrow),
+                      SESSION_STATE_ALIGN);
     n += align_up(ple_hist_bytes(), SESSION_STATE_ALIGN);
     return n + 4096;
 }
@@ -190,7 +196,7 @@ uint64_t session_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t l
 }
 
 uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                         const SessionState& rope_from, int64_t layer_lo, int64_t layer_hi) {
+                         const SessionState& rope_from, int64_t layer_lo, int64_t layer_hi, int slot_id) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     uint8_t* p = (uint8_t*) base;
@@ -211,16 +217,23 @@ uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, v
     s.gdn_ord0 = layer_lo - layer_lo / I;
     s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0);
     s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
-    const uint64_t rest = qsa_state_bytes(g, max_cells, false);
+    const bool shared_borrow = qsa_kv_shared_slots() > 1 && slot_id > 0;
+    const uint64_t rest = qsa_state_bytes(g, max_cells, false, 0, qsa_kv_elastic() > 0, shared_borrow);
     s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? (uint64_t) s.qsa_alloc * rest : 0);
     s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()]();
     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
     const QsaState* rope = &rope_from.qsa_states[rope_from.qsa_primary()];
+    s.kv_disk = shared_borrow ? rope_from.kv_disk : nullptr;
+    s.owns_kv_disk = false;
+    s.kv_disk_slot = shared_borrow ? slot_id : 0;
     QsaKvGroup group;   // the layers' pool arrays share one range (elastic states)
     group.layers = s.qsa_alloc;
     qsa_set_kv_group(&group);
-    for (int64_t j = 0; j < s.qsa_alloc; ++j)
-        if (qsa_state_init(g, max_cells, qp + (uint64_t) j * rest, s.qsa_states[s.qsa_ord0 + j], rope) == 0) {
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+        const QsaState* share_q = shared_borrow ? &rope_from.qsa_states[s.qsa_ord0 + j] : nullptr;
+        const int disk_stream = (s.kv_disk != nullptr) ? (slot_id * (int) s.qsa_alloc + (int) j) : -1;
+        if (qsa_state_init(g, max_cells, qp + (uint64_t) j * rest, s.qsa_states[s.qsa_ord0 + j], rope, 0,
+                           s.kv_disk, disk_stream, share_q, shared_borrow ? slot_id : -1) == 0) {
             qsa_set_kv_group(nullptr);
             s.kv_group = group.arena;
             session_release(s);
@@ -228,6 +241,7 @@ uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, v
             s.qsa_states = nullptr;
             return 0;
         }
+    }
     qsa_set_kv_group(nullptr);
     if (group.arena != nullptr) { s.kv_group = group.arena; s.kv_extra.push_back(group.arena); }
     s.ple_hist = (float*) take(ple_hist_bytes());
@@ -237,13 +251,15 @@ uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, v
 bool slot_state_remap(SessionState& s, std::string& err) {
     // the state's ranges were backed again, zeroed (mode 0 page tables are the shared identity, outside them;
     // mode 1 resets its residency map and disk state so a fresh slot starts empty).
-    if (s.kv_disk != nullptr) s.kv_disk->reset_state();
     bool reset = false;
+    if (s.kv_disk != nullptr) {
+        if (s.kv_disk->n_slots() > 1) s.kv_disk->reset_slot(s.kv_disk_slot);
+        else s.kv_disk->reset_state();
+    }
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) {
         QsaState& st = s.qsa_states[s.qsa_ord0 + j];
         if (st.kv_mode == 1) {
-            if (!basalt::kernels::kv_stream_reset(st.map, nullptr, &err)) return false;
-            if (st.kv_disk != nullptr) st.kv_disk->rewind_blocks(st.kv_disk_layer, 0);
+            if (!qsa_state_evict(st, nullptr, &err)) return false;
             reset = true;
         }
     }
@@ -279,8 +295,9 @@ void session_release(SessionState& s) {
         }
         qsa_state_release(q);
     }
-    delete s.kv_disk;
+    if (s.owns_kv_disk) delete s.kv_disk;
     s.kv_disk = nullptr;
+    s.owns_kv_disk = false;
     s.kv_extra.erase(std::remove(s.kv_extra.begin(), s.kv_extra.end(), s.kv_group), s.kv_extra.end());
     delete s.kv_group;
     s.kv_group = nullptr;
@@ -446,6 +463,21 @@ bool session_kv_map(SessionState& s, int64_t cells, std::string& err) {
 }
 
 bool session_kv_unmap(SessionState& s, int64_t cells, std::string& err) {
+    // If a borrowed lazy batch slot is unmapping its state arena (which backs its page_table), evict all its entries
+    // from the shared VRAM pool FIRST so no peer slot's CLOCK eviction ever writes into an unmapped page_table.
+    if (cells <= 0 && s.qsa_states != nullptr) {
+        bool evicted = false;
+        const bool pt_backed = session_kv_cells(s) > 0;
+        for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+            const QsaState& st = s.qsa_states[s.qsa_ord0 + j];
+            if (st.kv_mode == 1 && st.shared_map.ctl != nullptr && !st.owns_shared_pool) {
+                std::string ev_err;
+                (void) qsa_state_evict(st, nullptr, &ev_err, pt_backed);
+                evicted = true;
+            }
+        }
+        if (evicted) (void) cudaDeviceSynchronize();
+    }
     bool ok = true;
     const auto drop_one = [&](KvArena* a) {
         std::string ae;
@@ -496,7 +528,10 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
     // every owned GDN layer's recurrence and conv history
     cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
     // and every owned QSA layer's cache and indexer
-    if (s.kv_disk != nullptr) s.kv_disk->reset_state();
+    if (s.kv_disk != nullptr) {
+        if (s.kv_disk->n_slots() > 1) s.kv_disk->reset_slot(s.kv_disk_slot);
+        else s.kv_disk->reset_state();
+    }
     for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_state_zero(s.qsa_states[s.qsa_ord0 + j], g, stream);
     // **AND THE PLE'S CONV HISTORY AND TOKEN WINDOW.**  A sequence that started with a warm history would
     // convolve over rows belonging to a different sequence - the conv reads NG_HIST previous NORMALIZED rows,

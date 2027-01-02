@@ -471,7 +471,10 @@ void SessionRequest::lend_image() {
 }
 
 void SessionRequest::retain_image() {
-    if (rt_.session().reuses_restored_cells()) {
+    // Only physically restored buffers may become reuse material. A read that left the K/V in its files
+    // (incoming_kv) restored the cells straight from those files: incoming->kv carries shapes only, and
+    // retaining it would hand the RAM tier an image whose buffers are empty.
+    if (rt_.session().reuses_restored_cells() && !incoming_kv) {
         // Physically restored buffers take priority over the optional fresh-allocation reserve.
         if (rt_.o.conversation_cache_prefault_mib > 0) rt_.shed_park_pool();
         rt_.conversations->retain(std::move(incoming->kv), (int64_t) runtime_.live.size(), {}, &rt_.session());
