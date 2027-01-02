@@ -22,7 +22,8 @@ const uint8_t* PrefillFfnImpl::file_request(int il, int expert, size_t index, st
 }
 
 bool PrefillFfnImpl::prime_files(int il, int rows, std::string& err) {
-    if (!file_stride_ || rows < prefillp::kShortPrompt) return true;
+    if (rows < prefillp::kShortPrompt) return true;
+    if (!file_stride_) return prime_iq_files(il, rows, err);
     constexpr size_t batch = prefillp::kFileBatch;
     const int tl = il - tier_lo_;
     std::vector<core::FileReads::Blob> reads;
@@ -51,9 +52,10 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
     } drain{stq_reads_};
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
     const int tl = il - tier_lo_;
+    const bool ed = ops_ && ops_->adapts_chunk(il, At::ExpertDown);
     // --gpu-mode peer / split: a long chunk hands the second card its own experts and/or a priced share of RAM or
     // offloadable experts; under ~64 tokens the per-layer x-copy and return cost more than parallel products save
-    StqPeerPrefill* sp = T >= 64 ? stq_peer_for(tl) : nullptr;
+    StqPeerPrefill* sp = (!ed && T >= 64) ? stq_peer_for(tl) : nullptr;
     if (sp && T > sp->max_tokens()) sp = nullptr;
     const bool is_split_peer = (sp != nullptr && sp == split_stq_);
     const bool can_reduce = (sp != nullptr && sp->has_reduce());
@@ -84,7 +86,11 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         bool peer_on_main = false;
         bool from_ram = true;
     };
-    std::vector<ActiveExp> res_small, other, peer_list, ram_list;
+    const auto is_pair1 = [&](const kernels::NativeExpertLayout& L) {
+        return !ed && stq_scr_ != nullptr && stq_cap_rows_ > 0 && (n % 128 == 0) && (ff % 128 == 0) &&
+               kernels::cpu::stq_pair_supported(L.gu_type) && kernels::cpu::stq_pair_supported(L.d_type);
+    };
+    std::vector<ActiveExp> res_pair1, res_small, other, peer_list, ram_list;
     double main_bytes = 0;
     for (int e = 0; e < NE; ++e) {
         if (by[(size_t) e].empty()) continue;
@@ -99,6 +105,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             return false;
         }
         if (tier_) ae.src = tier_->locate(tl, e);
+        const bool p1 = is_pair1(ae.L);
         if (sp) {
             if (ae.src.peer) {   // the second card's own experts
                 peer_list.push_back(ae);
@@ -107,10 +114,6 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             if (!ae.src.dev && ae.src.pinned) {   // RAM-only experts: the second card may take a priced share
                 ae.from_ram = true;
                 ram_list.push_back(ae);
-                continue;
-            }
-            if (ae.src.dev && ae.ne <= kStqFusedRows && stq_v8_max_rows_ >= kStqFusedRows) {
-                res_small.push_back(ae);
                 continue;
             }
             if (is_split_peer && ae.src.dev && ae.ne > kStqFusedRows) {
@@ -123,11 +126,21 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
                 ram_list.push_back(ae);
                 continue;
             }
+            if (ae.src.dev && p1) {
+                res_pair1.push_back(ae);
+                continue;
+            }
+            if (ae.src.dev && ae.ne <= kStqFusedRows && stq_v8_max_rows_ >= kStqFusedRows) {
+                res_small.push_back(ae);
+                continue;
+            }
             if (!ae.src.dev) main_bytes += (double) ae.ebytes;   // the main card's link reads them from the file
             other.push_back(ae);
             continue;
         }
-        if (ae.src.dev && ae.ne <= kStqFusedRows && stq_v8_max_rows_ >= kStqFusedRows)
+        if (ae.src.dev && p1)
+            res_pair1.push_back(ae);
+        else if (!ed && ae.src.dev && ae.ne <= kStqFusedRows && stq_v8_max_rows_ >= kStqFusedRows)
             res_small.push_back(ae);
         else
             other.push_back(ae);
@@ -146,9 +159,9 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
     const bool use_reduce = (sp != nullptr && can_reduce && unique_tok && peer_list.empty());
     if (sp && (!ram_list.empty() || !peer_list.empty())) {
         // Pull tiny fused experts (ne <= kStqFusedRows) out of peer_list to unlock half-size FP16 x_copy
-        // only when the FP16 x_copy byte savings strictly outweigh the extra peer blob copies.
+        // only when the peer uses FP16-x cuBLAS (legacy EXL3 or tight-VRAM fp16_x_only) and savings outweigh copies.
         bool peer_f16_ok = false;
-        if (x_f16_ != nullptr) {
+        if (x_f16_ != nullptr && (need_exl3_dq_ || sp->fp16_x_only())) {
             uint64_t fused_peer_bytes = 0;
             for (const ActiveExp& ae : peer_list)
                 if (ae.ne <= kStqFusedRows) fused_peer_bytes += ae.ebytes;
@@ -198,6 +211,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
                 return ne > kStqFusedRows ? (320.0 + 0.70 * (double) ne) : (40.0 + (double) ne);
             };
             double main_work = 0.0;
+            for (const ActiveExp& ae : res_pair1) main_work += exp_work(ae.ne);
             for (const ActiveExp& ae : res_small) main_work += exp_work(ae.ne);
             for (const ActiveExp& ae : other) main_work += exp_work(ae.ne);
 
@@ -222,6 +236,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             other.insert(other.end(), ram_list.begin(), ram_list.end());
         }
     }
+    assign_rows(res_pair1);
     assign_rows(res_small);
     assign_rows(other);
     int64_t peer_rows = 0;
@@ -314,7 +329,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
     if (!issue()) return false;
     if (tok_n > 0) cudaMemcpyAsync(tok_all_, tok_h, (size_t) tok_n * 4, cudaMemcpyHostToDevice, st);
     if (T * K > 0) cudaMemcpyAsync(map_, map_h, (size_t) T * K * 4, cudaMemcpyHostToDevice, st);
-    if (cublasSetStream(blas_, st) != CUBLAS_STATUS_SUCCESS) {
+    if (blas_ && cublasSetStream(blas_, st) != CUBLAS_STATUS_SUCCESS) {
         err = "deepseek41: cublasSetStream failed in STQ prefill";
         return false;
     }
@@ -322,7 +337,8 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
     const float limit = g_.clamp_exp[(size_t) il];
     auto* const x_f16 = (uint16_t*) xq1_;
     auto* const h_f16 = (uint16_t*) xq2_;
-    if (x_f16_ && !x_pre_staged && (!other.empty() || !peer_list.empty()))
+    const bool peer_needs_f16 = (sp != nullptr && !peer_list.empty() && (need_exl3_dq_ || sp->fp16_x_only()));
+    if (x_f16_ && !x_pre_staged && ((need_exl3_dq_ && !other.empty()) || peer_needs_f16))
         cast_f32_to_f16(x, x_f16_, (int64_t) T * (int64_t) n, st);
 
     // The second card starts on its experts before the main card's phases queue, so its copies and products run
@@ -351,16 +367,55 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             pe.out_off = reduce_out ? 0 : (ae.pos - peer_pos);
             peer_ex.push_back(pe);
         }
-        if (!sp->run(x, T, limit, peer_ex, rows_ + (size_t) peer_pos * (size_t) n, st, err, x_f16_,
-                     reduce_out ? w : nullptr, reduce_out ? T * K : 0, x_pre_staged ? (void*) x_f16_ev_ : nullptr))
+        if (!sp->run(x, T, limit, peer_ex, rows_ + (size_t) peer_pos * (size_t) n, st, err,
+                     peer_needs_f16 ? x_f16_ : nullptr, reduce_out ? w : nullptr, reduce_out ? T * K : 0,
+                     x_pre_staged ? (void*) x_f16_ev_ : nullptr))
             return false;
         pj.sp = sp;
         pj.stream = st;
         pj.armed = true;
     }
 
-    // Phase 1: batch all VRAM-resident small experts (ne <= kStqFusedRows) into chunked exl3_expert_grouped_v8
-    // launches using `gu_` as zero-extra-VRAM scratch (strictly ordered on `st` before Phase 2 touches `gu_`).
+    // Phase 1a: VRAM-resident STQ-PAIR1 experts (all row counts) via fused on-the-fly FP16 block-MMA without
+    // rate-bucket splitting or FP16 weight materialization.
+    basalt::prefill::stq::RunArgs stq_args;
+    stq_args.n_embd = n;
+    stq_args.n_ff = ff;
+    stq_args.cap_rows = stq_cap_rows_;
+    stq_args.max_group = stq_max_group_;
+    stq_args.x = x;
+    stq_args.src_ids = tok_all_;
+    stq_args.dm = rows_;
+    stq_args.scratch = stq_scr_;
+    stq_args.swiglu_limit = limit;
+    if (!res_pair1.empty()) {
+        basalt::prefill::stq::Batch b;
+        int64_t b_rows = 0;
+        auto flush_pair1 = [&]() {
+            if (b.n <= 0) return;
+            basalt::prefill::stq::run(b, stq_args, st);
+            b.n = 0;
+            b_rows = 0;
+        };
+        for (const ActiveExp& ae : res_pair1) {
+            const auto desc = basalt::prefill::stq::make_expert(ae.L.gu_type, ae.L.gu_type, ae.L.d_type, n, ff,
+                                                                (const uint8_t*) ae.src.dev);
+            for (int64_t r0 = 0; r0 < ae.ne;) {
+                if (b.n >= stq_max_group_ || b_rows >= stq_cap_rows_) flush_pair1();
+                const int64_t take = std::min<int64_t>(ae.ne - r0, stq_cap_rows_ - b_rows);
+                b.ex[b.n] = desc;
+                b.row0[b.n] = (int32_t) (ae.pos + r0);
+                b.n_rows[b.n] = (int32_t) take;
+                ++b.n;
+                b_rows += take;
+                r0 += take;
+            }
+        }
+        flush_pair1();
+    }
+
+    // Phase 1b: batch all VRAM-resident legacy EXL3 small experts (ne <= kStqFusedRows) into chunked
+    // exl3_expert_grouped_v8 launches using `gu_` as zero-extra-VRAM scratch (strictly ordered on `st` before Phase 2).
     if (!res_small.empty()) {
         const size_t vec_bytes = kernels::cpu::exl3_vec_bytes(n, ff);
         uint32_t* const h_base = h_v8_plan_ + (size_t) buf * stq_v8_plan_words_;
@@ -515,7 +570,23 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             cudaEventRecord(B.copied, copy_);
             if (!blob_dev) blob_dev = B.blobs;
         }
-        // Small-row fast path: run fused exl3_expert_grouped directly on the compressed PAIR1 blob
+        // Fused on-the-fly STQ-PAIR1 path for staged/non-resident PAIR1 experts (all row counts, zero FP16 dequant).
+        if (is_pair1(L)) {
+            if (staged) cudaStreamWaitEvent(st, staged->copied, 0);
+            const auto desc =
+                basalt::prefill::stq::make_expert(L.gu_type, L.gu_type, L.d_type, n, ff, (const uint8_t*) blob_dev);
+            for (int64_t r0 = 0; r0 < ne; r0 += stq_cap_rows_) {
+                basalt::prefill::stq::Batch b;
+                b.n = 1;
+                b.ex[0] = desc;
+                b.row0[0] = (int32_t) (pos + r0);
+                b.n_rows[0] = (int32_t) std::min<int64_t>(stq_cap_rows_, ne - r0);
+                basalt::prefill::stq::run(b, stq_args, st);
+            }
+            if (staged) cudaEventRecord(staged->done, st);
+            continue;
+        }
+        // Small-row fast path (legacy EXL3): run fused exl3_expert_grouped directly on the compressed blob
         // instead of writing and re-reading 70.8 MiB of FP16 weights for a handful of tokens.
         if (ne <= kStqFusedRows) {
             if (staged) cudaStreamWaitEvent(st, staged->copied, 0);
@@ -529,6 +600,12 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             cudaMemcpyAsync(dp, &hp, sizeof(StqFusedPlan), cudaMemcpyHostToDevice, st);
             kernels::exl3_expert_grouped(L, &dp->ptr, dp->start, &dp->ng, ident_ + pos, tok_all_ + pos, 1, ne, x,
                                          stq_fused_scr_, rows_, st, 1, limit);
+            if (ed) {
+                const float* h = kernels::exl3_expert_hidden(L, &dp->ptr, dp->start, &dp->ng, ne, stq_fused_scr_, st, limit);
+                const int32_t eid = e;
+                ops_->adapt_chunk_experts(il, &eid, 1, ne, nullptr, h, adapter::Num::F32,
+                                          rows_ + (size_t) pos * (size_t) n, nullptr, st);
+            }
             if (staged) cudaEventRecord(staged->done, st);
             continue;
         }
@@ -561,6 +638,11 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
                 err = "deepseek41: STQ prefill down GEMM failed";
                 return false;
             }
+            if (ed) {
+                const int32_t eid = e;
+                ops_->adapt_chunk_experts(il, &eid, 1, nc, nullptr, h_f16, adapter::Num::F16,
+                                          rows_ + (size_t) (pos + r0) * (size_t) n, nullptr, st);
+            }
         }
         cudaEventRecord(dq_free_[d], st);
     }
@@ -577,7 +659,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
     cudaEventRecord(h_done_[buf], st);
     if (m_.cards() > 1 && il == tier_lo_ + run_layers_ - 1) {
         cudaStreamSynchronize(copy_);
-        cudaStreamSynchronize(dq_st_);
+        if (dq_st_) cudaStreamSynchronize(dq_st_);
     }
     weighted_sum_tokens(rows_, map_, w, T, K, n, out, st, peer_acc_dev);
     return true;

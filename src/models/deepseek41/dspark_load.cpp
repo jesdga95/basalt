@@ -47,6 +47,7 @@ DsparkDrafter::Impl::~Impl() {
     for (void* p : allocs) cudaFree(p);
     if (owned_vproxy) cudaFree(owned_vproxy);
     if (vhead_ws) cudaFree(vhead_ws);
+    if (h_w1) cudaFreeHost(h_w1);
     if (h_feat) cudaFreeHost(h_feat);
     if (h_pos) cudaFreeHost(h_pos);
     if (ev_staged) cudaEventDestroy(ev_staged);
@@ -254,7 +255,27 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         err = "dspark: the Markov tables are not bf16 rank-256";
         return false;
     }
-    if (!upload_t(*t1, bytes_of(*t1), (void**) &w1) || !upload_t(*t2, bytes_of(*t2), (void**) &w2)) {
+    {
+        core::LoadItem it;
+        it.file = file;
+        it.off = section.offset + g->data_start() + t1->offset;
+        it.bytes = bytes_of(*t1);
+        core::MappedTable w1_tbl;
+        if (!core::alloc_mapped_or_vram(
+                it.bytes, it, "basalt deepseek41", "dspark markov_w1.weight",
+                [&](uint64_t b) -> void* {
+                    void* p = nullptr;
+                    return alloc(&p, (size_t) b) ? p : nullptr;
+                },
+                w1_tbl, err)) {
+            err = "dspark: " + err;
+            return false;
+        }
+        h_w1 = static_cast<uint16_t*>(w1_tbl.host);
+        w1 = static_cast<const uint16_t*>(w1_tbl.dev);
+        reads->add(it);
+    }
+    if (!upload_t(*t2, bytes_of(*t2), (void**) &w2)) {
         err = "dspark: out of device memory (Markov tables)";
         return false;
     }

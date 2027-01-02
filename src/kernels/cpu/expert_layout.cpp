@@ -110,6 +110,16 @@ bool cpu_avx512_novbmi_ok() {
     return ok;
 }
 
+bool cpu_gfni_ok() {
+    static const bool ok = [] {
+        if (!cpu_avx2_ok()) return false;
+        unsigned r[4] = {};
+        platform::cpuid(7, 0, r);
+        return (r[2] & (1u << 8)) != 0;
+    }();
+    return ok;
+}
+
 bool cpu_avxvnni_ok() {
     static const bool ok = [] {
         if (!cpu_avx2_ok()) return false;
@@ -162,6 +172,18 @@ bool cpu_avxvnni_int8_ok() {
         if (r[0] < 1) return false;                        // leaf 7 has no sub-leaf 1
         platform::cpuid(7, 1, r);
         return ((r[3] >> 4) & 1u) != 0;                    // AVX-VNNI-INT8
+    }();
+    return ok;
+}
+
+bool cpu_avxneconvert_ok() {
+    static const bool ok = [] {
+        if (!cpu_avx2_ok()) return false;
+        unsigned r[4] = {};
+        platform::cpuid(7, 0, r);
+        if (r[0] < 1) return false;
+        platform::cpuid(7, 1, r);
+        return (r[3] & (1u << 5)) != 0;
     }();
     return ok;
 }

@@ -32,7 +32,7 @@ including `--spec 16`, `--max-running` continuous batching, and `--vision dynami
 | `Muse-Glimmer-1.5-30B-STQ-2.00bpw-Attn2.50.basalt` | 2.09 *(2.00 / 2.50)* | 7.54 GiB | 10.93 GiB | 12 GB all-in *(+DFlash 2 + Vision + 128K KV)* |
 
 Each `.basalt` file bundles both the `1.74 GiB` DFlash 2 drafter (loaded only when `--spec > 0`) and the `1.61 GiB`
-vision tower (staged in pinned host RAM with `--vision dynamic`, `0 GiB` idle VRAM). Prefer `--kv int8` (`~0.31 GiB`
+vision tower (staged in pinned host RAM with `--vision dynamic`, falling back to pageable RAM if pinning fails, `0 GiB` idle VRAM). Prefer `--kv int8` (`~0.31 GiB`
 at 32K, `~0.95 GiB` at 128K) over `--kv nvfp4` to preserve STQ fidelity:
 
 ```sh
@@ -70,13 +70,20 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
 - **Weights:** every product reads the release's NVFP4 codes, E4M3 scales and FP32 tensor scale as stored.
 - **Decode:** the projections and the head read their weights once per window of up to 16 rows against bf16 activations;
   the attention splits each row's keys in chunks by its own position on the fp16 tensor cores (the query as two fp16 terms)
-  and merges them, so a row's result does not depend on the rows beside it.
-- **Prompt:** chunks of up to 4,096 positions, ending on a 4,096-token grid (a piece that ends within its chunk's
+  and merges them, so a row's result does not depend on the rows beside it. A global layer has at most 56 to 64 chunks, the
+  count whose blocks take the fewest waves a chunk on the card; a split over several cards takes its main card's.
+- **Prompt:** chunks of up to 4,096 positions (or 2,048, below), ending on a grid of that size (a piece that ends within its chunk's
   first 16 rows runs as a decode window), so a prompt's rows get the same arithmetic in one call or in parts, unless a
-  part ends within a chunk's first 16 rows. Every product runs W4A4 on the FP4 tensor cores: the MLP's activations
+  part ends within a chunk's first 16 rows. Two cards that overlap the chunks of an NVFP4 or STQ pack (`--gpu-mode split`) use
+  chunks and a grid of 2,048; STQ overlaps its plain reads, while chunks that take drafter taps do not start the next
+  chunk early. Every product runs W4A4 on the FP4 tensor cores: the MLP's activations
   rounded to NVFP4 with the release's static input scales (the SwiGLU and its rounding in one kernel), the attention
   projections' (the normed residual, the gated attention) with per-token scales. The attention runs flash style on the
-  fp16 tensor cores. The chunk does not run the head.
+  fp16 tensor cores. A global layer sums 32 channels of a score and one tile of values in fp16 before adding the
+  partial sums in fp32. A window layer sums in fp32 throughout. The chunk does not run the head.
+- **Chunk of a `--kv-resident auto` start:** the engine tries 4,096, 2,048 and 1,024 rows in order. It uses the
+  largest chunk that leaves room for every global layer in VRAM. If all three would spill, it uses 4,096
+  rows for throughput. Available VRAM and the reserve still determine whether the full cache fits.
 - **Prompt precision, measured:** rows whose context was read as a prompt (every 32nd assistant row of the quality
   suite's conversations, 10,151 rows, `--kv int8`), against Meta's BF16 model and against the NVFP4 release
   as vLLM serves it (mean KLD over the top 256 / its p99 / same top-1):
@@ -90,12 +97,14 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
 - **STQ packs (`PAIR1`):** decode windows (`T = 1..64`) decode trellis weights on the fly against FP16 activations using
   overflow-safe FP16 block-MMA accumulation with FP32 outer folding, preserving exact 32-bit row identity across batch and
   window widths, CUDA graph replay, and `--gpu-mode split`. Prompt chunks run block-scaled MXFP8 (`mxf8f6f4`, FP32
-  accumulation) with row-invariant chunk splits and alias STQ activation scratch onto dead attention buffers.
+  accumulation) with row-invariant chunk splits and alias STQ activation scratch onto dead attention buffers. On a two-card
+  split, INT8 prompt reads stage the cache to fp16 as the NVFP4 pack does, and a longer read unpacks weight strips on a
+  side stream into two scratch banks, overlapping the next strip's unpack with the current MXFP8 product.
 
 ## Memory
 
 Weights 14.6 GiB on the main card (26.8 GiB for an 8-bit pack). Each slot's caches: the 39 window layers keep rings of
-6,144 positions (the window and a chunk, 234 MiB with fp16 keys and values), and the 13 global layers grow with
+6,144 positions (the window and a chunk, 4,128 with the smaller one, 234 MiB with fp16 keys and values), and the 13 global layers grow with
 `--max-context`, up to 1,048,576:
 
 | `--kv` | per position (13 global layers) | a cell (a layer's keys, or values, at one position) |
@@ -128,53 +137,36 @@ For example, with a turn at position 66,558, the single late save can keep 65,53
 
 ## Slots
 
-One request runs at a time unless `--max-running N` asks for up to 64 ([running](../running.md#concurrent-requests)). A
-slot's caches, its logits and the drafter's rings come from the KV pool ([continuous batching](../architecture/continuous.md))
-while it holds a conversation, beside one conversation of the whole `--max-context`, so an idle slot costs only a few
-small buffers; the batch windows' scratch is sized for N slots' rows. `--kv-pool N` and `--kv-pool full` hold a floor as
-for every pooled model, and a start whose `--max-context` or floor does not fit is refused with the numbers.
+One request runs at a time by default. [`--max-running N`](../running.md#concurrent-requests) allows up to 64 and sizes batch scratch for N slots.
+Active slots draw caches, logits and drafter rings from the [KV pool](../architecture/continuous.md). Idle slots keep only a few small buffers.
+A start must fit one full `--max-context` conversation and any floor set by `--kv-pool N` or `--kv-pool full`.
 
-With one slot, one card, `--kv-resident host --kv int8` and a RAM conversation cache, a restored conversation
-can keep its original global keys and values in the cache budget. On the next switch only new or rewritten
-positions need copying. The sliding-window state is still saved in full. If the retained buffers no longer
-fit, the server can drop them and save the full conversation as usual. `--kv-resident auto` always saves
-the full global KV, even when all global layers end up in host memory.
+With one slot and card, `--kv-resident host --kv int8` and a RAM conversation cache, a restore can retain the original global KV in the cache budget. Only changed positions need copying on the next switch.
+Sliding windows are saved in full. Global KV is also saved in full if the retained buffers stop fitting or under `--kv-resident auto`, even if all global layers use host memory.
 
-The running slots decode together in batch windows of up to 64 rows, which read the weights once. A request's tokens and
-log probabilities are the same alone and batched, drafted or not (greedy). Below 16 running slots each slot drafts into
-its share of the window's rows, and the slots' drafter blocks run together in passes of up to 64 rows. A round's blocks
-have the rows its longest ask needs, an even number up to 16. From 16 slots a round takes one row a slot without drafts,
-which is faster there, and those rounds skip the drafter's view of the rows: once fewer slots run, a slot's drafter reads
-its context from its first drafted round on.
+A batch reads the weights once per window of up to 64 rows. Greedy tokens and log probabilities match a lone request. Draft blocks include the anchor and round up to even widths.
+On one card with NVFP4 weights, the original DFlash 2 drafter at `--spec 16`, device FP16 KV and no adapters, 16 running slots can each verify three drafts and 17–24 slots can each verify one.
+From 25 slots (16 on other single-card layouts, 32 on a pipelined split), a round takes only anchors and skips the drafter's context.
 
 ## Drafter
 
-A pack converted with `--drafter` carries Meta's DFlash 2 drafter (`dflash.*`, 1.74 GiB):
-five layers that read the target's hidden rows at layers 1, 13, 25, 37 and 49 and draft a block of 16 tokens in one
-pass. `--spec 16` is the default with such a pack (`--spec 0` decodes plainly); a window checks the drafts against the target,
-so greedy output is the target's token for token. With one slot and the NVFP4 pack, a greedy request at
-`--spec 16` can check up to 32 rows of repeated text or up to 64 rows of a series in one pass. This works on a
-single card and on a two-card split when both cards have room for the wider windows at the same layer cut.
-An STQ pack on one card checks up to 32 rows of either.
-These copies stay within the KV pages a regular 16-row block would need on each card. On a split, a partial series
-leaves the choice between a repeated passage and the neural drafts to the usual policy.
-Where a repeated passage and the neural drafts differ, the drafts keep a window while their last one was accepted to its end.
-When a whole series window matches and the series fills
-another window, the engine skips the intervening DFlash pass. The target checks every proposal. Sampling and
-grammars keep the regular window.
+`--drafter` adds Meta's five-layer DFlash 2 (`dflash.*`, 1.74 GiB). It reads hidden rows at layers 1, 13, 25, 37 and 49 and drafts 16 tokens in one pass. The target checks every proposal. Use `--spec 16` (default) or `--spec 0` for plain decode.
+With one slot at `--spec 16`, greedy NVFP4 can check 32 rows of repeated text or 64 rows of a series at once. STQ checks up to 32 rows of either on one card. Sampling and grammars keep the regular window.
+Both packs use the wider NVFP4 widths on a two-card split if they fit at the same layer cut. Copies stay within a regular block's KV pages on each card. A partial series on a split keeps the usual lookup policy.
+When a repeated passage and neural drafts differ, the drafts keep a window if the last draft was fully accepted. A fully matched series that fills another window skips the intervening DFlash pass.
 
 ## Images and video
 
 `--vision dynamic` (the only mode) reads pictures and video with the release's vision tower (a 50-layer ViT: its attention and
-second MLP products MXFP8 as released, the first MLP's NVFP4 codes widened to BF16 on the card). The tower's weights stay in page-locked RAM and
+second MLP products MXFP8 as released, the first MLP's NVFP4 codes widened to BF16 on the card). The tower's weights stay in page-locked RAM (or 4 KiB-aligned pageable RAM if CUDA refuses pinning) and
 stream in two layers at a time, once for as many pictures or frame pairs as fit the largest picture's room; each gets the rows it
 gets alone. The text model reads their rows inside the text's chunks. The encoder reuses the idle prompt buffers in place when the picture or frame pair fits.
 For a larger picture the prompt buffers go back to the driver while the encoder uses their space and the room kept free
 beside the caches. The tower holds no weights in VRAM between requests. What staging its kernels leaves on the
 card comes out of the card's spare (at most half of it), so `--gpu-plan` and the start size the same context. Pictures
-are sized and cut as Meta's processor does (cells of 56 pixels); a video is sampled at 2 frames a second (at most 600), each two-frame group one picture
-with its time in the prompt, each 2 x 2 square of its patches averaged as the release's video compression ratio asks
-([video](../running.md#video)).
+are sized and cut as Meta's processor does (cells of 28 pixels, 56 for a video); a video is sampled at 2 frames a second (at most 600), each two-frame group
+one picture with its time in the prompt, each 2 x 2 square of its patches averaged as the release's video compression ratio asks
+([video](../running.md#video)). The tower's 32 x 32 position table is resampled to the patch grid by row and column (`use_ij_pos_encoding`).
 
 The main card normally reads the pictures. With a single session split across two cards, two consecutive
 pictures that each need a separate pass can run at the same time, one per card. Both cards read the same
@@ -205,16 +197,18 @@ at the end of a reply. Rewinding discards the copy from the first rewritten posi
 
 ## Chat
 
-The dialect (`serve/models/museglimmer.py`) renders the checkpoint's template, its `Current date` line included, except that
-`<|`, `<image>` and `<video>` inside a text stay as written (the template puts a space in them). A reply
-is addressed: `<|start|>assistant to=self<|message|>` holds reasoning, `to=user` the answer, `to=commentary` an update,
-and `to=NAME` a call of tool NAME written as `<atem:function_calls>`, `<atem:invoke name="...">` and
-`<atem:parameter name="...">` blocks; the parser turns them into JSON arguments, a parameter the tool's schema types as
-other than a string read as JSON. The tool grammar holds a call from its message's start: from a header that names one of the
-request's tools, read as the parser reads it, or from a message that opens with `<atem`. So a tag cannot break off into `<|message|>` or
-lose its colon, a value's closing tag included, a framing token cannot stand in a parameter's value, and a message to a tool cannot end
-without its call. With tools offered every message names its recipient, as in training: the model may leave it out, and then tends to
-make up a tool's result in place of the call. The schema of a `json_schema` response format is stated in the system message, as the template
+The dialect (`serve/models/museglimmer.py`) follows the template, including `Current date`, but keeps literal `<|`, `<image>`
+and `<video>` intact where the template adds spaces. `<|start|>assistant to=self<|message|>` holds reasoning, `to=user` the
+answer and `to=commentary` an update. After `<|eom|>`, text without a new header continues the same text channel.
+If a reply stops there after reasoning, the server asks for an answer.
+For `to=NAME`, the parser turns `<atem:function_calls>`, `<atem:invoke name="...">` and `<atem:parameter name="...">` into JSON
+arguments, reading non-string values as JSON per schema. The grammar guards calls from a header naming an offered tool or
+a message opening with `<atem`. Tags, closing tags included, cannot lose a colon or break off into `<|message|>`. Values exclude
+framing tokens. Tool messages require calls. With tools offered, each message names its recipient as in training to avoid invented
+results or arguments sent as answers. Ending requires a message to the user or a tool to have started and no open header.
+Fine-tunes need this most: in 256
+tasks with a tool an abliterated one broke the form in 135 replies and ended 44 with neither an answer nor a call, and in none with the
+grammar; the release pack keeps the form by itself. The schema of a `json_schema` response format is stated in the system message, as the template
 writes it. Reasoning effort `low`, `medium`, `high` and `xhigh` (8, 32, 256 and 512 in the template); `max`
 is `xhigh`, `none` and `minimal` are `low`, and a number picks the nearest.
 
@@ -233,9 +227,12 @@ the date of its first render for that session and writes the pinned date on ever
 and its cached KV survive midnight. A request with no session identity uses the server's date on each render. An
 explicit `"chat_template_kwargs": {"current_date": "2026-01-02"}` wins over the pin and becomes the pin for later
 requests without one; an omitted or null date uses the pinned or current date. A supplied date must be a calendar
-date in `YYYY-MM-DD` form. Pins are held in memory only (at most 1024 sessions): a restart or an eviction costs one
-re-read, and separate server processes may pin different dates around midnight. A request that never gets an
-answer pins nothing: a refusal, or an engine that died before it answered. `/apply-template` and
+date in `YYYY-MM-DD` form. The server persists pins in its session-date store when available (at most
+1024 sessions): a restart reloads them, while an eviction costs one re-read. The store is intended for
+one writer; concurrent server processes sharing it are not coordinated and may overwrite pins. Without
+a configured store, or if writing the store fails, new changes remain in memory only. A request that never
+gets an answer pins nothing: a refusal, or an engine that
+died before it answered. `/apply-template` and
 `/v1/messages/count_tokens` show the pinned date when the session has one but never create a pin. If the
 conversation crosses midnight, include the new date in a later message when the answer depends on it.
 

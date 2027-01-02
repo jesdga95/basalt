@@ -18,7 +18,7 @@ bool PromptFileRing::open(const std::string& path, int fd, uint64_t end, uint8_t
         return false;
     }
     auto reads = std::make_unique<core::FileReads>();
-    if (!reads->open(path, fd, err, /*mapped_elsewhere=*/true)) return false;
+    if (!reads->open(path, fd, err, platform::FileCache::BypassOnLinux)) return false;
     states_ = std::make_unique<core::FileReads::ReadState[]>((size_t) banks * kBatch);
     host_ = host, banks_ = banks, stride_ = stride(largest), end_ = end;
     reads_ = std::move(reads);

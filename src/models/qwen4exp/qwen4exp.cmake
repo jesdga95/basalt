@@ -154,7 +154,7 @@ if(BUILD_TESTING)
   endif()
 endif()
 target_include_directories(model_qwen4exp_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(model_qwen4exp_engine PUBLIC adapter_bank core model tiers model_qwen4exp_kernels kernels_cpu window_gemm ${_gpu_runtime_target})
+target_link_libraries(model_qwen4exp_engine PUBLIC adapter_bank core model tiers model_qwen4exp_kernels kernels_cpu window_gemm stq_dense_kernels ${_gpu_runtime_target})
 
 # The prompt path: batched prompt processing (tensor-core GEMMs through cuBLAS).
 add_library(model_qwen4exp_prefill STATIC src/models/qwen4exp/prefill/gemm.cu src/models/qwen4exp/prefill/kernels.cu
@@ -184,10 +184,11 @@ add_library(model_qwen4exp_prefill STATIC src/models/qwen4exp/prefill/gemm.cu sr
   src/models/qwen4exp/prefill/expert_mmq.cpp
   src/models/qwen4exp/prefill/expert_fp4.cpp
   src/models/qwen4exp/prefill/expert_mx8.cpp
+  src/models/qwen4exp/prefill/expert_stq.cpp
   src/models/qwen4exp/prefill/expert_fp16.cpp
   src/models/qwen4exp/prefill/peer_experts.cpp
   src/models/qwen4exp/prefill/expert_stream.cpp
   src/models/qwen4exp/prefill/combine.cpp
   src/models/qwen4exp/prefill/handoff.cpp)
 target_include_directories(model_qwen4exp_prefill PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
-target_link_libraries(model_qwen4exp_prefill PUBLIC model_qwen4exp_engine prefill_mxfp8 cublas_library ${_gpu_runtime_target})
+target_link_libraries(model_qwen4exp_prefill PUBLIC model_qwen4exp_engine prefill_mxfp8 prefill_stq cublas_library ${_gpu_runtime_target})

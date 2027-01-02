@@ -94,6 +94,7 @@ void clusters() {
 
     basalt::core::ExpertMapTally t;
     t.note(0, 16);   // before open: nothing
+    t.add(std::vector<uint32_t>(10240, 1));
     CHECK(!t.is_open());
     t.open(40, 256);
     CHECK(t.total() == 10240);
@@ -112,6 +113,13 @@ void clusters() {
     CHECK(r[0] == 1 && r[1] == 3 && r[2] == 0 && r[575] == 1);   // pair 16 | 17, 31, 32 | the last pair
     t.take(n);
     CHECK(n[17] == 0 && n[10239] == 0);   // counts start again
+    std::vector<uint32_t> more(10240, 0);   // counted elsewhere: on top of the notes, another shape left out
+    more[17] = 3;
+    t.note(0, 17);
+    t.add(more);
+    t.add({1, 1});
+    t.take(n);
+    CHECK(n[17] == 4 && n[0] == 0 && n[10239] == 0);
 
     // a cell's home: the slowest tier serving over a quarter of its lookups
     const uint8_t V = (uint8_t) ExpertHome::Vram, P = (uint8_t) ExpertHome::Peer, M = (uint8_t) ExpertHome::Ram,

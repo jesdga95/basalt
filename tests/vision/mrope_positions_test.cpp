@@ -54,6 +54,17 @@ int main() {
         check(pos[(size_t) n * 3] == last + 1 && pos[(size_t) (n + 3) * 3 + 2] == last + 4, std::string(c.name) + ": the cells after it continue");
         check(runs.size() == c.grids.size(), std::string(c.name) + ": one run per grid");
     }
+    {
+        // The second grid starts at cell five, though its first rotary position is only three.
+        const int64_t ids[] = {900, 900, 900, 900, 5, 901, 5};
+        std::vector<int64_t> starts;
+        int32_t cells[7 * 3] = {};
+        check(mrope_positions(ids, 7, pads, {{4, 2, 2}, {1, 1, 1}}, 7, cells, starts).empty()
+              && starts == std::vector<int64_t>({0, 5}) && cells[15] == 3 && cells[18] == 4,
+              "grid offsets count cells, not rotary positions");
+        check(mrope_positions(ids + 4, 1, pads, {}, 7, cells, starts).empty()
+              && starts.empty() && cells[0] == 0 && cells[20] == 6, "a text prompt replaces the grids and positions");
+    }
     // mismatches are refused
     std::vector<int32_t> pos(64 * 3);
     std::vector<int64_t> runs;

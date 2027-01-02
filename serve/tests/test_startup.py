@@ -49,8 +49,9 @@ class Up(unittest.TestCase):
         self.router = Router([], shared=shared, registry=self.registry)
         self.httpd = handler.serve(self.router, port=0)
         self.port = self.httpd.server_address[1]
-        self.addCleanup(self.httpd.shutdown)
+        # Cleanups run in reverse order. Stop the serving loop before closing its socket.
         self.addCleanup(self.httpd.server_close)
+        self.addCleanup(self.httpd.shutdown)
 
     def call(self, method, path, body=None, headers=None):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
@@ -392,7 +393,7 @@ class BackgroundChecks(unittest.TestCase):
         return mock.Mock(**{**base, **kw})
 
     def test_a_failed_engine_plan_is_a_model_error_not_an_exit(self):
-        with mock.patch.object(server, "model_plan", side_effect=ValueError("no card")):
+        with mock.patch("serve.start_models.model_plan", side_effect=ValueError("no card")):
             plan = server.plan_of(self.a(), [], [])
         self.assertIsInstance(plan, ValueError)
         with mock.patch("serve.engine.modelfile.model_config", return_value={"args": [], "engine_bin": "/e/basalt"}):
@@ -652,6 +653,57 @@ class ListFlags(unittest.TestCase):
         self.assertIn("--list-flags", known)
         self.assertIn("--gpu-plan", known)
         self.assertNotIn("--python", known)
+
+
+class CacheHint(unittest.TestCase):
+    """With more than one running conversation and no RAM conversation cache, the server says so once per model."""
+    def startup_warnings(self, entry: dict, pool_cards: int = 1) -> tuple[list[str], list[str | None]]:
+        with tempfile.TemporaryDirectory() as d:
+            cfg_file = Path(d) / "config.json"
+            cfg_file.write_text(json.dumps({"version": 2, "models": [{"model": "/m/x.basalt", **entry}]}),
+                                encoding="utf-8")
+            ((m, _, file_words, cli_words),) = config.model_settings(config.build_parser(), ["--config", str(cfg_file)])
+        base = {"tokenizer": {n: b"{}" for n in server.TOKENIZER_NEEDED}, "args": file_words + cli_words, "items": [],
+                "start_lines": [], "engine_bin": "/e/basalt", "arch": "qwen4exp", "model_name": "My model",
+                "chat_protocol": None, "log": "/tmp/engine.log"}
+        if pool_cards > 1:
+            base["pool_plans"] = [{"devices": str(i), "cards": [{"smi": i, "visible": i}]} for i in range(pool_cards)]
+            if m.max_running_cards:
+                base["max_running_cards"] = list(m.max_running_cards)
+        configs = server.replica_configs(base)
+        with mock.patch.object(server, "tokenizer_of", return_value=ByteTokenizer()), mock.patch("builtins.print") as out:
+            replicas = [server.build_model(m, c, None, len(configs) > 1, set()) for c in configs]
+            server.warn_without_conversation_cache(replicas)
+        warnings = [str(c.args[0]) for c in out.call_args_list if c.args and "conversation cache is off" in str(c.args[0])]
+        slot_flags = [server.flag_value(r.engine.spawn[1], "--max-running") for r in replicas]
+        return warnings, slot_flags
+
+    def test_two_slots_without_a_cache_warn_at_startup(self):
+        warnings, _ = self.startup_warnings({"max-running": 2})
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("displaced conversations", warnings[0])
+        self.assertIn("--conversation-cache-mib", warnings[0])
+
+    def test_one_slot_is_quiet(self):
+        for entry in ({}, {"max-running": 1}):
+            with self.subTest(entry=entry):
+                self.assertEqual(self.startup_warnings(entry)[0], [])
+
+    def test_pool_replicas_warn_once_for_both_spellings(self):
+        for setting, expected_flags in ((1, ["1", "1"]), ("1,1", ["1", "1"]), (2, ["2", "2"]), ("2,2", ["2", "2"])):
+            with self.subTest(max_running=setting):
+                warnings, slot_flags = self.startup_warnings({"gpu": "0,1", "gpu-mode": "pool", "max-running": setting},
+                                                             pool_cards=2)
+                self.assertEqual(slot_flags, expected_flags)
+                self.assertEqual(len(warnings), 1)
+
+    def test_a_ram_cache_silences_it(self):
+        self.assertEqual(self.startup_warnings({"max-running": 4, "conversation-cache-mib": 1024})[0], [])
+        for setting in (1, "1,1", 2, "2,2"):
+            with self.subTest(max_running=setting):
+                warnings, _ = self.startup_warnings({"gpu": "0,1", "gpu-mode": "pool", "max-running": setting,
+                                                     "conversation-cache-mib": 1024}, pool_cards=2)
+                self.assertEqual(warnings, [])
 
 
 if __name__ == "__main__":

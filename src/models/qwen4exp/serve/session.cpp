@@ -1,12 +1,15 @@
 // src/models/qwen4exp/serve/session.cpp - a slot as a session of the shared engine: its windows on the verifier, its kept
 // rows committed at once, its drafts from the drafter's store of the slot, its cells, state and prompt reads.
 #include "basalt/core/diag.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/decode/series.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "session.hpp"
 #include "slot_read.hpp"
 #include "../load/window_rows.hpp"
+#include <algorithm>
 #include <utility>
 #include <vector>
 
@@ -40,7 +43,7 @@ bool Session::experts_all_resident() const {
            (int64_t) e_.host_res.size() == experts && experts_home(e_.host_res, 0, experts);
 }
 
-Session::Session(Engine& e, int b) : e_(e), b_(b) {
+Session::Session(Engine& e, int b) : e_(e), b_(b), integrated_(basalt::core::current_device_integrated()) {
     draws_.init((int) e_.n_vocab, [this](size_t bytes) -> void* {
         return cudaMalloc(&bias_buffer_, bytes) == cudaSuccess ? bias_buffer_ : nullptr;
     });
@@ -649,6 +652,19 @@ int Session::own_window(const float* chance, int n) const {
     // put at the best conversation and prose rates (+2% and +3.5%) with structured output level.
     constexpr float kBlockKeep = 0.7f;
     const float th = solo_now() ? cum.th() : batch_scale_ * cum.th();
+    // On a short, resident window with a second choice, widen the primary
+    // only while its joint confidence pays for the next verification row.
+    if (solo_now() && e_.df_on && shape_index() == kA3bShape && e_.dflash2.has_alternates() &&
+        !e_.multi_gpu && !e_.solo_sp_.draw_drafts &&
+        e_.ver.can_fork(3, e_.solo_pos_ + e_.solo_kept_)) {
+        float joint = 1.0f;
+        while (T < cap && T - 1 < n) {
+            joint *= chance[T - 1];
+            if (joint < .24f + .035f * (T - 1)) break;
+            ++T;
+        }
+        return T;
+    }
     const float threshold = (e_.dm_on ? 0.65f : 1.0f) * ((e_.df_on || e_.dm_on) ? kBlockKeep : 1.0f) * th;
     while (T < cap && T - 1 < n && basalt::core::draft_keep(cum.table, chance, T - 1, threshold)) ++T;
     return T;
@@ -701,6 +717,13 @@ Result Session::set_history(const int32_t* tokens, int64_t n) {
 
 // ---- the prompt
 
+void Session::prefill_from(int64_t pos, int64_t end, bool pictures) {
+    read_from_ = pos;
+    read_pictures_ = pictures;
+    const int64_t minimum = prompt_chunk_floor(basalt::prefill::Prefill::expert_chunk_floor(), e_.o.short_read);
+    alone_rows_ = alone_part_rows(e_.read_cap(), integrated_, pos, end, pictures, minimum);
+}
+
 // While other slots decode, a prompt reads in chunks on the serving thread and their windows run between the chunks (as
 // deepseek41's past its grid), each chunk's loan going back before them (read_pause). The prompt path lends the expert
 // cache's tail and the CPU pool the windows use, so a chunk never reads beside them on another thread. A read of two
@@ -717,16 +740,16 @@ int Session::prefill_window_rows() const {
 }
 
 int Session::prefill_alone_rows() const {
-    if (prefill_window_rows() <= 0 || !e_.stages.empty() || e_.turns || e_.peer.valid() || !e_.xpeers.empty() ||
-        !e_.ver.zero_doorbell())
-        return 0;
-    const int64_t experts = e_.g.n_layers * e_.g.n_expert;
-    // A forced zero-doorbell verifier or a transient loan is not a guarantee that every expert is resident.
-    if (experts <= 0 || (int64_t) e_.host_res.size() != experts || !experts_home(e_.host_res, 0, experts)) return 0;
+    // A zero-doorbell verifier alone does not guarantee that the full set of experts is resident.
+    if (prefill_window_rows() <= 0 || e_.turns || !experts_all_resident()) return 0;
     // Yield only while the single-card prompt can keep its full-sized inner chunk in memory of its own.
     const int64_t chunk = e_.read_cap();
-    if (chunk <= 0 || e_.own_chunk_shortfall(chunk) != std::optional<uint64_t>(0)) return 0;
-    return kAloneRows;
+    if (chunk <= 0 || e_.own_chunk_shortfall(chunk, chunk) != std::optional<uint64_t>(0)) return 0;
+    return alone_rows_;
+}
+
+int Session::prefill_alone_min_rows() const {
+    return std::min(kAloneMinRows, alone_rows_);
 }
 
 // --prompt-cache-every, where the cache holds every expert: a shorter part costs little there. Else each chunk streams the experts
@@ -778,6 +801,7 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
 }
 
 void Session::end_prompt() {
+    alone_rows_ = kAloneRows;
     read_from_ = INT64_MAX;
     read_pictures_ = false;
     prior_rounds_ = e_.ba_rounds;
@@ -794,6 +818,8 @@ void Session::end_prompt() {
     if (!hist.empty() && e_.slots_running_ <= 1)
         seed_usage_from_prompt(e_.drive.d.usage, hist, hist_tokens, e_.host_res, e_.loan_return_.state.protected_experts,
                                e_.g.n_expert, e_.peer);
+    if (e_.o.batch > 1 && !e_.finish_loan_return(true, err))
+        basalt::log::warn("basalt serve", "the prompt's expert loan: %s", err.c_str());
 }
 
 Result Session::round_begin(int running) {

@@ -33,10 +33,12 @@ inline int64_t progress_now_ms() {
         .count();
 }
 
-/// What the watchdog prints about a part of the engine when it fires (the expert pool, the verify window).
+/// What the watchdog prints about a part of the engine when it fires (the expert pool, the verify window, the n-gram
+/// row reads).
 using DiagFn = void (*)(std::FILE*);
 inline std::atomic<DiagFn>& diag_pool_fn() { static std::atomic<DiagFn> f{nullptr}; return f; }
 inline std::atomic<DiagFn>& diag_verify_fn() { static std::atomic<DiagFn> f{nullptr}; return f; }
+inline std::atomic<DiagFn>& diag_reads_fn() { static std::atomic<DiagFn> f{nullptr}; return f; }
 /// What a path that ends the engine runs first - it releases the GPU's spin waits on host flags (the verify
 /// window's), so no kernel stays resident while the process goes away (a resident kernel can leave the GPU unusable).
 inline std::atomic<DiagFn>& release_gpu_fn() { static std::atomic<DiagFn> f{nullptr}; return f; }

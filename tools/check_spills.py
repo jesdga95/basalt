@@ -135,14 +135,15 @@ def scan_object(tool, obj):
 
 
 def collect(build, tool):
-    objs = sorted(build.rglob("*.cu.o"))
+    # Prefer source-qualified CUDA objects. A plain .obj glob also finds host-only files that cuobjdump rejects.
+    objs = sorted(obj for suffix in ("*.cu.o", "*.cu.obj") for obj in build.rglob(suffix))
     if not objs:
         objs = sorted(build.rglob("*.obj"))
     objs = [o for o in objs
             if not (o.relative_to(build).as_posix().startswith("CMakeFiles/")
                     and "/tests/" in o.relative_to(build).as_posix())]
     if not objs:
-        raise RuntimeError(f"no CUDA object files (*.cu.o) found under {build}")
+        raise RuntimeError(f"no CUDA object files (*.cu.o, *.cu.obj or *.obj) found under {build}")
     with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as pool:
         parts = list(pool.map(lambda o: scan_object(tool, o), objs))
     merged = {}

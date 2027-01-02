@@ -45,6 +45,9 @@ inline bool test_moe_ring() {
         std::fill_n(h->x, r * W, -2.f);
         std::fill_n(h->ids, r * K, -1);
         publish(r, v, off);
+        // Submit the launch before polling mapped memory, including on drivers that batch launches.
+        const auto status = cudaStreamQuery(nullptr);
+        if (status != cudaSuccess && status != cudaErrorNotReady) throw std::runtime_error(cudaGetErrorString(status));
         const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         while (!ring.load(std::memory_order_acquire))
             if (std::chrono::steady_clock::now() > end) throw std::runtime_error("moe_ring timed out");
@@ -109,15 +112,18 @@ inline bool test_moe_ring() {
         int32_t *n0 = zeros<int32_t>(1), *n1 = zeros<int32_t>(1);
         int32_t *d0 = zeros<int32_t>(MP), *d1 = zeros<int32_t>(MP);
         int32_t *t0 = zeros<int32_t>(MP), *t1 = zeros<int32_t>(MP);
+        uint32_t *c0 = zeros<uint32_t>(NE), *c1 = zeros<uint32_t>(NE);   // both tallies run on over the widths
+        std::vector<uint32_t> want(NE, 0);
         cudaStream_t st = nullptr;
         cudaStreamCreate(&st);
         for (int r : {1, 4, 6, 7, 9, 10, 12, 13, 16, 17, 32}) {
             std::vector<int32_t> rids((size_t) r * K);
             for (int i = 0; i < r * K; ++i) rids[(size_t) i] = (i * 37 + r * 13) % NE;
+            for (const int32_t e : rids) want[(size_t) e] += htab[(size_t) e] != 0;
             auto* dr = dev(rids);
             basalt::kernels::native_quantize_q8_1(dlat, q0, W, r, st);
-            basalt::kernels::moe_plan(dr, r, K, NE, dtab, p0, s0, n0, d0, t0, st);
-            moe_plan_q8(dr, r, dtab, dlat, q1, p1, s1, n1, d1, t1, st);
+            basalt::kernels::moe_plan(dr, r, K, NE, dtab, p0, s0, n0, d0, t0, st, c0);
+            moe_plan_q8(dr, r, dtab, dlat, q1, p1, s1, n1, d1, t1, st, c1);
             cudaStreamSynchronize(st);
             const size_t qb = (size_t) r * (W / 32) * 36;
             const auto hq0 = host(q0, qb), hq1 = host(q1, qb);
@@ -127,12 +133,128 @@ inline bool test_moe_ring() {
             const int ent = hs0[(size_t) ng0];
             ok &= hs0 == hs1 && host(p0, (size_t) ng0) == host(p1, (size_t) ng0) &&
                   host(d0, (size_t) ent) == host(d1, (size_t) ent) && host(t0, (size_t) ent) == host(t1, (size_t) ent);
+            ok &= host(c0, NE) == want && host(c1, NE) == want;
             cudaFree(dr);
         }
         cudaStreamDestroy(st);
-        cudaFree(t1), cudaFree(t0), cudaFree(d1), cudaFree(d0), cudaFree(n1), cudaFree(n0);
+        cudaFree(c1), cudaFree(c0), cudaFree(t1), cudaFree(t0), cudaFree(d1), cudaFree(d0), cudaFree(n1), cudaFree(n0);
         cudaFree(s1), cudaFree(s0), cudaFree(p1), cudaFree(p0), cudaFree(q1), cudaFree(q0);
         cudaFree(dtab), cudaFree(dlat);
+    }
+    // moe_merge_combine: bitwise equal to moe_merge + latent_combine, matches FP64 reference, invariant across batch width
+    // and row position, handles all-resident / partial / all-off-card / abort, and exercises WarmRanges prefetch.
+    {
+        constexpr int MR = 16, MP = MR * K;
+        constexpr float eps = 1e-5f;
+        struct CombinePayload {
+            MoeBell bell;
+            float host_rows[MP * W];
+        };
+        CombinePayload *ch = nullptr, *cd = nullptr;
+        if (cudaHostAlloc((void**) &ch, sizeof(CombinePayload), cudaHostAllocMapped) != cudaSuccess ||
+            cudaHostGetDevicePointer((void**) &cd, ch, 0) != cudaSuccess)
+            throw std::runtime_error("moe_merge_combine mapped buffer");
+        ch->bell = {};
+        const auto h_card = rnd(MP * W, -1.5f, 1.5f, 101);
+        const auto h_host = rnd(MP * W, -1.5f, 1.5f, 202);
+        const auto h_w = rnd(MP, 0.05f, 0.5f, 303);
+        const auto h_norm = rnd(W, 0.5f, 1.5f, 404);
+        std::copy(h_host.begin(), h_host.end(), ch->host_rows);
+        auto* d_card_src = dev(h_card);
+        auto* d_card_work = zeros<float>(MP * W);
+        auto* d_w = dev(h_w);
+        auto* d_norm = dev(h_norm);
+        auto* d_ref = zeros<float>(MR * W);
+        auto* d_got = zeros<float>(MR * W);
+        auto* d_tab = dev<unsigned long long>({1, 0});
+        auto* d_seq = dev<uint32_t>({7});
+        auto* d_warm0 = zeros<uint8_t>(4 * 1024 * 1024);
+        auto* d_warm1 = zeros<uint8_t>(3 * 1024 * 1024);
+        auto* d_warm2 = zeros<uint8_t>(4 * 1024 * 1024);
+        WarmRanges wr;
+        size_t budget = 16ull << 20;
+        wr.add(d_warm0, 4 * 1024 * 1024, budget);
+        wr.add(d_warm1, 3 * 1024 * 1024, budget);
+        wr.add(d_warm2, 4 * 1024 * 1024, budget);
+        std::atomic_ref<uint32_t>(ch->bell.done).store(7, std::memory_order_release);
+
+        double max_abs_fp64 = 0.0, max_rel_fp64 = 0.0;
+        std::vector<float> row0_single;
+        for (int r : {1, 4, 8, 16}) {
+            for (int mode = 0; mode < 3; ++mode) {   // 0: all resident, 1: mixed (some rows all resident), 2: all off-card
+                std::vector<int32_t> rids((size_t) r * K, 0);
+                for (int i = 0; i < r * K; ++i) {
+                    const int row = i / K, slot = i % K;
+                    if (mode == 0) rids[(size_t) i] = 0;
+                    else if (mode == 2) rids[(size_t) i] = 1;
+                    else rids[(size_t) i] = (row % 3 == 2) ? 0 : (((row + slot) & 1) ? 1 : 0);
+                }
+                auto* dr = dev(rids);
+                cudaMemcpy(d_card_work, d_card_src, (size_t) r * K * W * sizeof(float), cudaMemcpyDeviceToDevice);
+                moe_merge(dr, r, K, d_tab, cd->host_rows, d_card_work, W, &cd->bell, d_seq, nullptr);
+                latent_combine(d_card_work, d_w, r, K, W, d_norm, eps, d_ref, nullptr);
+                moe_merge_combine(dr, d_w, r, d_tab, cd->host_rows, d_card_src, d_norm, eps, d_got, &cd->bell, d_seq,
+                                  nullptr, wr, 70);
+                cudaDeviceSynchronize();
+                const auto ref = host(d_ref, (size_t) r * W);
+                const auto got = host(d_got, (size_t) r * W);
+                ok &= std::memcmp(ref.data(), got.data(), ref.size() * sizeof(float)) == 0;
+                if (mode == 1) {
+                    if (r == 1) row0_single = got;
+                    else ok &= std::memcmp(row0_single.data(), got.data(), (size_t) W * sizeof(float)) == 0;
+                }
+                std::vector<double> fp64((size_t) r * W);
+                for (int row = 0; row < r; ++row) {
+                    double ss = 0.0;
+                    for (int col = 0; col < W; ++col) {
+                        double s = 0.0;
+                        for (int j = 0; j < K; ++j) {
+                            const size_t idx = ((size_t) row * K + j) * W + col;
+                            const double ev = rids[(size_t) row * K + j] ? (double) h_host[idx] : (double) h_card[idx];
+                            s += (double) h_w[(size_t) row * K + j] * ev;
+                        }
+                        fp64[(size_t) row * W + col] = s;
+                        ss += s * s;
+                    }
+                    const double inv = 1.0 / std::sqrt(ss / (double) W + (double) eps);
+                    for (int col = 0; col < W; ++col) {
+                        const double want = fp64[(size_t) row * W + col] * inv * (double) h_norm[(size_t) col];
+                        fp64[(size_t) row * W + col] = want;
+                        max_abs_fp64 = std::max(max_abs_fp64, std::abs((double) got[(size_t) row * W + col] - want));
+                    }
+                }
+                max_rel_fp64 = std::max(max_rel_fp64, rel_err(got, fp64, 1e-2));
+                if (r == 4 && mode == 1) {
+                    const double sep_us = time_us([&] {
+                        moe_merge(dr, r, K, d_tab, cd->host_rows, d_card_work, W, &cd->bell, d_seq, nullptr);
+                        latent_combine(d_card_work, d_w, r, K, W, d_norm, eps, d_ref, nullptr);
+                    }, 200);
+                    const double fus_us = time_us([&] {
+                        moe_merge_combine(dr, d_w, r, d_tab, cd->host_rows, d_card_src, d_norm, eps, d_got, &cd->bell,
+                                          d_seq, nullptr, WarmRanges{}, 70);
+                    }, 200);
+                    const double bytes = (double) (r * K * W + r * W) * sizeof(float);
+                    std::printf("bench moe_merge_combine (4x10x768 mixed): sep %.2f us (%.2f GB/s) -> fused %.2f us (%.2f GB/s)\n",
+                                sep_us, bytes / (sep_us * 1000.0), fus_us, bytes / (fus_us * 1000.0));
+                }
+                cudaFree(dr);
+            }
+        }
+        std::printf("parity moe_merge_combine vs FP64 ref: max_abs %.2e, max_rel %.2e (vs sep: bit-exact)\n",
+                    max_abs_fp64, max_rel_fp64);
+        ok &= max_rel_fp64 < 1e-4;
+        // Abort path: unanswered bell with null host_rows must not fault and must fall back to card_rows.
+        std::atomic_ref<uint32_t>(ch->bell.done).store(0, std::memory_order_release);
+        std::atomic_ref<uint32_t>(ch->bell.abort).store(1, std::memory_order_release);
+        auto* d_all_off = dev(std::vector<int32_t>(4 * K, 1));
+        moe_merge_combine(d_all_off, d_w, 4, d_tab, nullptr, d_card_src, d_norm, eps, d_got, &cd->bell, d_seq, nullptr,
+                          wr, 70);
+        ok &= cudaDeviceSynchronize() == cudaSuccess;
+        cudaFree(d_all_off);
+        cudaFree(d_warm2), cudaFree(d_warm1), cudaFree(d_warm0);
+        cudaFree(d_seq), cudaFree(d_tab), cudaFree(d_got), cudaFree(d_ref);
+        cudaFree(d_norm), cudaFree(d_w), cudaFree(d_card_work), cudaFree(d_card_src);
+        cudaFreeHost(ch);
     }
     return ok;
 }
