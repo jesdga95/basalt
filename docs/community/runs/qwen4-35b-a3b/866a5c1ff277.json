@@ -1,0 +1,40 @@
+{
+  "submitter": "Lenda-br",
+  "date": "2026-12-30",
+  "commit": "be575fb9a3",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5070 Laptop GPU",
+      "vram_gib": 8,
+      "power_w": 75,
+      "pcie": "4.0 x8",
+      "h2d_gbps": 14.4,
+      "sm_mhz": 3015,
+      "mem_mhz": 14501
+    }
+  ],
+  "ram_gib": 30,
+  "cpu": "AMD Ryzen AI 9 HX 370 w/ Radeon 890M, 12 cores",
+  "ram_gbps": 68.5,
+  "os": "Linux",
+  "quant": "STQ_P1_N50",
+  "kv": "int8",
+  "ple_io": "direct",
+  "prefill_16k_tps": 4622.7,
+  "prefill_64k_tps": 4560.2,
+  "decode_tps": 199.5,
+  "decode_conv_tps": 145.1,
+  "decode_struct_tps": 262.7,
+  "decode_prose_tps": 93.6,
+  "accept_conv_pct": 59.5,
+  "accept_struct_pct": 91.5,
+  "accept_prose_pct": 52.4,
+  "draft_len_conv": 2.8,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.0,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "Ubuntu 26.04 native, gcc-14 znver5 + CUDA 13.5 sm_120, NVML +300/+5000 MHz, 75W AC, iommu=pt"
+}

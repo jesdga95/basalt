@@ -37,6 +37,7 @@ IMAGE_END = "<image|>"
 OWN_TOKENS = (BOS, EOS, "<pad>", "<|turn>", END_TURN, "<|think|>", CHANNEL, CLOSE, "<|tool>", "<tool|>", CALL, CALL_END,
               RESPONSE, "<tool_response|>", QUOTE, IMAGE, IMAGE_PAD, IMAGE_END, "<|audio>", "<|audio|>", "<audio|>", "<|video|>")
 MARK0 = 0xF2500                         # the marks of the dialect's own tokens while a message is rendered
+_RAW_DECODE = json.JSONDecoder().raw_decode
 _NUMBER = re.compile(r"-?\d+(\.\d+)?([eE][+-]?\d+)?")
 _UNICODE_ESCAPE = re.compile(r"u[0-9a-fA-F]{0,4}")
 _STRING_BODY = re.compile(r'(?:[^"\\\x00-\x1f]+|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*')    # the inside of a JSON string
@@ -64,7 +65,7 @@ def _skip_ws(s: str, i: int) -> int:
 def _json_str(s: str, i: int):
     """Parse a JSON double-quoted string at `s[i:]`, returning (value, end) or None if incomplete."""
     try:
-        return json.JSONDecoder().raw_decode(s, i)
+        return _RAW_DECODE(s, i)
     except json.JSONDecodeError as e:
         if e.pos >= len(s) or "Unterminated string" in e.msg:
             return None
@@ -111,7 +112,7 @@ class _Value:
         self.open: list = []            # the arrays and objects not closed yet, outermost first
         self.key = ""                   # of the innermost object: the key its next value belongs to
         self.want = "value"             # value | item (or the container's end) | after (a comma or that end)
-        self.seen = 0                   # how far the arriving JSON string has been checked
+        self.seen = 0                   # how far the arriving string has been checked
 
     def _put(self, value) -> None:
         if isinstance(self.open[-1], list):
@@ -120,8 +121,14 @@ class _Value:
             self.open[-1][self.key] = value
 
     def _arriving(self, s: str) -> bool:
-        """Whether the JSON string at `s[self.at]` is good so far and not closed, reading only its new text; anything
-        else is left to the decoder."""
+        """Whether the string at `s[self.at]`, in the model's quotes or JSON's, is good so far and not closed, reading
+        only its new text; anything else is left to `_scalar`."""
+        if s.startswith(QUOTE, self.at):
+            start = max(self.seen, self.at + len(QUOTE))
+            if s.find(QUOTE, start) >= 0:
+                return False
+            self.seen = max(start, len(s) - len(QUOTE) + 1)     # the closing mark may be cut at the end
+            return True
         self.seen = _STRING_BODY.match(s, max(self.seen, self.at + 1)).end()
         return _CUT_ESCAPE.fullmatch(s, self.seen) is not None
 
@@ -161,7 +168,7 @@ class _Value:
                 self.open.append(new)
                 self.at, self.want = self.at + 1, "item"
                 continue
-            if c == '"' and self._arriving(s):
+            if (c == '"' or s.startswith(QUOTE, self.at)) and self._arriving(s):
                 return None
             r = _scalar(s, self.at)
             if r is None or not self.open:

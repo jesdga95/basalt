@@ -39,7 +39,7 @@ namespace {
 #include "native_router_ops.cuh"
 
 // Two-warp plan for n_tok <= kGroupMaxEntries and n_tok * KT <= 64 (every active expert has one group).
-// Writes either ResidentPlanArgs::plan (all-resident) or ResidentPlanArgs::dm_plan (single-GPU device plan).
+// Writes either ResidentPlanArgs::plan (all-resident) or ResidentPlanArgs::dm_plan (GPU0 / GPU0+peer device plan).
 // Called only by threads tid in [0, 64) after all s_plan.ids[0..n-1] and s_plan.cnt[0..NE_MAX-1]==0 are visible.
 template <int KT, int BITS, int NE_MAX>
 __device__ __forceinline__ void plan_64(int tid, int n_tok, const ResidentPlanArgs& p, Plan64Smem<NE_MAX>& s) {
@@ -49,10 +49,15 @@ __device__ __forceinline__ void plan_64(int tid, int n_tok, const ResidentPlanAr
     if (p.tally != nullptr && slot >= 0) atomicAdd(&p.tally[x], 1u);
     const bool dm = p.dm_plan != nullptr;
     const bool hit = tid < n && slot >= 0;
+    const bool peer_hit = dm && !hit && tid < n && x >= 0 && x < p.n_expert && p.res1 != nullptr && p.res1[x] >= 0;
     const unsigned bad_ballot = __ballot_sync(0xffffffffu, tid < n && slot < 0);
-    if ((tid & 31) == 0) s.bad_w[tid >> 5] = bad_ballot;
+    const unsigned peer_ballot = __ballot_sync(0xffffffffu, peer_hit);
+    if ((tid & 31) == 0) {
+        s.bad_w[tid >> 5] = bad_ballot;
+        s.peer_w[tid >> 5] = peer_ballot;
+    }
     if (dm && tid < n) {
-        p.dm_plan->kind[tid] = hit ? 0 : -1;
+        p.dm_plan->kind[tid] = hit ? 0 : (peer_hit ? 2 : -1);
         if (!hit) s.ids[tid] = -1;
     }
     asm volatile("barrier.sync 1, 64;" ::: "memory");
@@ -114,7 +119,7 @@ __device__ __forceinline__ void plan_64(int tid, int n_tok, const ResidentPlanAr
         o.dst[at] = tid;
         o.tok[at] = tid / KT;
     }
-    if (tid == 0) o.finish(groups, ne, n);
+    if (tid == 0) o.finish(groups, ne, n, dm ? (__popc(s.peer_w[0]) + __popc(s.peer_w[1])) : 0);
 }
 // The window's rows routed by the warps of one block (warp w takes rows w, w + 32, ...), then the block plans them
 // (resident_plan's kernel, the same plan): one launch where there were two
@@ -284,8 +289,11 @@ __global__ void router_pair_plan_2048_kernel(const float* x, int64_t ldx,
             }
             const PlanOut o = PlanOut::of(p);
             const bool hit = lane < KT && slot >= 0;
+            const bool peer_hit = dm && !hit && lane < KT && expert >= 0 && expert < p.n_expert &&
+                                  p.res1 != nullptr && p.res1[expert] >= 0;
             const unsigned hits = __ballot_sync(0xffffffffu, hit);
-            if (dm && lane < KT) o.kind[lane] = hit ? 0 : -1;
+            const unsigned peers = __ballot_sync(0xffffffffu, peer_hit);
+            if (dm && lane < KT) o.kind[lane] = hit ? 0 : (peer_hit ? 2 : -1);
             if (hit) {
                 const int g = dm ? __popc(hits & ((1u << lane) - 1u)) : lane;
                 o.ptr[g] = PlanOut::slot_ptr(p, slot);
@@ -295,7 +303,7 @@ __global__ void router_pair_plan_2048_kernel(const float* x, int64_t ldx,
             }
             if (lane == 0) {
                 const int ng = dm ? __popc(hits) : KT;
-                o.finish(ng, ng, KT);
+                o.finish(ng, ng, KT, dm ? __popc(peers) : 0);
             }
         }
     } else if constexpr (NT == 4) {
@@ -322,8 +330,11 @@ __global__ void router_pair_plan_2048_kernel(const float* x, int64_t ldx,
             }
             const PlanOut o = PlanOut::of(p);
             const bool hit = lane < n && slot >= 0;
-            if (dm && lane < n) o.kind[lane] = hit ? 0 : -1;
+            const bool peer_hit = dm && !hit && lane < n && x_id >= 0 && x_id < p.n_expert &&
+                                  p.res1 != nullptr && p.res1[x_id] >= 0;
+            if (dm && lane < n) o.kind[lane] = hit ? 0 : (peer_hit ? 2 : -1);
             const unsigned hit_mask = __ballot_sync(0xffffffffu, hit);
+            const unsigned peer_mask = __ballot_sync(0xffffffffu, peer_hit);
             unsigned same = hit_mask;
 #pragma unroll
             for (int bit = 0; bit < 8; ++bit) {
@@ -348,7 +359,7 @@ __global__ void router_pair_plan_2048_kernel(const float* x, int64_t ldx,
                 o.dst[at] = lane;
                 o.tok[at] = lane / KT;
             }
-            if (lane == 0) o.finish(__popc(firsts), dm ? __popc(hit_mask) : n, n);
+            if (lane == 0) o.finish(__popc(firsts), dm ? __popc(hit_mask) : n, n, dm ? __popc(peer_mask) : 0);
         }
     } else {
         __shared__ Plan64Smem<NE> s_plan;

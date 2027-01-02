@@ -56,6 +56,7 @@ public:
         f.call_start = "<atem";   // a tag that breaks off here (<atem<|message|>, <ateminvoke) never reaches the trigger
         f.call_note = " constrain=";
         f.think_to = "self";
+        f.text_recipients = {"user", "commentary"};
         return f;
     }
     // The reply's messages: " to=self<|message|>" the thinking, " to=user<|message|>" the answer, to=NAME a call.

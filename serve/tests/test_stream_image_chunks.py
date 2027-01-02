@@ -90,8 +90,10 @@ class MediaFileVision(FakeVision):
         self.paths.append(Path(result.path))
         return result, [self.rows] * len(datas)
 
-    def _gather(self, jobs, pins, need):
+    def _gather(self, jobs, pins, need, stats=None):
         # supply() asks for the missing places; cached verified bytes stand in for another encoder call.
+        if stats is not None:
+            stats["cached"] += len(jobs)
         media = []
         for i, (_, data, _) in enumerate(jobs):
             key = hashlib.sha256(data).hexdigest()[:32]

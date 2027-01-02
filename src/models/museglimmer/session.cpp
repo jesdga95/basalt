@@ -13,6 +13,9 @@ Shared::~Shared() {
     }
     if (kv_copy) cudaStreamDestroy(kv_copy);
     if (draft_done) cudaEventDestroy(draft_done);
+    for (cudaEvent_t e : batch_ev)
+        if (e) cudaEventDestroy(e);
+    if (batch_dev_h) cudaFreeHost(batch_dev_h);
     for (void* p : bufs) cudaFree(p);
 }
 
@@ -64,6 +67,19 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
         s.ad_z = f((int64_t) bk::adapter::scratch_floats(bk::adapter::kMaxDests, R, g.adapter_rank));
     }
     s.tree = (int32_t*) a((size_t) kRows * (kTreeSlots + 1) * 4);
+    if (main && sessions > 1 && !split) {
+        auto up16 = [](size_t n) { return (n + 15) & ~(size_t) 15; };
+        constexpr size_t kChunks = kBatchRows / kRows;
+        const int max_slots = std::min(sessions, bk::kWindowSegsMax);
+        s.batch_dev_slots = max_slots;
+        s.batch_dev_grp_off = up16(sizeof(bk::WindowSegs));
+        s.batch_dev_kv_off = up16(s.batch_dev_grp_off + 2 * kChunks * sizeof(AttnGroupDev));
+        const size_t kv_bytes = (size_t) max_slots * (size_t) g.n_layers * sizeof(SegKv);
+        s.batch_dev_dmeta_off = up16(s.batch_dev_kv_off + kv_bytes);
+        s.batch_dev_dkv_off = up16(s.batch_dev_dmeta_off + sizeof(bk::AttnBatchMeta));
+        s.batch_dev_bytes = (size_t) batch_dev_bytes(g, drafts, max_slots);
+        s.batch_dev = a(s.batch_dev_bytes);
+    }
     // Side prefill runs body with zero head rows and commits the context. It never proposes a block.
     if (drafts) lay_draft(s.draft, g, R, B, a, battn);
     window_workspace(g, s.ws.partial_floats, s.ws.tickets_n, mx8);
@@ -117,6 +133,21 @@ void lay_own(int32_t*& pick, float*& lp, DraftState* ds, const Geometry& g, int 
 }
 
 }  // namespace
+
+uint64_t batch_dev_bytes(const Geometry& g, bool drafter, int sessions) {
+    auto up16 = [](size_t n) { return (n + 15) & ~(size_t) 15; };
+    constexpr size_t kChunks = kBatchRows / kRows;
+    const int max_slots = std::clamp(sessions, 1, bk::kWindowSegsMax);
+    const size_t grp_off = up16(sizeof(bk::WindowSegs));
+    const size_t kv_off = up16(grp_off + 2 * kChunks * sizeof(AttnGroupDev));
+    const size_t kv_bytes = (size_t) max_slots * (size_t) g.n_layers * sizeof(SegKv);
+    const size_t dmeta_off = up16(kv_off + kv_bytes);
+    const size_t dkv_off = up16(dmeta_off + sizeof(bk::AttnBatchMeta));
+    const size_t dkv_bytes = (drafter && g.draft.layers > 0)
+        ? (size_t) max_slots * (size_t) g.draft.layers * sizeof(bk::AttnSegKv)
+        : 0;
+    return (uint64_t) up16(dkv_off + dkv_bytes);
+}
 
 uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter, int rows, bool kv_host_vmm,
                       int kv_stage_slots, bool text_split, bool split) {
@@ -194,6 +225,11 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, Role role, std::string& e
     }
     const bool ping_pong = m.kv_host_vmm() && window && n_slots >= 2;
     if (ok && ws.tickets_n && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;
+    if (ok && batch_dev_bytes > 0) {
+        if (cudaMallocHost(&batch_dev_h, (size_t) kStage * batch_dev_bytes) != cudaSuccess) ok = false;
+        for (cudaEvent_t& e : batch_ev)
+            if (ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) ok = false;
+    }
     if (ok && m.has_drafter() && cudaEventCreateWithFlags(&draft_done, cudaEventDisableTiming) != cudaSuccess) ok = false;
     if (ok && ping_pong) {
         int lo = 0, hi = 0;

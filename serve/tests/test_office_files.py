@@ -48,6 +48,34 @@ class OfficeFiles(unittest.TestCase):
         self.assertEqual(self.read(DOCX, name="spec.docx"),
                          '<document name="spec.docx">\nSpec\nPort 9473\tfixed\nkey | value\nworkers | 6\n</document>')
 
+    def test_resent_office_file_reuses_only_the_text_and_count(self):
+        documents._cache.clear()
+        self.addCleanup(documents._cache.clear)
+        media = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        with mock.patch.object(documents, "_read_office", wraps=documents._read_office) as parse:
+            first = self.read(PPTX, name="first.pptx")
+            block = anthropic_doc(PPTX, "second.pptx", media)
+            block["context"] = "Read slide two"
+            second = documents.expand_documents([block])[0]["text"]
+            header = '<document name="second.pptx" slides="2">\n<context>Read slide two</context>\n'
+            self.assertEqual(second, header + first.split("\n", 1)[1])
+            with self.assertRaisesRegex(ValueError, "pages"):
+                documents.expand_documents([{**block, "pages": "1"}])
+            with self.assertRaisesRegex(ValueError, "media type"):
+                self.read(PPTX, "application/other")
+            self.assertEqual(parse.call_count, 1)
+
+    def test_large_or_unreadable_office_files_are_not_cached(self):
+        documents._cache.clear()
+        self.addCleanup(documents._cache.clear)
+        broken = office({"word/document.xml": "<broken"})
+        with mock.patch.object(documents, "_OFFICE_CACHE_CHARS", 8):
+            for _ in range(2):
+                self.assertIn("workers", self.read(DOCX))
+                with self.assertRaisesRegex(ValueError, "could not be read"):
+                    self.read(broken)
+            self.assertFalse(documents._cache)
+
     def test_unsupported_source_type_names_url(self):
         part = {"type": "document", "source": {"type": "ftp"}}
         with self.assertRaisesRegex(ValueError, r"base64, text, content and url are"):

@@ -1,0 +1,38 @@
+{
+  "submitter": "Marios",
+  "date": "2026-12-27",
+  "commit": "14a54d7236",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Gemma-4-26B-A4B",
+  "gpus": [
+    {
+      "name": "RTX 5070",
+      "vram_gib": 12,
+      "power_w": 250,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 27.9,
+      "sm_mhz": 2872,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 123,
+  "cpu": "AMD EPYC 7742, 64 cores",
+  "ram_gbps": 155.2,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "fp16",
+  "prefill_16k_tps": 5116.5,
+  "prefill_64k_tps": 3213.5,
+  "decode_tps": 221.0,
+  "decode_conv_tps": 141.5,
+  "decode_struct_tps": 257.5,
+  "decode_prose_tps": 149.8,
+  "accept_conv_pct": 58.9,
+  "accept_struct_pct": 97.7,
+  "accept_prose_pct": 64.4,
+  "draft_len_conv": 4.0,
+  "draft_len_struct": 5.9,
+  "draft_len_prose": 1.9,
+  "engine_args": "--gpu 0 --max-context 65361"
+}

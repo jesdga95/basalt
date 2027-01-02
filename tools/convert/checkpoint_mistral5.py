@@ -25,7 +25,6 @@ import contextlib
 import hashlib
 import json
 import math
-import multiprocessing
 import os
 import pathlib
 import re
@@ -352,9 +351,8 @@ def drain_on_convert_error(pool):
         try:
             yield pool
         except S.ConvertError:
-            # A bad chunk can precede other results. Terminating a writer mid-send can lock the result queue.
-            pool.close()
-            pool.join()
+            # A bad chunk can precede other results. Let the pending jobs finish before the error propagates.
+            pool.shutdown(wait=True)
             raise
 
 
@@ -581,7 +579,7 @@ def build(a, Job, fingerprint, die) -> None:
     job = Job(w)
     ok = False
     try:
-        with tempfile.TemporaryDirectory() as tmp, drain_on_convert_error(multiprocessing.Pool(a.workers)) as pool:
+        with tempfile.TemporaryDirectory() as tmp, drain_on_convert_error(S.worker_pool(a.workers)) as pool:
             tokenizer.extract_metadata(kv, pathlib.Path(tmp))
             print("writing sections:", flush=True)
             for p in sorted(q for q in (pathlib.Path(tmp) / "tokenizer").iterdir() if q.is_file()):

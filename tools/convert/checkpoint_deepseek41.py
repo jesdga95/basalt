@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import multiprocessing
 import pathlib
 import re
 import sys
@@ -515,7 +514,7 @@ def write_dspark(job, directory, kv, name, workers, source_record):
     for key in keys:
         if kv.get(key) != release[key]:
             raise S.ConvertError(f"--dspark: {key} differs between the checkpoint and GGUF")
-    with multiprocessing.Pool(workers) as pool:
+    with S.worker_pool(workers) as pool:
         c = Converter(ck, pool)
         try:
             for f in c.plan.files:
@@ -539,7 +538,7 @@ def build(a, Job, source_record) -> None:
     if out.exists() and not a.force:
         raise SystemExit(f"convert: {out} exists (use --force to overwrite)")
     arch = A.for_architecture("deepseek41")
-    with multiprocessing.Pool(a.workers) as pool:
+    with S.worker_pool(a.workers) as pool:
         try:
             for f in ("tokenizer.json", "tokenizer_config.json"):
                 if not (d / f).is_file():

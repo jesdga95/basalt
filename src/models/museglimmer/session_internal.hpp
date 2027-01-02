@@ -96,12 +96,28 @@ struct Shared {
     float* attn_scr = nullptr;                                           // on one card also hraw and draft.battn (lay_shared)
     float* hraw = nullptr;                                               // raw head rows, reused by the drafter
     float* blog = nullptr;                                               // a batch's logits [R][V]
+    uint64_t blog_gen = 0;                                               // incremented on each single-GPU batch_stage
     bool batch_draw_sampled = false;                                     // batch_draw_together selected sample_rows_sorted
     bk::SamplerParams batch_row_p[kBatchRows];                           // per-row params for batch_draw_all
     int32_t* io = nullptr;                                               // tokens [R], positions [R]; with adapters each row's [R]
     float* gu = nullptr;                                                 // with adapters: the MLP's gate and up rows [2][R][n_ff]
     float* ad_z = nullptr;                                               // and their steps' scratch
     int32_t* tree = nullptr;                                             // a tree window's key tables [kRows][kTreeSlots], then its rows' depths [kRows]
+    void* batch_dev = nullptr;                                           // device-staged batch segment tables (WindowSegs, AttnGroupDev[8], SegKv[L][slots], draft meta/kv)
+    void* batch_dev_h = nullptr;                                         // pinned host mirror for batch_dev (kStage ring slots)
+    cudaEvent_t batch_ev[kStage] = {};                                   // completion events for batch_dev_h ring slots
+    uint64_t batch_stage_n = 0;
+    bool batch_stage_broken = false;  // no safe reuse if a failed submission could not be drained
+    size_t batch_dev_bytes = 0;
+    size_t batch_dev_grp_off = 0;
+    size_t batch_dev_dmeta_off = 0;
+    size_t batch_dev_dkv_off = 0;
+    size_t batch_dev_kv_off = 0;
+    int batch_dev_slots = 0;
+    int batch_rg_win = 1;
+    int batch_rg_glob = 1;
+    int batch_ngrp_win = 1;
+    int batch_ngrp_glob = 1;
     model::BatchShared batch;
     std::unique_ptr<HeldVideo> video;
     DraftScratch draft;                                                  // with a drafter (drafter.hpp)
@@ -206,6 +222,9 @@ protected:
     bool batch_forward(const model::BatchView& v, std::string&) override;
     // a split runs its windows' graphs itself, one a card (split_window)
     bool batch_captured() const override { return !m_.multi_card(); }
+    bool batch_dev_segs() const { return !m_.multi_card() && !m_.kv_host_vmm() && !adapted_ && sh_ && sh_->batch_dev != nullptr; }
+    bool batch_key_per_seg() const override { return !batch_dev_segs(); }
+    bool batch_key_sessions() const override { return !batch_dev_segs(); }
     bool batch_stage0_capable() const override {
         const bool two = m_.cut().cards() == 2;
         return stage0_capable(adapter_, adapted_, m_.cut().cards(), two ? m_.device_of(0) : 0,
@@ -363,7 +382,10 @@ private:
     // session_decode.cpp: a solo window over the drafter's tree (the request's leading tree nodes); false when the window
     // is not one (the caller runs it as a path)
     bool tree_window(const model::DecodeRequest& r, model::Result& res);
-    core::HeadRows head_rows() const { return {logits_, stream_, d_hist_, history_len_}; }
+    float* active_logits() const {
+        return batch_logits_ ? (batch_logits_gen_ == sh_->blog_gen ? batch_logits_ : nullptr) : logits_;
+    }
+    core::HeadRows head_rows() const { return {active_logits(), stream_, d_hist_, history_len_}; }
     // A window may return with its drafter commit still running when the model has one session: no other session's call
     // can touch the shared scratch, and the next call on this stream (the drafter's block) queues behind it. With more
     // sessions every call syncs its stream before it returns (Shared). The picks are read after their own sync.
@@ -452,6 +474,8 @@ private:
     const int32_t* staged_h_ = nullptr;                // the last stage's tokens and positions (pinned)
     const model::BatchView* view_ = nullptr;
     float* logits_ = nullptr;
+    float* batch_logits_ = nullptr;
+    uint64_t batch_logits_gen_ = 0;
     float* lp_ = nullptr;
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;
     int32_t* tree_h_ = nullptr;   // pinned staging of a tree window's key tables and depths (Shared::tree's layout)

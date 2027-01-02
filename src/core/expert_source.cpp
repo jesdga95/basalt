@@ -707,20 +707,37 @@ const uint8_t* FileExpertSource::device_alias(int64_t layer, int64_t expert) con
     if (!pinned(layer, expert)) return nullptr;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     const uint64_t off = complement_offsets_[index];
-    if (off < complement_bytes_ && complement_device_ == nullptr) return nullptr;
     if (off >= homes_start()) {
         const int r = detail::home_region_find(homes_, off, blob_bytes_at(layer, expert));
-        return r >= 0 ? homes_[(size_t) r].device + (size_t) (off - homes_[(size_t) r].base) : nullptr;
+        return r >= 0 && homes_[(size_t) r].device != nullptr
+                   ? homes_[(size_t) r].device + (size_t) (off - homes_[(size_t) r].base)
+                   : nullptr;
     }
-    if (off >= complement_bytes_) return top_device_ + (size_t) (off - complement_bytes_);
-    return complement_slice_at_.empty() ? complement_device_ + (size_t) off :
-        ram_pin_alias(complement_slice_at_, complement_slice_dev_, off);
+    if (off >= complement_bytes_)
+        return top_device_ != nullptr ? top_device_ + (size_t) (off - complement_bytes_) : nullptr;
+    if (!complement_slice_at_.empty())
+        return ram_pin_alias(complement_slice_at_, complement_slice_dev_, off);
+    return complement_device_ != nullptr ? complement_device_ + (size_t) off : nullptr;
 }
 
 bool FileExpertSource::pcie_layer(int64_t layer) const {
-    if (complement_ready_ && complement_pinned_ && !unpinned_ && complement_device_ != nullptr)
-        return layer >= 0 && layer < n_layers_;
-    return device_alias(layer, 0) != nullptr;
+    if (layer < 0 || layer >= n_layers_) return false;
+    if (complement_ready_) {
+        if (complement_pinned_ && !unpinned_ && complement_host_ != nullptr) {
+            if (!complement_slice_at_.empty()) {
+                if (complement_slice_at_.size() == complement_slice_dev_.size()) {
+                    for (const uint8_t* dev : complement_slice_dev_)
+                        if (dev != nullptr) return true;
+                }
+            } else if (complement_device_ != nullptr) {
+                return true;
+            }
+        }
+        if (top_pinned_ && top_device_ != nullptr) return true;
+        for (const detail::HomeRegion& r : homes_)
+            if (r.pinned && r.device != nullptr) return true;
+    }
+    return false;
 }
 
 }  // namespace basalt::core

@@ -213,21 +213,23 @@ width (`(n_head / 2) * hd`) and the local feed-forward width (`n_ff / 2`) must b
 
 ## Chat
 
-The dialect (`serve/models/museglimmer.py`) renders the checkpoint's template, its `Current date` line included, except that
-`<|`, `<image>` and `<video>` inside a text stay as written (the template puts a space in them). A reply
-is addressed: `<|start|>assistant to=self<|message|>` holds reasoning, `to=user` the answer, `to=commentary` an update,
-and `to=NAME` a call of tool NAME written as `<atem:function_calls>`, `<atem:invoke name="...">` and
-`<atem:parameter name="...">` blocks; the parser turns them into JSON arguments, a parameter the tool's schema types as
-other than a string read as JSON. The tool grammar holds a call from its message's start: from a header that names one of the
-request's tools, read as the parser reads it, or from a message that opens with `<atem`. So a tag cannot break off into `<|message|>` or
-lose its colon, a value's closing tag included, a framing token cannot stand in a parameter's value, and a message to a tool cannot end
-without its call. With tools offered every message begins with its recipient, as in training: the model may leave it out, and then tends to
-make up a tool's result in place of the call, or writes the call's arguments as its answer. A reply ends only after it has begun a message to
-the user or a tool, and not in an open header, where the model stops now and then after announcing a call. Fine-tunes need this most: in 256
+The dialect (`serve/models/museglimmer.py`) follows the template, including `Current date`, but keeps literal `<|`, `<image>`
+and `<video>` intact where the template adds spaces. `<|start|>assistant to=self<|message|>` holds reasoning, `to=user` the
+answer and `to=commentary` an update. After `<|eom|>`, text without a new header continues the same text channel.
+If a reply stops there after reasoning, the server asks for an answer.
+For `to=NAME`, the parser turns `<atem:function_calls>`, `<atem:invoke name="...">` and `<atem:parameter name="...">` into JSON
+arguments, reading non-string values as JSON per schema. The grammar guards calls from a header naming an offered tool or
+a message opening with `<atem`. Tags, closing tags included, cannot lose a colon or break off into `<|message|>`. Values exclude
+framing tokens. Tool messages require calls. With tools offered, each message names its recipient as in training to avoid invented
+results or arguments sent as answers. Ending requires a message to the user or a tool to have started and no open header.
+Fine-tunes need this most: in 256
 tasks with a tool an abliterated one broke the form in 135 replies and ended 44 with neither an answer nor a call, and in none with the
 grammar; the release pack keeps the form by itself. The schema of a `json_schema` response format is stated in the system message, as the template
 writes it. Reasoning effort `low`, `medium`, `high` and `xhigh` (8, 32, 256 and 512 in the template); `max`
 is `xhigh`, `none` and `minimal` are `low`, and a number picks the nearest.
+
+Inside `to=self`, a recap can contain headers such as `assistant to=user<|message|>`. They stay in reasoning until
+`<|eom|>`, even with a new `<|start|>`. A header naming an offered tool can still start a call directly.
 
 The first `</atem:parameter>` ends a string value. Stray text before the next parameter or invoke close leaves the call
 incomplete. A streaming client may already have seen part of the arguments. Wait for a complete call before running the tool.
