@@ -1,0 +1,56 @@
+{
+  "submitter": "Genevera",
+  "date": "2026-12-28",
+  "commit": "4e57c772e4",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 400,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 57.8,
+      "sm_mhz": 2917,
+      "mem_mhz": 13801
+    },
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 400,
+      "pcie": "4.0 x4",
+      "h2d_gbps": 2.9,
+      "sm_mhz": 2647,
+      "mem_mhz": 13801
+    },
+    {
+      "name": "RTX PRO 6000 Blackwell Workstation Edition",
+      "vram_gib": 96,
+      "power_w": 500,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 57.8,
+      "sm_mhz": 2820,
+      "mem_mhz": 13365
+    }
+  ],
+  "ram_gib": 188,
+  "cpu": "AMD Ryzen Threadripper 7960X, 24 cores",
+  "ram_gbps": 187.7,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 22294.1,
+  "prefill_64k_tps": 32182.1,
+  "decode_tps": 1174.5,
+  "decode_conv_tps": 775.5,
+  "decode_struct_tps": 1567.0,
+  "decode_prose_tps": 570.0,
+  "accept_conv_pct": 61.9,
+  "accept_struct_pct": 91.1,
+  "accept_prose_pct": 49.3,
+  "draft_len_conv": 3.1,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.0,
+  "engine_args": "--gpu 0,1,2 --gpu-mode peer --max-context 66661 --kv int8"
+}

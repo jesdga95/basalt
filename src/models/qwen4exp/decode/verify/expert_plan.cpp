@@ -96,6 +96,7 @@ bool Verifier::dm_sync(std::string& err) {
     // A few changed entries (a swap round's): the table-put kernel writes them from its launch arguments on the
     // window's stream, in place of copies of the span between the first and the last.
     const bool moved0 = std::memcmp(h_res0, d->shadow0.data(), LE * 4) != 0;
+    bool res_changed = moved0;
     bool put0 = false;
     if (moved0) {
         basalt::kernels::DmTablePut rp, tp;
@@ -148,6 +149,7 @@ bool Verifier::dm_sync(std::string& err) {
         }
     }
     if (!ch.empty()) {
+        res_changed = true;
         decode_events().tag(1u << 5);
         const int32_t* src = d->shadow1.data() + a;
         if (pin) { std::memcpy(pin_res1 + a, src, (b - a) * 4); src = pin_res1 + a; }
@@ -185,6 +187,7 @@ bool Verifier::dm_sync(std::string& err) {
             for (size_t i = 0; i < LE; ++i)
                 if (now[i] != x.shadow[i]) ch.push_back((uint32_t) i);
         if (ch.empty()) continue;
+        res_changed = true;
         a = ch.front();
         b = (size_t) ch.back() + 1;
         std::memcpy(x.shadow.data() + a, now + a, (b - a) * 4);
@@ -213,6 +216,13 @@ bool Verifier::dm_sync(std::string& err) {
             err = "verify: device-planned MoE table update of a further peer";
             return false;
         }
+    }
+    if (d->warm != nullptr && g_ != nullptr && (res_changed || d->warm->layer_has_cpu.empty())) {
+        std::vector<const int32_t*> xres;
+        xres.reserve(d->xp.size());
+        for (const DecMoe::XPeer& x : d->xp) xres.push_back(x.shadow.data());
+        refresh_cpu_warm_layers(d->shadow0.data(), d->pdev >= 0 ? d->shadow1.data() : nullptr, xres,
+                                (int) g_->n_layers, (int) g_->n_expert, d->warm->layer_has_cpu);
     }
     return true;
 }

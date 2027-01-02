@@ -52,6 +52,10 @@ public:
     virtual bool rebind(LayerOps* const ops[2], void* const stream[2], std::string& err) = 0;
     /// Detaches from the current session's LayerOps, streams, and callbacks while keeping device workspaces alive.
     virtual void detach() = 0;
+    /// A prompt starts: the workspaces forget what the last one's chunks routed (PrefillFfn::forget_rows).
+    virtual void forget_rows() {}
+    /// The caches need room: the workspaces give their copy-ahead buffers back (PrefillFfn::drop_ahead). False: none held.
+    virtual bool drop_ahead() { return false; }
 };
 
 /// `ops` and `stream` (a cudaStream_t) outlive the result.

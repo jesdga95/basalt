@@ -186,7 +186,7 @@ struct Plan64Smem {
     uint8_t rank[64];
     int32_t ent[NE_MAX];
     int32_t wg[2], we[2];
-    unsigned bad_w[2];
+    unsigned bad_w[2], peer_w[2];
 };
 struct PlanOut {
     int32_t *counts, *start, *dst, *tok, *kind, *start2;
@@ -205,12 +205,12 @@ struct PlanOut {
     __device__ __forceinline__ static unsigned long long slot_ptr(const ResidentPlanArgs& p, int32_t slot) {
         return (unsigned long long) (p.cache_base + (p.slot_off ? (size_t) p.slot_off[slot] : (size_t) slot * (size_t) p.blob));
     }
-    __device__ __forceinline__ void finish(int groups, int ne, int n) const {
+    __device__ __forceinline__ void finish(int groups, int ne, int n, int n_peer = 0) const {
         start[groups] = ne;
         if (start2 != nullptr) start2[0] = ne;
         counts[0] = groups;
         counts[1] = ne;
-        counts[2] = 0;
-        if (kind != nullptr) counts[3] = n - ne;
+        counts[2] = n_peer;
+        if (kind != nullptr) counts[3] = n - ne - n_peer;
     }
 };
