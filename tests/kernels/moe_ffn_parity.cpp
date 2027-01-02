@@ -313,13 +313,13 @@ int main(int argc, char** argv) {
         // rows t0 .. t0 + n of x_dev with the choices gi: y [n * K][H], h by pair [n * K][ff_cur] (unscrambled)
         auto run_for = [&](const moe::Experts& ex_cur, const unsigned long long* dtb_cur, const float* x_dev, int ff_cur,
                            int t0, int n, const std::vector<int32_t>& gi, std::vector<float>& y, std::vector<float>& hp,
-                           bool pdl = false, bool first_plain = false) {
+                           bool pdl = false, bool first_plain = false, int max_group = 0) {
             int32_t* dgi = up(gi);
             CK(cudaMemsetAsync(xh, 0, (size_t) n * H * 2, nullptr));
             CK(cudaMemsetAsync(th, 0, (size_t) n * K * ff_cur * 2, nullptr));
             CK(cudaMemsetAsync(ty, 0, (size_t) n * K * H * 4, nullptr));
             basalt::kernels::moe_plan(dgi, n, K, E, dtb_cur, tptr, tst, tng, tdst, ttok, nullptr);
-            const moe::TilePlan tp{tptr, tst, tng, tdst, ttok, n * K};
+            const moe::TilePlan tp{tptr, tst, tng, tdst, ttok, n * K, false, max_group};
             {
                 basalt::kernels::PdlScope ps(pdl, first_plain);
                 moe::gate_up_tile(ex_cur, tp, x_dev + (size_t) t0 * H, n, xh, th, nullptr);
@@ -401,7 +401,7 @@ int main(int argc, char** argv) {
         fails += bad_t != 0;
         auto bench_tile = [&](int rows, int spread, const std::vector<int32_t>& gi, const float* x_dev) {
             int32_t* dgi = up(gi);
-            const moe::TilePlan tp{tptr, tst, tng, tdst, ttok, rows * K};
+            const moe::TilePlan tp{tptr, tst, tng, tdst, ttok, rows * K, false, rows};
             auto fn = [&] {
                 basalt::kernels::moe_plan(dgi, rows, K, E, dtb, tptr, tst, tng, tdst, ttok, nullptr);
                 moe::gate_up_tile(ex, tp, x_dev, rows, xh, th, nullptr);
@@ -606,6 +606,60 @@ int main(int argc, char** argv) {
             }
             fails += bad_256 != 0;
             cudaFree(dtb256); cudaFree(dexp256);
+        }
+        // direct tile indexing (max_group > 0) must be bitwise equal to general find_tile across single-tile,
+        // repeated-expert (cnt == TT), warp-chunk boundary (32 and 33 groups), mixed-TT fallback (max_group = 9),
+        // and empty-plan (*n_groups == 0) cases
+        std::printf("tile direct indexing (max_group) parity:\n");
+        {
+            int bad_one = 0;
+            for (const auto& [n, spread] : {std::pair<int, int>{1, E}, {2, E}, {3, E}, {4, E}, {8, E}, {8, K}, {9, K}}) {
+                const auto gi = choices_from(rng_ext, n, spread);
+                std::vector<float> y_gen, h_gen, y_one, h_one, y_pdl, h_pdl;
+                run_for(ex, dtb, dgx_ext, F, 0, n, gi, y_gen, h_gen, false, false, 0);
+                run_for(ex, dtb, dgx_ext, F, 0, n, gi, y_one, h_one, false, false, n);
+                run_for(ex, dtb, dgx_ext, F, 0, n, gi, y_pdl, h_pdl, true, false, n);
+                const bool eq = !std::memcmp(y_one.data(), y_gen.data(), y_gen.size() * 4) &&
+                                !std::memcmp(h_one.data(), h_gen.data(), h_gen.size() * 4) &&
+                                !std::memcmp(y_pdl.data(), y_gen.data(), y_gen.size() * 4) &&
+                                !std::memcmp(h_pdl.data(), h_gen.data(), h_gen.size() * 4);
+                std::printf("  %2d rows (spread %3d, max_group=%d): %s\n", n, spread, n, eq ? "bitwise equal" : "DIFFER");
+                bad_one += !eq;
+            }
+            // exact 32 and 33 distinct groups (warp-chunk boundary) across T=5 (40 pairs)
+            for (const int ng_want : {32, 33}) {
+                const int n = 5;
+                std::vector<int32_t> gi((size_t) n * K);
+                for (int p = 0; p < n * K; ++p) gi[(size_t) p] = p < ng_want ? p : (p % K);
+                std::vector<float> y_gen, h_gen, y_one, h_one;
+                run_for(ex, dtb, dgx_ext, F, 0, n, gi, y_gen, h_gen, false, false, 0);
+                run_for(ex, dtb, dgx_ext, F, 0, n, gi, y_one, h_one, false, false, n);
+                const bool eq = !std::memcmp(y_one.data(), y_gen.data(), y_gen.size() * 4) &&
+                                !std::memcmp(h_one.data(), h_gen.data(), h_gen.size() * 4);
+                std::printf("  %2d groups boundary (T=%d): %s\n", ng_want, n, eq ? "bitwise equal" : "DIFFER");
+                bad_one += !eq;
+            }
+            // empty plan (*n_groups == 0) must leave output untouched and terminate cleanly
+            for (const int n : {1, 8}) {
+                const int32_t zero = 0;
+                CK(cudaMemcpy(tng, &zero, sizeof(zero), cudaMemcpyHostToDevice));
+                CK(cudaMemset(th, 0x5a, (size_t) n * K * F * 2));
+                CK(cudaMemset(ty, 0x5a, (size_t) n * K * H * 4));
+                const moe::TilePlan tp{tptr, tst, tng, tdst, ttok, n * K, false, n};
+                moe::gate_up_tile(ex, tp, dgx_ext, n, xh, th, nullptr);
+                moe::down_tile(ex, tp, th, ty, nullptr);
+                CK(cudaDeviceSynchronize());
+                const auto y_chk = down_(ty, (size_t) n * K * H);
+                bool clean = true;
+                for (float v : y_chk) {
+                    uint32_t bits;
+                    std::memcpy(&bits, &v, 4);
+                    if (bits != 0x5a5a5a5au) { clean = false; break; }
+                }
+                std::printf("  empty plan (T=%d, max_group=%d): %s\n", n, n, clean ? "untouched" : "CORRUPT");
+                bad_one += !clean;
+            }
+            fails += bad_one != 0;
         }
         }
         cudaFree(dgx_ext);

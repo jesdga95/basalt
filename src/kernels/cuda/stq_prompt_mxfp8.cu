@@ -21,7 +21,9 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <utility>
+#include <vector>
 
 namespace basalt::kernels::stq_detail {
 namespace {
@@ -392,6 +394,67 @@ void ensure_mxfp8_smem() {
 
 size_t align256(size_t n) { return (n + 255u) & ~(size_t) 255u; }
 
+// A weight-strip dequantizer runs on a side stream of its own, so the next strip's PAIR1 -> MXFP8 unpack
+// overlaps this strip's MXFP8 GEMM.  One pipe is cached per (device, caller stream); a captured caller stream falls
+// back to the serial path, which needs no side stream.
+struct DqPipe {
+    cudaStream_t side = nullptr;
+    cudaEvent_t begin = nullptr;
+    cudaEvent_t ready[2] = {nullptr, nullptr};
+    cudaEvent_t free[2] = {nullptr, nullptr};
+};
+
+bool dq_pipe(cudaStream_t caller, DqPipe& out) {
+    if (caller == nullptr) return false;
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(caller, &capture) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (capture != cudaStreamCaptureStatusNone) return false;
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    struct Slot {
+        int device;
+        cudaStream_t caller;
+        DqPipe pipe;
+    };
+    static std::mutex mu;
+    static std::vector<Slot> slots;
+    std::lock_guard<std::mutex> lock(mu);
+    for (const Slot& s : slots)
+        if (s.device == device && s.caller == caller) {
+            out = s.pipe;
+            return true;
+        }
+    DqPipe p{};
+    bool ok = cudaStreamCreateWithFlags(&p.side, cudaStreamNonBlocking) == cudaSuccess &&
+              cudaEventCreateWithFlags(&p.begin, cudaEventDisableTiming) == cudaSuccess;
+    for (int i = 0; ok && i < 2; ++i)
+        ok = cudaEventCreateWithFlags(&p.ready[i], cudaEventDisableTiming) == cudaSuccess &&
+             cudaEventCreateWithFlags(&p.free[i], cudaEventDisableTiming) == cudaSuccess;
+    if (!ok) {
+        if (p.side) cudaStreamDestroy(p.side);
+        if (p.begin) cudaEventDestroy(p.begin);
+        for (int i = 0; i < 2; ++i) {
+            if (p.ready[i]) cudaEventDestroy(p.ready[i]);
+            if (p.free[i]) cudaEventDestroy(p.free[i]);
+        }
+        (void) cudaGetLastError();
+        return false;
+    }
+    slots.push_back({device, caller, p});
+    out = p;
+    return true;
+}
+
+void check_dq(cudaError_t e, const char* what) {
+    if (e != cudaSuccess) basalt::throw_runtime("%s: %s", what, cudaGetErrorString(e));
+}
+
 // Dequantizes matrix m0 (and m1 when the rates match into one dual launch) into strip rows [dst_m_off, ...):
 // dst_n_mat matrices share the strip's rows and scale planes, so an untied mixed-rate pair dequantizes each
 // matrix into its own half of one n_mat = 2 strip and feeds a single fused GEMM.
@@ -548,34 +611,80 @@ int fewest_rounds_rows(int fit, int total, int M, int n_mat) {
     return best * kTmBR;
 }
 
-int pick_strip_rows(size_t free_bytes, int K, int total, int M) {
-    const int fit = max_strip_rows_for(free_bytes, K, 1, total);
-    return fit >= 2 * kTmBR ? fewest_rounds_rows(fit, total, M, 1) : std::min(fit, StqPromptScratch::kStripRows);
-}
-
 int max_gate_up_rows(const StqPromptScratch& sc, int M) {
     const int fit = (int) ((size_t) sc.max_rows * StqPromptScratch::kStripRows / (size_t) M);
     return fit / kPackedBlockRows * kPackedBlockRows;
 }
 
 void run_single_mxfp8(const StqDenseMat& m, const uint8_t* a_codes, const uint8_t* a_scales,
-                      uint8_t* w_pool, size_t w_pool_bytes, float* y, int64_t ld_y, int M, cudaStream_t st) {
+                      uint8_t* w_pool, size_t w_pool_bytes, float* y, int64_t ld_y, int M, bool async_dequant,
+                      cudaStream_t st) {
     if (is_short_read(M)) {
         launch_packed_gemm(m, nullptr, a_codes, a_scales, y, ld_y, M, 0, (int) m.rows, st);
         return;
     }
-    const int strip_max = pick_strip_rows(w_pool_bytes, (int) m.K, (int) m.rows, M);
-    if (strip_max < 128) basalt::throw_runtime("stq_prompt_mxfp8: weight strip pool too small");
     const int total = (int) m.rows;
-    // One strip's exact bytes: its codes, then its per-32-K scales, each region 256-byte aligned.
-    // Reusing one slot keeps the dequantized MXFP8 strip L2-resident across rounds on the single stream.
-    const size_t codes_max = align256((size_t) strip_max * (size_t) m.K);
-    uint8_t* w_codes = w_pool;
-    uint8_t* w_scales = w_pool + codes_max;
-    for (int r0 = 0; r0 < total; r0 += strip_max) {
+    const int K = (int) m.K;
+    const auto run_serial = [&] {
+        int strip_max = max_strip_rows_for(w_pool_bytes, K, 1, total);
+        if (strip_max < 128) basalt::throw_runtime("stq_prompt_mxfp8: weight strip pool too small");
+        if (strip_max >= 2 * kTmBR) strip_max = fewest_rounds_rows(strip_max, total, M, 1);
+        const size_t codes_max = align256((size_t) strip_max * (size_t) K);
+        uint8_t* w_codes = w_pool;
+        uint8_t* w_scales = w_pool + codes_max;
+        for (int r0 = 0; r0 < total; r0 += strip_max) {
+            const int strip = std::min(strip_max, total - r0);
+            launch_dequant(m, nullptr, w_codes, w_scales, r0, strip, 0, 1, st);
+            launch_mx_gemm(a_codes, a_scales, w_codes, w_scales, m.svh, nullptr, y + r0, ld_y, K, M, r0, strip, 1, 0, M, st);
+        }
+    };
+    if (!async_dequant) {
+        run_serial();
+        return;
+    }
+    DqPipe q{};
+    if (!dq_pipe(st, q)) {
+        run_serial();
+        return;
+    }
+    const size_t bank_bytes = (w_pool_bytes / 2) & ~(size_t) 255;
+    int fit = max_strip_rows_for(bank_bytes, K, 1, total);
+    if (fit < 128) {
+        run_serial();
+        return;
+    }
+    if (total >= 512) {
+        const int half = ((total + 1) / 2 + 255) / 256 * 256;
+        fit = std::min(fit, std::min(total, half));
+    }
+    const int strip_max = fit >= 2 * kTmBR ? fewest_rounds_rows(fit, total, M, 1) : std::min(fit, StqPromptScratch::kStripRows);
+    if (strip_max < 128) {
+        run_serial();
+        return;
+    }
+    const size_t codes_max = align256((size_t) strip_max * (size_t) K);
+    const size_t scales_max = align256((size_t) strip_max * (size_t) (K >> 5));
+    const size_t bank_stride = align256(codes_max + scales_max);
+    if (bank_stride * 2 > w_pool_bytes) {
+        run_serial();
+        return;
+    }
+    check_dq(cudaEventRecord(q.begin, st), "async dequant begin");
+    check_dq(cudaStreamWaitEvent(q.side, q.begin, 0), "async dequant wait begin");
+    bool used[2] = {false, false};
+    for (int i = 0, r0 = 0; r0 < total; r0 += strip_max, ++i) {
         const int strip = std::min(strip_max, total - r0);
-        launch_dequant(m, nullptr, w_codes, w_scales, r0, strip, 0, 1, st);
-        launch_mx_gemm(a_codes, a_scales, w_codes, w_scales, m.svh, nullptr, y + r0, ld_y, (int) m.K, M, r0, strip, 1, 0, M, st);
+        const int bank = i & 1;
+        uint8_t* bank_ptr = w_pool + (size_t) bank * bank_stride;
+        uint8_t* w_codes = bank_ptr;
+        uint8_t* w_scales = bank_ptr + codes_max;
+        if (used[bank]) check_dq(cudaStreamWaitEvent(q.side, q.free[bank], 0), "async dequant wait free bank");
+        launch_dequant(m, nullptr, w_codes, w_scales, r0, strip, 0, 1, q.side);
+        check_dq(cudaEventRecord(q.ready[bank], q.side), "async dequant record ready");
+        check_dq(cudaStreamWaitEvent(st, q.ready[bank], 0), "async dequant wait ready");
+        launch_mx_gemm(a_codes, a_scales, w_codes, w_scales, m.svh, nullptr, y + r0, ld_y, K, M, r0, strip, 1, 0, M, st);
+        check_dq(cudaEventRecord(q.free[bank], st), "async dequant record free");
+        used[bank] = true;
     }
 }
 
@@ -610,41 +719,114 @@ void run_swiglu_mxfp8_impl(const StqDenseMat& gate, const StqDenseMat& up, const
         }
         return;
     }
-    // Strips hold both matrices whenever the pool fits 128 rows of two, so an untied mixed-rate pack
-    // dequantizes gate and up into the two halves of one strip and runs a single fused n_mat = 2 GEMM.
-    // Only a pool that cannot fit a 128-row strip of two matrices falls back to one matrix per strip.
+    const bool fused = gate.rate_n == up.rate_n;
+    const auto run_serial = [&] {
+        int n_mat = 2;
+        int strip_max = max_strip_rows_for(w_pool_bytes, K, 2, StqPromptScratch::kStripRows);
+        if (strip_max < 128) {
+            n_mat = 1;
+            strip_max = max_strip_rows_for(w_pool_bytes, K, 1, StqPromptScratch::kStripRows);
+        }
+        if (strip_max < 128) basalt::throw_runtime("stq_prompt_mxfp8: gate/up weight strip pool too small");
+        if (strip_max >= 2 * kTmBR) strip_max = fewest_rounds_rows(strip_max, F, M, n_mat);
+        const size_t codes_max = align256((size_t) n_mat * (size_t) strip_max * (size_t) K);
+        uint8_t* w_codes = w_pool;
+        uint8_t* w_scales = w_pool + codes_max;
+        for (int f0 = 0; f0 < F; f0 += strip_max) {
+            const int strip = std::min(strip_max, F - f0);
+            float* g_out = sc.u_gu;
+            float* u_out = sc.u_gu + (size_t) M * (size_t) strip;
+            if (n_mat == 2) {
+                if (fused) {
+                    launch_dequant(gate, &up, w_codes, w_scales, f0, strip, 0, 2, st);
+                } else {
+                    launch_dequant(gate, nullptr, w_codes, w_scales, f0, strip, 0, 2, st);
+                    launch_dequant(up, nullptr, w_codes, w_scales, f0, strip, 1, 2, st);
+                }
+                launch_mx_gemm(a_codes, a_scales, w_codes, w_scales, gate.svh, up.svh, sc.u_gu, strip, K, M, f0, strip, 2, 0,
+                               2 * M, st);
+            } else {
+                launch_dequant(gate, nullptr, w_codes, w_scales, f0, strip, 0, 1, st);
+                launch_mx_gemm(a_codes, a_scales, w_codes, w_scales, gate.svh, nullptr, g_out, strip, K, M, f0, strip, 1, 0,
+                               2 * M, st);
+                launch_dequant(up, nullptr, w_codes, w_scales, f0, strip, 0, 1, st);
+                launch_mx_gemm(a_codes, a_scales, w_codes, w_scales, up.svh, nullptr, u_out, strip, K, M, f0, strip, 1, M,
+                               2 * M, st);
+            }
+            launch_swiglu(f0, strip);
+        }
+    };
+    if (!sc.async_dequant) {
+        run_serial();
+        return;
+    }
+    DqPipe q{};
+    if (!dq_pipe(st, q)) {
+        run_serial();
+        return;
+    }
+    // Strips hold both matrices whenever two banks fit 128 rows of two, so an untied mixed-rate pair
+    // dequantizes into one n_mat = 2 strip and runs a single fused GEMM.  Only a pool too small for two such
+    // banks falls back to one matrix per strip.
+    const size_t bank_bytes = (w_pool_bytes / 2) & ~(size_t) 255;
     int n_mat = 2;
-    int strip_max = max_strip_rows_for(w_pool_bytes, K, 2, StqPromptScratch::kStripRows);
+    int strip_max = max_strip_rows_for(bank_bytes, K, 2, StqPromptScratch::kStripRows);
     if (strip_max < 128) {
         n_mat = 1;
-        strip_max = max_strip_rows_for(w_pool_bytes, K, 1, StqPromptScratch::kStripRows);
+        strip_max = max_strip_rows_for(bank_bytes, K, 1, StqPromptScratch::kStripRows);
     }
-    if (strip_max < 128) basalt::throw_runtime("stq_prompt_mxfp8: gate/up weight strip pool too small");
-    const bool fused = gate.rate_n == up.rate_n;
+    if (strip_max < 128) {
+        run_serial();
+        return;
+    }
     if (strip_max >= 2 * kTmBR) strip_max = fewest_rounds_rows(strip_max, F, M, n_mat);
     const size_t codes_max = align256((size_t) n_mat * (size_t) strip_max * (size_t) K);
-    uint8_t* w_codes = w_pool;
-    uint8_t* w_scales = w_pool + codes_max;
-    for (int f0 = 0; f0 < F; f0 += strip_max) {
+    const size_t scales_max = align256((size_t) n_mat * (size_t) strip_max * (size_t) (K >> 5));
+    const size_t bank_stride = align256(codes_max + scales_max);
+    if (bank_stride * 2 > w_pool_bytes) {
+        run_serial();
+        return;
+    }
+    check_dq(cudaEventRecord(q.begin, st), "async dequant begin");
+    check_dq(cudaStreamWaitEvent(q.side, q.begin, 0), "async dequant wait begin");
+    bool used[2] = {false, false};
+    for (int i = 0, f0 = 0; f0 < F; f0 += strip_max, ++i) {
         const int strip = std::min(strip_max, F - f0);
-        float* g_out = sc.u_gu;
-        float* u_out = sc.u_gu + (size_t) M * (size_t) strip;
+        const int bank = i & 1;
+        uint8_t* bank_ptr = w_pool + (size_t) bank * bank_stride;
+        uint8_t* w_codes = bank_ptr;
+        uint8_t* w_scales = bank_ptr + codes_max;
+        if (used[bank]) check_dq(cudaStreamWaitEvent(q.side, q.free[bank], 0), "async dequant wait free bank");
         if (n_mat == 2) {
             if (fused) {
-                launch_dequant(gate, &up, w_codes, w_scales, f0, strip, 0, 2, st);
+                launch_dequant(gate, &up, w_codes, w_scales, f0, strip, 0, 2, q.side);
             } else {
-                // Untied rates: two dequantizations into disjoint strip halves, then one fused GEMM. The two
-                // kernels write disjoint rows and run in stream order; the GEMM waits for the second.
-                launch_dequant(gate, nullptr, w_codes, w_scales, f0, strip, 0, 2, st);
-                launch_dequant(up, nullptr, w_codes, w_scales, f0, strip, 1, 2, st);
+                launch_dequant(gate, nullptr, w_codes, w_scales, f0, strip, 0, 2, q.side);
+                launch_dequant(up, nullptr, w_codes, w_scales, f0, strip, 1, 2, q.side);
             }
-            launch_mx_gemm(a_codes, a_scales, w_codes, w_scales, gate.svh, up.svh, sc.u_gu, strip, K, M, f0, strip, 2, 0, 2 * M, st);
+            check_dq(cudaEventRecord(q.ready[bank], q.side), "async dequant record ready");
+            check_dq(cudaStreamWaitEvent(st, q.ready[bank], 0), "async dequant wait ready");
+            launch_mx_gemm(a_codes, a_scales, w_codes, w_scales, gate.svh, up.svh, sc.u_gu, strip, K, M, f0, strip, 2, 0,
+                           2 * M, st);
+            check_dq(cudaEventRecord(q.free[bank], st), "async dequant record free");
         } else {
-            launch_dequant(gate, nullptr, w_codes, w_scales, f0, strip, 0, 1, st);
-            launch_mx_gemm(a_codes, a_scales, w_codes, w_scales, gate.svh, nullptr, g_out, strip, K, M, f0, strip, 1, 0, 2 * M, st);
-            launch_dequant(up, nullptr, w_codes, w_scales, f0, strip, 0, 1, st);
-            launch_mx_gemm(a_codes, a_scales, w_codes, w_scales, up.svh, nullptr, u_out, strip, K, M, f0, strip, 1, M, 2 * M, st);
+            float* g_out = sc.u_gu;
+            float* u_out = sc.u_gu + (size_t) M * (size_t) strip;
+            launch_dequant(gate, nullptr, w_codes, w_scales, f0, strip, 0, 1, q.side);
+            check_dq(cudaEventRecord(q.ready[bank], q.side), "async dequant record ready gate");
+            check_dq(cudaStreamWaitEvent(st, q.ready[bank], 0), "async dequant wait ready gate");
+            launch_mx_gemm(a_codes, a_scales, w_codes, w_scales, gate.svh, nullptr, g_out, strip, K, M, f0, strip, 1, 0,
+                           2 * M, st);
+            check_dq(cudaEventRecord(q.free[bank], st), "async dequant record free gate");
+            check_dq(cudaStreamWaitEvent(q.side, q.free[bank], 0), "async dequant wait free gate");
+            launch_dequant(up, nullptr, w_codes, w_scales, f0, strip, 0, 1, q.side);
+            check_dq(cudaEventRecord(q.ready[bank], q.side), "async dequant record ready up");
+            check_dq(cudaStreamWaitEvent(st, q.ready[bank], 0), "async dequant wait ready up");
+            launch_mx_gemm(a_codes, a_scales, w_codes, w_scales, up.svh, nullptr, u_out, strip, K, M, f0, strip, 1, M,
+                           2 * M, st);
+            check_dq(cudaEventRecord(q.free[bank], st), "async dequant record free up");
         }
+        used[bank] = true;
         launch_swiglu(f0, strip);
     }
 }
@@ -668,7 +850,7 @@ void stq_prompt_mxfp8_gemm(const StqDenseMat& m, const void* x, bool x_bf16, flo
     bk::launch_pdl(stq_prompt_mxfp8_in_kernel, dim3((unsigned) (m.K / kHad), (unsigned) M), dim3(kHad), 0, st,
                    x, x_bf16, m.suh, m.suh, a_codes, a_scales, (int) m.K, M, 1, code_order(M));
     check_cuda_mx("stq_prompt_mxfp8_in");
-    run_single_mxfp8(m, a_codes, a_scales, w_pool, w_pool_bytes, y, ld_y, M, st);
+    run_single_mxfp8(m, a_codes, a_scales, w_pool, w_pool_bytes, y, ld_y, M, sc.async_dequant, st);
 }
 
 void stq_prompt_mxfp8_swiglu(const StqDenseMat& gate, const StqDenseMat& up, const void* x, bool x_bf16, float* y_f32,
@@ -707,7 +889,8 @@ void stq_prompt_mxfp8_mlp(const StqDenseMat& gate, const StqDenseMat& up, const 
     run_swiglu_mxfp8_impl(gate, up, x, x_bf16, norm_w, eps, M, nullptr, nullptr, down.suh, a_dn_codes, a_dn_scales,
                           a_in_codes, a_in_scales, w_pool, w_pool_bytes, sc, st);
     // After gate+up finishes, a_in_codes/a_in_scales are dead: down's strips take their memory too.
-    run_single_mxfp8(down, a_dn_codes, a_dn_scales, a_in_codes, w_pool_bytes + a_in_c + a_in_s, y, ld_y, M, st);
+    run_single_mxfp8(down, a_dn_codes, a_dn_scales, a_in_codes, w_pool_bytes + a_in_c + a_in_s, y, ld_y, M,
+                    sc.async_dequant, st);
 }
 
 }  // namespace basalt::kernels::stq_detail

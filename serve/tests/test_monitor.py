@@ -4,7 +4,7 @@ import unittest
 import urllib.error
 import urllib.request
 
-from serve.monitor import CHARS, Monitor, clear, gather
+from serve.monitor import CHARS, Monitor, _dump_bounded, _truncate, clear, gather
 
 
 class _Svc:
@@ -610,6 +610,147 @@ class MonitorTest(unittest.TestCase):
         finally:
             sys.setswitchinterval(prev_interval)
         self.assertEqual(errors, [])
+
+    def test_dump_bounded_matches_full_json_dumps_and_truncate(self):
+        from unittest.mock import patch
+
+        def full(obj, indent=2):
+            return _truncate(json.dumps(obj, ensure_ascii=False, indent=indent))
+
+        # Under cap, exact cap, and over cap (for bare JSON strings, quotes add 2 chars).
+        cases = [
+            {},
+            [],
+            "",
+            {"k": "a" * (CHARS - 16)},
+            "a" * (CHARS - 3),
+            "a" * (CHARS - 2),
+            "a" * (CHARS - 1),
+            "a" * CHARS,
+            "a" * (CHARS + 1),
+            # Unicode / non-ASCII / control chars / escapes / lone surrogates.
+            {"msg": "café 🚀 汉 \ud83d \udfff \\ \" \n \x00 \x1f" * 5000},
+            {"msg": "汉" * (CHARS // 2)},
+            # Multi-MiB single base64-like string and chunked list payload.
+            {"model": "m", "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "QUJD" * (768 * 1024)}}
+            ]}]},
+            {"chunks": ["QUJD" * 4096 for _ in range(256)]},
+            # Oversized keys (including prefix colliding with an earlier key), empty containers, tuples, non-str keys.
+            {"abc": 1, "abc" + "x" * (CHARS + 10): "val"},
+            {"empty_lists": [[] for _ in range(CHARS + 50)]},
+            {"empty_dicts": [{} for _ in range(CHARS + 50)]},
+            {"t": (1, 2, "x" * (CHARS + 10), 3)},
+            {1: "int", True: "bool", None: "none", "nan": float("nan"), "inf": float("inf")},
+        ]
+        for idx, obj in enumerate(cases):
+            for indent in (2, None):
+                with self.subTest(case=idx, indent=indent):
+                    self.assertEqual(_dump_bounded(obj, indent=indent), full(obj, indent=indent))
+
+        # Small-limit boundary sweep across nested structures, including [[1], [2]].
+        tiny_cases = ({"a": "bc", "d": "ef"}, [[1], [2]], [[], [1]], {"abc": 1, "abcdef": 2}, {"": "x"}, [{"a": "b"}])
+        for limit in range(7):
+            with patch("serve.monitor.CHARS", limit):
+                for obj in tiny_cases:
+                    for indent in (2, None):
+                        with self.subTest(limit=limit, obj=obj, indent=indent):
+                            want = json.dumps(obj, ensure_ascii=False, indent=indent)
+                            self.assertEqual(_dump_bounded(obj, indent=indent), (want[:limit], len(want) > limit))
+
+        # Does not mutate caller payload, and preserves circular-reference fallback in begin().
+        req = {"model": "test-model", "messages": [{"role": "user", "content": "x" * (CHARS + 50)}]}
+        original_len = len(req["messages"][0]["content"])
+        mon = _monitor()
+        rec = mon.begin("/v1/chat/completions", req)
+        self.assertEqual(len(req["messages"][0]["content"]), original_len)
+        self.assertEqual((rec["input"], rec["input_truncated"]), full(req, indent=2))
+        mon.finish()
+
+        cyc = {"model": "test-model"}
+        cyc["self"] = cyc
+        with self.assertRaises(ValueError):
+            _dump_bounded(cyc)
+        rec_cyc = mon.begin("/v1/chat/completions", cyc)
+        self.assertEqual((rec_cyc["input"], rec_cyc["input_truncated"]), _truncate(repr(cyc)))
+        mon.finish()
+
+        # Monitor.json() uses compact bounded dump by default and skips dumping when `encoded` is supplied.
+        reply = {"id": "r1", "content": "y" * (CHARS + 50), "usage": {"completion_tokens": 3}}
+        rec2 = mon.begin("/v1/chat/completions", {"model": "test-model"})
+        mon.json(200, reply)
+        self.assertEqual((rec2["response"], rec2["response_truncated"]), full(reply, indent=None))
+        self.assertEqual(rec2["usage"], {"completion_tokens": 3})
+        mon.finish()
+
+        rec3 = mon.begin("/v1/chat/completions", {"model": "test-model"})
+        pre = json.dumps(reply, ensure_ascii=False)
+        with patch("serve.monitor._dump_bounded", side_effect=AssertionError("should not re-serialize")):
+            mon.json(200, reply, encoded=pre)
+        self.assertEqual((rec3["response"], rec3["response_truncated"]), _truncate(pre))
+        mon.finish()
+
+    def test_handler_json_serializes_once_and_preserves_lone_surrogates(self):
+        import io
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from serve.engine.mock import MockEngine
+        from serve.frontend import ChatTemplate
+        from serve.handler import make_handler
+        from serve.service import Service
+        from serve.util.text import ByteTokenizer
+
+        tok = ByteTokenizer()
+        root = Path(__file__).resolve().parents[2]
+        svc = Service(MockEngine(tok, "ok"), tok, ChatTemplate.from_file(root / "serve/chat_template.jinja"))
+        cls = make_handler(svc)
+
+        class FakeHandler:
+            sse_open = False
+
+            def __init__(self):
+                self.svc = svc
+                self.status = None
+                self.headers = {}
+                self.wfile = io.BytesIO()
+
+            def send_response(self, code):
+                self.status = code
+
+            def send_header(self, k, v):
+                self.headers[k] = v
+
+            def _cors(self):
+                pass
+
+            def end_headers(self):
+                pass
+
+        rec = svc.monitor.begin("/v1/chat/completions", {"model": "basalt"})
+        try:
+            payload = {"id": "x", "text": "high \ud83d, café 🚀"}
+            raw_expected = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+            h = FakeHandler()
+            with patch("serve.handler.json.dumps", wraps=json.dumps) as spy_dumps, \
+                 patch("serve.monitor._dump_bounded", side_effect=AssertionError("should not re-serialize")):
+                cls._json(h, 200, payload)
+            self.assertEqual(spy_dumps.call_count, 1)
+            self.assertEqual(h.status, 200)
+            self.assertEqual(h.wfile.getvalue(), raw_expected.encode("utf-8", errors="backslashreplace"))
+            self.assertEqual(rec["response"], raw_expected)
+            self.assertFalse(rec["response_truncated"])
+        finally:
+            svc.monitor.finish()
+
+        # allow_nan=False failure still records the reply via monitor.json before re-raising.
+        rec_nan = svc.monitor.begin("/v1/chat/completions", {"model": "basalt"})
+        try:
+            with self.assertRaises(ValueError):
+                cls._json(FakeHandler(), 200, {"bad": float("nan")})
+            self.assertEqual(rec_nan["response"], '{"bad": NaN}')
+        finally:
+            svc.monitor.finish()
 
 
 class StreamedOutcome(unittest.TestCase):

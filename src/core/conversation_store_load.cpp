@@ -331,11 +331,21 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
     img.layer_hi = h.layer_hi;
     const uint64_t adapter = (uint64_t) h.position;
     img.adapter = adapter;
+    const bool has_valid_blocks =
+        h.n_blocks > 0 && h.block_cells > 0 && (int64_t) blocks.size() == h.n_blocks &&
+        h.n_blocks <= std::numeric_limits<int64_t>::max() / h.block_cells &&
+        h.n_blocks * h.block_cells <= h.n_ids && (size_t) h.n_ids == all_ids.size();
+    PrefixKeyCursor prefix_keys(all_ids, all_imgs, adapter, cut.root >= 0 ? checks[(size_t) cut.root] : -1,
+                                has_valid_blocks ? h.block_cells : 0, has_valid_blocks ? h.n_blocks : 0);
     // a block or state file checks out against the token prefix it belongs to as well as its bytes
     auto open_part = [&](char kind, uint64_t key, int64_t prefix_tokens, int64_t position) -> bool {
         if (!open_file(part_name(identity_, kind, key), kind == 'b' ? kBlockFile : kStateFile, key)) return false;
         const Opened& f = opened.back();
-        const uint64_t prefix = key_of(all_ids.data(), (size_t) prefix_tokens, all_imgs, adapter);
+        if (prefix_tokens < 0 || (size_t) prefix_tokens > all_ids.size()) {
+            error = "its tokens are out of range";
+            return false;
+        }
+        const uint64_t prefix = prefix_keys.at(prefix_tokens);
         if (f.h.prefix_key != prefix || f.h.position != position ||
             content_key(f.tab, f.hashes, prefix) != key) {
             error = "its bytes or its tokens do not match its key";
@@ -369,7 +379,7 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
             CheckpointBytes& d = state_field(c, s.kind);
             d.resize(s.bytes);
             parts.push_back({file, &s, s.bytes, [&d](uint64_t o, const uint8_t* p, uint64_t n) {
-                                 std::memcpy(d.data() + o, p, n);
+                                 std::memcpy(d.edit() + o, p, n);
                                  return true;
                              }});
         }

@@ -240,11 +240,9 @@ Flow Request::complete() {
                 sl.first_token_timing->mark(FirstTokenTiming::Setup, sl.t0);
             sl.sum_prompt = prompt_txt;
             sl.sum_ms = decode_ms;
+            sl.admission_windows = windows;
             sl.sum_drafts_accepted = draft_accepted;
             sl.sum_drafts_offered = draft_offered;
-            sl.sum_hits = dc.hits;
-            sl.sum_lookups = dc.lookups;
-            sl.sum_offloaded = dc.offloaded;
             in_batch = true;
             sl.ids = runtime_.live;
             sl.adapter = runtime_.adapter_cached;

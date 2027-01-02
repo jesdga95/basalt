@@ -1,6 +1,6 @@
 // tests/models/museglimmer/vision_kernels_test.cpp - the vision tower's position resampling and its video pool against host
 // references, on non-square patch grids, without a pack: launch_embed reads the position table at the reference's
-// coordinates (a window-order permutation of the rows, a gh != gw grid, and the transposed reading differs), and
+// coordinates (a window-order permutation of the rows, a gh != gw grid, and Muse Glimmer 1.0's reading differs), and
 // launch_post_pool_shuffle's LayerNorm, pool x pool average and 2 x 2 shuffle land each value in its place within one bf16
 // step of a double reference. Window and frame attention agree with a double reference across key and query tiles.
 // Exits 77 without a GPU.
@@ -80,18 +80,18 @@ void layernorm(std::vector<double>& row, const std::vector<float>& w, const std:
     for (size_t c = 0; c < W; ++c) row[c] = (row[c] - mean) * inv * w[c] + b[c];
 }
 
-// The reference's position row for raster patch r of a gh x gw frame. HF's MuseGlimmerVisionEmbeddings passes the grid as
-// (t, w, h) to its interpolation helper, so raster index r reads table row (r / gh) resampled over gw and column (r % gh)
-// over gh; `transposed` is the other reading (row r / gw over gh, column r % gw over gw).
-std::vector<double> position(const std::vector<float>& table, int grid, int W, int gh, int gw, int r, bool transposed) {
+// The reference's position row for raster patch r of a gh x gw frame, as the release's use_ij_pos_encoding asks: table row
+// r / gw resampled over gh and column r % gw over gw. `swapped` is the reading of Muse Glimmer 1.0, which has no such
+// setting: raster index r reads row r / gh over gw and column r % gh over gh.
+std::vector<double> position(const std::vector<float>& table, int grid, int W, int gh, int gw, int r, bool swapped) {
     int ta[2], tb[2];
     double wa[2], wb[2];
-    if (!transposed) {
-        taps(r / gh, gw, grid, ta, wa);
-        taps(r % gh, gh, grid, tb, wb);
-    } else {
+    if (!swapped) {
         taps(r / gw, gh, grid, ta, wa);
         taps(r % gw, gw, grid, tb, wb);
+    } else {
+        taps(r / gh, gw, grid, ta, wa);
+        taps(r % gh, gh, grid, tb, wb);
     }
     std::vector<double> p(W, 0.0);
     for (int u = 0; u < 2; ++u)
@@ -100,8 +100,8 @@ std::vector<double> position(const std::vector<float>& table, int grid, int W, i
     return p;
 }
 
-void embed_case(int gh, int gw) {
-    constexpr int grid = 32, W = 96;
+void embed_case(int gh, int gw, int W = 96) {
+    constexpr int grid = 32;
     constexpr float eps = 1e-6f;
     const int n = gh * gw;
     std::mt19937 rng(11u + (unsigned) (gh * 64 + gw));
@@ -137,7 +137,7 @@ void embed_case(int gh, int gw) {
     std::snprintf(what, sizeof what, "position rows of a %d x %d grid in window order: max |diff| %.2e from the reference's reading",
                   gh, gw, worst);
     check(worst < 1e-4, what);
-    std::snprintf(what, sizeof what, "the transposed reading is %.2e away, so the test tells the two apart", worst_other);
+    std::snprintf(what, sizeof what, "1.0's reading is %.2e away, so the test tells the two apart", worst_other);
     if (gh != gw) check(worst_other > 1e-2, what);
     cudaFree(de), cudaFree(dt), cudaFree(dw), cudaFree(db), cudaFree(dx), cudaFree(dord);
 }
@@ -283,6 +283,7 @@ int main() {
     embed_case(8, 4);
     embed_case(6, 20);
     embed_case(24, 24);
+    embed_case(36, 50, 1536);   // more patches than the table has rows, at the release's width
     pool_case(8, 4, 2);    // a video group: 4 x 2 pooled patches, 2 x 1 merged rows
     pool_case(12, 20, 2);
     pool_case(4, 6, 1);    // a picture: no pooling, the shuffle alone

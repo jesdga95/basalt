@@ -176,6 +176,7 @@ public:
         size_t max_blob_bytes = 0;        // largest expert blob across layers
         uint64_t peer_reserve_bytes = 0;  // keep at least this free on peer after open()
         bool tune = true;                 // online main-vs-peer balancing (false under --reproducible)
+        bool pair1_only = false;          // pure STQ-PAIR1 pack: skip FP16 weight dequant ring, allocate full PAIR1 scratch + FP16 x buffer
     };
 
     struct Expert {

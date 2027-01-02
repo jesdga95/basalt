@@ -20,10 +20,11 @@ __global__ void k_swiglu_split(const float* gu, float* h, int64_t n, int n_ff, f
     if constexpr (TAILS) {
         int q = 0;   // the row's expert: the last q with bounds[q] <= r
         while (q + 1 < t.n && t.bounds[q + 1] <= r) ++q;
-        const float* s = (const float*) (t.blobs + (size_t) q * t.stride + t.tail_off);
+        const uint8_t* base = t.ptrs ? t.ptrs[q] : (t.blobs + (size_t) q * t.stride);
+        const float* s = (const float*) (base + t.tail_off);
         g *= s[0];
         u *= s[1];
-        sd = s[2];
+        if (t.scale_down) sd = s[2];
     }
     g = fminf(g, limit);
     u = fminf(fmaxf(u, -limit), limit);
