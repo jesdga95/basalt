@@ -10,9 +10,10 @@ from unittest.mock import patch
 
 from serve.handler import serve
 from serve.handler_body import _json_object
+from serve.router import Router
 from serve.server import tokenizer_of
 from serve.tests.test_compact_vocabulary import vocabulary
-from serve.tests.test_reasoning_effort import qwen_service
+from serve.tests.test_reasoning_effort import deepseek_service, qwen_service
 from serve.token_json import PackedIds, detokenize_body, encode_reply
 from serve.util.text import ByteTokenizer
 
@@ -80,6 +81,35 @@ class TokenJson(unittest.TestCase):
         self.assertEqual(request["tokens"].batch.as_list(), ids)
         with self.assertRaises(IndexError):
             request["tokens"].decode(tokenizer_of(vocabulary()[0]))
+
+    def test_routing_uses_the_selected_vocabulary(self):
+        qwen, other = qwen_service(), deepseek_service()
+        qwen.tok = tokenizer_of(vocabulary()[0])
+        router = Router([qwen, other])
+        server = serve(router, port=0)
+        try:
+            ids = [65, 66, 67, 68] * 512
+            self.assertNotEqual(qwen.tok.decode(ids), other.tok.decode(ids))
+            for name, tokenizer in (("ds", other.tok), ("qwen", qwen.tok), ("missing", None)):
+                with self.subTest(name=name):
+                    body = json.dumps({"tokens": ids, "model": name})
+                    self.assertGreater(len(body), 4096)
+                    c = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=20)
+                    try:
+                        c.request("POST", "/detokenize", body, {"Content-Type": "application/json"})
+                        reply = c.getresponse()
+                        decoded = json.loads(reply.read())
+                        if tokenizer is None:
+                            self.assertEqual(reply.status, 404)
+                        else:
+                            self.assertEqual(reply.status, 200)
+                            self.assertEqual(decoded, {"content": tokenizer.decode(ids)})
+                    finally:
+                        c.close()
+        finally:
+            router.stop()
+            server.shutdown()
+            server.server_close()
 
     def test_large_http_requests_and_concurrent_clients(self):
         svc = qwen_service()

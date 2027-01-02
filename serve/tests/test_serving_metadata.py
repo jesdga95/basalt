@@ -38,6 +38,18 @@ class Metadata(unittest.TestCase):
         with self.assertRaises(json.JSONDecodeError):
             serving_metadata(pack(b" " * (1 << 20) + b"{"))
 
+    def test_incompatible_module_keeps_all_fields(self):
+        def incompatible(raw):
+            raise AssertionError("an incompatible metadata reader was called")
+
+        data = pack(b" " * (1 << 20) + json.dumps(example()).encode())
+        for version in (None, 3, 5):
+            module = SimpleNamespace(serving_meta=incompatible)
+            if version is not None:
+                module.API_VERSION = version
+            with self.subTest(version=version), patch.dict(sys.modules, {MODULE: module}):
+                self.assertEqual(serving_metadata(data), example())
+
     def test_selective(self):
         try:
             from _basalt_compact_bpe import serving_meta

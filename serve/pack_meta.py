@@ -8,11 +8,11 @@ def serving_metadata(mf) -> dict:
     sections = ("vocab.json", "merges.txt", "token_type.json", "tokenizer.json")
     if len(raw) >= 1 << 20 and all("tokenizer/" + key in mf.sections for key in sections):
         try:
-            from _basalt_compact_bpe import serving_meta
+            from _basalt_compact_bpe import API_VERSION, serving_meta
         except (ImportError, OSError):
             pass
         else:
-            selected = serving_meta(raw)
+            selected = serving_meta(raw) if API_VERSION == 4 else None
             if selected is not None:
                 return json.loads(selected)
     return json.loads(raw)
