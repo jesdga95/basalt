@@ -11,6 +11,11 @@ namespace basalt::kernels::wgemm::detail {
 const Kernel& f8(int kw, int nt);
 const Kernel& bf16(int nt);
 const Kernel& q8(int nt);
+/// MXFP8 planes: the Q8 kernels with bf16 scales and E4M3 codes.
+const Kernel& mxfp8(int nt);
+/// MXFP8's instance for wide windows (T >= 64): NT 4 over two warps a row tile's columns, MW 2; the same sums
+const Kernel& mxfp8_wide();
+const Kernel& mxfp8_mid(int nt);
 /// NVFP4's planning kernels, alone and as a SwiGLU pair: their rows and residency set a call's slices.
 const Kernel& nvfp4();
 const Kernel& nvfp4_swiglu();

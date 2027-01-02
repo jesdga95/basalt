@@ -27,7 +27,8 @@ const Kernel& nvfp4_wide(int nt) {
     static const Kernel k1 = make_kernel<F, RS_W, 1, CH, ST, 1, MW_W, 1, true>(),
                         k2 = make_kernel<F, RS_W, 1, CH, ST, 2, MW_W, 1, true>(),
                         k3 = make_kernel<F, RS_W, 1, CH, ST, 3, MW_W, 1, true>(),
-                        k4 = make_kernel<F, RS_W, 1, CH, ST, 4, MW_W, 1, true>(),
+                        // at 32 columns a warp a row tile, and blocks of 64 rows: twice the warps an SM
+                        k4 = make_kernel<F, 64, 1, CH, 2, 4, 1, 1, true>(),
                         k6 = make_kernel<F, RS_W, 1, CH, ST, 3, MW_W, 2, true>(),
                         k8 = make_kernel<F, RS_W, 1, CH, ST, 4, MW_W, 2, true>();
     return nt > 6 ? k8 : nt > 4 ? k6 : nt > 3 ? k4 : nt > 2 ? k3 : nt > 1 ? k2 : k1;
