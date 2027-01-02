@@ -123,6 +123,14 @@ private:
     Impl* impl_ = nullptr;
 };
 
+#if defined(__linux__)
+namespace detail {
+/// True when Linux block device `major:minor` under `sysfs_root` (e.g. "/sys/dev/block") is a direct physical block
+/// device or an unencrypted md raid0/raid1/linear array (or partition thereof) over direct physical slaves.
+bool is_direct_physical_block_in(unsigned major, unsigned minor, const char* sysfs_root);
+}  // namespace detail
+#endif
+
 /// Monotonic time in microseconds, for latency accounting.
 double now_us();
 
