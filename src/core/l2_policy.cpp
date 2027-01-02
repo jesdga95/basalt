@@ -109,25 +109,19 @@ L2Caps query_l2_caps(int device) noexcept {
     int max_persist = 0;
     int max_window = 0;
     const bool l2_ok = cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, device) == cudaSuccess;
-    if (l2_ok && l2 > 0) {
-        caps.l2_bytes = static_cast<size_t>(l2);
-    } else if (!l2_ok) {
-        (void) cudaGetLastError();
-    }
-    if (cudaDeviceGetAttribute(&max_persist, cudaDevAttrMaxPersistingL2CacheSize, device) == cudaSuccess &&
-        max_persist > 0) {
-        caps.max_persist_bytes = static_cast<size_t>(max_persist);
-    } else {
-        (void) cudaGetLastError();
-    }
-    if (cudaDeviceGetAttribute(&max_window, cudaDevAttrMaxAccessPolicyWindowSize, device) == cudaSuccess &&
-        max_window > 0) {
-        caps.max_window_bytes = static_cast<size_t>(max_window);
-    } else {
-        (void) cudaGetLastError();
-    }
+    if (!l2_ok) (void) cudaGetLastError();
+    const bool persist_ok =
+        cudaDeviceGetAttribute(&max_persist, cudaDevAttrMaxPersistingL2CacheSize, device) == cudaSuccess;
+    if (!persist_ok) (void) cudaGetLastError();
+    const bool window_ok =
+        cudaDeviceGetAttribute(&max_window, cudaDevAttrMaxAccessPolicyWindowSize, device) == cudaSuccess;
+    if (!window_ok) (void) cudaGetLastError();
+    if (!l2_ok || !persist_ok || !window_ok) return L2Caps{};
 
-    if (l2_ok) cache[device] = caps;
+    if (l2 > 0) caps.l2_bytes = static_cast<size_t>(l2);
+    if (max_persist > 0) caps.max_persist_bytes = static_cast<size_t>(max_persist);
+    if (max_window > 0) caps.max_window_bytes = static_cast<size_t>(max_window);
+    cache[device] = caps;
 #endif
     return caps;
 }
@@ -181,7 +175,7 @@ bool L2PersistGuard::attach(int device, cudaStream_t stream, void* base_ptr, siz
         size_t cur_limit = 0;
         if (cudaDeviceGetLimit(&cur_limit, cudaLimitPersistingL2CacheSize) != cudaSuccess) {
             (void) cudaGetLastError();
-            cur_limit = 0;
+            return false;
         }
         prev_limit = cur_limit;
     }
