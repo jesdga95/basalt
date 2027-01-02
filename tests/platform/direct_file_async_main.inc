@@ -68,6 +68,7 @@ int main(int argc, char** argv) {
         f.close();
         test_bounded_opens();
         test_mapped_elsewhere();
+        test_long_reads_beside_a_view();
         test_failed_read_names_error();
         test_close_with_reads_in_flight(ReadScheduling::Automatic, DirectFile::alignment());
         // At the large-read threshold, Automatic would use shards on physical storage.
@@ -80,6 +81,7 @@ int main(int argc, char** argv) {
         test_large_reads_beside_small_ones(ReadScheduling::InlineOnPhysical);
 #if defined(__linux__)
         test_deep_batch_without_descriptors();
+        test_sysfs_direct_physical_block();
 #endif
 #if defined(_WIN32)
         test_buffered_waiters();

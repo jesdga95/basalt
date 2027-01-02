@@ -605,6 +605,22 @@ class SilentEngine(unittest.TestCase):
                 engine.lines.put(x)
         threading.Thread(target=put, daemon=True).start()
 
+    def test_slow_consumer_keeps_received_completion(self):
+        for prefetched in (False, True):
+            with self.subTest(prefetched=prefetched), mock.patch("time.monotonic", return_value=100.) as now:
+                engine = self.bare(1.0, can_stop=True)
+                engine.lines.put("T 5")
+                done = "DONE 1 1 0 1 stop"
+                if prefetched:
+                    engine.lines.put(done)
+                gen = engine.generate([1], 10, {}, threading.Event())
+                self.assertEqual(next(gen), 5)
+                if not prefetched:
+                    engine.lines.put(done)
+                now.return_value += 2
+                self.assertEqual(list(gen), [])
+                engine.proc.kill.assert_not_called()
+
     def test_silence_mid_answer_ends_the_engine(self):
         from serve.engine.errors import EngineSilent
         engine = self.bare(0.3)

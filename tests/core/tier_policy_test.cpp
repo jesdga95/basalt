@@ -143,8 +143,32 @@ static void check_spill_misses() {
     CHECK(use_misses < lru_misses);
 }
 
+static void check_place_slack() {
+    CHECK(place_slack({30, 0, 55, 299}) == kPlaceSlack);
+    CHECK(place_slack({30, 0, 354, 0}) == 0 && place_slack({0, 0, 384, 0}) == 0);
+
+    // Whatever the pack's offsets and the experts' size, an expert starts in its place at its page offset in the file.
+    for (const uint64_t blob : std::vector<uint64_t>{1, 144, 4096, 110592, 161280, 3342336, (14ull << 20) + 3584})
+        for (const uint64_t lead : std::vector<uint64_t>{0, 7, 784, 4095, (2ull << 20) + 64})
+            for (uint64_t place = 0; place < 5; ++place)
+                for (uint64_t e = 0; e < 17; ++e) {
+                    const uint64_t at = place * (blob + kPlaceSlack), off = lead + e * blob, shift = place_shift(off, at);
+                    CHECK(shift < kPlaceSlack);   // so the expert ends before the next place
+                    CHECK((at + shift) % kPlaceSlack == off % kPlaceSlack);
+                }
+
+    // Places that take every expert off the cards have no slack. One expert more, and all of them do.
+    static constexpr uint64_t one = 100000;
+    const auto fit = [](uint64_t room) { return [room](uint64_t slack) { return (int) (room / (one + slack)); }; };
+    CHECK(ram_slots_with_slack(20, fit(20 * one)) == 20);
+    CHECK(ram_slots_with_slack(21, fit(20 * one)) == 19);
+    CHECK(ram_slots_with_slack(21, fit(20 * (one + kPlaceSlack))) == 20);
+    CHECK(ram_slots_with_slack(21, fit(0)) == 0 && ram_slots_with_slack(0, fit(0)) == 0);
+}
+
 int main() {
     check_ram_victims();
+    check_place_slack();
     check_spill_misses();
 
     // admission window: only a repeat inside the window counts, the first miss never does
@@ -483,6 +507,19 @@ int main() {
         CHECK(halvings == 10);
         CHECK(!use_half_life(0, kUseHalfLife - 1));
         CHECK(use_half_life(kUseHalfLife - 1, 1));
+        // kPromoteUses gate stays active on single-card/peer spilling tiers and plain-LRU splits;
+        // only use-gated layer-split stages (split_stage && victim_half_life > 0 && admit_margin > 0) bypass it.
+        for (bool split : {false, true}) {
+            CHECK(!spill_uses_promote_gate(false, 0, 0, 0, split));
+            CHECK(!spill_uses_promote_gate(false, 0, 256, 2, split));
+            CHECK(!spill_uses_promote_gate(true, 2, 0, 0, split));
+            CHECK(!spill_uses_promote_gate(true, 2, 256, 2, split));
+            CHECK(spill_uses_promote_gate(true, 0, 0, 0, split));
+            CHECK(spill_uses_promote_gate(true, 0, 256, 0, split));
+            CHECK(spill_uses_promote_gate(true, 0, 0, 2, split));
+        }
+        CHECK(spill_uses_promote_gate(true, 0, 256, 2, false));
+        CHECK(!spill_uses_promote_gate(true, 0, 256, 2, true));
     }
 
     // victims by use: the counts saturate and halve once per period however the tokens come in windows; fewer lookups give
@@ -555,10 +592,11 @@ int main() {
         using basalt::platform::FileCache;
         for (const bool several_cards : {false, true}) {
             CHECK(refill_cache(true, several_cards, 27, 27) == FileCache::Use);
-            CHECK(refill_cache(true, several_cards, 27, 26) == FileCache::BypassOnLinux);
+            for (const bool ram_given : {false, true})   // a cache too small for them all is read around
+                CHECK(refill_cache(ram_given, several_cards, 27, 26) == FileCache::Bypass);
         }
-        CHECK(refill_cache(false, true, 27, 100) == FileCache::Bypass);
-        CHECK(refill_cache(false, false, 27, 100) == FileCache::BypassOnLinux);
+        CHECK(refill_cache(false, true, 27, 27) == FileCache::Bypass);
+        CHECK(refill_cache(false, false, 27, 27) == FileCache::BypassOnLinux);
     }
 
     // split_ram_share: a split card's tier owns only a slice of the model's layers and shares the machine's expert RAM

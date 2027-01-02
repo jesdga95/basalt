@@ -13,6 +13,7 @@
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/kernels/sampler_compact.hpp"
+#include "basalt/platform/clock.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/residency.hpp"
@@ -55,9 +56,11 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
     }
     const float head_scale = 1.0f / (std::sqrt((float) g_.idx_dim) * std::sqrt((float) g_.idx_heads));
     if (!segs_.empty() && state >= 0) {
-        auto* table = m_.batch().row_kv + (size_t) (2 * state) * kBatchCap;
+        const BatchScratch& b = m_.batch();
+        auto* table = b.row_kv + (size_t) (2 * state) * kBatchCap;
+        int32_t* const* ttags = m_.kv_host_vmm() ? b.row_tail_tags + (size_t) state * kBatchCap : nullptr;
         sdsa_store_batch(w.proj + k_off, ld, w.iq, w.kw, kwr, s.k_norm, s.k_norm_b, g_.idx_eps, pos, rows, H,
-                         head_scale, c, table, table + kBatchCap, w.qf, w.qw, stream_);
+                         head_scale, c, table, table + kBatchCap, w.qf, w.qw, stream_, ttags);
         return;
     }
     const auto keys_of_rows = [&](const SdsaCache& sc, int r0, int n) {
@@ -83,13 +86,15 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
     const bool use_q8 = !w.prompt_rows(rows);
     const size_t q8_row_bytes = (size_t) g_.n_head * (size_t) (g_.head_dim / 32) * 36;
     const bool rows_f32 = !use_q8 || touched(w, At::Out);   // an adapter's step reads the attention's rows, not their codes
-    const auto window_attend = [&](int r0, int n, const SdsaCache& sc, int64_t kb, const uint8_t* const* row_kv) {
+    const auto window_attend = [&](int r0, int n, const SdsaCache& sc, int64_t kb, const uint8_t* const* row_kv,
+                                   const uint8_t* const* row_td = nullptr, int32_t* const* row_tt = nullptr) {
         const float* q = w.proj + (size_t) r0 * ld;
         if (rows_f32)
-            sdsa_attend(q, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, sc, kb, w.attn_scr, w.att + (size_t) r0 * qd, stream_, row_kv);
+            sdsa_attend(q, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, sc, kb, w.attn_scr,
+                        w.att + (size_t) r0 * qd, stream_, row_kv, row_td, row_tt);
         else
             sdsa_attend_q8_1(q, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, sc, kb, w.attn_scr,
-                             static_cast<uint8_t*>(w.xq) + (size_t) r0 * q8_row_bytes, stream_, row_kv);
+                             static_cast<uint8_t*>(w.xq) + (size_t) r0 * q8_row_bytes, stream_, row_kv, row_td, row_tt);
     };
     float* att = w.att;
     const auto attend = [&](const SdsaCache& sc, int row0, int nrows, int64_t kb) {
@@ -271,7 +276,10 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
                              H, g_.top_k, keys, w.scores, w.score_cap, w.sel, w.top_scr, stream_);
         }
         // Only the layout is common to all sessions. The row table supplies the cache itself.
-        window_attend(0, rows, {nullptr, nullptr, c.fmt, c.cs}, keys, table);
+        const size_t toff = (size_t) layer * kBatchCap;
+        window_attend(0, rows, {nullptr, nullptr, c.fmt, c.cs}, keys, table,
+                      m_.kv_host_vmm() ? b.row_tail_data + toff : nullptr,
+                      m_.kv_host_vmm() ? b.row_tail_tags + toff : nullptr);
     }
     mx8(w, s.out, rows_f32 ? att : nullptr, rows, out);
     adapt(w, {{At::Out, out}}, g_.n_embd, att, rows, w.ad_z);
@@ -298,7 +306,7 @@ void Session::experts_beside(Work& w, int rows) {
     scan_fork_ = -1;
 }
 
-void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool beside) {
+void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool beside, bool behind) {
     const int E = g_.n_embd, k = g_.n_used;
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
@@ -311,7 +319,7 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
             prompt_->quantize_latent(w.lat, rows, stream_);
             scan_fork_ = mw.layer;
         } else {
-            prompt_->experts(mw.layer, w.lat, w.ids, rows, w.ex_rows, stream_);
+            prompt_->experts(mw.layer, w.lat, w.ids, rows, behind ? nullptr : w.ex_rows, stream_);
         }
     } else {
         const int32_t* ids = moe_route(w, mw, x, rows, ring);
@@ -529,6 +537,8 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         // so mid()'s latent_combine(..., w.latn) would overwrite w.xf before adapted_mlp() reads it.
         const bool scan_beside = !fork && b.b.kind == Kind::Gdp && prompt_->own_scan_bufs() &&
                                  !touched(w, At::Up) && !touched(w, At::Down);
+        // A routed read's experts are still on their way while the mixer runs; their products come where scan_beside collects its rows.
+        const bool experts_behind = !fork && b.moe.layer >= 0 && prompt_->mixer_first(b.moe.layer) && !touched(w, At::Up) && !touched(w, At::Down);
         if (b.moe.layer >= 0) {
             StreamRead routed_rd{b.moe.read, b.moe.norm, w.xr, nullptr};
             if (!fork) {
@@ -560,6 +570,8 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 cudaEventRecord(join_ev_, side_);
             } else if (scan_beside) {
                 moe_start(w, b.moe, w.xr, rows, true, true);
+            } else if (experts_behind) {
+                moe_start(w, b.moe, w.xr, rows, true, false, true);
             } else {
                 moe(w, b.moe, w.xr, rows, true, w.routed);   // release the expert rows for the mixer
             }
@@ -575,7 +587,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         }
         // In the prompt path, moe_finish uses act_ (w.upd), which is dead after the ffn step consumes the mixer update.
         ffn(b, b.moe.sh_up, b.moe.sh_down, [&] {
-            if (scan_beside) finish();
+            if (scan_beside || experts_behind) finish();
         });
         if (fork) {
             cudaStreamWaitEvent(stream_, join_ev_, 0);

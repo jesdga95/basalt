@@ -68,6 +68,15 @@ inline int64_t host_dma_prefix(int64_t min_pos) {
 
 constexpr int kStage = 4;   // pinned staging slots for a call's tokens and positions
 
+inline bool batch_has_head(const model::BatchView& v) {
+    return std::any_of(v.head, v.head + v.n, [](int h) { return h > 0; });
+}
+
+// Device-staged segments share a graph across slots, without the driver's per-segment head rows in its key.
+inline uint64_t batch_graph_flags(const model::BatchView& v, bool commit) {
+    return (uint64_t) commit | ((uint64_t) batch_has_head(v) << 1);
+}
+
 /// A video whose encode was stopped, for the call that goes on with it: its frames, or the read of them still under way.
 struct HeldVideo {
     std::string path, err;
@@ -101,6 +110,21 @@ struct Shared {
     float* gu = nullptr;                                                 // with adapters: the MLP's gate and up rows [2][R][n_ff]
     float* ad_z = nullptr;                                               // and their steps' scratch
     int32_t* tree = nullptr;                                             // a tree window's key tables [kRows][kTreeSlots], then its rows' depths [kRows]
+    void* batch_dev = nullptr;                                           // device-staged batch segment tables (WindowSegs, AttnGroupDev[8], SegKv[L][slots], draft meta/kv)
+    void* batch_dev_h = nullptr;                                         // pinned host mirror for batch_dev (kStage ring slots)
+    cudaEvent_t batch_ev[kStage] = {};                                   // completion events for batch_dev_h ring slots
+    uint64_t batch_stage_n = 0;
+    bool batch_stage_broken = false;  // no safe reuse if a failed submission could not be drained
+    size_t batch_dev_bytes = 0;
+    size_t batch_dev_grp_off = 0;
+    size_t batch_dev_dmeta_off = 0;
+    size_t batch_dev_dkv_off = 0;
+    size_t batch_dev_kv_off = 0;
+    int batch_dev_slots = 0;
+    int batch_rg_win = 1;
+    int batch_rg_glob = 1;
+    int batch_ngrp_win = 1;
+    int batch_ngrp_glob = 1;
     model::BatchShared batch;
     std::unique_ptr<HeldVideo> video;
     DraftScratch draft;                                                  // with a drafter (drafter.hpp)
@@ -204,6 +228,9 @@ protected:
     bool batch_forward(const model::BatchView& v, std::string&) override;
     // A split submits the per-card graphs and optional head in split_window.
     bool batch_captured() const override { return !m_.cut().split(); }
+    bool batch_dev_segs() const { return !m_.cut().split() && !m_.kv_host_vmm() && !adapted_ && sh_ && sh_->batch_dev != nullptr; }
+    bool batch_key_per_seg() const override { return !batch_dev_segs(); }
+    bool batch_key_sessions() const override { return !batch_dev_segs(); }
     bool batch_stage0_capable() const override {
         const bool two = m_.cut().cards() == 2;
         return stage0_capable(adapter_, adapted_, m_.cut().cards(), two ? m_.device_of(0) : 0,
@@ -305,6 +332,8 @@ public:
                                      core::ConversationKvReuse& reuse, size_t* reused_bytes) override;
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
+    int64_t idle_copy_limit() const override { return m_.sessions() > 1 ? kRows : 0; }   // (and prompt_fold_at)
+    model::Result copy_idle_end(ModelSession& from, int64_t positions) override;
     model::Result kv_back(int64_t positions) override;
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
@@ -316,6 +345,15 @@ public:
         return prompt_turn_cut(pos, prompt_grid(m_.pack(), m_.cut(), m_.flags().prompt_cache_every));
     }
     int prefill_beside_rows() const override { return 1; }
+    // Fold short prompts staying inside a chunk's first kRows positions, matching prefill_chunk's decode-window cut.
+    int prompt_fold_window() const override { return m_.sessions() > 1 ? kRows : 1; }
+    int prompt_fold_rows() const override { return kRows; }
+    bool prompt_fold_with_company() const override { return true; }
+    int64_t prompt_fold_read_limit() const override { return kRows; }
+    bool prompt_fold_headless() const override { return true; }
+    bool prompt_fold_at(int64_t at, int64_t rows) const override {
+        return prompt_fits_window(m_.pack(), m_.cut(), m_.flags().prompt_cache_every, at, rows);
+    }
     bool prefill_pictures_as_text() const override { return !m_.cut().split(); }   // a split reads a picture as one block
     // an STQ chunk's layers compute long for their tokens while the windows wait on memory: small steps overlap the two
     int64_t beside_step_tokens() const override { return m_.pack().stq_trunk() ? 256 : model::kStepTokens; }
@@ -450,6 +488,7 @@ private:
     void keep_before(int64_t pos) { restored_tokens_ = std::clamp(pos, int64_t{0}, restored_tokens_); }
     int64_t reusable_prefix(int64_t positions, const core::ConversationKvReuse& reuse) const;
     bool cells_plan(const Session& from, int64_t positions, core::CellCopyPlan& plan) const;
+    model::Result copy_cells(const core::CellCopyPlan& plan, int64_t positions);
     model::Result save_global(std::vector<core::ConversationKv>& kv, int64_t positions,
                               core::ConversationKvReuse* reuse, size_t* reused_bytes);
 

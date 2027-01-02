@@ -238,7 +238,8 @@ public:
     virtual bool slots_share_cells() const { return true; }   // one slot's positional state can be copied to another
     /// Another slot's checkpoint (a decoding slot's too) can be copied into the request's slot: copy_from_slot with `at`.
     virtual bool slots_copy_checkpoints() const { return slots_share_cells(); }
-    virtual int64_t idle_copy_limit() const { return 0; }
+    /// The session's idle_copy_limit for a suffix of `rows` rows from `at`; 0 where its read runs none of them as windows.
+    virtual int64_t idle_copy_limit(int64_t at, int64_t rows) const { (void) at; (void) rows; return 0; }
     virtual bool slot_copy_possible(int, int64_t) { return true; }
     /// Whether some other slot can take slot `b`'s cells below `positions`.
     virtual bool checkpoint_copies(int, int64_t) const { return bs.size() > 1 && slots_copy_checkpoints(); }
@@ -408,6 +409,10 @@ public:
     // and a prompt that starts with a stored conversation reads it back, after a restart too
     basalt::core::ConversationStore disk{};
     virtual int64_t disk_min_tokens() const = 0;
+    /// Clamp or clear slot `slot`'s tracked on-disk prefix blocks at the first rewritten or trimmed cell.
+    virtual void limit_disk_prefix(int slot, int64_t first_dirty) { (void) slot; (void) first_dirty; }
+    /// Forget every slot's tracked on-disk prefix blocks (e.g. after CACHE CLEAR).
+    virtual void clear_disk_prefixes() {}
     // the disk tier's floor: --conversation-cache-disk-min-tokens when set, else the model's own
     int64_t disk_min_floor() const;
     static constexpr int64_t kDiskStaleTokens = 4096;   // a stored copy this close to the chain's end is kept
@@ -584,6 +589,7 @@ public:
         float dprob[basalt::spec::DraftPolicy::kMaxT] = {};
         int n_dr = 0;
         int n_dr_neural = 0;
+        std::optional<bool> dr_drawn;   ///< origin of dr[0..n_dr): nullopt when unreported by draft producer
         std::unique_ptr<basalt::spec::SuffixDrafter> sfx;
         std::vector<int32_t> sbuf;   // a copy proposal can be wider than the neural drafts
         basalt::spec::WideCopy wide_copy;   // how wide the request's copies go while it samples or a grammar holds it
