@@ -24,6 +24,7 @@ from xml.etree import ElementTree
 from serve.api._office_sheets import _numbers, _sheet
 from serve.api.pdf_fonts import add_character_maps
 from serve.api.pdf_png import stored_png
+from serve.api.smartart import add_diagrams
 from serve.api.symbol_fonts import named, signs, used, word_fonts
 from serve.api.word_numbers import write_numbers
 from serve.engine.image_source import _WS, IMAGE_MAX_BYTES, ImageRefused, ImageSources, load_image
@@ -47,6 +48,7 @@ _OFFICE_TYPES = {"application/vnd.openxmlformats-officedocument.wordprocessingml
                  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "Excel (.xlsx)"}
 MAX_PART_BYTES = 64 << 20           # one XML part of an Office file, unpacked
 MAX_OFFICE_BYTES = 64 << 20         # all XML parts read from one Office file together, unpacked
+MAX_DIAGRAM_BYTES = 8 << 20         # SmartArt parts of one Office file together, counted apart from the rest
 MAX_OFFICE_ENTRIES = 10000          # archive entries allowed in one Office zip file
 MAX_OFFICE_PARTS = 1000             # XML parts read from one Office file (guards repeated refs)
 _TEXT_TYPES = ("application/json", "application/xml", "application/x-yaml", "application/yaml", "application/csv",
@@ -547,13 +549,16 @@ def _read_office(data: bytes, name: str, kind: str, main: str) -> tuple[str, str
         with _archive(data) as z:
             names, state = _names(z), [0, 0]   # [cumulative unpacked bytes read, XML parts read]
             part = lambda path: _xml(z, names.get(path.lower(), path), state)   # noqa: E731
+            # diagrams have limits of their own, so they never take the place of text
+            drawn = [MAX_OFFICE_BYTES - MAX_DIAGRAM_BYTES, 0]
+            art = lambda tree, path: add_diagrams(tree, path, lambda p: _xml(z, names.get(p.lower(), p), drawn), _resolve_ooxml_target)   # noqa: E731
             folder, _, file = main.rpartition("/")
             base, rels = f"{folder}/", f"{folder}/_rels/{file}.rels"   # where the targets start, and their list
             if kind == "docx":
-                return _word(part, main, rels, base), ""
+                return _word(part, art, main, rels, base), ""
             if kind == "pptx":
                 slides = _targets(part(main), part(rels), base, "sldIdLst")
-                body = "\n\n".join(f"[slide {k}]\n" + _pptx(part(path))
+                body = "\n\n".join(f"[slide {k}]\n" + _pptx(art(part(path), path))
                                     for k, (_, path) in enumerate(slides, 1))
                 return body, f'slides="{len(slides)}"'
             workbook, links = part(main), part(rels)
@@ -696,9 +701,10 @@ def _pptx(root) -> str:
     return "\n".join(line for line in lines() if line.strip())
 
 
-def _word(part, main: str, rels: str, base: str) -> str:
+def _word(part, art, main: str, rels: str, base: str) -> str:
     """A Word file's text: what the headers of its pages say, the body with its notes and comments, and what the footers say.
-    `part` reads a part by its path: `main` is the body, `rels` its links, whose targets start at `base`."""
+    `part` reads a part by its path: `main` is the body, `rels` its links, whose targets start at `base`. `art` adds the
+    diagrams to a part."""
     def beside(path: str | None, read=lambda tree: tree):
         """What `read` makes of a part that the text can do without."""
         try:
@@ -718,8 +724,9 @@ def _word(part, main: str, rels: str, base: str) -> str:
     before = {section for change in root.iter(f"{_W}sectPrChange") for section in change}            # a tracked change's
     settings, sections = beside(kinds.get("settings")), [s for s in root.iter(f"{_W}sectPr") if s not in before]
     for kind in ("comment", "footnote", "endnote"):                    # comments first: one may stand in a note
-        notes |= beside(kinds.get(f"{kind}s"), lambda tree, kind=kind: {
-            (kind, n.get(f"{_W}id")): (n.get(f"{_W}author"), _docx(n, notes).replace("\n", " ")) for n in tree})
+        path = kinds.get(f"{kind}s")
+        notes |= beside(path, lambda tree, kind=kind, path=path: {
+            (kind, n.get(f"{_W}id")): (n.get(f"{_W}author"), _docx(n, notes).replace("\n", " ")) for n in art(tree, path)})
     said, refs, shown = {"header": {}, "footer": {}}, {}, {}           # each text once: the sections of a file repeat them
     # The headers of first and of even pages stay in the file when its pages no longer show them.
     seen = {"default": True, "even": on(settings, "evenAndOddHeaders")}
@@ -731,7 +738,7 @@ def _word(part, main: str, rels: str, base: str) -> str:
                 refs[kind, pages] = links.get(ref.get(f"{_R}id"))
         shown |= dict.fromkeys((kind, path) for (kind, pages), path in refs.items() if seen[pages])
     for kind, path in shown:
-        text = beside(path, lambda tree: _docx(tree, {}))
+        text = beside(path, lambda tree, path=path: _docx(art(tree, path), {}))
         if not re.fullmatch(r"[\W_]*(\d[\W_]*){0,3}", text):          # more than the number of a page
             text = "; ".join(line.strip() for line in text.split("\n") if line.strip())
             said[kind][f"[{kind}: {text}]"] = None
@@ -739,7 +746,8 @@ def _word(part, main: str, rels: str, base: str) -> str:
     counted = not any(e.get(f"{_W}val") != usual[tag] for tag in usual for tree in (settings, *sections) for e in tree.iter(f"{_W}{tag}"))
     if "numbering" in kinds:         # last: a part too large to read costs the numbers, not a note
         beside(kinds["numbering"], lambda lists: write_numbers(root, lists, beside(kinds.get("styles"))))
-    return "\n".join(filter(None, (*said["header"], _docx(root.find(f"{_W}body"), notes, counted), *said["footer"])))
+    # Diagrams come after the numbers: their text is in no list.
+    return "\n".join(filter(None, (*said["header"], _docx(art(root, main).find(f"{_W}body"), notes, counted), *said["footer"])))
 
 
 def _docx(root, notes: dict, counted: bool = True) -> str:
