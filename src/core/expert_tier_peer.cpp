@@ -225,6 +225,8 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
     const bool exact_peer = !peer_ram_backed_ && (exact_places(layer) || (peer_compact_ && has_per_expert(layer)));
     if (homes_.peer == 0 || lead_on_ || (exact_peer && !home_swaps_) || ram_in_flight(layer, e))
         return false;
+    // RAM-backed: one exchange per layer in flight, or one window's repeat misses queue up and the next window waits for all
+    if (peer_ram_backed_ && peer_layer_busy(layer)) return false;
     const uint64_t need = blob_bytes_at(layer, e);
     if (!peer_ram_backed_ && (tiered_ram(layer) ? max_home_place_cap(layer) == 0 : free_place(layer, need) < 0))
         return false;
