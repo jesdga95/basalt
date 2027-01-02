@@ -418,5 +418,24 @@ void check_mx8_sizing(const basalt::model::GpuCards& c) {
         const auto sel_no_draft = decide_single_card_placement(ps, w_ps, 0, 0, need_ps, w_ps - embd_vram + need_ps - 1, true, te_bytes + 2 * sel_bytes, false);
         check(!sel_no_draft.map_draft_selectors_host && sel_no_draft.host_draft_selectors == 0,
               "DFlash selectors are not offloaded when draft is disabled");
+        // The auto planner reserves extra headroom before it picks a chunk. That margin alone must
+        // not move the selectors when mapping the embedding already leaves room for a conversation.
+        auto& draft = ps.geo.draft;
+        draft.block = 16, draft.n_head = 32, draft.n_kv = 2, draft.hd = 128;
+        draft.n_ff = 19968, draft.window = 2048, draft.conv_group = 64, draft.top_k = 16;
+        draft_req.spec = 16;
+        draft_req.kv_host_vmm = draft_req.kv_host_vmm_auto = false;
+        const auto device = plan_single_card_placement(ps, draft_req, ctx, kv, 64 * kGiB, true, std::nullopt);
+        const uint64_t after_embd = device.gpu_weights - embd_vram + device.workspace + device.reserve + device.conv;
+        const auto fixed = plan_single_card_placement(ps, draft_req, ctx, kv, after_embd - 1, true, std::nullopt);
+        check(fixed.map_draft_selectors_host, "fixed KV can recover a start that is one byte short");
+        draft_req.kv_host_vmm = draft_req.kv_host_vmm_auto = true;
+        const auto auto_draft = plan_auto_placement(ps, draft_req, ctx, kv, after_embd, true, std::nullopt, 0);
+        check(auto_draft.map_embd_host && !auto_draft.map_draft_selectors_host && !auto_draft.host_draft_selectors &&
+                  auto_draft.gpu_weights == device.gpu_weights - embd_vram,
+              "auto KV keeps selectors resident when only the planning margin is tight");
+        draft_req.kv_host_vmm_auto = false;
+        const auto host_draft = plan_single_card_placement(ps, draft_req, ctx, kv, after_embd / 2, true, std::nullopt);
+        check(!host_draft.map_draft_selectors_host, "host KV keeps selectors resident while sizing staging");
     }
 }

@@ -303,7 +303,9 @@ SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::Lo
         free_vram,
         vram_known,
         embd_pinnable,
-        drafter);
+        // Only fixed device KV lacks a later fallback. Auto can shrink the chunk and host KV can
+        // reduce staging, so their initial estimate cannot justify slower mapped selector reads.
+        drafter && !req.kv_host_vmm && !req.kv_host_vmm_auto);
 }
 
 static uint64_t auto_attach_margin(int slots) { return slots > 1 ? kAutoUncounted : 0; }
@@ -316,7 +318,8 @@ SingleCardPlacement plan_auto_placement(const Pack& pack, const model::LoadReque
                                         bool vram_known, std::optional<uint64_t> host_pinnable, uint64_t adapter_bytes) {
     const uint64_t past = kSessionGraphs + auto_attach_margin(req.sessions) + kAutoTableSlack;
     model::LoadRequest device = req;
-    device.kv_host_vmm = device.kv_host_vmm_auto = false;
+    device.kv_host_vmm = false;
+    device.kv_host_vmm_auto = true;  // size device KV while preserving the automatic placement policy
     return plan_single_card_placement(pack, device, want, kv, free_vram > past ? free_vram - past : 0, vram_known, host_pinnable,
                                       adapter_bytes);
 }
