@@ -122,6 +122,21 @@ class ConsoleLines:
         self._expert_totals = {"vram": 0, "peer": 0, "bus": 0, "ram": 0, "ssd": 0}
         self._has_expert_lookups = False
         self._accept_pos: list[list[int]] = []           # [accepted, offered] per 0-based draft position
+        self.peer_active = True                          # False when no peer experts are resident (full release)
+
+    def clear_hits(self, peer_active: bool | None = None) -> None:
+        """Drop cached expert-hit history after a release so the page does not keep showing the old peer share."""
+        with self.lock:
+            self.runs.clear()
+            self.deltas.clear()
+            self._expert_totals = {"vram": 0, "peer": 0, "bus": 0, "ram": 0, "ssd": 0}
+            self._has_expert_lookups = False
+            if peer_active is not None:
+                self.peer_active = bool(peer_active)
+
+    def set_peer_active(self, active: bool) -> None:
+        with self.lock:
+            self.peer_active = bool(active)
 
     def feed(self, line: str) -> bool:
         """Take an XSLOT, XMAP or XGAP line; False for any other line."""
@@ -217,8 +232,13 @@ class ConsoleLines:
         by_sec = {s: t / w for s, t, w in per_s if w > 0}
         last = int(now)
         hist = [round(by_sec[s], 2) if s in by_sec else None for s in range(last - HISTORY + 1, last + 1)]
+        hit = self._hit(c, deltas, now)
+        if hit is not None and not self.peer_active:
+            hit["peer"] = 0.0
+            hit["peer_s"] = 0
+            hit["cpu"] = round(max(0.0, 1.0 - hit["vram"] - hit["bus"]), 3)
         out = {"accept_pos": accept, "accept_hist": hist if any(v is not None for v in hist) else None,
-               "hit": self._hit(c, deltas, now)}
+               "hit": hit}
         if c["accept"]:     # the drafts a window offers count at each position they reach: their sum is all of them
             out["drafts_accepted"] = sum(a for a, _ in c["accept"])
             out["drafts_offered"] = sum(o for _, o in c["accept"])

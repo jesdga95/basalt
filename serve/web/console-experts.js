@@ -6,7 +6,7 @@ const { $, clamp, num, fmt, esc, html, title, heatAt, still } = BTConsoleKit;
    split drawn as cells: one cell per 1/N of the lookups, in tier order, static until the next request. A dense model's weights
    are drawn the same way, by bytes. With a map, each cell is a slice of the model's (layer, expert) pairs, 576 of them: colour for the slowest tier serving over a
    quarter of its lookups, a light outline for a lookup off the GPUs in the last second; the heat drawn over it is the routing. Cells change only when the data does. ---- */
-const T_VRAM = "var(--t-vram)", T_PEER = "var(--t-peer)", T_CPU = "var(--t-cpu)", T_SSD = "var(--warn)";
+const T_VRAM = "var(--t-vram)", T_PEER = "var(--t-peer)", T_BUS = "var(--t-bus)", T_CPU = "var(--t-cpu)", T_SSD = "var(--warn)";
 const TIERS = ["t0", "t1", "t2", "t3"], SPLIT_CELLS = 640;
 let mapDrawn = true;    // a frame was drawn since the last map update
 let mapKey = "", easeFrame = null;
@@ -268,11 +268,18 @@ function drawExperts(M, eng, r, peers) {
   // the tier split of the last request's routed lookups; the peer tier shows only when the engine reports it, the SSD tier and
   // the warning only while experts are read from the SSD. Every expert in VRAM: no lookup ledger exists, and the split is all VRAM
   const resident = !eng.spill && num(eng.expert_slots) && num(eng.expert_total) && eng.expert_total > 0 && eng.expert_slots >= eng.expert_total;
-  const peer = r && num(r.pcie_share) ? r.pcie_share : null, hit = resident ? 1 : r && num(r.hit_rate) ? r.hit_rate : null;
+  const ml = (M.models || []).find(m => m.id === (eng.model || (M.engine || {}).model)) || (M.models || []).find(m => m.status && m.status.value === "loaded");
+  const cards = ml && ml.experts && Array.isArray(ml.experts.cards) ? ml.experts.cards : null;
+  const peerOn = cards ? cards.some(c => (c.resident_experts || 0) > 0) : peers > 0;
+  const slotHit = r && r.slot != null ? ((M.slots || []).find(s => s.id === r.slot) || {}).hit : null;
+  const haveHit = slotHit && num(slotHit.vram) && num(slotHit.peer) && num(slotHit.cpu);
+  const mainShare = haveHit ? slotHit.vram + (num(slotHit.bus) ? slotHit.bus : 0) : null;
+  const peer = haveHit ? slotHit.peer : peerOn && r && num(r.pcie_share) ? r.pcie_share : 0;
+  const hit = mainShare != null ? mainShare : resident ? 1 : r && num(r.hit_rate) ? r.hit_rate : null;
   const spill = eng.spill, ssd = spill ? (r && num(r.ssd_share) ? r.ssd_share : hit == null ? null : 0) : 0;
-  const tiers = [["VRAM", T_VRAM, hit == null ? null : hit * (1 - (peer || 0)), "t0"]];
-  if (peer != null) tiers.push([peers > 1 ? BTI18N.t('experts.peerCards', { n: peers }) : peers === 1 ? BTI18N.t('experts.peerCard') : BTI18N.t('experts.overPcie'), T_PEER, peer, "t1"]);
-  tiers.push(["CPU", T_CPU, hit == null ? null : Math.max(0, (1 - hit) * (1 - (peer || 0)) - (ssd || 0)), "t2"]);
+  const tiers = [["VRAM", T_VRAM, hit, "t0"]];
+  if (peer != null && peer > 0) tiers.push([peers > 1 ? BTI18N.t('experts.peerCards', { n: peers }) : BTI18N.t('experts.peerCard'), T_PEER, peer, "t1"]);
+  tiers.push(["CPU", T_CPU, haveHit ? slotHit.cpu : hit == null ? null : Math.max(0, 1 - hit - (peer || 0) - (ssd || 0)), "t2"]);
   if (spill) tiers.push(["SSD", T_SSD, ssd, "t3"]);
   $(".exp").classList.toggle("spill", !!spill);
   const held = num(eng.expert_slots) && num(eng.expert_total) ? BTI18N.t('experts.heldLine', { slots: fmt(Math.min(eng.expert_slots, eng.expert_total)), total: fmt(eng.expert_total) }) : "";

@@ -53,6 +53,8 @@ OWN_PAGE_ROUTES = {
     "/api/pricing": "pricing can be changed",
     "/api/totals-reset": "totals can be reset",
     "/v1/vram": "the VRAM reserve can be changed",
+    "/v1/experts/release": "expert VRAM can be released",
+    "/v1/experts/reload": "released experts can be loaded again",
     "/v1/trace": "a trace dump can be written",
     "/v1/cache/clear": "the conversation cache can be emptied",
     "/api/salty/propose": "a config change can be proposed",
@@ -87,6 +89,7 @@ WEB_PATHS = frozenset({
     "/api/salty/propose", "/api/salty/save", *CONFIG_ROUTES,
     "/load", "/unload", "/sleep", "/wake", "/pause", "/models/load", "/models/unload",
     "/v1/load", "/v1/unload", "/v1/vram", "/v1/trace", "/v1/cache/clear",
+    "/v1/experts/release", "/v1/experts/reload",
 })
 WEB_PREFIXES = ("/web/", "/fonts/")
 BOTH_PATHS = frozenset({"/health", "/api/health", "/openapi.json", "/docs", "/redoc"})

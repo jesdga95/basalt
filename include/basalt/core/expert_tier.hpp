@@ -279,18 +279,34 @@ public:
     const uint8_t* pinned_blob(int layer, int e) const;
     /// The expert's bytes in the RAM tier, page-locked or not; null when it is not there (the mapped file's are not).
     const uint8_t* ram_blob(int layer, int e) const;
-    /// The first second card (null without any): for "is there a second card" questions; per-layer work takes peer_for.
-    core::PeerExperts* peer() const { return peers_.empty() ? nullptr : peers_[0].get(); }
-    /// The second card that holds `layer`'s second-card homes (each card owns a block of layers), or null.
+    /// Expert Release/Reload: put the matching peer expert tiers out of VRAM and back. `gpu` is a CUDA device id,
+    /// or -1 for every peer card. `release_bytes` < 0 releases the whole tier, otherwise that many tail bytes (rounded up
+    /// to a segment). `warm_bytes` is the host-RAM budget for released experts; <0 keeps every released expert warm, 0
+    /// leaves all of them file-backed. Reports the bytes released/loaded and the expert count affected.
+    bool release_peer_experts(int gpu, int64_t release_bytes, int64_t warm_bytes, int64_t& bytes, int64_t& experts,
+                              std::string& err);
+    bool reload_peer_experts(int gpu, int64_t& bytes, int64_t& experts, std::string& err);
+    bool peer_experts_released() const;
+    const uint8_t* released_blob(int layer, int e) const;
+
+    /// The first second card (null without any, or while its expert tier is released): for "is there a second card"
+    /// questions; per-layer work takes peer_for.
+    core::PeerExperts* peer() const { return peers_.empty() || peer_asleep(0) ? nullptr : peers_[0].get(); }
+    /// The second card that holds `layer`'s second-card homes (each card owns a block of layers), or null when absent
+    /// or its expert tier is released.
     core::PeerExperts* peer_for(int layer) const {
-        return (peers_.empty() || layer < 0 || (size_t) layer >= layer_card_.size())
-                   ? nullptr
-                   : peers_[(size_t) layer_card_[(size_t) layer]].get();
+        if (peers_.empty() || layer < 0 || (size_t) layer >= layer_card_.size()) return nullptr;
+        const size_t c = (size_t) layer_card_[(size_t) layer];
+        return c < peers_.size() && !peer_asleep(c) ? peers_[c].get() : nullptr;
     }
     /// Every second card, in block order (for work each card does once, such as loading kernel modules).
     const std::vector<std::unique_ptr<core::PeerExperts>>& peers() const { return peers_; }
-    /// Index into `peers()` for `layer`, or -1 without peers.
-    int peer_card_index(int layer) const { return peers_.empty() ? -1 : layer_card_[(size_t) layer]; }
+    /// Index into `peers()` for `layer`, or -1 without peers or while that card's expert tier is released.
+    int peer_card_index(int layer) const {
+        if (peers_.empty()) return -1;
+        const int c = layer_card_[(size_t) layer];
+        return c >= 0 && !peer_asleep((size_t) c) ? c : -1;
+    }
     /// The second card holding (layer, e) now (an index into peers()), or -1 when none does. With split homes it differs
     /// by expert within a layer; peer_card_index(layer) is then only the layer's prompt-share card.
     int home_card(int layer, int e) const;
@@ -317,11 +333,14 @@ public:
     bool tier_failed() const { return tier_failed_; }
     bool reads_open() const { return reads_.is_open(); }
     bool peer_compact() const { return peer_compact_; }
-    /// The first second card's share of a prompt chunk's experts; null without a second card.
-    prefill::PeerShare* peer_share() const { return shares_.empty() ? nullptr : shares_[0].get(); }
-    /// The share of `layer`'s prompt experts, opened on peer_for(layer)'s card; null without a second card.
+    /// The first second card's share of a prompt chunk's experts; null without a second card or while its tier is released.
+    prefill::PeerShare* peer_share() const { return shares_.empty() || peer_asleep(0) ? nullptr : shares_[0].get(); }
+    /// The share of `layer`'s prompt experts, opened on peer_for(layer)'s card; null without a second card or while
+    /// its tier is released.
     prefill::PeerShare* share_for(int layer) const {
-        return shares_.empty() ? nullptr : shares_[(size_t) layer_card_[(size_t) layer]].get();
+        if (shares_.empty()) return nullptr;
+        const size_t c = (size_t) layer_card_[(size_t) layer];
+        return c < shares_.size() && !peer_asleep(c) ? shares_[c].get() : nullptr;
     }
     /// Releases any temporary peer-side prompt reduction buffers across all second cards.
     void release_peer_reduce();
@@ -342,7 +361,9 @@ public:
     int64_t ext_per_layer() const { return ext_per_layer_; }
     int64_t ext_live_slots() const;
     /// Open slots and bytes by card, main card first. gpu_slots sums the counts.
-    struct CardSlots { int device = 0; int64_t slots = 0; uint64_t bytes = 0; };
+    struct CardSlots { int device = 0; int64_t slots = 0; uint64_t bytes = 0;
+                       uint64_t capacity_bytes = 0, released_bytes = 0;
+                       int64_t resident_experts = 0, released_experts = 0; };
     std::vector<CardSlots> slots_by_card() const;
     int64_t gpu_slots() const;
     /// The bytes of the pinned RAM tier's places, every layer's.

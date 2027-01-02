@@ -827,9 +827,14 @@ std::vector<ExpertTier::CardSlots> ExpertTier::slots_by_card() const {
     if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) dev = 0;
     const uint64_t mapped = (uint64_t) (cache_.mapped_bytes() + ext_.mapped_bytes());
     const uint64_t lent = lent_bytes_ + ext_lent_bytes_;
-    std::vector<CardSlots> out{{dev, slots(), mapped > lent ? mapped - lent : 0}};
+    std::vector<CardSlots> out{{dev, slots(), mapped > lent ? mapped - lent : 0, 0, 0, 0, 0}};
     for (const auto& p : peers_)
-        if (p) out.push_back({p->device(), p->cache().slots(), (uint64_t) p->cache().mapped_bytes()});
+        if (p) {
+            const uint64_t cap = (uint64_t) p->capacity_bytes();
+            const uint64_t mapped_peer = (uint64_t) p->cache().mapped_bytes();
+            out.push_back({p->device(), p->capacity_slots(), mapped_peer, cap, cap > mapped_peer ? cap - mapped_peer : 0,
+                           p->resident_experts(), p->released_experts()});
+        }
     return out;
 }
 

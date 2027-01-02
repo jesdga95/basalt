@@ -246,11 +246,12 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
             ++n_peer_hits;
         } else {
             lk.dev[i] = nullptr;
-            lk.host[i] = blob_of(layer, e);
+            const uint8_t* rb = released_blob(layer, e);
+            lk.host[i] = rb ? rb : blob_of(layer, e);
             lk.again[i] = s_.admit_uses > 0 ? core::policy::count_use(uses_[idx], s_.admit_uses)
                                             : core::policy::repeat_miss(last_miss_[idx], token_, core::policy::kPromoteWindow);
-            const bool file = visit_reads_ ? std::exchange(from_file_[idx], (uint8_t) 0) != 0
-                                           : core::policy::file_lookup(pinned(layer, e), lk.reading[i]);
+            const bool file = rb ? false : (visit_reads_ ? std::exchange(from_file_[idx], (uint8_t) 0) != 0
+                                                         : core::policy::file_lookup(pinned(layer, e), lk.reading[i]));
             ++(file ? file_hits_ : ram_hits_);
             last_miss_[idx] = token_ + 1;
             ++cpu_;
@@ -302,7 +303,10 @@ ExpertTier::Source ExpertTier::locate(int layer, int e) const {
         return r;
     }
     if (!peers_.empty()) r.peer = peer_blob(layer, e);
-    if (!r.peer && pinned(layer, e)) r.pinned = blob_of(layer, e);
+    if (!r.peer) {
+        if (const uint8_t* rb = released_blob(layer, e)) r.pinned = rb;
+        else if (pinned(layer, e)) r.pinned = blob_of(layer, e);
+    }
     return r;
 }
 

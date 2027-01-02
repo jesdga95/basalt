@@ -127,6 +127,8 @@ public:
     bool run_fetched(std::string& err);
     /// A slot's bytes for an expert of `layer`.
     static uint64_t slot_bytes(int64_t layer);
+    /// Copy one expert slot to host memory synchronously (device -> host). Used by Expert Release's warm-RAM cache.
+    bool copy_slot_to_host(int32_t slot, uint8_t* dst, uint64_t bytes, std::string& err);
     void close();
     /// The device bytes `open` allocates besides the expert slots (buffers and kernel scratch), taken before the
     /// slots are sized from what is left.
@@ -158,7 +160,7 @@ public:
     bool lend(int32_t first, std::vector<std::pair<int32_t, int32_t>>& lent, std::string& err);
     /// Puts the lent slots' experts back: those the source holds in RAM are queued on the refill stream, those only the
     /// file holds are read by a loader and have landed when this returns.
-    bool give_back(const std::vector<std::pair<int32_t, int32_t>>& lent, std::string& err);
+    bool give_back(const std::vector<std::pair<int32_t, int32_t>>& lent, std::string& err, ExpertSource* source = nullptr);
     /// Waits for `give_back`'s copies and makes the experts resident again; `lent` is cleared.
     bool give_back_wait(std::vector<std::pair<int32_t, int32_t>>& lent, std::string& err);
     /// Between requests: every expert leaves its slot (the RAM copy keeps it) and the slots' VRAM goes back to the
@@ -168,9 +170,28 @@ public:
     /// `wake` queues the copies; `wake_wait` waits for them and makes the experts resident again.  With `ready` (the
     /// RAM copy being registered again) the copies run in source address order on a thread of their own, each once
     /// `ready(src, bytes)` says its source is registered, while the caller refills the main card's cache.
-    bool wake(std::string& err, std::function<bool(const void*, uint64_t)> ready = nullptr);
+    bool wake(std::string& err, std::function<bool(const void*, uint64_t)> ready = nullptr,
+              ExpertSource* source = nullptr);
     bool wake_wait(std::string& err);
-    bool asleep() const { return !asleep_.empty(); }
+    bool asleep() const { return asleep_flag_; }
+    int64_t released_experts() const { return (int64_t) asleep_.size(); }
+    int64_t capacity_bytes() const { return full_cache_bytes_; }
+    int64_t capacity_slots() const { return (int64_t) full_slot_sizes_.size(); }
+    int64_t resident_experts() const {
+        int64_t n = 0;
+        for (int32_t s : res_) if (s >= 0) ++n;
+        return n;
+    }
+    /// True when all or part of the tier has been released and needs a reload.
+    bool has_released() const { return asleep_flag_ || !asleep_.empty(); }
+    /// Release only the tail of the segmented cache (at least `release_bytes`, segment-rounded), keeping the prefix
+    /// resident on the card. Returns the actual bytes released (0 when nothing could be given up).
+    bool release_partial(int64_t release_bytes, ExpertSource* source, int64_t& released_bytes, std::string& err);
+    bool dynamic_release(int64_t keep_slots, std::vector<std::pair<int32_t, int32_t>> lent, int64_t before,
+                         int64_t& released_bytes, std::string& err);
+    bool dynamic_reload(ExpertSource* source, std::string& err);
+    /// Plan what a partial release would keep: leading slot count and segment boundary.
+    bool partial_release_plan(int64_t release_bytes, int64_t& keep_slots, int64_t& keep_boundary, std::string& err) const;
 
     /// Sets per-expert STQ/EXL3 v8 types for `layer` (empty vectors for a uniform STQ/EXL3 layer) and grows
     /// the peer scratch buffer for EXL3/STQ grouped dispatch if needed (before `room()` is queried).
@@ -261,12 +282,16 @@ private:
     int64_t n_layers_ = 0, n_expert_ = 0;
     ExpertCache cache_;
     ExpertSource* src_ = nullptr;
+    std::vector<int64_t> slot_sizes_;       ///< slot byte sizes of the cache mapped now (a prefix after a partial release)
+    std::vector<int64_t> full_slot_sizes_;  ///< the full peer cache slot byte sizes
+    int64_t full_cache_bytes_ = 0;          ///< mapped bytes of the full unsegmented peer cache
     std::vector<int32_t> res_;                        ///< [n_layers * n_expert] -> peer slot or -1
     size_t loaned_ = 0;
     RefillSkips refill_skips_;
     std::vector<std::pair<int32_t, int32_t>> pending_;   ///< (residency index, slot) once the copies land
     FileExpertSource* fsrc_ = nullptr;                ///< set with --peer-exclusive
     std::vector<std::pair<int32_t, int32_t>> asleep_; ///< (residency index, slot) that `sleep` took out
+    bool asleep_flag_ = false;                        ///< explicit state: the cache is unmapped and experts are not resident
     std::thread wake_thread_;                          ///< `wake` with `ready`: its copies
     bool wake_failed_ = false;
     std::vector<uint8_t> hold_;                       ///< [n_layers * n_expert]: not to be evicted

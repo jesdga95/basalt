@@ -728,6 +728,14 @@ class Router(RouterQueue, RouterStatus):
             self._vram_batches.pop(svc, None)
         return result
 
+    def experts(self, action: str, gpu: int = -1, release_mib: int | None = None, warm_mib: int | None = None) -> dict:
+        """POST /v1/experts/release|reload: the shown model's Expert Release/Reload."""
+        return self.shown().experts(action, gpu, release_mib, warm_mib)
+
+    def experts_status(self) -> dict:
+        """GET /v1/experts: the shown model's Expert Release state."""
+        return self.shown().experts_status()
+
     def trace(self):
         """POST /v1/trace: the shown model's flight recorder dump."""
         return self.shown().trace()

@@ -142,8 +142,8 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 .pp .mi.lng[aria-checked="true"] { color: var(--fg); }
 /* the model menu: a model a row, the rows divided; the name over its facts (context | cards | size | inputs, divided by
    short rules), then the row's power and sleep icons (or an adapter label) at the right */
-.pp.mdl { width: 290px; padding: 4px 0; max-height: min(460px, calc(100 * var(--vh) - 90px)); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--basalt-700) transparent; }   /* past about 8 models the list scrolls */
-@media (min-width: 761px) { .pp.mdl { width: max-content; min-width: 290px; max-width: 520px; } }
+.pp.mdl { width: 340px; padding: 4px 0; max-height: min(460px, calc(100 * var(--vh) - 90px)); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--basalt-700) transparent; }   /* past about 8 models the list scrolls */
+@media (min-width: 761px) { .pp.mdl { width: max-content; min-width: 340px; max-width: 560px; } }
 .pp .mi.md { min-height: 50px; padding-top: 8px; padding-bottom: 8px; align-items: center; gap: 10px; color: var(--fg-2); }
 .pp .mi.md + .mi.md { position: relative; }
 .pp .mi.md + .mi.md::before { content: ""; position: absolute; left: 8px; right: 8px; top: -1px; height: 1px; background: var(--line-soft); }
@@ -237,6 +237,7 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; width: 100
 .map polygon.flat { fill-opacity: .85; }
 .map polygon.t0 { fill: var(--t-vram); }
 .map polygon.t1 { fill: var(--t-peer); }
+.map polygon.tb { fill: var(--t-bus); }
 .map polygon.t2 { fill: var(--t-cpu); }
 .map polygon.t2:not(.flat), .map polygon.t3:not(.flat) { fill: #12161A; stroke: #56616C; stroke-width: 1; }
 .map polygon.t3 { fill: var(--warn); }
@@ -679,6 +680,24 @@ a.tot { color: inherit; text-decoration: none; }
 /* the landing page's .btn */
 .price-save { min-height: 34px; padding: 0 16px; border: 1px solid var(--accent-line); border-radius: 8px; font: 500 13px/1 var(--font-sans); color: var(--accent); }
 .price-save:hover { filter: brightness(1.1); background: rgba(255, 122, 61, .06); }
+.price.expert { width: min(540px, calc(calc(100 * var(--vw)) - 32px)); }
+.price.expert .price-grid { grid-template-columns: 1fr 1fr; gap: 16px 14px; }
+.price.expert .price-in i { padding-left: 7px; }
+.price.expert .price-note { margin-top: 0; }
+/* one row per peer card: release slider, warm slider, 3-character boxes */
+.er-rows { display: flex; flex-direction: column; gap: 14px; padding: 18px 24px 0; max-height: 46vh; overflow: auto; }
+.er-row { display: flex; flex-direction: column; gap: 9px; padding: 12px 14px; border: 1px solid var(--line-soft); border-radius: 10px; background: var(--bg); }
+.er-row-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.er-row-head b { font: 500 13px/1.3 var(--font-sans); color: var(--fg); }
+.er-meta { font: 400 11.5px/1.4 var(--font-sans); color: var(--fg-3); }
+.er-loading { padding: 20px 0; font: 400 13px/1.5 var(--font-sans); color: var(--fg-3); }
+.er-line { display: grid; grid-template-columns: 74px minmax(0, 1fr) 48px; align-items: center; gap: 10px; font: 500 12px/1 var(--font-sans); color: var(--fg-2); }
+.er-range { width: 100%; height: 4px; accent-color: var(--accent); cursor: pointer; }
+.er-box { width: 100%; height: 30px; padding: 0 4px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--fg); text-align: center;
+  font: 500 12px/1 var(--font-mono); font-variant-numeric: tabular-nums; outline: none; }
+.er-box:focus { border-color: var(--accent-line); box-shadow: 0 0 0 3px rgba(255, 122, 61, .12); }
+.er-pick { flex-direction: row; align-items: center; gap: 10px; cursor: pointer; }
+.er-pick input { accent-color: var(--accent); width: 15px; height: 15px; flex: none; }
 
 /* ---------- support: the footer heart and its dialog ---------- */
 .heart { flex: none; display: inline-flex; align-items: center; padding: 4px; margin-right: -4px; border-radius: 6px; color: var(--fg-3); transition: color .15s; }

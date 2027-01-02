@@ -177,6 +177,8 @@ public:
     model::Result running_restored(int64_t pos, const uint8_t*) override;
     model::Result set_low_memory(bool low, int64_t& expert_slots) override;
     model::Result set_vram_reserve(int64_t mib, int64_t& expert_slots) override;
+    model::Result release_experts(int gpu, int64_t bytes, int64_t warm_bytes, model::ExpertMoveResult& out) override;
+    model::Result reload_experts(int gpu, model::ExpertMoveResult& out) override;
 
     // a read of a few thousand tokens streams every expert over the bus
     int64_t disk_min_tokens() const override { return 2048; }

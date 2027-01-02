@@ -165,6 +165,13 @@ public:
     // ---- what a model answers: one call per batch window at most, the rest per command or per request
     virtual bool next_batch_window() = 0;
     virtual bool vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply = nullptr) = 0;
+    /// EXPERTS RELEASE|RELOAD [gpu|-1] [bytes_mib|-1]: Expert Release/Reload without ending the model. `reply` gets
+    /// the EXPERTS reply line; false with `e` for a refusal. Models without a releasable expert tier refuse it.
+    virtual bool experts_command(const std::string& cmd, std::string& e, std::string* reply = nullptr) {
+        (void) cmd; (void) reply;
+        e = "EXPERTS: this model has no releasable expert tier";
+        return false;
+    }
     /// SLEEP (`down`) or WAKE: the model gives its VRAM back, or takes it again. `reply` gets the VRAM line that
     /// answers the command; it is not written here, so the caller can send it as the last thing a SLEEP does.
     virtual void sleep_command(bool down, std::string& e, std::string& reply) = 0;

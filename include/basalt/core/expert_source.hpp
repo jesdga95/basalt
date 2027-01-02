@@ -162,6 +162,11 @@ public:
     /// reused staging buffer - otherwise the pool would read the next expert's bytes while computing this one.
     virtual const uint8_t* blob(int64_t layer, int64_t expert) = 0;
 
+    /// Exact bytes of `(layer, expert)` when the source knows per-expert sizes; 0: use the global expert layout.
+    virtual uint64_t blob_bytes(int64_t layer, int64_t expert) const {
+        (void) layer; (void) expert; return 0;
+    }
+
     /// Blobs touched, for the driver to report.  A source that does not count returns 0.
     virtual int64_t reads() const { return 0; }
 
