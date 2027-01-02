@@ -235,6 +235,7 @@ bool normalize_speculation_options(Options& o) {
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer (at most the verifier width); the draft policy (basalt/spec/draft_policy.hpp) takes one only where it pays.
     // --suffix-draft 0 turns it off.
+    if (!o.dflash2.empty()) o.elastic_series_rows = o.requested_series_rows();
     if (const auto width = lookup_window(o)) {
         o.mtp_max_t = o.spec;
         o.spec = *width;

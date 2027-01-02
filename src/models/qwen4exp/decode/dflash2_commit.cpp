@@ -115,6 +115,15 @@ bool Dflash2Drafter::device_taps(Lane& ln, const uint16_t* taps, int row0, int n
 bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cudaStream_t s, std::string& err,
                             const uint16_t* taps_override) {
     if (n <= 0) return true;
+    // A solo verifier can supply a wider tap array. Its stream has finished the previous
+    // window. Start at the ring boundary so no slice overwrites another slice's pinned positions.
+    if (lane == 0 && taps_override && !row0 && n > lane_[0].rows && n <= kStages * lane_[0].rows) {
+        lane_[0].at = 0;
+        const int step = lane_[0].rows;
+        for (int i = 0; i < n; i += step)
+            if (!commit(0, sess, 0, std::min(step, n - i), pos + i, s, err, taps_override + i * tap_ld())) return false;
+        return true;
+    }
     if (lane < 0 || lane > 1 || sess < 0 || (size_t) sess >= rings_.size() || row0 < 0 || row0 + n > lane_[lane].rows) {
         err = "dflash2: a commit outside the drafter's rows";
         return false;

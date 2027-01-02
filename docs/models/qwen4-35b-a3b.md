@@ -179,6 +179,12 @@ releases it. Set the limit to zero to skip caching.
 
 ## Drafting
 
+Experimental `--spec 16`, `--spec 24` or `--spec 32` on a single DFlash 2 serving slot with local elastic KV and an automatic partial NVFP4
+expert cache starts at eight rows. A complete greedy lookup after sustained high acceptance can borrow expert
+memory for a verifier of the requested width until the request ends. The first such window pays for capture. A failed allocation
+or capture leaves ordinary windows available. The cache refills as room permits. Different expert placement
+can change rounding and the generated tokens.
+
 On by default (`--spec` default 8; `--spec 0` turns it off): with the pack's DMTP drafter when it has one and runs on
 one card or beside a peer (below), else with its DFlash 2 block drafter when it has one, else with its MTP drafter. Greedy output is bitwise the same
 with drafting on or off. The converter gives the drafter a draft vocabulary (`data/draft-vocab/qwen4-mtp.txt`, the

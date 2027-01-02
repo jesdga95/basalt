@@ -185,8 +185,12 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     const int64_t cushion = basalt::platform::gpu_memory_pages() ? (64LL << 20) : 0;   // absorb paged-driver jitter without thrashing
-    const int64_t room = xc.mapped_bytes() >= xc.full_mapped_bytes() ? 0 :
-        read_kv_vram_room(sd.idx, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom() + cushion);
+    // Once the wide graphs are gone their headroom can restore the pre-loan prefix, still above the reserve.
+    const int64_t restore = series_borrowed_ ? 0 : series_restore_ - xc.mapped_bytes();
+    const int64_t headroom = restore > 0 ? 0 : pool_headroom();
+    int64_t room = xc.mapped_bytes() >= xc.full_mapped_bytes() ? 0 :
+        read_kv_vram_room(sd.idx, ((int64_t) o.vram_reserve_mib << 20) + headroom + cushion);
+    if (restore > 0) room = std::max(room - pool_headroom(), std::min(room, restore));
     if (room <= 0 && !owed) return true;
     if (!pipe_land(e)) return false;
     const int64_t before = xc.slots();
@@ -651,7 +655,8 @@ bool Engine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, c
         e = std::string(what) + ": the free VRAM query failed (" + cudaGetErrorString(me) + ")";
         return false;
     }
-    const bool planned = repro_budget(sd.idx).has_value();   // the side's card has a reproducible plan
+    // A series must also fund any existing deficit and pass the post-cut free-memory check.
+    const bool planned = series_borrowed_ || repro_budget(sd.idx).has_value();
     int64_t budget_room = kv_vram_room(sd.idx, free_b, reserve);
     int64_t room = planned ? budget_room : std::max<int64_t>(0, budget_room);
     const int64_t add = (int64_t) bytes;

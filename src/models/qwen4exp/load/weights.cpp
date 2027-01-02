@@ -3,6 +3,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
+#include "late_bytes.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/stq_dense.hpp"
@@ -69,6 +70,7 @@ int weights(Context& context) {
             basalt::log::error("basalt generate", "%s", err.c_str());
             return 1;
         }
+        size_dflash_window(o, g, dc.block, expert_total_bytes, o.gpus.cards.front().info.vram);
         df_bytes = basalt::core::Dflash2Drafter::plan_bytes(dc, g, std::max(o.batch, 1),
                                                             basalt::models::qwen4exp::window_rows(o), srcs.dflash2.bytes,
                                                             head_bytes);

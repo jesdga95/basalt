@@ -3,7 +3,7 @@
 #include "basalt/core/diag_names.hpp"
 #include "basalt/models/qwen4exp/adapters.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
-#include "engine.hpp"
+#include "session.hpp"
 #include "pool_floor_room.hpp"
 #include "../cli/kv_batch.hpp"
 #include "../load/late_bytes.hpp"
@@ -12,6 +12,51 @@
 #include "basalt/platform/process.hpp"
 
 namespace basalt::models::qwen4exp::serve {
+
+bool Session::prepare_series(bool plain) {
+    if (!e_.o.elastic_series_rows) return true;
+    if (!plain || e_.series_declined_) return false;
+    if (e_.series_borrowed_) return true;
+    const auto start = Clock::now();
+    std::string why;
+    e_.ba_join();
+    if (!e_.kv_drain(why)) {
+        basalt::log::warn("basalt serve", "series drain: %s", why.c_str());
+        e_.series_declined_ = true;
+        return false;
+    }
+    e_.series_restore_ = std::max(e_.series_restore_, e_.xcache.mapped_bytes());
+    e_.series_borrowed_ = true;
+    const int64_t reserve = (int64_t) e_.o.vram_reserve_mib << 20;
+    if (e_.ver.back_series(reserve, why) && e_.read_kv_vram_room(0, reserve) >= 0) {
+        basalt::log::info("basalt serve", "series ready in %.2f ms, %lld slots",
+                          std::chrono::duration<double, std::milli>(Clock::now() - start).count(), (long long) e_.xcache.slots());
+        return true;
+    }
+    (void) cudaGetLastError();
+    basalt::log::warn("basalt serve", "using ordinary windows: %s", why.empty() ? "series exceeded reserve" : why.c_str());
+    e_.kv_short = false;
+    e_.return_series(true);
+    return false;
+}
+
+void Engine::return_series(bool declined) {
+    series_declined_ = declined;
+    if (!series_borrowed_) return;
+    const auto start = Clock::now();
+    std::string why;
+    ba_join();
+    if (!kv_drain(why) || !ver.release_series(why)) {
+        series_declined_ = true;
+        basalt::log::warn("basalt serve", "series release: %s", why.c_str());
+        return;
+    }
+    series_borrowed_ = false;
+    regrow_due_ = true;
+    room_take();
+    basalt::log::info("basalt serve", "series release and refill in %.2f ms, %lld slots",
+                      std::chrono::duration<double, std::milli>(Clock::now() - start).count(), (long long) xcache.slots());
+}
 
 basalt::core::Verifier & Engine::stage_ver(int st) {
     return st == 0 ? ver : split_same ? ver_same : stages[(size_t) st - 1]->ver;
@@ -217,6 +262,7 @@ int Engine::init_verify() {
         o.spec == basalt::kernels::kGlueMaxT && (o.mtp_max_t == 0 || o.mtp_max_t == o.spec) &&
         (o.gpus.mode == GpuMode::One || o.gpus.mode == GpuMode::Peer) && o.kv_disk.empty() && !o.kv_resident)
         ver.enable_series();
+    if (o.elastic_series_rows && xcache.segmented() && kv_floor > 0) ver.enable_elastic_series(o.elastic_series_rows);
     if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, basalt::models::qwen4exp::window_rows(o),
                   err, segment, single, df_on ? &dflash2 : nullptr, generate::solo_verify(o)) ||
         (mtp_on && !mtp.bind(wt, multi_gpu ? &mtp_head : &native_head, ver.final_R_all(), err)) ||
@@ -236,6 +282,8 @@ int Engine::init_verify() {
                           tp.dev, (int) ver.zero_doorbell(), (int) tp.ver.zero_doorbell());
     }
     if (df_on && o.batch == 1 && o.window_rows > o.spec) ver.enable_dflash_series();
+    if (o.elastic_series_rows && !ver.series_rows())
+        basalt::log::warn("basalt serve", "series disabled: needs a partial segmented cache and a full device plan");
     if (df_on && ver.max_t() > dflash2.tap_rows(0)) {
         basalt::log::error("basalt serve", "dflash2: windows of %d rows, the drafter's taps hold %d", ver.max_t(),
                            dflash2.tap_rows(0));

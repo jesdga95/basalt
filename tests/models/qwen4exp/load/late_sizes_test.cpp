@@ -12,7 +12,9 @@
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
+#include "models/qwen4exp/cli/options.hpp"
 #include "models/qwen4exp/load/elastic_plan.hpp"
+#include "models/qwen4exp/load/window_rows.hpp"
 #include "models/qwen4exp/load/late_bytes.hpp"
 #include "models/qwen4exp/load/split.hpp"
 #include "models/qwen4exp/load/tensor_budget.hpp"
@@ -218,8 +220,28 @@ int main() {
             check(generate::dflash_series(o, g, 8), "automatic single-slot DFlash can take a full series");
             o.spec_given = true;
             check(!generate::dflash_series(o, g, 8), "explicit width is respected");
-            o.spec_given = false;
+            o.dflash2 = "pack";
+            const auto sized_window = [&](int spec, uint64_t vram, int block = 8) {
+                Options r = o;
+                r.spec = spec;
+                basalt::models::qwen4exp::cli::normalize_speculation_options(r);
+                generate::size_dflash_window(r, g, block, 18 * GiB, vram);
+                return r;
+            };
+            for (int spec : {16, 24, 32}) {
+                const auto partial = sized_window(spec, 16 * GiB);
+                check(partial.elastic_series_rows == spec && partial.spec == 8 && partial.mtp_max_t == 8,
+                      "only the requested series grows beyond a block when experts spill");
+                const auto full = sized_window(spec, 32 * GiB);
+                check(generate::auto_window_rows(1, full.spec, la.k, false, false, 30 * GiB, 18 * GiB, bytes) ==
+                          std::min(spec + 2, 32), "resident windows retain the static lookup bonus");
+            }
+            for (int spec : {8, 12, 14, 22, 30})
+                check(!sized_window(spec, 16 * GiB).elastic_series_rows, "lookup bonus never selects a series");
+            check(!sized_window(16, 16 * GiB, 4).elastic_series_rows, "series needs eight-row blocks");
             o.expert_cache = 6000;
+            check(!sized_window(24, 16 * GiB).elastic_series_rows, "fixed cache never lends to series");
+            o.spec_given = false;
             check(!generate::dflash_series(o, g, 8), "fixed cache keeps its original arena");
             o.expert_cache = -1;
             solo.window_slots = 1;
@@ -238,6 +260,11 @@ int main() {
         kernels::cpu::ExpertLayoutScope mixed(layout);
         check(generate::window_bytes(la, 8) == bytes(8), "one non-NVFP4 layer keeps the host path");
         check(!generate::dflash_series(o, g, 8), "mixed layouts keep ordinary windows");
+        o.spec_given = true;
+        o.spec = 16;
+        basalt::models::qwen4exp::cli::normalize_speculation_options(o);
+        generate::size_dflash_window(o, g, 8, 18 * GiB, 16 * GiB);
+        check(!o.elastic_series_rows && o.spec == 18, "mixed experts keep the upstream lookup width");
     }
     la.window_slots = 4;
     la.checkpoint_layers = g.n_layers;

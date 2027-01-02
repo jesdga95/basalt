@@ -358,7 +358,7 @@ struct PlanPack {
     core::NativeHead::Form head_form;
     bool dflash2 = false;   // the block drafter runs (run_engine; the default --spec is 8)
     core::Dflash2Config dc;
-    uint64_t dflash2_book = 0, dflash2_all = 0;
+    uint64_t dflash2_book = 0;
     core::ModelGeometry draft;   // the MTP drafter's, where the block drafter does not run
     bool has_mtp = false;
     uint64_t mtp_layer = 0;
@@ -470,17 +470,12 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
         if (!vocab_error.empty()) return refuse("--draft-vocab " + o.draft_vocab + ": " + vocab_error);
     }
     if (!core::NativeHead::plan_form({path}, k.mf, k.head_form, err)) return refuse(err);
-    const uint64_t head = k.head_form.bytes();
     const int sessions = std::max(o.batch, 1);
     k.dflash2 = !k.srcs.dflash2.empty() && (o.drafter.empty() || o.drafter == "dflash2") && (!o.spec_given || o.spec >= 2);
     if (k.dflash2) {
         if (!core::Dflash2Config::from_meta(meta, g, k.srcs.dflash2.bytes, k.dc, err)) return refuse(err);
         const core::Json* d2 = meta.get("dflash2");
         k.dflash2_book = tensor_bytes(d2 ? d2->get("tensors") : nullptr, "candidate_selector.predecessor_codebook");
-        if (o.gpus.mode != program::GpuMode::Tensor) {
-            const int taps = generate::dflash_series(o, g, o.plan_spec) ? generate::kDflashSeriesRows : window_rows(o);
-            k.dflash2_all = core::Dflash2Drafter::plan_bytes(k.dc, g, sessions, taps, k.srcs.dflash2.bytes, head);
-        }
     }
     k.has_mtp = !k.srcs.mtp_dense.empty() && !k.srcs.mtp_dense_index.empty() && !k.srcs.mtp_experts.empty() && !k.dflash2;
     if (k.has_mtp) k.draft = core::MtpDrafter::draft_geometry(core::MtpFiles::from(k.srcs), g);
@@ -626,8 +621,12 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         tensor_cards(ask, r, k, p);
         return;
     }
-    const int spec = o.plan_spec;
-    r.spec = spec;
+    r.spec = o.plan_spec;
+    if (k.dflash2) {
+        r.elastic_series_rows = o.requested_series_rows();
+        generate::size_dflash_window(r, g, k.dc.block, experts_bytes, ask.cards[0].total);
+    }
+    const int spec = r.spec;
     std::vector<int64_t> profile_blobs = k.profile_blobs;
     if (profile_blobs.empty()) {
         profile_blobs.reserve((size_t) n_experts);
@@ -667,7 +666,9 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const bool dflash2 = k.dflash2;
     if (dflash2) {
         c.weights += core::cuda_malloc_bytes(srcs.dflash2.bytes - 2 * k.dflash2_book);
-        c.workspace += k.dflash2_all - srcs.dflash2.bytes;
+        const int taps = generate::dflash_series(r, g, spec) ? generate::kDflashSeriesRows : window_rows(r);
+        c.workspace += core::Dflash2Drafter::plan_bytes(k.dc, g, sessions, taps, srcs.dflash2.bytes, head_form.bytes()) -
+                       srcs.dflash2.bytes;
         p.host.pinned += 2 * k.dflash2_book;
     }
     c.workspace += core::cuda_malloc_bytes((uint64_t) n_vocab * 4);   // the logits

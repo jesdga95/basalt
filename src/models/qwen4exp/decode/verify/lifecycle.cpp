@@ -1,4 +1,5 @@
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/vmm.hpp"
 #include "common.hpp"
 #include "gdn_fold.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
@@ -373,6 +374,51 @@ uint64_t Verifier::arena_bytes(const ModelGeometry& g, const NativeHead::Form* h
     return v.carve(nullptr, g, k, max_t, solo);
 }
 
+bool Verifier::series_layout(bool wide, std::string& err) {
+    const int rows = wide ? series_rows_ : solo_max_t_;
+    if (rows == max_t_) return true;
+    // Finish lazy layers with the pointers and strides of the window that staged them.
+    if (!settle_commit(err)) return false;
+    max_t_ = rows;
+    size_window(n_vocab_, *g_, ss_->qsa_states[ss_->qsa_primary()].max_cells, ss_->k, rows);
+    carve(wide ? series_arena_->data() : (uint8_t*) arena_, *g_, ss_->k, rows, true);
+    std::swap(df_taps_, other_taps_);
+    head_keep_set_ = -1;
+    return true;
+}
+
+bool Verifier::back_series(uint64_t reserve, std::string& err) {
+    const auto cells = ss_->qsa_states[ss_->qsa_primary()].max_cells;
+    const uint64_t arena = arena_bytes(*g_, head_on_ ? &head_form_ : nullptr, n_vocab_, ss_->k, cells, series_rows_, true);
+    const uint64_t bytes = arena + series_rows_ * df_ld_ * sizeof(uint16_t);
+    // Fund the full rounded allocation before open, which can itself allocate on a VMM refusal.
+    const uint64_t gran = vmm::granularity();
+    if (!gran || !graph_room((bytes + gran - 1) / gran * gran + kBatchGraphBytes, err)) return false;
+    series_arena_ = std::make_unique<ElasticArray>();
+    if (!series_arena_->open(bytes, err, 1) || !series_arena_->ensure(bytes, reserve + kBatchGraphBytes, err, cs_)) return false;
+    other_taps_ = (uint16_t*) (series_arena_->data() + arena);
+    return series_layout(true, err) && capture_commit(series_rows_, err) && capture(series_rows_, err);
+}
+
+bool Verifier::release_series(std::string& err) {
+    if (!series_layout(false, err)) return false;
+    // The slot may already have unbound its graphs. Only the series uses the top commit bucket.
+    const auto drop = [](cudaGraphExec_t& ex) {
+        if (ex) cudaGraphExecDestroy(ex);
+        ex = nullptr;
+    };
+    const auto release = [&](auto& exec, auto& exec_nr, auto& commit) {
+        drop(exec[series_rows_]);
+        drop(exec_nr[series_rows_]);
+        for (auto& form : commit) drop(form[kSeriesBucket]);
+    };
+    release(exec_, exec_nr_, commit_exec_);
+    for (auto& [slot, set] : solo_sets_) release(set.exec, set.exec_nr, set.commit);
+    other_taps_ = nullptr;
+    series_arena_.reset();
+    return true;
+}
+
 void Verifier::prepare_device() {
     basalt::kernels::fused_gr_check();   // once per card: which bitwise-equal hyper-connection read runs there
     basalt::kernels::hc_fused_init();
@@ -436,7 +482,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if (wo == nullptr) { err = "verify: output.weight is missing"; return false; }
     size_window(wo->ne1, g, ss.qsa_states[ss.qsa_primary()].max_cells, ss.k, max_t);
 
-    const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, K = (uint64_t) ss.k;
+    // Host staging and the device-planned tail serve both widths. Only solo scratch grows.
+    const uint64_t T = elastic_series_ ? elastic_series_ : max_t;
+    const uint64_t N = (uint64_t) g.n_embd, K = (uint64_t) ss.k;
     const uint64_t NH = (uint64_t) g.n_head, NKV = (uint64_t) g.n_head_kv, IQ = (uint64_t) g.idx_q_heads;
     const uint64_t nG = (uint64_t) g.n_gdn_layers();
 
@@ -474,7 +522,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if (!ok) return false;
     // the GPU plan: counts(4) | start(cap+1) | dst(cap) | tok(cap) | pad | ptr(cap u64) | ptr2(cap u64) | start2(cap+1)
     {
-        const int64_t cap = (int64_t) (T * K);
+        const int64_t cap = (int64_t) max_t * ss.k;
         const int64_t i32 = 4 + (cap + 1) + cap + cap;
         const int64_t ptr_off = (i32 + 1) & ~1ll;
         if (!mapped((size_t) plan_i32_ * 4 + 64, (void**) &h_plan_, (void**) &m_plan_)) {

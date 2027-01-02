@@ -194,6 +194,7 @@ bool Verifier::bind_session(SessionState* s, std::string& err, bool fresh) {
     const OnDevice on_device(device_);
     if (s == nullptr || ss_ == nullptr) { err = "verify: bind_session without a session"; return false; }
     if (s == ss_) return true;
+    if (elastic_series_ && !series_layout(false, err)) return false;
     if (!wait_commit(err)) return false;   // the last commit still works on the old session's state
     SoloGraphs cur;
     std::copy(std::begin(exec_), std::end(exec_), std::begin(cur.exec));
@@ -254,7 +255,7 @@ bool Verifier::warm_session(SessionState* s, std::string& err, bool fresh) {
     for (int T = 1; ok && T <= solo_max_t(*s); ++T) ok = capture(T, err);
     // The DFlash slot budgets one additional full series graph at startup. If it
     // cannot be captured, ordinary windows are already ready and remain usable.
-    if (ok && df_taps_ && series_rows_) {
+    if (ok && df_taps_ && series_rows_ && !elastic_series_) {
         std::string why;
         if (!capture_commit(series_rows_, why) || !capture(series_rows_, why)) {
             basalt::log::warn("basalt verify", "series disabled: %s", why.c_str());

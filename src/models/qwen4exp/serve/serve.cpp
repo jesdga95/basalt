@@ -372,7 +372,7 @@ int Engine::serve() {
     warm_dflash2_commit();
     // With just the bound verifier set, put the slot's draft graph in that room before the prompt and
     // elastic KV size themselves from free memory. A declined capture still runs the draft in parts.
-    if (df_on && !df_early_off && ver.series_rows() > 0) {
+    if (df_on && !df_early_off && ver.series_rows() > 0 && !o.elastic_series_rows) {
         if (std::string e; !dflash2.warm_solo_graph(ver.stream(), e)) {
             basalt::log::error("basalt serve", "%s", e.c_str());
             return 1;

@@ -105,6 +105,10 @@ bool Verifier::capture(int T, std::string& err) {
     }
     const cudaError_t ue = cudaGraphUpload(exec_t, cs_);
     const cudaError_t us = cudaStreamSynchronize(cs_);
+    if (elastic_series_ && T == series_rows_ && (ue != cudaSuccess || us != cudaSuccess)) {
+        err = std::string("verify: series graph upload: ") + cudaGetErrorString(ue != cudaSuccess ? ue : us);
+        return false;
+    }
     if (updated) return true;   // (a graph pointed at another session: no new capture to report)
     if (pdl_try)
         basalt::log::info("basalt verify", "captured the %d-token window (upload %s, sync %s), %ld programmatic "
