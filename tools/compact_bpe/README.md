@@ -1,0 +1,28 @@
+# Compact Qwen4 BPE for the Python server
+
+The server can use this optional extension for the `qwen4` pre-tokenizer. It handles the Qwen4 split, byte mapping, merge table and word-level merges. The Python tokenizer still handles special tokens, templates, cuts, incremental prefixes, piece caching and decoding. The native inference engine and model files are unchanged.
+
+## Build and check
+
+From the checkout root, activate the server's Python environment. Use Rust 1.88 or later and CPython 3.12 or later. These commands build the extension for a Linux release and put the ABI-compatible module beside the tokenizer.
+
+```sh
+cd tools/compact_bpe
+PYO3_BUILD_EXTENSION_MODULE=1 PYO3_PYTHON="$(command -v python3)" cargo build --release --locked
+cp target/release/lib_basalt_compact_bpe.so ../_basalt_compact_bpe.abi3.so
+cd ../..
+PYTHONPATH=tools:. python3 -m unittest serve.tests.test_compact_bpe serve.tests.test_compact_split
+```
+
+The Python server uses the ordinary implementation without the extension. It also falls back on a loader error, an API version mismatch, an incomplete merge vocabulary or an unsupported table size. Invalid inputs still go through the ordinary validation. Memory exhaustion is propagated. A successful construction logs `compact Rust BPE loaded` when the tokenizer is first needed. To roll back, omit the extension from the next installation and restart the server.
+
+## Representation
+
+An immutable table uses 32-bit token IDs and ranks with open addressing. The first insertion establishes pair iteration order and later duplicate entries update the rank. Every merged result must belong to the vocabulary. The short-piece scan and the priority queue for long pieces use the same rank and leftmost tie break. For byte-mapped words of at least 4096 UTF-8 bytes the numeric work runs outside the Python GIL. No Python references are held by the native table.
+
+
+## Splitting and repeated records
+
+The splitter follows `QWEN35_PATTERN` and builds a deduplicated Unicode page table once from the installed regex library. The scan for large runs is detached in bounded chunks. A string with isolated surrogates follows the Python path.
+
+Within a plain run, each ASCII digit is an independent piece. Repeated literals between numeric fields can therefore be encoded once and replayed with the original digits. A temporary digit keeps the whitespace lookahead identical at the end of each literal. The plan stays within one run. It cannot cross cuts or special-token boundaries. Its limits are 512 distinct literals, 65,536 operations and 1 MiB of input. The ordinary split handles other runs. This creates no cross-request cache of additional text.

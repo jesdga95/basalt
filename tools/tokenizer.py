@@ -292,12 +292,15 @@ class Tokenizer:
         # A piece's ids depend on the piece alone, so repeated pieces (most of a resent conversation) are looked up
         # instead of merged again. Same ids as running _bpe each time. Idea from Strata f346dc6 (MIT).
         cache = self.__dict__.setdefault("_piece_ids", {})
+        encode_piece = getattr(self, "_piece_encoder", None)
         for piece in self._split(text):
             got = cache.get(piece)
             if got is not None:
                 out.extend(got)
                 continue
-            if self.sentencepiece:
+            if encode_piece is not None:
+                got = encode_piece(piece.encode("utf-8"))
+            elif self.sentencepiece:
                 got = [self.ids[t] for t in self._bpe(self._spm_symbols(piece))]
             else:
                 mapped = "".join(BYTE_TO_UNICODE[b] for b in piece.encode("utf-8"))

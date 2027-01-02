@@ -1,0 +1,17 @@
+[package]
+name = "basalt_compact_bpe"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[lib]
+name = "_basalt_compact_bpe"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "=0.30.1", features = ["abi3-py312"] }
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
