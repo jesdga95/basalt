@@ -388,6 +388,51 @@ class Parse(unittest.TestCase):
                 self.assertFalse([e for e in events if e.kind == "tool_call"], body)
                 self.assertEqual("".join(e.text for e in events if e.kind == "content"), "Before.After.", (body, chunk))
 
+    def test_nonfinite_number_tool_arguments_are_dropped(self):
+        for raw in ("1e9999,", "-1e9999}", "1E+309]", "-1e309,"):
+            with self.assertRaises(ValueError, msg=raw):
+                gemma4._scalar(raw, 0)
+        for body, args in (
+            ("a:1e9999", "{"),
+            ("a:-1e9999", "{"),
+            ("a:1,b:1e9999", '{"a":1'),
+            ("a:1,b:-1E+309", '{"a":1'),
+            ("a:[1e9999]", "{"),
+            ("a:{b:-1e9999}", "{"),
+            ("a:Infinity", "{"),
+            ("a:-Infinity", "{"),
+            ("a:NaN", "{"),
+        ):
+            reply = "Before." + call("f", body) + "After."
+            for chunk in splits(reply):
+                events = parse(reply, chunk)
+                self.assertEqual("".join(e.text for e in events if e.kind == "tool_args"), args, (body, chunk))
+                self.assertFalse([e for e in events if e.kind == "tool_call"], (body, chunk))
+                self.assertEqual("".join(e.text for e in events if e.kind == "content"), "Before.After.", (body, chunk))
+        self.assertEqual(parse(call("f", "a:1e9999"), stream_tools=False), [])
+        follow = call("f", "a:1e9999") + call("g", "ok:true") + "After."
+        for chunk in splits(follow):
+            follow_events = parse(follow, chunk)
+            self.assertEqual("".join(e.text for e in follow_events if e.kind == "tool_args" and e.call.name == "f"),
+                             "{", chunk)
+            self.assertEqual("".join(e.text for e in follow_events if e.kind == "tool_args" and e.call.name == "g"),
+                             '{"ok":true}', chunk)
+            self.assertEqual([(e.call.name, e.call.arguments) for e in follow_events if e.kind == "tool_call"],
+                             [("g", {"ok": True})], chunk)
+            self.assertEqual("".join(e.text for e in follow_events if e.kind == "content"), "After.", chunk)
+        valid = 'a:1.7976931348623157e308,b:1e-9999,c:-1.25e2,d:<|"|>1e9999<|"|>,e:"Infinity"'
+        want = {"a": 1.7976931348623157e308, "b": 0.0, "c": -125.0, "d": "1e9999", "e": "Infinity"}
+
+        def reject_constant(token):
+            raise ValueError(f"unexpected JSON constant: {token}")
+
+        for chunk in splits(valid):
+            events = parse(call("f", valid), chunk)
+            streamed = "".join(e.text for e in events if e.kind == "tool_args")
+            self.assertEqual(json.loads(streamed, parse_constant=reject_constant), want, chunk)
+            self.assertEqual([(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call"],
+                             [("f", want)], chunk)
+
     def test_a_call_with_no_name_is_dropped(self):
         reply = CALL + "call:{a:1}" + CALL_END + "After."
         self.assertEqual(merged(parse(reply)), [("content", "After.")])
@@ -434,6 +479,16 @@ class Parse(unittest.TestCase):
             got = merged(parse(call("f", "x:[" + json.dumps(item) + "]"), 3, tools=[{"name": "f", "parameters": {}}]))
         self.assertEqual(got[-1], ("call", "f", {"x": [item]}))
         self.assertEqual(decode.call_count, 1)
+
+    def test_a_long_quoted_string_in_a_list_is_read_once(self):
+        item = 'if (a < b) { s = "<|"; } \\ 😀, ]\n' * 50
+        text = call("f", "x:[{" + f"old:{QUOTE}{item}{QUOTE},new:{QUOTE}{QUOTE}" + "}," + f'{QUOTE}<|{QUOTE},"a",{QUOTE}b{QUOTE}]')
+        want = ("call", "f", {"x": [{"old": item, "new": ""}, "<|", "a", "b"]})
+        for size in (1, 2, 3, 4, 5, 7, len(text)):
+            with self.subTest(size=size), mock.patch("serve.models.gemma4._scalar", wraps=gemma4._scalar) as scalar:
+                got = merged(parse(text, size, tools=[{"name": "f", "parameters": {}}]))
+                self.assertEqual(got[-1], want)
+                self.assertLess(scalar.call_count, 40)
 
     def test_truncated_and_aborted_long_string_tool_argument(self):
         # Truncated mid-string (and mid-QUOTE): the call stays open where the string was cut.

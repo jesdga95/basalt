@@ -307,6 +307,7 @@ public:
     // session_mtp.cpp
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override;
+    std::optional<bool> last_drafts_drawn() const override { return m_.tp2() ? (rec_valid_ && rec_drawn_) : false; }
     /// The slots' drafts in one chain, a row a slot (the window kernels: each row's picks are its own chain's).
     model::Result draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
                               int count) override;
@@ -417,7 +418,7 @@ private:
                    bool keys_only, bool xq = false, int state = -1);
     void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out);
     void experts_beside(Work& w, int rows);
-    void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool beside = false);
+    void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool beside = false, bool behind = false);
     void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const BlockWeights* next = nullptr,
                     bool overlap = false);
     const int32_t* moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);

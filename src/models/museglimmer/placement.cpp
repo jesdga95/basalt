@@ -183,6 +183,23 @@ void SingleCardPlacement::try_map_embedding(const TensorRef& table, std::optiona
     map_embd_host = true;
 }
 
+void SingleCardPlacement::try_map_draft_selectors(const Pack& pack, std::optional<uint64_t> host_pinnable) {
+    if (map_draft_selectors_host) return;
+    const TensorRef* pred = pack.find("dflash.selector.pred");
+    const TensorRef* succ = pack.find("dflash.selector.succ");
+    if (!pred || !succ || pred->type != kTypeBF16 || succ->type != kTypeBF16 ||
+        pred->shape.size() != 2 || succ->shape.size() != 2)
+        return;
+    const uint64_t host_bytes = pred->bytes + succ->bytes;
+    const uint64_t vram_bytes = core::cuda_malloc_bytes(pred->bytes) + core::cuda_malloc_bytes(succ->bytes);
+    const uint64_t used_pins = host_embedding + host_draft_selectors;
+    if (gpu_weights < vram_bytes) return;
+    if (host_pinnable && (*host_pinnable < used_pins || *host_pinnable - used_pins < host_bytes)) return;
+    gpu_weights -= vram_bytes;
+    host_draft_selectors = host_bytes;
+    map_draft_selectors_host = true;
+}
+
 bool embedding_spill_fits(uint64_t table_bytes, uint64_t one_conv, uint64_t free_vram, bool has_scale) {
     // Only NVFP4 keeps a separate device scale when the table moves to host.
     const uint64_t scale = has_scale ? core::cuda_malloc_bytes(sizeof(float)) : 0;
@@ -192,18 +209,22 @@ bool embedding_spill_fits(uint64_t table_bytes, uint64_t one_conv, uint64_t free
 
 SingleCardPlacement decide_single_card_placement(const Pack& pack, uint64_t packed_weights, uint64_t workspace,
                                                  uint64_t reserve, uint64_t conv, uint64_t free_vram,
-                                                 bool vram_known, std::optional<uint64_t> host_pinnable) {
+                                                 bool vram_known, std::optional<uint64_t> host_pinnable,
+                                                 bool draft) {
     SingleCardPlacement out;
     out.gpu_weights = packed_weights;
     out.workspace = workspace;
     out.reserve = reserve;
     out.conv = conv;
     const uint64_t need = out.workspace + out.reserve + out.conv;
-    const bool tight = vram_known && (out.gpu_weights > free_vram || need > free_vram - out.gpu_weights);
-    if (tight) {
+    const auto is_tight = [&] {
+        return vram_known && (out.gpu_weights > free_vram || need > free_vram - out.gpu_weights);
+    };
+    if (is_tight()) {
         const TensorRef* te = pack.find("token_embd.weight");
         if (te && te->type == (pack.mx8 ? kTypeMxfp8 : kTypeNvfp4Planes)) out.try_map_embedding(*te, host_pinnable);
     }
+    if (draft && pack.geo.draft.layers > 0 && is_tight()) out.try_map_draft_selectors(pack, host_pinnable);
     return out;
 }
 
@@ -281,7 +302,8 @@ SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::Lo
         conv_b,
         free_vram,
         vram_known,
-        embd_pinnable);
+        embd_pinnable,
+        allow_selector_offload(req));
 }
 
 static uint64_t auto_attach_margin(int slots) { return slots > 1 ? kAutoUncounted : 0; }
@@ -294,7 +316,8 @@ SingleCardPlacement plan_auto_placement(const Pack& pack, const model::LoadReque
                                         bool vram_known, std::optional<uint64_t> host_pinnable, uint64_t adapter_bytes) {
     const uint64_t past = kSessionGraphs + auto_attach_margin(req.sessions) + kAutoTableSlack;
     model::LoadRequest device = req;
-    device.kv_host_vmm = device.kv_host_vmm_auto = false;
+    device.kv_host_vmm = false;
+    device.kv_host_vmm_auto = true;  // size device KV while preserving the automatic placement policy
     return plan_single_card_placement(pack, device, want, kv, free_vram > past ? free_vram - past : 0, vram_known, host_pinnable,
                                       adapter_bytes);
 }

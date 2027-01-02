@@ -1,0 +1,38 @@
+{
+  "submitter": "garciarsdiego",
+  "date": "2026-12-29",
+  "commit": "09a63c2896",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX PRO 6000 Blackwell Server Edition",
+      "vram_gib": 96,
+      "power_w": 600,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 56.7,
+      "sm_mhz": 2415,
+      "mem_mhz": 12481
+    }
+  ],
+  "ram_gib": 177,
+  "cpu": "AMD EPYC 9B45, 24 cores",
+  "ram_gbps": 128.1,
+  "os": "Linux",
+  "quant": "MXFP8",
+  "kv": "int8",
+  "prefill_16k_tps": 22657.6,
+  "prefill_64k_tps": 25494.5,
+  "decode_tps": 733.9,
+  "decode_conv_tps": 479.2,
+  "decode_struct_tps": 951.1,
+  "decode_prose_tps": 397.8,
+  "accept_conv_pct": 60.2,
+  "accept_struct_pct": 92.4,
+  "accept_prose_pct": 50.0,
+  "draft_len_conv": 3.0,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.2,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}
