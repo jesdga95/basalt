@@ -100,6 +100,7 @@ protected:
 public:
     int prefill_window_rows() const override { return m_.split || m_.prompt_split ? 0 : kChunk; }
     // session_prompt.cpp
+    Result beside_begin(int64_t pos) override;
     Result prefill_chunk(const model::PrefillRequest& r) override;
 
     bool reads_patches() const override { return m_.encoder != nullptr; }

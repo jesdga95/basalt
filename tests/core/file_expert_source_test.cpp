@@ -307,7 +307,7 @@ void test_resident_lend_region() {
         require(fit2 && shrunk == 100 - 43, "a lend region past the roof must shrink to what the roof holds");
         require(budget_lend_room(500, cx + sp) == 0, "a complement past the roof keeps no lend region");
         require(complement_lend_room(true, false, roof, cx + sp) == roof, "a single card under the roof must keep the lend region");
-        require(complement_lend_room(true, true, roof, cx + sp) == 0, "a peer start's derived roof kept a lend region");
+        for (const uint64_t r : {roof, uint64_t{500}}) require(complement_lend_room(true, true, r, cx + sp) == complement_lend_room(true, false, r, cx + sp), "a peer start follows one card");
         require(complement_lend_room(false, true, roof, cx + sp) == roof, "an explicit budget must not change on a peer start");
         require(complement_lend_room(true, false, 500, cx + sp) == 0, "a single card past the roof keeps no lend region");
     }
@@ -690,6 +690,158 @@ void test_v8_spare_best_fit() {
     cache.close();
 }
 
+}  // namespace
+
+namespace basalt::core::detail {
+struct FileExpertSourceTestAccess {
+    static void set_geometry(FileExpertSource& s, int64_t layers, int64_t experts,
+                             std::vector<uint64_t> layer_blob_bytes) {
+        s.n_layers_ = layers;
+        s.n_expert_ = experts;
+        s.layer_blob_bytes_ = std::move(layer_blob_bytes);
+    }
+    static void set_complement(FileExpertSource& s, const uint8_t* host, uint64_t bytes,
+                               std::vector<uint64_t> offsets, const uint8_t* device,
+                               std::vector<uint64_t> slice_at, std::vector<const uint8_t*> slice_dev,
+                               bool pinned, bool partial, uint64_t pin_limit, bool unpinned = false) {
+        s.complement_ready_ = true;
+        s.complement_host_ = host;
+        s.complement_bytes_ = bytes;
+        s.complement_offsets_ = std::move(offsets);
+        s.complement_device_ = device;
+        s.complement_slice_at_ = std::move(slice_at);
+        s.complement_slice_dev_ = std::move(slice_dev);
+        s.complement_pinned_ = pinned;
+        s.complement_partial_ = partial;
+        s.complement_pin_limit_ = pin_limit;
+        s.unpinned_ = unpinned;
+    }
+    static void set_top(FileExpertSource& s, const uint8_t* device, uint64_t bytes, bool pinned) {
+        s.top_device_ = device;
+        s.top_bytes_ = bytes;
+        s.top_pinned_ = pinned;
+    }
+    static void set_homes(FileExpertSource& s, std::vector<HomeRegion> homes) {
+        s.homes_ = std::move(homes);
+    }
+};
+}  // namespace basalt::core::detail
+
+namespace {
+
+void test_sliced_complement_device_alias_and_pcie_layer() {
+    using namespace basalt::core;
+    using Access = basalt::core::detail::FileExpertSourceTestAccess;
+    constexpr uint64_t kBlob = 4096;
+    const uint8_t host_buf[4 * kBlob] = {};
+    const uint8_t dev_slice0[2 * kBlob] = {};
+    const uint8_t dev_slice1[2 * kBlob] = {};
+    const uint8_t dev_top[kBlob] = {};
+    const uint8_t dev_home[kBlob] = {};
+
+    // 2 layers x 3 experts:
+    // (0,0) in GPU cache (kNoCacheComplement)
+    // (0,1) at offset 0 (slice 0)
+    // (0,2) at offset 4096 (slice 0)
+    // (1,0) at offset 8192 (slice 1)
+    // (1,1) at offset 12288 (slice 1)
+    // (1,2) in GPU cache (kNoCacheComplement)
+    const std::vector<uint64_t> offsets = {
+        detail::kNoCacheComplement, 0, kBlob,
+        2 * kBlob, 3 * kBlob, detail::kNoCacheComplement,
+    };
+
+    FileExpertSource src;
+    Access::set_geometry(src, 2, 3, {kBlob, kBlob});
+
+    // 1) Sliced complement with complement_device_ == nullptr: must still serve device_alias and pcie_layer.
+    Access::set_complement(src, host_buf, 4 * kBlob, offsets, /*device=*/nullptr,
+                           {0, 2 * kBlob}, {dev_slice0, dev_slice1},
+                           /*pinned=*/true, /*partial=*/true, /*pin_limit=*/4 * kBlob);
+    require(src.pcie_layer(0) && src.pcie_layer(1), "sliced complement with null complement_device_ lost pcie_layer");
+    require(!src.pcie_layer(-1) && !src.pcie_layer(2), "pcie_layer accepted out-of-range layer");
+    require(src.device_alias(0, 0) == nullptr && src.device_alias(1, 2) == nullptr,
+            "GPU-resident experts must not report a complement device_alias");
+    require(src.device_alias(0, 1) == dev_slice0 && src.device_alias(0, 2) == dev_slice0 + kBlob,
+            "slice 0 device_alias mismatch");
+    require(src.device_alias(1, 0) == dev_slice1 && src.device_alias(1, 1) == dev_slice1 + kBlob,
+            "slice 1 device_alias mismatch");
+
+    // 2) Partially pinned sliced complement: only slice 0 [0, 2*kBlob) is within complement_pin_limit_.
+    Access::set_complement(src, host_buf, 4 * kBlob, offsets, /*device=*/nullptr,
+                           {0}, {dev_slice0},
+                           /*pinned=*/true, /*partial=*/true, /*pin_limit=*/2 * kBlob);
+    require(src.pcie_layer(0) && src.pcie_layer(1), "partial sliced complement must advertise pcie_layer");
+    require(src.pinned(0, 1) && src.device_alias(0, 1) == dev_slice0, "pinned prefix slice 0 failed");
+    require(src.pinned(0, 2) && src.device_alias(0, 2) == dev_slice0 + kBlob, "pinned prefix slice 0 offset failed");
+    require(!src.pinned(1, 0) && src.device_alias(1, 0) == nullptr, "unpinned tail must return null device_alias");
+    require(!src.pinned(1, 1) && src.device_alias(1, 1) == nullptr, "unpinned tail end must return null device_alias");
+
+    // 3) Unpinned (SLEEP) or not pinned: pcie_layer and device_alias must be disabled.
+    Access::set_complement(src, host_buf, 4 * kBlob, offsets, /*device=*/nullptr,
+                           {0, 2 * kBlob}, {dev_slice0, dev_slice1},
+                           /*pinned=*/true, /*partial=*/true, /*pin_limit=*/4 * kBlob, /*unpinned=*/true);
+    require(!src.pcie_layer(0) && !src.pcie_layer(1) && src.device_alias(0, 1) == nullptr,
+            "unpinned sliced complement must not advertise PCIe access");
+
+    Access::set_complement(src, host_buf, 4 * kBlob, offsets, /*device=*/nullptr,
+                           {0, 2 * kBlob}, {nullptr, nullptr},
+                           /*pinned=*/true, /*partial=*/true, /*pin_limit=*/4 * kBlob);
+    require(!src.pcie_layer(0) && src.device_alias(0, 1) == nullptr,
+            "all-null slice device pointers must not advertise PCIe access");
+
+    // 3b) Mixed-null slice tables and mismatched slice vector lengths.
+    Access::set_complement(src, host_buf, 4 * kBlob, offsets, /*device=*/nullptr,
+                           {0, 2 * kBlob}, {nullptr, dev_slice1},
+                           /*pinned=*/true, /*partial=*/true, /*pin_limit=*/4 * kBlob);
+    require(src.pcie_layer(0) && src.pcie_layer(1), "mixed-null slice table must advertise pcie_layer");
+    require(src.device_alias(0, 1) == nullptr && src.device_alias(0, 2) == nullptr,
+            "null slice 0 must return null device_alias");
+    require(src.device_alias(1, 0) == dev_slice1 && src.device_alias(1, 1) == dev_slice1 + kBlob,
+            "mapped slice 1 must still return device_alias");
+
+    Access::set_complement(src, host_buf, 4 * kBlob, offsets, /*device=*/nullptr,
+                           {0, 2 * kBlob}, {dev_slice0, nullptr},
+                           /*pinned=*/true, /*partial=*/true, /*pin_limit=*/4 * kBlob);
+    require(src.pcie_layer(0) && src.device_alias(0, 1) == dev_slice0 && src.device_alias(1, 0) == nullptr,
+            "mapped slice 0 + null slice 1 mismatch");
+
+    Access::set_complement(src, host_buf, 4 * kBlob, offsets, /*device=*/nullptr,
+                           {0, 2 * kBlob}, {dev_slice0},
+                           /*pinned=*/true, /*partial=*/true, /*pin_limit=*/4 * kBlob);
+    require(!src.pcie_layer(0) && src.device_alias(0, 1) == nullptr,
+            "mismatched slice vector sizes must fail closed");
+
+    // 4) Unpinned complement, but pinned top-up and home regions (expert 0 is in GPU cache).
+    std::vector<uint64_t> top_home_offsets = {
+        detail::kNoCacheComplement, 4 * kBlob, 5 * kBlob,
+        detail::kNoCacheComplement, detail::kNoCacheComplement, detail::kNoCacheComplement,
+    };
+    Access::set_complement(src, host_buf, 4 * kBlob, top_home_offsets, /*device=*/nullptr,
+                           {}, {}, /*pinned=*/false, /*partial=*/false, /*pin_limit=*/0);
+    Access::set_top(src, dev_top, kBlob, /*pinned=*/true);
+    detail::HomeRegion hr;
+    hr.base = 5 * kBlob;
+    hr.bytes = kBlob;
+    hr.device = dev_home;
+    hr.pinned = true;
+    Access::set_homes(src, {hr});
+    require(src.pcie_layer(0), "pinned top-up/home regions must advertise pcie_layer even when expert 0 is not in RAM");
+    require(src.device_alias(0, 1) == dev_top, "top-up device_alias mismatch");
+    require(src.device_alias(0, 2) == dev_home, "home region device_alias mismatch");
+
+    // 4b) SLEEP-unpinned complement with pinned top-up/home regions still serves top-up/home aliases.
+    Access::set_complement(src, host_buf, 4 * kBlob, top_home_offsets, /*device=*/nullptr,
+                           {0, 2 * kBlob}, {dev_slice0, dev_slice1},
+                           /*pinned=*/true, /*partial=*/true, /*pin_limit=*/4 * kBlob, /*unpinned=*/true);
+    require(src.pcie_layer(0) && src.device_alias(0, 1) == dev_top && src.device_alias(0, 2) == dev_home,
+            "SLEEP-unpinned complement must still preserve pinned top-up/home PCIe access");
+
+    // Clear synthetic pointers before destructor runs close().
+    Access::set_homes(src, {});
+    Access::set_top(src, nullptr, 0, false);
+}
+
 #include "file_expert_source_shared_test.inc"
 
 }  // namespace
@@ -697,6 +849,7 @@ void test_v8_spare_best_fit() {
 int main() {
     try {
         test_home_regions();
+        test_sliced_complement_device_alias_and_pcie_layer();
         test_complement_plan();
         test_resident_lend_region();
         test_resident_exchange();

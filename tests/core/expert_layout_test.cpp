@@ -185,6 +185,11 @@ void per_expert() {
     std::string bad = os.str();
     bad.erase(bad.find("e 0 1"), bad.find('\n', bad.find("e 0 1")) - bad.find("e 0 1") + 1);
     check(!load(bad, 2, 3, err), "v8 layer missing an expert line is refused");
+    // late (n_expert ...) comment after an e line refused (would shrink vectors below parsed expert indices)
+    std::string late_ne = os.str();
+    late_ne.insert(late_ne.find("e 0 0"), "# (n_expert 1)\n");
+    check(!load(late_ne, 2, 3, err) && err.find("n_expert") != std::string::npos,
+          "v8 late (n_expert ...) after e line is refused");
     // max_blob mismatch refused
     std::string bad_max = os.str();
     const std::string needle = "0 " + std::to_string(t40) + " " + std::to_string(t40) + " 0 " + std::to_string(f40.bytes);

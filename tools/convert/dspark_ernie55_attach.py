@@ -29,7 +29,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import multiprocessing
 import os
 import pathlib
 import re
@@ -154,15 +153,15 @@ def _run_jobs(pool, jobs, depth: int = 32):
         j = next(it, None)
         if j is None:
             break
-        pending.append(pool.apply_async(_worker, (j,)))
+        pending.append(pool.submit(_worker, j))
     while pending:
-        b = pending.pop(0).get()
+        b = pending.pop(0).result()
         if isinstance(b, str):
             raise S.ConvertError(b)
         yield b
         j = next(it, None)
         if j is not None:
-            pending.append(pool.apply_async(_worker, (j,)))
+            pending.append(pool.submit(_worker, j))
 
 
 class DsparkPlan:
@@ -375,7 +374,7 @@ class DsparkPlan:
     def write_blob(self, out_path: pathlib.Path, workers: int) -> dict:
         """Writes the complete `dspark` section blob to `out_path` and returns the `meta["dspark"]` dict."""
         t0 = time.monotonic()
-        pool = multiprocessing.Pool(workers) if workers > 1 else None
+        pool = S.worker_pool(workers) if workers > 1 else None
         tensor_meta: dict[str, dict] = {}
         try:
             with out_path.open("wb") as f:
@@ -456,8 +455,7 @@ class DsparkPlan:
                     raise S.ConvertError(f"expert bytes {exp_bytes} != expected {expected_exp}")
         finally:
             if pool is not None:
-                pool.close()
-                pool.join()
+                pool.shutdown(wait=True)
 
         dt = time.monotonic() - t0
         print(

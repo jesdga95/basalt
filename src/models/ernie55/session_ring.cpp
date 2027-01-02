@@ -155,18 +155,24 @@ bool ErnieSession::ring_copy(int moe_l) {
             if (ram_first && pass == 0 && !(src.pinned && !src.dev)) continue;
             uint8_t* dst = base + stride_ * (size_t) p;
             if (src.pinned && !src.dev && stride_ == el.blob_bytes) {
-                // a run of experts at consecutive addresses in one RAM arena goes in a single copy
+                // a run of experts in neighbouring places of one RAM arena goes in a single copy, over the places' slack
+                // where they have it
                 int n = 1;
+                ptrdiff_t gap = (ptrdiff_t) el.blob_bytes;
                 while (e + n < g_.n_expert && p + n < ring_cap_) {
                     const core::ExpertTier::Source nx = tier->locate(moe_l, e + n);
                     if (pos[(size_t) (e + n)] >= 0) break;
                     if (nx.peer || !nx.pinned || nx.dev) break;
-                    if ((const uint8_t*) nx.pinned - (const uint8_t*) src.pinned !=
-                        (ptrdiff_t) n * (ptrdiff_t) el.blob_bytes)
-                        break;
+                    const ptrdiff_t at = (const uint8_t*) nx.pinned - (const uint8_t*) src.pinned;
+                    if (n == 1 && at == gap + (ptrdiff_t) core::policy::kPlaceSlack) gap = at;
+                    if (at != (ptrdiff_t) n * gap) break;
                     ++n;
                 }
-                cudaMemcpyAsync(dst, src.pinned, (size_t) n * el.blob_bytes, cudaMemcpyHostToDevice, ring_stream_);
+                if (gap == (ptrdiff_t) el.blob_bytes)
+                    cudaMemcpyAsync(dst, src.pinned, (size_t) n * el.blob_bytes, cudaMemcpyHostToDevice, ring_stream_);
+                else
+                    cudaMemcpy2DAsync(dst, stride_, src.pinned, (size_t) gap, el.blob_bytes, (size_t) n, cudaMemcpyHostToDevice,
+                                      ring_stream_);
                 for (int j = 0; j < n; ++j) pos[(size_t) (e + j)] = p + j;
                 e += n - 1;
                 p += n;
