@@ -247,6 +247,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 // The window's staging and launch, and the flags that need no host service.
 bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string& err, cudaEvent_t after) {
     using namespace basalt::kernels;
+    fl_.on_taps = nullptr;
     { std::string pe; (void) ple_async_join(pe); }
     // diag() treats the "verify window" prefix as current ring state. Until
     // stage_inputs has run, the ring can still describe the preceding window.
@@ -403,9 +404,11 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     if (tp_sync_ == nullptr) (void) cudaStreamQuery(cs_);
     std::function<void()> on_taps = std::exchange(taps_hook_, nullptr);
     if (df_taps_event() == nullptr) on_taps = nullptr;   // (set before refresh_ar chose the graph: this one may record no event)
-    // the taps come after the layers: where the graph only waits for the n-gram rows, those go first
+    // the taps come after the layers: a zero-doorbell window fires the hook right after launch (and its PLE hand-off
+    // on a single rank); a doorbell window defers it until run_end once every ring is served, so driver calls on the
+    // drafter's stream cannot block behind an active doorbell wait
     const bool rows_first = ar_on() && tp_sync_ == nullptr;
-    if (on_taps && !rows_first) on_taps();
+    if (on_taps && ar_on() && !rows_first) on_taps();
     if (auto f = take_post_launch()) f();
     gm.mark(15);
     fl_.T = T;
@@ -432,6 +435,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
             if (on_taps) on_taps();
         }
     } else {
+    fl_.on_taps = std::move(on_taps);
     // the side branch of layer 1's PLE projections (and a stage starting at layer 1) waits for the rows alone
     const bool ple_early = (ple_side_[ar_off_ ? 1 : 0][T] || lb_ == 1) && do_ple;
     if (ple_early) {
@@ -544,15 +548,19 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
         if (tail_on() && T <= dm_rows_ && dm_->warm != nullptr && l + 1 < le_) {   // the next layer's warm-up
             CpuWarm& w = *dm_->warm;
             warm_pool_->idle_stop();
-            w.layer = (int) (l + 1);
-            w.n_tok = std::min(n, (int) kVerifyMaxT);
-            w.xq = dm_->h_xq + (size_t) k * dm_->xq_stride;
-            w.res0 = dm_->shadow0.data() + (size_t) (l + 1) * g.n_expert;
-            w.res1 = dm_->pdev >= 0 ? dm_->shadow1.data() + (size_t) (l + 1) * g.n_expert : nullptr;
-            w.arrive.store(0, std::memory_order_relaxed);
-            w.ready.store(0, std::memory_order_relaxed);
-            w.blob = nullptr;
-            warm_pool_->idle_start(&warm_job, &w, 2 * warm_pool_->active_workers());
+            if ((size_t) (l + 1) < w.layer_has_cpu.size() && w.layer_has_cpu[(size_t) (l + 1)] != 0) {
+                w.layer = (int) (l + 1);
+                w.n_tok = std::min(n, (int) kVerifyMaxT);
+                w.xq = dm_->h_xq + (size_t) k * dm_->xq_stride;
+                w.res0 = dm_->shadow0.data() + (size_t) (l + 1) * g.n_expert;
+                w.res1 = dm_->pdev >= 0 ? dm_->shadow1.data() + (size_t) (l + 1) * g.n_expert : nullptr;
+                w.xres.clear();
+                for (const DecMoe::XPeer& x : dm_->xp) w.xres.push_back(x.shadow.data() + (size_t) (l + 1) * g.n_expert);
+                w.arrive.store(0, std::memory_order_relaxed);
+                w.ready.store(0, std::memory_order_relaxed);
+                w.blob = nullptr;
+                warm_pool_->idle_start(&warm_job, &w, 2 * warm_pool_->active_workers());
+            }
         }
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);
@@ -608,10 +616,11 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
         sp.counter = (uint64_t) pos0;
         if (fork_row_) sp.row_offsets = fork_offsets(T);
         if (sampled) { sp.top_ids = m_top_; sp.n_top = kTopIds; }
-        if (!needs_exact_head(sp, (int) n_vocab_, sampled) || exact_head_rows(T, head_err))
+        if (!needs_exact_head(sp, (int) n_vocab_, sampled) || exact_head_rows(head_err))
             sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_,
                                 probe ? m_q_ : nullptr, probe ? T - 1 : 0, probe ? m_qp_ : nullptr, cs_);
     }
+    if (std::function<void()> on_taps = std::exchange(fl_.on_taps, nullptr); on_taps && head_err.empty()) on_taps();
     progress_at("verify window: waiting for the GPU to finish the window (flags A/B/M raised)", (int64_t) T);
     // a window the GPU never finishes (a spin kernel that never sees its flag) holds the host here; the stall watchdog
     // then releases every verifier's GPU waits (release_live_verifiers) before it ends the engine, so no spin kernel
@@ -681,7 +690,7 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
         sp.counter = (uint64_t) pos0;
         if (fork_row_) sp.row_offsets = fork_offsets(T);
         if (sampled) { sp.top_ids = m_top_; sp.n_top = kTopIds; }
-        if (needs_exact_head(sp, (int) n_vocab_, sampled) && !exact_head_rows(T, err))
+        if (needs_exact_head(sp, (int) n_vocab_, sampled) && !exact_head_rows(err))
             return false;
         sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, probe ? m_q_ : nullptr,
                             probe ? T - 1 : 0, probe ? m_qp_ : nullptr, cs_);

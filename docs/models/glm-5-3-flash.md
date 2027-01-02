@@ -311,6 +311,4 @@ blocks.
 
 ## Not measured
 
-The model has no `gpu-mode split`, idle sleep, `--kv`, pictures or prompt skip. `--logprobs` with
-`K` is refused: the session reads a window's rows for the perplexity gate (`copy_logits`) but does not
-implement `row_logprobs`, so a request asking for `K` gets "this model keeps no logits".
+The model has no `gpu-mode split`, idle sleep, `--kv`, pictures or prompt skip.

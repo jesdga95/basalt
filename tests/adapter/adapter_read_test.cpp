@@ -448,6 +448,17 @@ int main() {
                 sum &= close_to(product(f, places.list[(size_t) f.place], e), w);
             }
         check(sum, "their sum at every place, each by its scale");
+        ad::Adapter cancelled;
+        bool zero = ad::read(joined({files(g), files(pdir.string(), -1.0f)}), places, 1 << 20, cancelled, err) &&
+                    cancelled.at.size() == 6;
+        for (const ad::Factors& f : cancelled.at) {
+            const auto& place = places.list[(size_t) f.place];
+            for (int e = 0; e < std::max(place.experts, 1); ++e) {
+                const Mat delta = product(f, place, e);
+                zero &= !delta.empty() && close_to(delta, Mat(delta.size(), 0.0));
+            }
+        }
+        check(zero, "equal GGUF and PEFT updates with opposite scales cancel at every place");
         check(ad::read(files(g, 1.0f, 2, 2), places, 1 << 20, range, err) && range.at.size() == 1 && range.at[0].place == kDown, "layers 2-2 keeps layer 2");
 
         Mat d = random(1, H);
@@ -469,6 +480,10 @@ int main() {
         check(ad::read(joined({files(v, 0.5f, -1, -1, "add"), files(v, 1.0f, -1, -1, "project"), files(g)}), places, 1 << 20, add, err) && add.at.size() == 7, "vectors and a LoRA together");
         write(dir() / "hint.gguf", gguf({{"direction.2", {H}, d}}, {{"general.architecture", "controlvector"}, {"controlvector.mode_hint", "project"}}));
         check(ad::read(files((dir() / "hint.gguf").string()), places, 1 << 20, p, err) && p.at[0].rank == 1, "a vector that states its mode");
+        write(dir() / "toy.gguf", gguf({{"direction.2", {H}, d}}, {{"general.architecture", "controlvector"}, {"controlvector.model_hint", "toy"}}));
+        check(ad::read(files((dir() / "toy.gguf").string(), 1.0f, -1, -1, "add"), places, 1 << 20, p, err), "a vector that names this model");
+        write(dir() / "other.gguf", gguf({{"direction.2", {H}, d}}, {{"general.architecture", "controlvector"}, {"controlvector.model_hint", "other"}}));
+        refused("a vector that names another model", files((dir() / "other.gguf").string(), 1.0f, -1, -1, "add"), "made for another model (other)");
         write(dir() / "pad.gguf", gguf({{"direction.2", {H, 1, 1, 1}, d}}, {{"general.architecture", "controlvector"}}));
         ok = ad::read(files((dir() / "pad.gguf").string(), 0.5f, -1, -1, "add"), places, 1 << 20, add, err) && add.at.size() == 1 && add.at[0].bias.size() == H;
         for (size_t j = 0; ok && j < H; ++j) ok = add.at[0].bias[j] == (float) (0.5 * d[j]);

@@ -27,6 +27,10 @@ struct Card {
           *rlogits = nullptr, *rw = nullptr, *kv_dev = nullptr, *rows_all = nullptr;
     int32_t* ids = nullptr;
     uint8_t* q8 = nullptr;
+    // Optional second-chunk buffers for dual-chunk layer-major prefill (layers 0..skip_layer()-1)
+    std::vector<void*> dual_allocs;
+    float *x1 = nullptr, *sh1 = nullptr, *coef_a1 = nullptr, *coef_f1[2] = {nullptr, nullptr}, *rw1 = nullptr;
+    int32_t* ids1 = nullptr;
     cudaStream_t stage_st = nullptr;          // the Engram H2D copies of the layer ahead, beside this card's stream
     cudaEvent_t stage_host[2] = {nullptr, nullptr};   // a host piece's copy is done, so its slot may be refilled
     uint8_t* stage_raw = nullptr;             // a chunk's raw Engram rows, expanded on the card
@@ -35,8 +39,15 @@ struct Card {
     cudaEvent_t stage_free = nullptr;         // the last user of rows_all is done with it
     std::vector<cudaEvent_t> wait_ev;         // [2 per Engram layer] the layer's stream around its wait
 
+    void release_dual() {
+        for (void* p : dual_allocs) cudaFree(p);
+        dual_allocs.clear();
+        x1 = sh1 = coef_a1 = coef_f1[0] = coef_f1[1] = rw1 = nullptr;
+        ids1 = nullptr;
+    }
     void release_gpu() {
-        if (stage_st) cudaStreamSynchronize(stage_st);   // a copy still landing reads rows_all
+        if (stage_st) cudaStreamSynchronize(stage_st);
+        release_dual();   // a copy still landing reads rows_all
         ffn.reset();   // drain the ID stream before freeing its source, even if recording completion failed
         for (void* p : allocs) cudaFree(p);
         allocs.clear();

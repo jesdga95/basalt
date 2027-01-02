@@ -1,0 +1,47 @@
+{
+  "submitter": "mifo123",
+  "date": "2026-12-26",
+  "commit": "14a54d7236",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 300,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 24.2,
+      "sm_mhz": 2767,
+      "mem_mhz": 13801
+    },
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "4.0 x4",
+      "h2d_gbps": 7.0,
+      "sm_mhz": 2782,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 96,
+  "cpu": "Intel Core i5-14600K, 14 cores",
+  "ram_gbps": 41.1,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 4417.5,
+  "prefill_64k_tps": 4702.3,
+  "decode_tps": 473.7,
+  "decode_conv_tps": 296.5,
+  "decode_struct_tps": 614.5,
+  "decode_prose_tps": 261.7,
+  "accept_conv_pct": 61.0,
+  "accept_struct_pct": 93.4,
+  "accept_prose_pct": 54.1,
+  "draft_len_conv": 3.0,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.4,
+  "engine_args": "--gpu 0,1 --gpu-mode tensor --max-context 66661 --kv int8"
+}

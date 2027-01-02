@@ -309,6 +309,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
                 if (!r.ok()) why = r.message;
                 return r.ok();
             });
+        if (wgs == WindowGuardStatus::no_scores) return failed(kNoScores);
         if (wgs != WindowGuardStatus::ok) {
             const char* fallback_err = wgs == WindowGuardStatus::script_failed ? "the script filter draw failed"
                                                                                : "the masked draw failed";
@@ -651,6 +652,7 @@ void Runtime::end_slot(int b, const char* fin) {
         if (!sl.cached) drop_slot(b);
     }
     sl.idle_busy = busy_now();
+    sl.idle_decode_busy = decode_busy_s;
     sl.idle_wall = Clock::now();
     if (sl.guard != nullptr) log_grammar_counts(*sl.guard, sl.grammar_resamples);
     sl.guard.reset();

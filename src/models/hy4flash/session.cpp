@@ -30,6 +30,7 @@ Session::~Session() {
         if (stream_) cudaStreamSynchronize(stream_);
         if (ra_st_) cudaStreamSynchronize(ra_st_);
         ring_close();
+        release_kv_stage();
         if (big_.rows) big_.release();
         if (tier_ && tier_->pool()) tier_->pool()->warm_stop();
         release_slot_state();
@@ -158,7 +159,7 @@ bool Session::init_card(int card, std::string& err) {
         for (Stage& b : stq_stage_)
             if (cudaEventCreateWithFlags(&b.copied, cudaEventDisableTiming) != cudaSuccess ||
                 cudaEventCreateWithFlags(&b.done, cudaEventDisableTiming) != cudaSuccess) ok = false;
-    if (ok && m_.has_stq_layers() && cublasLtCreate(&stq_lt_) != CUBLAS_STATUS_SUCCESS) {
+    if (ok && m_.has_stq_layers() && !m_.all_stq_pair1() && cublasLtCreate(&stq_lt_) != CUBLAS_STATUS_SUCCESS) {
         stq_lt_ = nullptr;
         err = "cannot create the cuBLASLt handle";
         return false;
@@ -187,8 +188,8 @@ bool Session::init_card(int card, std::string& err) {
     core::PooledKv& pk = pk_[(size_t) card];
     for (int l = 0; ok && l < g_.n_layers; ++l) {
         if (m_.card_of(l) != card || g_.swa[(size_t) l]) continue;
-        cache_[(size_t) l] = (uint8_t*) pk.add((uint64_t) sparse_row_bytes(), ctx, err);
-        ipool_[(size_t) l] = (uint16_t*) pk.add(pool_cell(), ctx, err);
+        cache_[(size_t) l] = (uint8_t*) pk.add((uint64_t) sparse_row_bytes(), ctx, err, m_.kv_host_vmm());
+        ipool_[(size_t) l] = (uint16_t*) pk.add(pool_cell(), ctx, err, false);
         if (!cache_[(size_t) l] || !ipool_[(size_t) l]) return false;
     }
     {
@@ -465,9 +466,11 @@ core::KvFloorShape Hy4Model::kv_floor_shape(int card) const {
     s.label = cards() > 1 ? "CUDA" + std::to_string(card_device(card)) : std::string();
     s.plan.slots = sessions();
     s.plan.context = ctx;
+    const bool host_vmm = kv_host_vmm_;
     s.plan.conv = [=](int64_t p) {
         const uint64_t q = (uint64_t) std::min(p, ctx);
-        return core::kv_pages(fixed, gran) + (uint64_t) sparse * (core::kv_pages(q * row, gran) + core::kv_pages(q * key, gran));
+        const uint64_t latent = host_vmm ? 0 : core::kv_pages(q * row, gran);
+        return core::kv_pages(fixed, gran) + (uint64_t) sparse * (latent + core::kv_pages(q * key, gran));
     };
     s.after = core::ExpertTier::least_free(tier_spec(card), expert_tier_reserve());   // the tier's staging is pinned host memory
     return s;

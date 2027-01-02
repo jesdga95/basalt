@@ -3,9 +3,81 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
 
+#include "basalt/core/progress.hpp"
+#include "../platform/file_lease.hpp"
+
 #include <filesystem>
+#include <thread>
 
 using namespace serving_session_test;
+
+namespace {
+
+template <class F>
+bool within(int ms, F&& done) {
+    for (; ms > 0 && !done(); --ms) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return done();
+}
+
+// A restore from disk that hangs beside a decoding slot. A write lease on the state's file holds the read at its open().
+void restore_that_hangs(const std::string& dir, bool stop) {
+    const std::vector<int32_t> prompt(8193, 17), prefix(8192, 17);
+    uint64_t counted = 0;
+    for (const bool sizing : {true, false}) {
+        Fixture fixture(false, 0, 2);
+        auto& rt = *fixture.runtime;
+        auto& store = rt.disk;
+        check(store.open(dir, 17, sizing ? 16 << 20 : counted * 3 / 2, fixture.error), "the hanging read's disk tier opens");
+        if (sizing) {
+            check(store.put(fixture.image(prefix), 16 << 20), "the hanging read's image queues to disk");
+            store.flush();
+            counted = store.stats().counted;
+            continue;
+        }
+        std::filesystem::path state;
+        for (const auto& file : std::filesystem::directory_iterator(dir))
+            if (file.path().filename().string().find("-s") != std::string::npos) state = file.path();
+        check(!state.empty(), "the image has a state file");
+        file_lease::Lease lease(state);
+        check(lease.opened(), "the state file opens");
+        if (!lease.held()) {
+            std::puts("SKIP: no file lease here");
+        } else {
+            fixture.admit(0, fixture.hold(std::vector<int32_t>(128, 5)), true, stop ? 100000 : 64);
+            auto second = fixture.image(std::vector<int32_t>(8192, 23));
+            const auto beats = [] { return basalt::core::progress().beats.load(); };
+            bool waits = false, kept = false, as_meant = false;
+            std::thread other([&] {
+                waits = within(10000, [&] { return lease.wanted(); });
+                kept = !store.put(std::move(second), 16 << 20);   // room for one image, and that one is being read
+                if (stop) {
+                    rt.stop_req.store(true);
+                    const uint64_t from = beats();
+                    as_meant = within(5000, [&] { return beats() > from + 100; });
+                } else {
+                    as_meant = within(50, [&] {   // the slot ends; then nothing moves
+                        const uint64_t from = beats();
+                        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                        return beats() == from;
+                    });
+                }
+                lease.release();
+            });
+            const int64_t from = fixture.admit(1, fixture.hold(prompt), false);
+            other.join();
+            check(waits, "the read waits for the lease");
+            check(kept, "an image being read is not evicted");
+            check(as_meant, stop ? "a STOP leaves the decoding slot its windows" : "a read that hangs gives the watchdog no beat");
+            if (!stop) check(from == 8192, "the read goes on and restores the image");
+            rt.bs[0].stop = true;
+            fixture.finish();
+        }
+    }
+    std::error_code error;
+    std::filesystem::remove_all(dir, error);
+}
+
+}  // namespace
 
 void serving_session_edges() {
     const std::vector<int32_t> prompt(8193, 17);
@@ -89,7 +161,7 @@ void serving_session_edges() {
     {
         Fixture fixture(false);
         auto invalid = fixture.image(prefix);
-        invalid.live.state_a.pop_back();
+        invalid.live.state_a.resize(invalid.live.state_a.size() - 1);
         check(fixture.runtime->conversations->put(std::move(invalid)), "the obsolete checkpoint image parks");
         check(fixture.admit(0, fixture.hold(prompt)) == 0, "an obsolete checkpoint layout rereads safely");
         check(fixture.runtime->conversations->size() == 0, "an invalid borrowed image is discarded");
@@ -197,6 +269,157 @@ void serving_session_edges() {
         fixture.finish();
         check(fixture.counts.full_reads == 1, "sharing checkpoints do not turn warm system roots into full rereads");
     }
+    for (const auto& [slots, prompt_cache] : {std::pair{1, 3}, std::pair{2, 2}}) {
+        // A live-slot restore in a pool with room for three states: root 512, the older turn 800, the last user turn
+        // 1400 and the new turn 1800.  The older turn leaves; user_at stays beside root and turn_at as a turn checkpoint.
+        Fixture fixture(true, 16 << 20, slots);
+        auto& rt = *fixture.runtime;
+        fixture.options.prompt_cache = prompt_cache;
+        fixture.options.prompt_cache_root = 256;
+        fixture.options.turn_token = 211;
+        fixture.options.reply_role_token = 3;
+        fixture.options.system_role_token = 1;
+        rt.check_pool = 3;
+        rt.check_bytes = sizeof(Session::Head);
+        std::vector<int32_t> first(810, 17);
+        first[0] = 5;
+        first[512] = 211;
+        first[513] = 2;
+        first[800] = 211;
+        first[801] = 3;
+        check(fixture.admit(0, fixture.hold(first)) == 0, "the first bounded-pool turn reads from the start");
+        fixture.finish();
+        check(rt.bs[0].checks.size() == 2 && rt.bs[0].checks[0].ids.size() == 512 &&
+                  rt.bs[0].checks[0].source == ConvCheckpoint::kRoot && rt.bs[0].checks[1].ids.size() == 800 &&
+                  rt.bs[0].checks[1].source == ConvCheckpoint::kTurnEnd,
+              "the first turn keeps only its root and turn end in a three-state pool");
+        std::vector<int32_t> second = rt.bs[0].ids;
+        const size_t live_size = second.size();
+        check(live_size < 1810, "the generated reply is shorter than the next prompt");
+        second.resize(1810, 17);
+        second[1400] = 211;
+        second[1401] = 2;
+        second[1800] = 211;
+        second[1801] = 3;
+        const int64_t reused = fixture.admit(0, fixture.hold(second));
+        check(reused == (int64_t) live_size, "the second turn restores the live slot's whole conversation");
+        fixture.finish();
+        const auto& kept = rt.bs[0].checks;
+        check(kept.size() == 3 && kept[0].ids.size() == 512 && kept[0].source == ConvCheckpoint::kRoot &&
+                  kept[1].ids.size() == 1400 && kept[1].source == ConvCheckpoint::kTurnEnd &&
+                  kept[2].ids.size() == 1800 && kept[2].source == ConvCheckpoint::kTurnEnd,
+              "a bounded pool keeps the user-turn checkpoint beside root and turn end");
+        std::vector<int32_t> edited = second;
+        edited[1700] = 23;
+        check(fixture.admit(0, fixture.hold(edited)) == 1400,
+              "editing inside the last user turn reuses the retained user-turn checkpoint");
+        fixture.finish();
+        check(fixture.counts.full_reads == 1, "the live-slot restore and user-turn edit add no full prompt read");
+    }
+    // Appending just the reply terminator before the next user turn must not split the read there.
+    // Reuse the last turn end if close; for a long reply preserve the live state before overwriting it.
+    for (const int reply_end : {810, 1100}) {
+        Fixture fixture(true, 0, 2);
+        auto& rt = *fixture.runtime;
+        fixture.options.prompt_cache = 2;
+        fixture.options.prompt_cache_root = 256;
+        fixture.options.turn_token = 211;
+        fixture.options.reply_role_token = 3;
+        rt.check_pool = 3;
+        fixture.sessions[0]->fold_turn_limit = 64;
+        std::vector<int32_t> first(reply_end, 17);
+        first[512] = first[800] = 211;
+        first[513] = 2;
+        first[801] = 3;
+        check(fixture.admit(0, fixture.hold(first)) == 0, "start an append-only chat");
+        fixture.finish();
+        auto second = rt.bs[0].ids;
+        const int64_t live = (int64_t) second.size();
+        second.insert(second.end(), {17, 17, 211, 2});
+        second.resize(1500, 17);
+        second.insert(second.end(), {211, 3, 17});
+        std::vector<int64_t> stops;
+        fixture.sessions[0]->on_read = [&] { stops.push_back(fixture.sessions[0]->state.position); };
+        check(fixture.admit(0, fixture.hold(second)) == live, "an append consumes the full live reply");
+        fixture.finish();
+        fixture.sessions[0]->on_read = {};
+        check(stops == std::vector<int64_t>{1500, 1502}, "no additional prefill for the reply terminator");
+        second[1400] = 23;
+        check(fixture.admit(0, fixture.hold(second)) == (reply_end == 810 ? 800 : live),
+              "the edit replays only from the nearby turn end or the saved live reply");
+        fixture.finish();
+        check(fixture.counts.full_reads == 1, "editing the append does not reread the chat");
+        second[700] = 29;
+        check(fixture.admit(0, fixture.hold(second)) == 512,
+              "editing an older turn still falls back to the preserved system root");
+        fixture.finish();
+        check(fixture.counts.full_reads == 1, "an older edit also avoids rereading the conversation");
+    }
+    // A short system prompt below the configured root threshold is not an editable conversation history.
+    {
+        Fixture fixture(true, 0, 1);
+        fixture.options.prompt_cache_root = 256;
+        fixture.options.turn_token = 211;
+        fixture.options.reply_role_token = 3;
+        fixture.options.system_role_token = 1;
+        std::vector<int32_t> first(803, 17);
+        first[0] = first[105] = first[800] = 211;
+        first[1] = 1;
+        first[106] = 2;
+        first[801] = 3;
+        std::vector<int64_t> stops;
+        fixture.sessions[0]->on_read = [&] { stops.push_back(fixture.sessions[0]->state.position); };
+        check(fixture.admit(0, fixture.hold(first)) == 0, "first user message starts from zero");
+        fixture.finish();
+        check(stops == std::vector<int64_t>{800, 802}, "do not split a first message at a short system prompt");
+    }
+    // A new turn and an edit to it must not strand the preceding editable turn when the chain fits.
+    {
+        Fixture fixture(true, 0, 2);
+        fixture.options.prompt_cache = 4;
+        fixture.options.prompt_cache_root = 256;
+        fixture.options.turn_token = 211;
+        fixture.options.reply_role_token = 3;
+        fixture.sessions[0]->fold_turn_limit = 64;
+        std::vector<int32_t> history(1503, 17);
+        history[512] = history[800] = history[1100] = history[1500] = 211;
+        history[513] = history[1101] = 2;
+        history[801] = history[1501] = 3;
+        check(fixture.admit(0, fixture.hold(history)) == 0, "read a conversation with a shared root");
+        fixture.finish();
+        auto next = fixture.runtime->bs[0].ids;
+        const int64_t live = (int64_t) next.size();
+        next.insert(next.end(), {17, 17, 211, 2});
+        next.resize(1800, 17);
+        next.insert(next.end(), {211, 3, 17});
+        check(fixture.admit(0, fixture.hold(next)) == live, "append from a live reply with an older user turn");
+        fixture.finish();
+        next[1700] = 23;
+        check(fixture.admit(0, fixture.hold(next)) == 1500, "edit the append from its nearby retained turn");
+        fixture.finish();
+        history[1400] = 29;
+        check(fixture.admit(0, fixture.hold(history)) == 1100, "editing the preceding turn still reuses its prefix");
+        fixture.finish();
+    }
+    // Start with history already present. The next request may be assigned a different slot.
+    for (const int slots : {1, 2}) {
+        Fixture fixture(true, 0, slots);
+        fixture.options.prompt_cache = 3;
+        fixture.options.prompt_cache_root = 2048;
+        fixture.options.turn_token = 211;
+        fixture.options.reply_role_token = 3;
+        std::vector<int32_t> history(532, 17);
+        history[105] = history[240] = history[518] = history[529] = 211;
+        history[106] = history[519] = 2;
+        history[241] = history[530] = 3;
+        auto prime = history;
+        prime.insert(prime.begin() + 521, 20);
+        check(fixture.admit(0, fixture.hold(prime)) == 0, "cold history starts from zero");
+        fixture.finish();
+        check(fixture.admit(slots - 1, fixture.hold(history)) == 518,
+              "the receiving slot resumes at the exact last user boundary, excluding the discarded suffix");
+        fixture.finish();
+    }
     const std::string dir = basalt::platform::temp_dir() + "/basalt-serving-state-" +
                             std::to_string(basalt::platform::process_id());
     const std::string spill_dir = dir + "-spill";
@@ -251,6 +474,31 @@ void serving_session_edges() {
         }
     }
     {
+        // A restore from disk beside a decoding slot: the slot's windows run during the read, before the restore.
+        Fixture fixture(false, 0, 2);
+        auto& store = fixture.runtime->disk;
+        check(store.open(dir + "-beside", 17, 16 << 20, fixture.error), "the beside-read disk tier opens");
+        check(store.put(fixture.image(prefix), 16 << 20), "the beside-read image queues to disk");
+        store.flush();
+        std::vector<int32_t> other(128, 5);
+        fixture.admit(0, fixture.hold(other), true, 64);
+        const int64_t before = fixture.runtime->bs[0].p;
+        int64_t at_restore = -1;
+        fixture.sessions[1]->on_restore = [&] { at_restore = fixture.runtime->bs[0].p; };
+        check(fixture.admit(1, fixture.hold(prompt), false) == 8192, "the second slot restores from disk");
+        check(at_restore > before, "the decoding slot's windows run while the disk tier is read");
+        check(fixture.runtime->restore_reserved == 0 && !fixture.runtime->checks_read,
+              "the read's holds end with it");
+        check(store.landed() > 0, "what the read brought in is counted as it lands");
+        fixture.finish();
+    }
+    {
+        std::error_code error;
+        std::filesystem::remove_all(std::filesystem::path(reinterpret_cast<const char8_t*>((dir + "-beside").c_str())), error);
+        check(!error, "the beside-read directory is removed");
+    }
+    for (const bool stop : {false, true}) restore_that_hangs(dir + "-hang", stop);
+    {
         // Concurrent read_beside pacing: a fresh admission reads chunks beside an active decoding slot,
         // runs decode rounds across both chunks, and leaves shared pacing atomics cleanly reset.
         Fixture fixture(false, 0, 2);
@@ -288,6 +536,86 @@ void serving_session_edges() {
                   !basalt::model::beside_unpaced().load() && !basalt::model::batch_capture_held().load(),
               "mid-chunk drain leaves all shared pacing atomics cleanly reset");
         fixture.finish();
+    }
+    {
+        // Resumed turn read beside active decode windows calls beside_begin(pos) on the serving thread before the worker runs.
+        Fixture fixture(true, 0, 2);
+        for (auto* s : fixture.sessions) {
+            s->window_rows_ = 2048;
+            s->step_tokens_ = 256;
+        }
+        const std::vector<int32_t> turn1(64, 11);
+        check(fixture.admit(1, fixture.hold(turn1), false, 4) == 0, "slot 1 completes turn 1");
+        fixture.finish();
+        const std::vector<int32_t> held = fixture.runtime->bs[1].ids;
+        check(held.size() > turn1.size(), "slot 1 retains its turn-1 prefix and reply");
+        std::vector<int32_t> turn2 = held;
+        turn2.insert(turn2.end(), 25, 12);
+        const std::vector<int32_t> other(64, 13);
+        check(fixture.admit(0, fixture.hold(other), false, 32) == 0, "slot 0 starts decoding before slot 1 resumes");
+        const auto serving_tid = std::this_thread::get_id();
+        const int64_t reused = fixture.admit(1, fixture.hold(turn2), false, 4);
+        check(reused == (int64_t) held.size(), "slot 1 resumes from its held prefix beside slot 0");
+        check(fixture.sessions[1]->beside_begin_calls.load() == 1, "beside_begin runs once for the resumed chunk");
+        check(fixture.sessions[1]->beside_begin_pos.load() == reused, "beside_begin receives the resumed chunk position");
+        check(fixture.sessions[1]->beside_begin_tid == serving_tid, "beside_begin runs on the serving thread");
+        check(fixture.sessions[1]->beside_worker_tid != serving_tid, "prefill_chunk runs on the worker thread");
+        check(fixture.sessions[1]->beside_settled_before_chunk.load(), "beside_begin completes before the worker reads");
+        fixture.finish();
+    }
+    {
+        // A failing beside_begin aborts read_beside before spawning the worker and leaves pacing atomics reset.
+        Fixture fixture(false, 0, 2);
+        for (auto* s : fixture.sessions) {
+            s->window_rows_ = 2048;
+            s->step_tokens_ = 256;
+        }
+        const std::vector<int32_t> short_prompt(64, 14);
+        const std::vector<int32_t> long_prompt(4097, 15);
+        check(fixture.admit(0, fixture.hold(short_prompt), false, 32) == 0, "slot 0 starts decoding");
+        fixture.sessions[1]->on_beside_begin = [](int64_t) { return Result{Status::Error, "beside settle failed"}; };
+        const auto h_err = fixture.hold(long_prompt);
+        {
+            std::lock_guard<std::mutex> lock(fixture.runtime->in_mu);
+            fixture.runtime->in_lines.push_back("BGEN 1 4 #" + std::to_string(h_err));
+        }
+        check(fixture.runtime->dispatch() == Flow::error, "failing beside_begin surfaces Flow::error");
+        check(!fixture.runtime->bs[1].active, "slot 1 is not activated when beside_begin fails");
+        check(fixture.sessions[1]->beside_begin_calls.load() == 1, "beside_begin was invoked");
+        check(fixture.sessions[1]->beside_calls.load() == 0, "worker prefill_chunk did not run after beside_begin failed");
+        check(basalt::model::beside_credit().load() == 0 && basalt::model::beside_need().load() == 0 &&
+                  !basalt::model::beside_unpaced().load() && !basalt::model::batch_capture_held().load(),
+              "failed beside_begin leaves pacing atomics cleanly reset");
+        fixture.finish();
+    }
+    {
+        // Short prompts that arrive together are read whole whichever slot the first one takes: slot 0's request draws its
+        // first token before it joins the batch, the other slots' first tokens come from their first window.
+        const auto beside_reads = [](const std::vector<int>& order, int64_t burst_rows, int windows_after_first) {
+            Fixture fixture(false, 0, 6);
+            for (auto* s : fixture.sessions) {
+                s->window_rows_ = 8192;
+                s->between_min_rows_ = 1024;
+                s->burst_rows_ = burst_rows;
+            }
+            for (size_t i = 0; i < order.size(); ++i) {
+                const std::vector<int32_t> ids(9110, 20 + (int32_t) i);
+                check(fixture.admit(order[i], fixture.hold(ids), false, 64) == 0, "each prompt of the burst is read from its start");
+                for (int w = 0; i == 0 && w < windows_after_first; ++w)
+                    check(fixture.runtime->next_batch_window(), "the first reply goes on before the others arrive");
+            }
+            int calls = 0;
+            for (auto* s : fixture.sessions) calls += s->beside_calls.load();
+            for (int round = 0; fixture.runtime->batch_running() && round < 100; ++round)
+                check(fixture.runtime->next_batch_window(), "the replies of the burst go on");
+            check(!fixture.runtime->batch_running(), "every reply of the burst ends");
+            return calls;
+        };
+        for (const std::vector<int>& order : {std::vector<int>{0, 1, 2, 3, 4, 5}, {1, 2, 0, 3, 4, 5}, {1, 2, 3, 4, 5, 0}}) {
+            check(beside_reads(order, 16384, 0) == 0, "a burst is read whole whichever slot comes first");
+            check(beside_reads(order, 0, 0) > 0, "without burst rows the later prompts are read beside the first replies");
+            check(beside_reads(order, 16384, 1) > 0, "a reply past its first window is not held for later prompts");
+        }
     }
     for (const int slot : {0, 1}) {
         // A read that gave way with rows left short of its stop: its own request goes on from it, also past a cut another
