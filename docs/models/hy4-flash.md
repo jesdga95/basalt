@@ -209,6 +209,10 @@ and the tier takes it back. A picture is resized (Pillow's bicubic, as transform
 more than 200 times longer than wide is refused. Its rows take three-axis rotary positions, and the Engram rows of picture
 positions are masked.
 
+The engine reserves the rotary tables and any split staging space before it runs the image rows. If memory is
+short, the request can wait for a running slot or be refused. A failed upload stops the pass before attention
+can read stale coordinates.
+
 ## Chat, thinking and tools
 
 - **Template:** the pack's own Jinja template. Its special tokens carry a suffix (`:opensource` in Tencent's release, another in

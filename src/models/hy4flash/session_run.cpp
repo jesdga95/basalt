@@ -2,6 +2,8 @@
 #include "models/hy4flash/session_internal.hpp"
 #include "basalt/platform/memory.hpp"
 
+#include <cstring>
+
 namespace basalt::models::hy4flash {
 
 bool Session::join_body(std::string& err) {
@@ -60,10 +62,10 @@ bool Session::run_rows_impl(const int32_t* tokens, int R, int64_t pos0, int head
         return false;
     }
     if (!ensure_positions(pos0 + R, err)) return false;   // before anything changes: a refusal leaves the state as it was
+    if (!place_rope(pos0, R, err)) return false;
     cells_valid_ = std::min(cells_valid_, pos0);
     hist_.resize((size_t) pos0);   // a position before the end drops the rows after it
     hist_.insert(hist_.end(), tokens, tokens + R);
-    place_rope(pos0, R);   // [vision]
     return run_body(tokens, R, pos0, head_rows, err);
 }
 
@@ -482,17 +484,51 @@ bool Session::ensure_positions(int64_t positions, std::string& err) {
     return false;
 }
 
-// [vision] The rotary positions of the R cells about to be filled (text, or the rows of the picture block being fed), kept per
-// cell on the host and, once a picture is in the session, on the device where the kernels read them (MlaArgs::cell_rope).
-void Session::sync_rope(int64_t pos) {
-    rope_.rewind(pos);
-    if (!rope_.has_image()) {
-        rope_on_ = false;
-        rope_uploaded_ = 0;
-    } else if (rope_uploaded_ > pos) {
-        rope_uploaded_ = pos;
+// [vision] Allocate the device tables and any larger split staging buffer as
+// one transaction. A restored picture prefix can need its first table here.
+bool Session::reserve_rope(int64_t pos, int rows, std::string& err) {
+    const size_t n3 = (size_t) (pos + rows - std::min(pos, rope_uploaded_)) * 3;
+    ToCard first(*this, 0);
+    if (rope_dev_ && (!split_ || (cs_[1].rope_dev && rope_pin_n_ >= n3))) return true;
+    const int cards = split_ ? 2 : 1;
+    int32_t* tables[2] = {};
+    int32_t* staging = nullptr;
+    cudaError_t status = cudaSuccess;
+    for (int card = 0; card < cards; ++card) {
+        ToCard here(*this, card);
+        if (rope_dev_) continue;
+        status = cudaMalloc((void**) &tables[card], (size_t) m_.context() * 3 * sizeof(int32_t));
+        if (status != cudaSuccess) {
+            tables[card] = nullptr;
+            break;
+        }
     }
-    while (rope_.size() < pos) rope_.push_text();   // cells the session never placed (a restored history) count as text
+    const bool grow = status == cudaSuccess && split_ && rope_pin_n_ < n3;
+    if (grow) status = cudaMallocHost((void**) &staging, n3 * sizeof(int32_t));
+    if (status != cudaSuccess) {
+        cudaGetLastError();
+        for (int card = 0; card < cards; ++card) {
+            if (!tables[card]) continue;
+            ToCard here(*this, card);
+            cudaFree(tables[card]);
+        }
+        grow_failed_ = status == cudaErrorMemoryAllocation;
+        err = std::string(grow ? "picture rotary staging allocation failed: " : "picture rotary table allocation failed: ") +
+              cudaGetErrorString(status);
+        return false;
+    }
+    for (int card = 0; card < cards; ++card) {
+        if (!tables[card]) continue;
+        ToCard here(*this, card);
+        bufs_.push_back(tables[card]);
+        rope_dev_ = tables[card];
+    }
+    if (grow) {
+        if (rope_pin_) cudaFreeHost(rope_pin_);
+        rope_pin_ = staging;
+        rope_pin_n_ = n3;
+    }
+    return true;
 }
 
 // The rotary position a text token at cell `pos` takes, the track left as it is (the drafter's block, before its window).
@@ -501,57 +537,40 @@ int64_t Session::text_rope(int64_t pos) const {
     return (have > 0 ? rope_.at(have - 1).last() + 1 : 0) + (pos - have);
 }
 
-void Session::place_rope(int64_t pos0, int R) {
-    sync_rope(pos0);
-    for (int t = 0; t < R; ++t) {
-        if (emb_rows_) { rope_.push_row(img_start_, img_nx_, img_j_ + t); rope_on_ = true; }
-        else rope_.push_text();
-    }
-    if (!rope_on_) return;
-    for (int card = 0; card < (split_ ? 2 : 1); ++card) {   // the table is made with the session's first picture
-        ToCard tc(*this, card);
-        if (rope_dev_) continue;
-        void* p = nullptr;
-        if (cudaMalloc(&p, (size_t) m_.context() * 12) != cudaSuccess) {
-            cudaGetLastError();
-            basalt::log::warn("basalt hy4flash", "no device memory for the picture's rotary table: its rows read text positions");
-            return;
-        }
-        bufs_.push_back(p);
-        rope_dev_ = (int32_t*) p;
+bool Session::place_rope(int64_t pos0, int R, std::string& err) {
+    if (pos0 < 0 || R <= 0 || pos0 > m_.context() - R) {
+        err = "invalid rotary position range";
+        return false;
     }
     const int64_t from = std::min(pos0, rope_uploaded_);
-    const size_t n3 = (size_t) (pos0 + R - from) * 3;
-    if (!split_) {   // one card: the host table's own lifetime bounds the copy, as it always did
-        std::vector<int32_t> tab;
-        tab.reserve(n3);
-        for (int64_t c = from; c < pos0 + R; ++c) tab.insert(tab.end(), {rope_.at(c).t, rope_.at(c).h, rope_.at(c).w});
-        cudaMemcpyAsync(rope_dev_ + from * 3, tab.data(), n3 * 4, cudaMemcpyHostToDevice, stream_);
-        core::window_sync::host_sync(stream_);   // the host table is a temporary
-        rope_uploaded_ = pos0 + R;
-        return;
-    }
-    // a split: the copy must not wait for a card whose part of the last chunk still runs (a pageable copy would), so
-    // it goes from pinned staging both cards read. hand_off drains both cards before the next chunk re-writes it.
-    if (rope_pin_n_ < n3) {
-        cudaFreeHost(rope_pin_);
-        rope_pin_ = nullptr;
-        rope_pin_n_ = 0;
-        if (cudaMallocHost((void**) &rope_pin_, n3 * 4) != cudaSuccess) {   // (the table stays stale: positions then read old rows)
-            basalt::log::warn("basalt hy4flash", "the rope staging's pinned memory failed: %lld rows keep the old table",
-                              (long long) (n3 / 3));
-            return;
+    const auto upload = [&](const RopePos* cells) {
+        if (!reserve_rope(pos0, R, err)) return false;
+        static_assert(sizeof(RopePos) == 3 * sizeof(int32_t));
+        const size_t bytes = (size_t) (pos0 + R - from) * sizeof(RopePos);
+        const void* source = cells + from;
+        if (split_) {
+            // Both streams consume pinned staging before hand_off permits reuse.
+            std::memcpy(rope_pin_, source, bytes);
+            source = rope_pin_;
         }
-        rope_pin_n_ = n3;
-    }
-    int32_t* p = rope_pin_;
-    for (int64_t c = from; c < pos0 + R; ++c, p += 3) { *p = rope_.at(c).t; p[1] = rope_.at(c).h; p[2] = rope_.at(c).w; }
-    for (int card = 0; card < 2; ++card) {   // both cards' kernels read their own table
-        set_card(card);
-        cudaMemcpyAsync(rope_dev_ + from * 3, rope_pin_, n3 * 4, cudaMemcpyHostToDevice, stream_);
-    }
-    set_card(0);
-    rope_uploaded_ = pos0 + R;
+        for (int card = 0; card < (split_ ? 2 : 1); ++card) {
+            ToCard here(*this, card);
+            cudaError_t status = cudaMemcpyAsync(rope_dev_ + from * 3, source, bytes, cudaMemcpyHostToDevice, stream_);
+            if (!split_ && status == cudaSuccess) status = core::window_sync::host_sync(stream_);
+            if (status != cudaSuccess) {
+                // The next attempt must refresh every card, including any that accepted the copy.
+                rope_uploaded_ = 0;
+                grow_failed_ = false;
+                err = std::string("picture rotary table upload failed: ") + cudaGetErrorString(status);
+                return false;
+            }
+        }
+        return true;
+    };
+    if (!rope_.place(pos0, R, img_start_, emb_rows_ ? img_nx_ : 0, img_j_, upload)) return false;
+    rope_on_ = rope_.has_image();
+    rope_uploaded_ = rope_on_ ? pos0 + R : 0;
+    return true;
 }
 
 }  // namespace basalt::models::hy4flash

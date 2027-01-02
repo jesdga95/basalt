@@ -57,10 +57,10 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
         const model::DecodeRequest& r = v.reqs[i];
         const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
         bsegs_.push_back({s, sg.row0, sg.rows, r.pos, v.head[i]});
+        if (!s->place_rope(r.pos, r.n_tokens, err)) return false;
         s->cells_valid_ = std::min(s->cells_valid_, r.pos);
         s->hist_.resize((size_t) r.pos);   // a position before the end drops the rows after it
         s->hist_.insert(s->hist_.end(), r.tokens, r.tokens + r.n_tokens);
-        s->place_rope(r.pos, r.n_tokens);   // [vision]
         ToCard hc(*s, s->m_.head_card());   // the drafter queues on the head card
         s->dfly_.begin_window(r.pos);   // DFLY HOOK
         s->dfly_.run(0);
@@ -97,10 +97,10 @@ bool Session::batch_forward_stage0(const model::BatchView& v, std::string& err) 
         const model::DecodeRequest& r = v.reqs[i];
         const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
         bsegs_.push_back({s, sg.row0, sg.rows, r.pos, v.head[i]});
+        if (!s->place_rope(r.pos, r.n_tokens, err)) return false;
         s->cells_valid_ = std::min(s->cells_valid_, r.pos);
         s->hist_.resize((size_t) r.pos);
         s->hist_.insert(s->hist_.end(), r.tokens, r.tokens + r.n_tokens);
-        s->place_rope(r.pos, r.n_tokens);
     }
     lossy_ = tier_ && tier_->route_lossy() ? tier_.get() : nullptr;
     const bool ad = m_.adapters() != nullptr &&

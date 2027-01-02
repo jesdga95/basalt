@@ -456,13 +456,17 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     if (pos < 0 || n_rows <= 0 || rows == nullptr || grid.nx <= 0 || grid.ny <= 0 || (int64_t) grid.nx * grid.ny != n_rows)
         return {model::Status::Error, "hy4flash: an image block needs its grid"};
     struct EndCall { Session& s; ~EndCall() { s.set_card(0); } } end_call{*this};   // the engine is served from card 0
+    if (pos > m_.context() - n_rows)
+        return {model::Status::Refused, "hy4flash: image exceeds the context"};
+    // Reserve for the whole image before changing the history or running any part of it.
+    std::string err;
+    if (!reserve_rope(pos, n_rows, err))
+        return {grow_failed_ ? model::Status::Refused : model::Status::Error, "hy4flash: " + err};
     lossy_ = nullptr;                       // a row pass routes as the model does, like a prompt
     if (split_) cs_[1].lossy = nullptr;
     dfly_.invalidate();   // DFLY HOOK
-    sync_rope(pos);
-    img_start_ = rope_.next();
+    img_start_ = (int32_t) text_rope(pos);
     img_nx_ = grid.nx;
-    std::string err;
     if (!ensure_slot_active(err)) return {model::Status::Error, "hy4flash: " + err};
     if (big_.rows && pos + n_rows > backed_ && tier_ && tier_->main_card_homes() > 0 && !tier_->homes_whole())
         release_prompt();

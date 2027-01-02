@@ -89,6 +89,25 @@ public:
         cells_.push_back({start, start + j / nx, start + j % nx});
         return cells_.back();
     }
+    /// Append a run, publishing picture positions only after the upload succeeds.
+    /// The common append case has no displaced suffix to save.
+    template<class Upload>
+    bool place(int64_t pos, int count, int32_t start, int nx, int row, Upload upload) {
+        const int64_t previous = size(), first = first_image_;
+        std::vector<RopePos> tail;
+        if (pos < previous && (nx || has_image())) tail.assign(cells_.begin() + pos, cells_.end());
+        rewind(pos);
+        while (size() < pos) push_text();
+        for (int t = 0; t < count; ++t) {
+            if (nx) push_row(start, nx, row + t);
+            else push_text();
+        }
+        if (!has_image() || upload(cells_.data())) return true;
+        rewind(pos < previous ? pos : previous);
+        cells_.insert(cells_.end(), tail.begin(), tail.end());
+        first_image_ = first;
+        return false;
+    }
     void clear() {
         cells_.clear();
         first_image_ = -1;
