@@ -307,6 +307,88 @@ class AssemblerStreaming(unittest.TestCase):
             self.assertEqual(len(item["logprobs"]), 23)
             self.assertEqual(item["logprobs"][-1]["token"], "end")
 
+    def test_commentary_or_thinking_between_parallel_calls_stays_one_turn_and_keeps_result_order(self):
+        from serve.api.responses import Assembler
+        from serve.frontend import Event, ToolCall
+        from serve.models.qwen4 import Qwen4
+
+        c1 = ToolCall("read_a", {"path": "a.txt"}, id="call_1")
+        c2 = ToolCall("read_b", {"path": "b.txt"}, id="call_2")
+        cases = (
+            ([Event("reasoning", "Check a"), Event("content", "First."), Event("tool_call", call=c1),
+              Event("content", "Now check b."), Event("tool_call", call=c2)],
+             "First.\nNow check b.", "Check a"),
+            ([Event("reasoning", "Check a"), Event("tool_call", call=c1),
+              Event("reasoning", "Check b"), Event("tool_call", call=c2)],
+             "", "Check a\nCheck b"),
+        )
+        results = (
+            [{"type": "function_call_output", "call_id": "call_1", "output": "OUT_A"},
+             {"type": "function_call_output", "call_id": "call_2", "output": "OUT_B"}],
+            [{"type": "function_call_output", "call_id": "call_2", "output": "OUT_B"},
+             {"type": "function_call_output", "call_id": "call_1", "output": "OUT_A"}],
+        )
+        for stream, want_content, want_reasoning in cases:
+            asm = Assembler({"input": "hi"}, "basalt", 10, {}, False)
+            asm.start()
+            for ev in stream:
+                asm.feed(ev)
+            output = asm.finish({"finish": "stop", "completion_tokens": 12})[-1]["response"]["output"]
+            for pair in results:
+                msgs = input_messages({"input": [{"role": "user", "content": "Compare"}, *output, *pair]})
+                self.assertEqual([m["role"] for m in msgs], ["user", "assistant", "tool", "tool"])
+                self.assertEqual(msgs[1]["content"], want_content)
+                self.assertEqual(msgs[1].get("reasoning_content"), want_reasoning)
+                self.assertEqual([c["function"]["name"] for c in msgs[1]["tool_calls"]], ["read_a", "read_b"])
+                self.assertEqual([m["content"] for m in msgs[2:]], ["OUT_A", "OUT_B"])
+                rendered = Qwen4().template("").render(msgs)
+                self.assertLess(rendered.index("OUT_A"), rendered.index("OUT_B"))
+
+    def test_trailing_assistant_text_or_thinking_after_tool_call_keeps_gemma4_tool_output(self):
+        from pathlib import Path
+        from serve.api.responses import Assembler
+        from serve.frontend import Event, ToolCall
+        from serve.models.gemma4 import Gemma4
+
+        c1 = ToolCall("read_a", {"path": "a.txt"}, id="call_1")
+        gemma4_src = (Path(__file__).resolve().parent / "fixtures" / "gemma4_chat_template.jinja").read_text(
+            encoding="utf-8"
+        )
+        gemma4 = Gemma4().template(gemma4_src)
+        for tail, field, text in ((Event("content", "Checking..."), "content", "Checking..."),
+                                  (Event("reasoning", "Wait for result"), "reasoning_content", "Wait for result")):
+            asm = Assembler({"input": "hi"}, "basalt", 10, {}, False)
+            asm.start()
+            asm.feed(Event("tool_call", call=c1))
+            asm.feed(tail)
+            output = asm.finish({"finish": "stop", "completion_tokens": 8})[-1]["response"]["output"]
+            msgs = input_messages({"input": [
+                {"role": "user", "content": "Read"},
+                *output,
+                {"type": "function_call_output", "call_id": "call_1", "output": "TOOL_RESULT_TEXT"},
+            ]})
+            self.assertEqual([m["role"] for m in msgs], ["user", "assistant", "tool"])
+            self.assertEqual(msgs[1].get(field), text)
+            prompt = gemma4.render(msgs, bos_token="<bos>", enable_thinking=True)
+            self.assertIn("TOOL_RESULT_TEXT", prompt)
+
+    def test_thinking_after_a_completed_non_tool_turn_still_starts_a_new_turn(self):
+        msgs = input_messages({"input": [
+            {"role": "user", "content": "q"},
+            {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "r1"}]},
+            {"type": "message", "role": "assistant", "content": "a1"},
+            {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "r2"}]},
+            {"type": "function_call", "call_id": "c1", "name": "exec_command", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+        ]})
+        self.assertEqual(msgs, [
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": "a1", "reasoning_content": "r1"},
+            {"role": "assistant", "content": "", "reasoning_content": "r2",
+             "tool_calls": [{"function": {"name": "exec_command", "arguments": {}}}]},
+            {"role": "tool", "content": "ok"},
+        ])
+
 
 if __name__ == "__main__":
     unittest.main()
