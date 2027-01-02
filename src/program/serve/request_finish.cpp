@@ -122,6 +122,7 @@ Flow Request::complete() {
                 runtime_.live_imgs.clear();
                 runtime_.live_ok = false;
                 runtime_.checks.clear();
+                if (runtime_.conversations) runtime_.conversations->limit_reuse(0, &runtime_.slot_session(std::max(slot_b, 0)));
                 runtime_.limit_disk_prefix(std::max(own_slot, 0), 0);
             } else {
                 runtime_.live = c->ids;

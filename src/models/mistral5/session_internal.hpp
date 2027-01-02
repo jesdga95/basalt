@@ -275,6 +275,9 @@ public:
     bool idle_kept() const { return idle_kept_; }
     void clear_idle_kept() { idle_kept_ = false; }
     uint64_t idle_kept_pool_bytes() const { return idle_kept_ ? pk_.pool_held() : 0; }
+    uint64_t shared_kv_bytes() const { return pk_.shared_bytes(); }
+    uint64_t kv_backing_bytes() const { return pk_.backing(); }
+    uint64_t unique_kv_backing(std::unordered_set<unsigned long long>& seen) const { return pk_.unique_backing(seen); }
     uint64_t release_idle_kv_locked();
     void kv_room_take() override;
     std::string kv_pool_line() const override;
@@ -384,6 +387,12 @@ private:
     /// pool or the card is short (nothing changed).
     bool ensure(int64_t positions, bool& refused, std::string& err, bool* host_pressure = nullptr);
     model::Result ensured(int64_t positions);
+    /// Privatize the write range before discarding any stale read-only suffix. Replacement bypasses MTP settlement.
+    bool privatize(int64_t pos, int64_t end, bool& refused, std::string& err, bool trim_tail = true, bool replacing = false);
+    model::Result privatized(int64_t pos, int64_t end, bool trim_tail = true);
+    bool run_kv_vram(const std::function<uint64_t()>& need_fn,
+                     const std::function<bool(uint64_t, bool&, std::string&)>& op, const std::string& label,
+                     bool& refused, std::string& err, bool* host_pressure = nullptr);
     int64_t keys_of(int64_t last) const;
     // session_forward.cpp
     void stage(Work& w, const int32_t* tokens, int rows, int64_t pos0);

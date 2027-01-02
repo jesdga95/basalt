@@ -576,9 +576,9 @@ int main() {
                     CHECK(!t->partial_lend());
                     CHECK(t->main_card_homes() < kExperts);
                     CHECK(t->spill().experts > 0);
-                    size_t after = 0, total = 0;
-                    CHECK(cudaMemGetInfo(&after, &total) == cudaSuccess);
-                    CHECK(after + (1ull << 20) >= r.homes);
+                    // Check the tier's own mappings. Device-wide free memory also counts unrelated CUDA allocations.
+                    CHECK(t->mapped_base() > 0);
+                    CHECK((uint64_t) t->mapped_base() + (uint64_t) t->mapped_ext() <= fb - r.homes);
                 }
             }
         }

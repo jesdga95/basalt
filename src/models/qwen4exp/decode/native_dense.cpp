@@ -251,7 +251,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 // the file keeps an unquantized key here, which the PLE reads from the arena
                 if (tensor.name == "blk.1.ple_key.weight" && !ref.quantized()) continue;
                 const bool bf16_matrix = tensor.type == 30 && ref.kind == WeightKind::Bf16InF32;
-                if ((!ref.quantized() && !bf16_matrix) || tensor.shape.size() != 2 ||
+                const bool f16_matrix = tensor.type == 1 && ref.kind == WeightKind::F16InF32;
+                if ((!ref.quantized() && !bf16_matrix && !f16_matrix) || tensor.shape.size() != 2 ||
                     ref.ne0 <= 0 || ref.ne0 > INT_MAX || ref.ne1 <= 0 || ref.ne1 > INT_MAX ||
                     tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1) {
                     err = "native dense: incompatible matrix " + tensor.name;
