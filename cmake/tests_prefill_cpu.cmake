@@ -437,6 +437,25 @@ if(BUILD_TESTING)
   basalt_cpu_test(NAME kq_cpu_rows_test COMMAND kq_cpu_rows_test)
   set_tests_properties(kq_cpu_rows_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx2")
 
+  if(NOT BASALT_ARM64)
+    add_executable(cpu_gfni_bias_test
+      tests/kernels/cpu/cpu_gfni_bias_test.cpp
+      tests/kernels/cpu/cpu_gfni_bias_avx2.cpp)
+    set_source_files_properties(tests/kernels/cpu/cpu_gfni_bias_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_bmi2_flags}")
+    if(BASALT_HAVE_IQ512_GFNI)
+      set(_cpu_gfni_test_flags ${_isa_avx2_bmi2_flags})
+      if(NOT MSVC)
+        list(APPEND _cpu_gfni_test_flags -mgfni)
+      endif()
+      target_sources(cpu_gfni_bias_test PRIVATE tests/kernels/cpu/cpu_gfni_bias_gfni.cpp)
+      set_source_files_properties(tests/kernels/cpu/cpu_gfni_bias_gfni.cpp PROPERTIES COMPILE_OPTIONS "${_cpu_gfni_test_flags}")
+      target_compile_definitions(cpu_gfni_bias_test PRIVATE BASALT_HAVE_IQ512_GFNI=1)
+    endif()
+    target_link_libraries(cpu_gfni_bias_test PRIVATE kernels_cpu platform)
+    basalt_cpu_test(NAME cpu_gfni_bias_test COMMAND cpu_gfni_bias_test)
+    set_tests_properties(cpu_gfni_bias_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx2")
+  endif()
+
   # Both tests run on a synthetic expert fixture by default; --file experts.bin (the pack's experts section) checks real blobs.
 
   # tiny batches with sleeping workers, as on a big-VRAM card; a hang fails it
@@ -483,7 +502,7 @@ if(BUILD_TESTING)
   add_executable(iq_avx512_test tests/kernels/cpu/iq_avx512_test.cpp)
   target_link_libraries(iq_avx512_test PRIVATE kernels_cpu platform)
   basalt_cpu_test(NAME iq_avx512_test COMMAND iq_avx512_test)
-  set_property(TEST iq_avx512_test APPEND PROPERTY LABELS avx512)
+  set_tests_properties(iq_avx512_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx512")
   # i-quant experts as bit planes against the i-quant rows (bitwise), token-count independence and a double reference
   add_executable(iq_planes_test tests/kernels/cpu/iq_planes_test.cpp)
   target_link_libraries(iq_planes_test PRIVATE kernels_cpu platform)

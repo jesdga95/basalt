@@ -1,8 +1,9 @@
 // src/kernels/cpu/kq_avx512.cpp - Q2_K, Q3_K, Q4_K, Q5_K, Q6_K and IQ4_XS expert rows in 512-bit lanes, several tokens at
 // once.
 //
-// A 256-value block is four 64-value chunks.  A chunk's codes, signs and scales are decoded once and every token applies
-// them with one `maddubs` and one `vpdpwssd` (the signed formats after a masked subtract); Q2_K's scale fits its code's
+// A 256-value block is four 64-value chunks.  A chunk's codes and scales are decoded once and every token applies
+// them with one `maddubs` and one `vpdpwssd` (Q3_K and Q6_K fold their -4/-32 zero-point bias in exact int16 via
+// precomputed activation pair sums, while IQ4_XS uses a masked subtract); Q2_K's scale fits its code's
 // byte, so a token there is one `vpdpbusd`.  Rows go in pairs: both rows' sums fold into one register, a row a half, so a
 // pair shares its float steps.  The integer sums are exact and folded to ggml's eight int32 lanes, and each row and token
 // keeps ggml's order of float operations, so every result is bit for bit ggml's single-token dot (ggml_cpu_dots.c),
@@ -65,16 +66,14 @@ inline __m512i chunk_scales16(__m256i scales) {
     return _mm512_permutexvar_epi16(idx, _mm512_castsi256_si512(scales));
 }
 
-// |value| of a signed code by its low six bits, for `vpermb`: the bits past the code need no mask, `vpermb` ignores the
-// top two and a narrower code's table repeats
+// |value| of a signed IQ4_XS code by its low four bits, for `vpermb`: the top four bits need no mask since `vpermb`
+// ignores the top two and the 16-entry table repeats across all 64 bytes.
 struct AbsLuts {
-    alignas(64) uint8_t q3[64], q6[64], nl[64];
-    constexpr AbsLuts() : q3{}, q6{}, nl{} {
+    alignas(64) uint8_t nl[64];
+    constexpr AbsLuts() : nl{} {
         constexpr int values[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};   // kvalues_iq4nl
         for (int i = 0; i < 64; ++i) {
-            const int a = (i & 7) - 4, b = i - 32, c = values[i & 15];
-            q3[i] = (uint8_t) (a < 0 ? -a : a);
-            q6[i] = (uint8_t) (b < 0 ? -b : b);
+            const int c = values[i & 15];
             nl[i] = (uint8_t) (c < 0 ? -c : c);
         }
     }
@@ -104,6 +103,8 @@ template <int TY> struct Fmt;
 
 template <> struct Fmt<GGML_TYPE_Q2_K> {
     using Block = block_q2_K;
+    static constexpr bool is_signed = false;
+    static constexpr int bias = 0;
     __m256i scales, mins;
     float d, dmin;
     explicit Fmt(const Block& x) : d(half_at(x, sizeof(Block) - 4)), dmin(half_at(x, sizeof(Block) - 2)) {
@@ -122,7 +123,8 @@ template <> struct Fmt<GGML_TYPE_Q2_K> {
 
 template <> struct Fmt<GGML_TYPE_Q3_K> {
     using Block = block_q3_K;
-    static constexpr bool is_signed = true;
+    static constexpr bool is_signed = false;
+    static constexpr int bias = 4;
     __m256i scales;
     float d;
     explicit Fmt(const Block& x) : d(h2f(x.d)) {
@@ -133,13 +135,11 @@ template <> struct Fmt<GGML_TYPE_Q3_K> {
         scales = _mm256_cvtepi8_epi16(_mm_sub_epi8(v, _mm_set1_epi8(32)));
     }
     template <int J>
-    void chunk(const Block& x, __m512i& g, __mmask64& m, __m512i& sc) const {
+    void chunk(const Block& x, __m512i& g, __mmask64&, __m512i& sc) const {
         constexpr int s = 4 * (J & 1);
         const __m512i lo = _mm512_srlv_epi64(load_twice(x.qs + 32 * (J >> 1)), halves64(s, s + 2));
         const __m512i hi = _mm512_rorv_epi64(load_twice(x.hmask), halves64((2 * J + 62) & 63, (2 * J + 63) & 63));   // to bit 2
-        const __m512i c = select_bits(3, lo, hi);
-        g = lookup(kAbs.q3, c);
-        m = _mm512_testn_epi8_mask(c, _mm512_set1_epi8(4));
+        g = _mm512_and_si512(select_bits(3, lo, hi), _mm512_set1_epi8(7));
         sc = chunk_scales16<J>(scales);
     }
 };
@@ -147,6 +147,7 @@ template <> struct Fmt<GGML_TYPE_Q3_K> {
 template <> struct Fmt<GGML_TYPE_Q4_K> {
     using Block = block_q4_K;
     static constexpr bool is_signed = false;
+    static constexpr int bias = 0;
     __m128i scales, mins;
     float d, dmin;
     explicit Fmt(const Block& x) : d(half_at(x, 0)), dmin(half_at(x, 2)) { scales_mins6(x.scales, scales, mins); }
@@ -160,6 +161,7 @@ template <> struct Fmt<GGML_TYPE_Q4_K> {
 template <> struct Fmt<GGML_TYPE_Q5_K> {
     using Block = block_q5_K;
     static constexpr bool is_signed = false;
+    static constexpr int bias = 0;
     __m128i scales, mins;
     float d, dmin;
     explicit Fmt(const Block& x) : d(half_at(x, 0)), dmin(half_at(x, 2)) { scales_mins6(x.scales, scales, mins); }
@@ -174,18 +176,17 @@ template <> struct Fmt<GGML_TYPE_Q5_K> {
 
 template <> struct Fmt<GGML_TYPE_Q6_K> {
     using Block = block_q6_K;
-    static constexpr bool is_signed = true;
+    static constexpr bool is_signed = false;
+    static constexpr int bias = 32;
     __m256i scales;
     float d;
     explicit Fmt(const Block& x) : scales(_mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*) x.scales))), d(h2f(x.d)) {}
     template <int J>
-    void chunk(const Block& x, __m512i& g, __mmask64& m, __m512i& sc) const {
+    void chunk(const Block& x, __m512i& g, __mmask64&, __m512i& sc) const {
         constexpr int half = J >> 1, s = 4 * (J & 1);
         const __m512i lo = _mm512_srli_epi16(_mm512_loadu_si512((const void*) (x.ql + 64 * half)), s);
         const __m512i hi = _mm512_rorv_epi64(load_twice(x.qh + 32 * half), halves64((s + 60) & 63, (s + 62) & 63));   // to bits 4, 5
-        const __m512i c = select_bits(0xF, lo, hi);
-        g = lookup(kAbs.q6, c);
-        m = _mm512_testn_epi8_mask(c, _mm512_set1_epi8(32));
+        g = _mm512_and_si512(select_bits(0xF, lo, hi), _mm512_set1_epi8(0x3F));
         sc = chunk_scales16<J>(scales);
     }
 };
@@ -193,6 +194,7 @@ template <> struct Fmt<GGML_TYPE_Q6_K> {
 template <> struct Fmt<GGML_TYPE_IQ4_XS> {
     using Block = block_iq4_xs;
     static constexpr bool is_signed = true;
+    static constexpr int bias = 0;
     __m128i scales;
     float d;
     explicit Fmt(const Block& x) : d(h2f(x.d)) {
@@ -230,12 +232,33 @@ struct Sums32 {
     }
 };
 
+// Q3_K (-4) and Q6_K (-32) fold their zero-point bias via precomputed int16 pair sums
+// B * (y[2j] + y[2j+1]): exact in int16 (max |maddubs| = 2 * 63 * 128 = 16128 < 32767,
+// and (q - B) * y pair sums stay in [-8192, 8192]), zero overflow even at y = -128.
+struct BiasPairs {
+    const __m512i* p[kMaxT];
+    BiasPairs(const block_q8_K* const* y, int nt, int nb, int bias) {
+        alignas(64) static thread_local __m512i buf[kMaxT][4 * kMaxBlocks];
+        if (nt <= 0) return;
+        const __m512i bv = _mm512_set1_epi8((char) bias);
+        for (int t = 0; t < nt; ++t) {
+            p[t] = buf[t];
+            for (int i = 0; i < nb; ++i) {
+                for (int j = 0; j < 4; ++j) {
+                    const __m512i yv = _mm512_loadu_si512((const void*) (y[t][i].qs + 64 * j));
+                    buf[t][4 * i + j] = _mm512_maddubs_epi16(bv, yv);
+                }
+            }
+        }
+    }
+};
+
 constexpr bool has_mins8(int type) { return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K; }
 
 // chunk J of the row pair's blocks against every token
 template <int TY, int J, int NT>
-inline void chunk_dot(const Fmt<TY>* const* f, const typename Fmt<TY>::Block* const* x, const block_q8_K* const* y, int i,
-                      __m512i (*sum)[NT]) {
+inline void chunk_dot(const Fmt<TY>* const* f, const typename Fmt<TY>::Block* const* x, const block_q8_K* const* y,
+                      const BiasPairs* bp, int i, __m512i (*sum)[NT]) {
     const __m512i zero = _mm512_setzero_si512();
     __m512i g[2], sc[2] = {zero, zero};
     __mmask64 m[2] = {};
@@ -245,6 +268,9 @@ inline void chunk_dot(const Fmt<TY>* const* f, const typename Fmt<TY>::Block* co
         for (int k = 0; k < 2; ++k) {
             if constexpr (TY == GGML_TYPE_Q2_K) {
                 sum[k][t] = _mm512_dpbusd_epi32(sum[k][t], g[k], yv);
+            } else if constexpr (Fmt<TY>::bias != 0) {
+                const __m512i p16 = _mm512_sub_epi16(_mm512_maddubs_epi16(g[k], yv), bp->p[t][4 * i + J]);
+                sum[k][t] = _mm512_dpwssd_epi32(sum[k][t], p16, sc[k]);
             } else {
                 const __m512i ys = Fmt<TY>::is_signed ? _mm512_mask_sub_epi8(yv, m[k], zero, yv) : yv;
                 sum[k][t] = _mm512_dpwssd_epi32(sum[k][t], _mm512_maddubs_epi16(g[k], ys), sc[k]);
@@ -257,7 +283,8 @@ inline __m512 pair_ps(float a, float b) { return _mm512_insertf32x8(_mm512_set1_
 
 // two rows against NT tokens: res[k][t]
 template <int TY, int NT>
-inline void pair_dot(const uint8_t* w0, const uint8_t* w1, int nb, const block_q8_K* const* y, const Sums32* bs, float (*res)[kMaxT]) {
+inline void pair_dot(const uint8_t* w0, const uint8_t* w1, int nb, const block_q8_K* const* y, const Sums32* bs,
+                     const BiasPairs* bp, float (*res)[kMaxT]) {
     using Block = typename Fmt<TY>::Block;
     const Block* x[2] = {(const Block*) w0, (const Block*) w1};
     __m512 acc[NT];                 // row 0 on lanes 0..7, row 1 on lanes 8..15
@@ -274,10 +301,10 @@ inline void pair_dot(const uint8_t* w0, const uint8_t* w1, int nb, const block_q
         const Fmt<TY>* const f[2] = {&f0, &f1};
         __m512i sum[2][NT];
         for (int t = 0; t < NT; ++t) sum[0][t] = sum[1][t] = _mm512_setzero_si512();
-        chunk_dot<TY, 0, NT>(f, x, y, i, sum);
-        chunk_dot<TY, 1, NT>(f, x, y, i, sum);
-        chunk_dot<TY, 2, NT>(f, x, y, i, sum);
-        chunk_dot<TY, 3, NT>(f, x, y, i, sum);
+        chunk_dot<TY, 0, NT>(f, x, y, bp, i, sum);
+        chunk_dot<TY, 1, NT>(f, x, y, bp, i, sum);
+        chunk_dot<TY, 2, NT>(f, x, y, bp, i, sum);
+        chunk_dot<TY, 3, NT>(f, x, y, bp, i, sum);
         const __m512 d = pair_ps(f0.d, f1.d);
         for (int t = 0; t < NT; ++t) {
             const float yd = y[t][i].d;
@@ -322,14 +349,14 @@ inline void pair_dot(const uint8_t* w0, const uint8_t* w1, int nb, const block_q
 }
 
 template <int TY, int NT>
-void rows_nt(const uint8_t* w, size_t row_bytes, int nb, const block_q8_K* const* y, const Sums32* bs, float* const* out, int r0,
-             int r1) {
+void rows_nt(const uint8_t* w, size_t row_bytes, int nb, const block_q8_K* const* y, const Sums32* bs,
+             const BiasPairs* bp, float* const* out, int r0, int r1) {
     float res[2][kMaxT];
     // a row pairs with the one half the range further on: two separate streams come from DRAM faster than one
     const int half = (r1 - r0 + 1) / 2;
     for (int r = r0; r < r0 + half; ++r) {
         const int q = r + half < r1 ? r + half : r;   // an odd range's last row pairs with itself
-        pair_dot<TY, NT>(w + (size_t) r * row_bytes, w + (size_t) q * row_bytes, nb, y, bs, res);
+        pair_dot<TY, NT>(w + (size_t) r * row_bytes, w + (size_t) q * row_bytes, nb, y, bs, bp, res);
         for (int t = 0; t < NT; ++t) {
             out[t][r] = res[0][t];
             out[t][q] = res[1][t];
@@ -345,16 +372,17 @@ void rows_ty(const uint8_t* w, size_t row_bytes, int n, const void* const* act, 
         const block_q8_K* y[kMaxT];
         for (int t = 0; t < k; ++t) y[t] = (const block_q8_K*) act[t0 + t];
         const Sums32 sums(y, has_mins8(TY) ? k : 0, nb);
+        const BiasPairs bp(y, Fmt<TY>::bias != 0 ? k : 0, nb, Fmt<TY>::bias);
         float* const* o = out + t0;
         switch (k) {
-            case 1: rows_nt<TY, 1>(w, row_bytes, nb, y, &sums, o, r0, r1); break;
-            case 2: rows_nt<TY, 2>(w, row_bytes, nb, y, &sums, o, r0, r1); break;
-            case 3: rows_nt<TY, 3>(w, row_bytes, nb, y, &sums, o, r0, r1); break;
-            case 4: rows_nt<TY, 4>(w, row_bytes, nb, y, &sums, o, r0, r1); break;
-            case 5: rows_nt<TY, 5>(w, row_bytes, nb, y, &sums, o, r0, r1); break;
-            case 6: rows_nt<TY, 6>(w, row_bytes, nb, y, &sums, o, r0, r1); break;
-            case 7: rows_nt<TY, 7>(w, row_bytes, nb, y, &sums, o, r0, r1); break;
-            default: rows_nt<TY, kMaxT>(w, row_bytes, nb, y, &sums, o, r0, r1); break;
+            case 1: rows_nt<TY, 1>(w, row_bytes, nb, y, &sums, &bp, o, r0, r1); break;
+            case 2: rows_nt<TY, 2>(w, row_bytes, nb, y, &sums, &bp, o, r0, r1); break;
+            case 3: rows_nt<TY, 3>(w, row_bytes, nb, y, &sums, &bp, o, r0, r1); break;
+            case 4: rows_nt<TY, 4>(w, row_bytes, nb, y, &sums, &bp, o, r0, r1); break;
+            case 5: rows_nt<TY, 5>(w, row_bytes, nb, y, &sums, &bp, o, r0, r1); break;
+            case 6: rows_nt<TY, 6>(w, row_bytes, nb, y, &sums, &bp, o, r0, r1); break;
+            case 7: rows_nt<TY, 7>(w, row_bytes, nb, y, &sums, &bp, o, r0, r1); break;
+            default: rows_nt<TY, kMaxT>(w, row_bytes, nb, y, &sums, &bp, o, r0, r1); break;
         }
     }
 }

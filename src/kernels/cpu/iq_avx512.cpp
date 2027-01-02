@@ -14,6 +14,7 @@
 // IQ2_XS) and a byte parity rather than eight table loads.  IQ3_S and IQ2_S, whose grid index takes extra high bits,
 // look the grid up with one gather; the grids indexed by a plain byte keep scalar loads, which are faster there.
 #include "basalt/kernels/cpu/iq_avx512.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -370,8 +371,27 @@ bool iq512_supported(int type) noexcept {
     return type == 16 || type == 17 || type == 18 || type == 21 || type == 22;
 }
 
+#ifdef BASALT_HAVE_IQ512_GFNI
+void iq512_gu_rows_gfni(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
+                        int nt, float* const* ff, int r0, int r1);
+void iq512_rows_gfni(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
+                     float* const* out, int r0, int r1);
+void iq_exact_512_gu_rows_gfni(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, float sg, float su,
+                               bool scaled, float limit, const void* const* act, int nt, float* const* ff, int r0,
+                               int r1);
+void iq_exact_512_rows_gfni(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
+                            float* const* out, int r0, int r1);
+#endif
+
 void iq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                    float* const* ff, int r0, int r1) {
+#ifdef BASALT_HAVE_IQ512_GFNI
+    static const bool use_gfni = cpu_gfni_ok();
+    if (use_gfni && (type == 16 || type == 17 || type == 18)) {
+        iq512_gu_rows_gfni(type, blob, gu_row, up_off, n, act, nt, ff, r0, r1);
+        return;
+    }
+#endif
     switch (type) {
         case 16: gu_rows_nt<16>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 17: gu_rows_nt<17>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
@@ -384,6 +404,13 @@ void iq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
 
 void iq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                 int r0, int r1) {
+#ifdef BASALT_HAVE_IQ512_GFNI
+    static const bool use_gfni = cpu_gfni_ok();
+    if (use_gfni && (type == 16 || type == 17 || type == 18)) {
+        iq512_rows_gfni(type, w, row_bytes, n, act, nt, out, r0, r1);
+        return;
+    }
+#endif
     switch (type) {
         case 16: dot_rows_nt<16>(nt, w, row_bytes, n, act, out, r0, r1); break;
         case 17: dot_rows_nt<17>(nt, w, row_bytes, n, act, out, r0, r1); break;
@@ -412,11 +439,25 @@ bool iq_exact_512_supported(int type) noexcept {
 
 void iq_exact_512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, float sg, float su,
                           bool scaled, float limit, const void* const* act, int nt, float* const* ff, int r0, int r1) {
+#ifdef BASALT_HAVE_IQ512_GFNI
+    static const bool use_gfni = cpu_gfni_ok();
+    if (use_gfni && (type == 16 || type == 17 || type == 18)) {
+        iq_exact_512_gu_rows_gfni(type, blob, gu_row, up_off, n, sg, su, scaled, limit, act, nt, ff, r0, r1);
+        return;
+    }
+#endif
     exact_gu_rows_nt(type, blob, gu_row, up_off, n, sg, su, scaled, limit, act, nt, ff, r0, r1);
 }
 
 void iq_exact_512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
                        float* const* out, int r0, int r1) {
+#ifdef BASALT_HAVE_IQ512_GFNI
+    static const bool use_gfni = cpu_gfni_ok();
+    if (use_gfni && (type == 16 || type == 17 || type == 18)) {
+        iq_exact_512_rows_gfni(type, w, row_bytes, n, act, nt, out, r0, r1);
+        return;
+    }
+#endif
     exact_rows_nt(type, w, row_bytes, n, act, nt, out, r0, r1);
 }
 

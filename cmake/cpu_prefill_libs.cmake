@@ -178,6 +178,26 @@ else()
   set_source_files_properties(src/kernels/cpu/iq_novbmi_avx512.cpp src/kernels/cpu/iq_planes_avx512.cpp PROPERTIES COMPILE_OPTIONS
                               "-march=x86-64;-mavx2;-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mno-avx512vbmi;-mf16c;-mfma;-mbmi2")
 endif()
+if(NOT BASALT_ARM64)
+  cmake_push_check_state(RESET)
+  if(MSVC)
+    set(_iq512_gfni_flags ${_isa_avx512_flags})
+  else()
+    set(_iq512_gfni_flags ${_isa_avx512_flags} -mbmi2 -mgfni)
+  endif()
+  string(JOIN " " CMAKE_REQUIRED_FLAGS ${_iq512_gfni_flags})
+  check_cxx_source_compiles("#include <immintrin.h>
+    int main() {
+      __m128i x = _mm_setzero_si128();
+      return (int) _mm_cvtsi128_si64(_mm_gf2p8affine_epi64_epi8(x, x, 0));
+    }" BASALT_HAVE_IQ512_GFNI)
+  cmake_pop_check_state()
+  if(BASALT_HAVE_IQ512_GFNI)
+    target_sources(kernels_cpu PRIVATE src/kernels/cpu/iq_avx512_gfni.cpp)
+    set_source_files_properties(src/kernels/cpu/iq_avx512_gfni.cpp PROPERTIES COMPILE_OPTIONS "${_iq512_gfni_flags}")
+    set_property(SOURCE src/kernels/cpu/iq_avx512.cpp APPEND PROPERTY COMPILE_DEFINITIONS BASALT_HAVE_IQ512_GFNI=1)
+  endif()
+endif()
 set_source_files_properties(src/kernels/cpu/nvfp4_avx512.cpp PROPERTIES COMPILE_OPTIONS
                             "${_isa_avx512_flags}")
 set_source_files_properties(src/kernels/cpu/mxfp4_avx512.cpp PROPERTIES COMPILE_OPTIONS
