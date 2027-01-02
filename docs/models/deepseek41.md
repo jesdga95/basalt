@@ -204,6 +204,7 @@ modes it runs.
 - A next turn that starts with the held tokens (or the checkpoint) reads only the new tail. After a long read gives way and its
   request goes away, a shorter prompt may need to read part or all of the held tokens again. `pp=N/Mc` in
   the `done` line shows how many tokens were kept.
+- Engram prompt pipe: the prompt path issues the first chunk's Engram row reads before the prompt workspace opens and adopts them when the position, length and window hash match; a mismatch drains them and re-issues. The next Engram layer's rows are staged on a worker thread beside the chunk's layer submission. The formats the card's dequantizer reads (the iq row formats as before, plus MXFP8, ggml type 43, bit-exact against the host path) dequantize on the card on the staging stream; other formats fall back to the host loop during prompt staging, and decode dequantizes on the host.
 
 ## Tool calls
 
