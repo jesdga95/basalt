@@ -475,10 +475,44 @@ class ModelFileAppendUndoTest(unittest.TestCase):
 
             # File must be truncated back to its original size and remain valid and appendable.
             self.assertEqual(pack.read_bytes(), before)
-            append_section(str(pack), "extra", str(src), b'{"v":2}', str(t / "undo2"))
+            self.assertFalse((t / "undo1").exists())
+            append_section(str(pack), "extra", str(src), b'{"v":2}', str(t / "undo1"))
             m = ModelFile(str(pack))
             self.assertTrue(m.verify("extra"))
             self.assertEqual(m.read("extra"), src.read_bytes())
+
+    def test_append_refuses_a_second_writer_or_changed_metadata(self):
+        import model_file
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            pack, src, undo = t / "model.basalt", t / "source", t / "undo"
+            self._make_pack(pack, b"data", b'{"v":1}')
+            src.write_bytes(b"more")
+            args = (str(pack), "extra", str(src), b'{"v":2}', str(undo))
+            before = pack.read_bytes()
+            with model_file._append_file(str(pack)), self.assertRaises(OSError):
+                append_section(*args)
+            self.assertEqual(pack.read_bytes(), before)
+            self.assertFalse(undo.exists())
+            offset, _ = ModelFile(str(pack)).section("meta")
+            original = model_file.build_header
+
+            def change_metadata(*args, **kwargs):
+                with pack.open("r+b") as f:
+                    f.seek(offset)
+                    f.write(b'{"v":0}')
+                return original(*args, **kwargs)
+
+            with mock.patch.object(model_file, "build_header", change_metadata):
+                with self.assertRaisesRegex(ValueError, "changed"):
+                    append_section(*args)
+            self.assertEqual(pack.stat().st_size, len(before))
+            self.assertEqual(pack.read_bytes()[:HEADER_BYTES], before[:HEADER_BYTES])
+            # The writer did not publish a new header, but another write damaged the old metadata.
+            self.assertEqual((undo / "meta.bin").read_bytes(), b'{"v":1}')
+            self.assertEqual((undo / "header.bin").read_bytes(), before[:HEADER_BYTES])
+            model_file.undo_append(str(pack), str(undo))
+            self.assertEqual(pack.read_bytes(), before)
 
     def test_undo_append_refuses_wrong_pack_and_corrupt_undo_files(self):
         with tempfile.TemporaryDirectory() as tmp:

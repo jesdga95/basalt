@@ -192,6 +192,32 @@ class Parts(unittest.TestCase):
                 for name, data in secs.items():
                     self.assertEqual(m.read(name), data)
 
+    def test_split_and_append_exclude_each_other(self):
+        path = str(self.one)
+        with M._append_file(path), self.assertRaises(OSError):
+            M.split_in_place(path, LIMIT, chunk=MIB)
+        self.assertFalse(self.one.with_suffix(".split").exists())
+        draft = self.dir / "draft"
+        draft.write_bytes(b"draft")
+        undo = self.dir / "undo"
+        read_back = M._chunk_read_back
+
+        def append():
+            with self.assertRaises(OSError):
+                M.append_section(path, "draft", str(draft), b"{}", str(undo))
+            self.assertFalse(undo.exists())
+
+        def interrupt(*args):
+            read_back(*args)
+            append()
+            raise OSError("interrupted after readback")
+
+        with mock.patch.object(M, "_chunk_read_back", interrupt), self.assertRaisesRegex(OSError, "interrupted after"):
+            M.split_in_place(path, LIMIT, chunk=MIB)
+        append()  # No writer is active, but a resumable split owns the original header.
+        files = M.split_in_place(path, LIMIT, chunk=MIB)
+        self.check_sections(files[0])
+
     def test_interruption_before_part_header_is_written(self):
         header = M.PartPlan.header
 

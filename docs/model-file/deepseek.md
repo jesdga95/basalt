@@ -7,7 +7,9 @@
   Q6_K rows of 210, MXFP4 rows of 136 in the NVFP4 pack, or MXFP8 rows of 264: type 43, one E8M0 scale then 32 E4M3
   codes per 32 values), 2 MiB aligned.
 - `vision/mmproj`: present only when built with `--mmproj`; the engine and `basalt-vision --model FILE.basalt` read it in place.
-- `dspark/gguf`: DeepSeek's DSpark drafter. Attach it to an existing pack without copying weights:
+- `dspark/gguf`: DeepSeek's DSpark drafter. The converter checks the pack metadata before reading the drafter.
+  It verifies the size and SHA-256 of the appended bytes before publishing the new section table.
+  To attach a drafter without copying the other weights, run
 
 ```sh
 python3 tools/convert/convert.py --dspark DRAFTER.gguf --into PACK.basalt --undo-dir DIR

@@ -12,6 +12,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import model_file  # noqa: E402
 import convert  # noqa: E402
 import convert_splice  # noqa: E402
 import verify_pack  # noqa: E402
@@ -432,6 +433,148 @@ class DeepSeek41Test(unittest.TestCase):
             preflight.assert_not_called()
         self.assertEqual(pack.read_bytes(), original)
         self.assertFalse((self.t / "undo").exists())
+
+    def test_adding_refuses_corrupt_target_metadata_before_draft_preflight(self):
+        convert.convert(self.args())
+        pack = self.t / "out.basalt"
+        offset, _ = ModelFile(str(pack)).section("meta")
+        with pack.open("r+b") as f:
+            f.seek(offset)
+            f.write(b"[")
+        with patch.object(convert_splice, "dspark_source") as preflight:
+            with self.assertRaisesRegex(SystemExit, "section meta does not match its SHA-256"):
+                convert.add_dspark(self.into_args(dspark=str(self.t / "draft.gguf")))
+            preflight.assert_not_called()
+        self.assertFalse((self.t / "undo").exists())
+
+    def test_append_rejects_drafter_changed_during_preflight(self):
+        draft = self.drafter()
+        pack = self.t / "out.basalt"
+        convert.convert(self.args())
+        initial = pack.read_bytes()
+        record = convert_splice.source_record
+
+        def change_input(path, **kwargs):
+            result = record(path, **kwargs)
+            with path.open("ab") as f:
+                f.write(b"changed")
+            return result
+
+        with patch.object(convert_splice, "source_record", change_input):
+            with self.assertRaisesRegex(SystemExit, "changed during preflight"):
+                convert.add_dspark(self.into_args(dspark=str(draft)))
+        self.assertEqual(pack.read_bytes(), initial)
+        self.assertFalse((self.t / "undo").exists())
+
+    def test_append_detects_changed_drafter_before_committing(self):
+        draft = self.drafter()
+        pack = self.t / "out.basalt"
+        convert.convert(self.args())
+        initial = pack.read_bytes()
+        original = draft.read_bytes()
+        append = model_file.append_section
+        for extra in (b"", b"more"):
+            with self.subTest(extra=extra):
+                pack.write_bytes(initial)
+                replacement = self.t / "other.gguf"
+                replacement.write_bytes(bytes(len(original)) + extra)
+                draft.write_bytes(original)
+
+                def change_input(*args, **kwargs):
+                    replacement.replace(draft)
+                    return append(*args, **kwargs)
+
+                options = self.into_args(dspark=str(draft))
+                with patch.object(convert_splice, "append_section", change_input):
+                    with self.assertRaisesRegex(SystemExit, "changed"):
+                        convert_splice.add_dspark(options)
+                self.assertEqual(pack.read_bytes(), initial)
+                self.assertFalse(Path(options.undo_dir).exists())
+        draft.write_bytes(original)
+        convert_splice.add_dspark(options)
+        self.assertEqual(ModelFile(str(pack)).read("dspark/gguf"), original)
+
+    def test_append_refuses_changed_section_table_with_unchanged_meta(self):
+        draft = self.drafter()
+        pack, other = self.t / "out.basalt", self.t / "other.basalt"
+        convert.convert(self.args())
+        meta = ModelFile(str(pack)).read("meta")
+        for path, data in ((pack, b"one"), (other, b"two")):
+            writer = model_file.ModelWriter(str(path))
+            writer.add_bytes("other", data)
+            writer.add_bytes("meta", meta)
+            writer.close()
+        expected = other.read_bytes()
+
+        def replace_pack(*args, **kwargs):
+            other.replace(pack)
+            return model_file.append_section(*args, **kwargs)
+
+        with patch.object(convert_splice, "append_section", replace_pack):
+            with self.assertRaisesRegex(SystemExit, "changed"):
+                convert_splice.add_dspark(self.into_args(dspark=str(draft)))
+        self.assertEqual(pack.read_bytes(), expected)
+        self.assertTrue(ModelFile(str(pack)).verify("other"))
+        self.assertFalse((self.t / "undo").exists())
+
+    def test_append_checks_and_hashes_one_open_drafter(self):
+        draft = self.drafter(fc="BF16")
+        convert.convert(self.args())
+        original_open = Path.open
+        opens = []
+
+        def count_opens(path, *args, **kwargs):
+            if path == draft:
+                opens.append(path)
+            return original_open(path, *args, **kwargs)
+
+        with patch.object(Path, "open", count_opens):
+            convert_splice.add_dspark(self.into_args(dspark=str(draft)))
+        self.assertEqual(opens, [draft])
+        self.assertTrue(ModelFile(str(self.t / "out.basalt")).verify("dspark/gguf"))
+
+    def test_append_refuses_a_different_base_after_preflight(self):
+        draft = self.drafter()
+        pack = self.t / "out.basalt"
+        convert.convert(self.args())
+        other = self.t / "other.basalt"
+        convert.convert(self.args(out=str(other), name="other"))
+        expected = other.read_bytes()
+        self.assertNotEqual(pack.read_bytes(), expected)
+
+        def replace_pack(*args, **kwargs):
+            other.replace(pack)
+            return model_file.append_section(*args, **kwargs)
+
+        with patch.object(convert_splice, "append_section", replace_pack):
+            with self.assertRaisesRegex(SystemExit, "changed"):
+                convert_splice.add_dspark(self.into_args(dspark=str(draft)))
+        self.assertEqual(pack.read_bytes(), expected)
+        self.assertFalse((self.t / "undo").exists())
+
+    def test_append_handles_missing_and_duplicate_source_records(self):
+        draft = self.drafter()
+        record = convert_splice.source_record(draft)
+        convert.convert(self.args())
+        target = json.loads(ModelFile(str(self.t / "out.basalt")).read("meta"))
+        target.pop("sources", None)
+        for key, sources in (("absent", None), ("duplicate", [record]), ("malformed", [True])):
+            with self.subTest(key=key):
+                path = self.t / f"{key}.basalt"
+                meta = target.copy()
+                if sources is not None:
+                    meta["sources"] = sources
+                writer = model_file.ModelWriter(str(path))
+                writer.add_bytes("meta", json.dumps(meta).encode())
+                writer.close()
+                options = self.into_args(into=str(path), dspark=str(draft), undo_dir=str(self.t / key))
+                if key == "malformed":
+                    with self.assertRaisesRegex(SystemExit, "sources"):
+                        convert_splice.add_dspark(options)
+                    self.assertFalse((self.t / key).exists())
+                    continue
+                convert_splice.add_dspark(options)
+                self.assertEqual(json.loads(ModelFile(str(path)).read("meta"))["sources"], [record])
 
     def test_foreign_mmproj_is_refused(self):
         with self.assertRaises(SystemExit):
