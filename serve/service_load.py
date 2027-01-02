@@ -219,18 +219,27 @@ class ServiceLoad:
             except (ValueError, EngineDied) as e:
                 print(f"[server] warning: VRAM reserve of {self.vram_reserve} MiB not applied ({e})", flush=True)
 
-    def vram(self, reserve_mib: int | None) -> dict:
+    def vram(self, reserve_mib: int | None, *, rollback=None) -> dict:
         """POST /v1/vram: keep `reserve_mib` of VRAM free (None: the starting reserve). Applied now when no request
         runs; otherwise queued ({"status": "pending"}), replacing an earlier queued one, and applied when the running
         requests have finished: requests arriving meanwhile wait, so a steady load cannot hold it off. Needs
         --vram-elastic; an unloaded engine applies it on load."""
         if not hasattr(self.engine, "vram"):
             raise ValueError("this engine cannot resize its VRAM use")
-        mine = {"reserve_mib": reserve_mib}
+        return self._submit_vram({"reserve_mib": reserve_mib}, rollback)
+
+    def _submit_vram(self, mine, rollback=None):
+        reserve_mib = mine["reserve_mib"]
         with self.vram_cv:
             if self.stopping.is_set():
                 raise EngineDied("the server is stopping")
-            replaced = self.vram_queued is not None
+            prior = self.vram_queued
+            replaced = prior is not None
+            if rollback is not None:
+                # Only an unclaimed job is displaced. A running one finishes under
+                # the FIFO before mine starts, and may still fail.
+                displaced = prior if prior is not None and "before" not in prior else None
+                rollback.append((self, mine, displaced))
             self.vram_queued = mine
         out = self._apply_vram(0, mine)
         if out is not None:
@@ -247,6 +256,46 @@ class ServiceLoad:
                 self.vram_worker = threading.Thread(target=self._vram_worker, daemon=True)
                 self.vram_worker.start()
             return {"status": "pending", "reserve_mib": reserve_mib, "replaced": replaced}
+
+    def rollback_vram(self, job, displaced) -> None:
+        """Undo a pool submission while the router still excludes newer POSTs."""
+        with self.vram_cv:
+            if self.stopping.is_set() or (self.vram_queued is not None and self.vram_queued is not job):
+                return
+            if self.vram_queued is job and "before" not in job:
+                # No engine command was sent. The existing worker can resume the
+                # displaced job, or exit without blocking new turns on a no-op.
+                self.vram_queued = displaced
+                self.vram_cv.notify_all()
+                return
+            if displaced is None and ("before" not in job or "error" in job):
+                return
+        if displaced is not None:
+            self._submit_vram(displaced)  # preserve the original pool's completion tracking
+        else:
+            self.vram(job["before"])
+
+    def restore_pool_reserve(self, reserve):
+        """A queued peer failed. The router excludes new submissions during recovery."""
+        with self.vram_cv:
+            if self.stopping.is_set():
+                return
+            job = self.vram_queued
+            settled = not self.vram_inflight and self.vram_reserve == reserve
+            if job is not None and "before" not in job:
+                # Replace under the gate lock so neither a turn nor the worker
+                # can observe an empty queue while a repair is still needed.
+                if settled:
+                    self.vram_queued = None
+                    self.vram_cv.notify_all()
+                else:
+                    self.vram_queued = {"reserve_mib": reserve, "restoring": True}
+                return
+            if self.vram_queued is None and settled:
+                return
+        # A repair can follow a command already in flight. Its success must
+        # not erase the refusal the caller is polling /v1/status for.
+        self._submit_vram({"reserve_mib": reserve, "restoring": True})
 
     def _apply_vram(self, wait: float, expected: dict | None = None) -> dict | None:
         """Apply the queued resize if the turn and the control lines come free within `wait` seconds and no request
@@ -271,6 +320,9 @@ class ServiceLoad:
                 if expected is not None and self.vram_queued is not expected:
                     return None
                 job = self.vram_queued
+                if job is not None:
+                    self.vram_inflight = True
+                    job["before"] = self.vram_reserve  # claim and snapshot under the FIFO and queue lock
             if job is None:
                 return None
             reserve_mib = job["reserve_mib"]
@@ -294,21 +346,30 @@ class ServiceLoad:
             raise
         finally:
             # Retire the job before another caller can acquire the FIFO and apply it again.
+            failed = None
             if job is not None:
                 with self.vram_cv:
+                    self.vram_inflight = False
+                    callback = job.pop("on_failure", None)
                     if err is not None:
+                        failed = callback
                         job["error"] = err
                         self.vram_error = str(err)
                     elif out is not None:
                         job["result"] = out
                         self.vram_applied = {"reserve_mib": reserve_mib, "at": int(time.time())}
-                        self.vram_error = None
+                        if not job.get("restoring"):
+                            self.vram_error = None
                     if self.vram_queued is job:         # a newer one stays queued
                         self.vram_queued = None
                     self.vram_cv.notify_all()
             if ctl is not None:
                 ctl.release()
             self.fifo.release()
+            if failed is not None:
+                # Recovery needs the router POST lock. This worker must remain
+                # available to drain a replacement while that POST is running.
+                threading.Thread(target=failed, daemon=True).start()
 
     def _vram_worker(self) -> None:
         """Apply queued resizes at the first gap: the running requests finish, new ones wait (see `_vram_gate`)."""
@@ -334,7 +395,8 @@ class ServiceLoad:
     def vram_state(self) -> dict:
         """The queued and the last applied resize, for /v1/status."""
         with self.vram_cv:
-            return {"pending": dict(self.vram_queued) if self.vram_queued is not None else None,
+            pending = self.vram_queued
+            return {"pending": {"reserve_mib": pending["reserve_mib"]} if pending is not None else None,
                     "applied": dict(self.vram_applied) if self.vram_applied else None, "error": self.vram_error}
 
     def trace(self) -> dict:
