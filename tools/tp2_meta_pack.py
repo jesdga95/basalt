@@ -38,7 +38,8 @@ def main(argv=None) -> int:
                          "projector copy)")
     ap.add_argument("--sampling-from",
                     help="a .basalt model file or a GGUF whose general.sampling.* keys override the built-in "
-                         "sampling defaults (temperature, top_p, top_k, ...) — the release's own recommendation")
+                         "sampling defaults (temperature, top_p, top_k, ...) — the release's own recommendation; "
+                         "its <arch>.vision.* keys are carried into the built pack so serve's vision checks pass")
     a = ap.parse_args(argv)
 
     tok = Path(a.tokenizer)
@@ -52,6 +53,7 @@ def main(argv=None) -> int:
         return 2
     sampling = {"general.sampling.temp": 1.0, "general.sampling.top_p": 0.95, "general.sampling.top_k": 20,
                 "general.sampling.min_p": 0.0, "general.sampling.penalty_repeat": 1.0}
+    vision_kv = {}
     if a.sampling_from:
         src_pack = Path(a.sampling_from)
         if not src_pack.is_file():
@@ -75,6 +77,9 @@ def main(argv=None) -> int:
         for key, value in src_kv.items():
             if key in sampling and isinstance(value, (int, float)) and not isinstance(value, bool):
                 sampling[key] = value    # the release's own recommendation (Muse-Glimmer: top_k 64; qwen4: top_k 20)
+        vision_kv = {k: v for k, v in src_kv.items() if k.startswith(a.arch + ".vision.")}
+        # serve's checks read the built pack's kv (e.g. museglimmer.vision.block_count gates --vision dynamic),
+        # so the source release's vision metadata has to ride along or dynamic vision is rejected as "no image encoder".
     vision_source = Path(a.vision_source).resolve() if a.vision_source else None
     if vision_source is not None and not vision_source.is_file():
         print(f"tp2_meta_pack: vision source pack missing: {vision_source}", file=sys.stderr)
@@ -97,6 +102,7 @@ def main(argv=None) -> int:
             "tokenizer.chat_protocol": a.chat_protocol,
             "tokenizer.ggml.pre": a.chat_protocol,
             **sampling,
+            **vision_kv,
         },
         "sources": [],
     }
