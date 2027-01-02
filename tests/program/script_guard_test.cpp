@@ -270,7 +270,12 @@ void test_translation_script() {
           target({"Translate into Russian:\nHello"}) == kScriptCyrillic && target({"Translate into Thai!"}) == kScriptThai &&
           target({"Translate into Arabic."}) == kScriptArabic && target({"Translate to Hebrew\nHi"}) == kScriptHebrew &&
           target({"Translate this word to Hindi."}) == kScriptDevanagari, "only the named target script");
-    for (auto text : {"Do not translate into Japanese.", "Translate this sentence, not into Japanese.",
+    check(target({"Translate into Traditional Chinese."}) == kScriptCJK &&
+          target({"Please translate to SIMPLIFIED ", "Chinese: Hello"}) == kScriptCJK,
+          "qualified Chinese targets allow CJK");
+    for (auto text : {"Translate into Traditional English.", "Translate to Simplified Chinese or Korean.",
+                      "Translate from Traditional Chinese to English.", "Translate into Simplified.",
+                      "Do not translate into Japanese.", "Translate this sentence, not into Japanese.",
                       "Translate from Japanese to English.", "Translate Japanese into English.",
                       "Translate into German: Translate into Japanese.", "Explain 'Translate into Japanese.'",
                       "\"Translate into Japanese.\"", "Translate 'into Japanese' into French.",
