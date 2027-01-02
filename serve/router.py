@@ -31,7 +31,7 @@ import hashlib
 import threading
 import time
 
-from serve.engine.errors import (EngineDied, EngineStuck, GpuBusy, ModelUnavailable, QueueFull,
+from serve.engine.errors import (EngineDied, EngineStuck, GpuBusy, ModelChangeRefused, ModelUnavailable, QueueFull,
                                  QueueTimeout, ServerPaused, ServerStarting)
 from serve.adapted import base_of
 from serve.live import LiveRequests
@@ -82,13 +82,15 @@ class Router(RouterQueue, RouterStatus):
 
     def __init__(self, services: list, cache_mib: int = 0, ram_floor_mib: int = 0, shared=None, registry=None, *, pools=None,
                  max_loaded: int = 1, max_queue: int = 0, queue_timeout: float = 0, pool_spread: bool = False,
-                 session_dates_path=None):
+                 session_dates_path=None, auto_change_model: bool = True):
         """`cache_mib` is the model cache's budget (0: off); `ram_floor_mib` the available RAM under which the least
         recently used parked model is ended. With a `registry` the services come later, one `add_service` each, while
         `shared` (the settings every model shares) is all the router has; without one the first service holds them.
         `max_loaded` is the most models loaded at once; `max_queue` the most requests waiting and `queue_timeout`
-        the longest one waits (0: no limit)."""
+        the longest one waits (0: no limit). `auto_change_model` off refuses a request for a model that is not
+        loaded instead of swapping it in; explicit loads still go through."""
         self.max_loaded, self.max_queue, self.queue_timeout = max_loaded, max_queue, queue_timeout
+        self.auto_change_model = auto_change_model
         self.refused = {"full": 0, "timeout": 0}        # requests the queue limits answered, since start
         self.active: collections.OrderedDict = collections.OrderedDict()   # the loaded models, least recently used first
         self.busy = collections.Counter()               # each model's granted requests that have not left
@@ -172,6 +174,25 @@ class Router(RouterQueue, RouterStatus):
         if over > 0:
             out += ([s for s in rest if not self.busy[s]] + [s for s in rest if self.busy[s]])[:over]
         return out
+
+    def _keeps_loaded_set(self, svc) -> bool:
+        """Whether a request for `svc` can run with `auto_change_model` off without changing the loaded models:
+        it is loaded and not being unloaded or swapped out, or its own load (an explicit load or the start's
+        preload) is queued or its swap is under way. Caller holds the lock."""
+        if self._unloading is svc:
+            return False
+        if svc in self.active:
+            return self.swap is None or svc not in self.swap["victims"]
+        if self.swap is not None and self.swap["svc"] is svc:
+            return True
+        return any(t.svc is svc and (t.explicit or not t.holds) for t in self.queue)
+
+    def _change_refusal(self, svc) -> str:
+        """The refusal a request for `svc` gets with `auto_change_model` off: what is loaded and how to switch."""
+        loaded = [s.model for s in self.active]
+        have = f"loaded: {', '.join(loaded)}" if loaded else "no model is loaded"
+        state = f"{svc.model} is being unloaded" if svc in self.active else f"{svc.model} is not loaded"
+        return f"{state} and auto-change-model is off ({have}); switch models with POST /v1/load"
 
     def _held_back(self, svc) -> bool:
         """Whether turns for `svc` wait rather than go: it is not loaded, being unloaded or swapped out, or the first
@@ -338,12 +359,13 @@ class Router(RouterQueue, RouterStatus):
         return out
 
     def join(self, svc, *, generation: bool = False, session: str | None = None, prefix: str = "",
-             forced: bool = False) -> Turn:
-        """Take a turn for a model. Select the generation replica when the turn is granted."""
+             explicit: bool = False, forced: bool = False) -> Turn:
+        """Take a turn for a model. Select the generation replica when the turn is granted. `explicit` marks an
+        explicit load (`POST /v1/load`), which may swap even with `auto_change_model` off."""
         svc = base_of(svc)
         key = hashlib.blake2b(session.encode("utf-8", "surrogatepass"), digest_size=16).digest() if (
             session and svc in self.pools) else None
-        turn = Turn(svc, generation=generation, session=key, prefix=prefix, forced=forced, at=self.clock())
+        turn = Turn(svc, generation=generation, session=key, prefix=prefix, at=self.clock(), explicit=explicit, forced=forced)
         with self.cv:
             if self.stopping:
                 turn.state, turn.error = FAILED, EngineDied("the server is stopping")
@@ -351,6 +373,8 @@ class Router(RouterQueue, RouterStatus):
                 turn.state, turn.error = FAILED, ServerPaused("the server is paused; POST /wake to serve requests again")
             elif self.slept or self._sleep_control:
                 turn.state, turn.error = FAILED, GpuBusy("GPU control is held; POST /wake before using the model")
+            elif not explicit and not self.auto_change_model and not self._keeps_loaded_set(svc):
+                turn.state, turn.error = FAILED, ModelChangeRefused(self._change_refusal(svc))
             elif not self._held_back(svc) and not any(t.svc is svc for t in self.queue) and self._has_slot(turn):
                 self._grant(turn)
             elif self.max_queue and sum(t.holds for t in self.queue) >= self.max_queue:

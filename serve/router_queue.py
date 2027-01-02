@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import time
 
-from serve.engine.errors import EngineDied, EngineStartError, EngineStuck, GpuBusy
+from serve.engine.errors import EngineDied, EngineStartError, EngineStuck, GpuBusy, ModelChangeRefused
 
 WAITING, GRANTED, FAILED, LEFT = "waiting", "granted", "failed", "left"
 
@@ -30,13 +30,14 @@ def prefix_length(prompt: str, previous: str) -> int:
 
 class Turn:
     """A request's place: waiting in the queue, then granted until it leaves. A preload holds nothing once granted."""
-    __slots__ = ("svc", "state", "error", "holds", "at", "replica", "generation", "forced", "session", "prefix")
+    __slots__ = ("svc", "state", "error", "holds", "explicit", "at", "replica", "generation", "forced", "session", "prefix")
 
     def __init__(self, svc, holds: bool = True, *, generation: bool = False, session: bytes | None = None, prefix: str = "",
-                 forced: bool = False, at: float | None = None):
+                 explicit: bool = False, forced: bool = False, at: float | None = None):
         self.svc, self.holds, self.state, self.error = svc, holds, WAITING, None
         self.at = time.time() if at is None else at
         self.replica, self.generation, self.session = svc, generation, session
+        self.explicit = explicit
         self.forced = forced
         self.prefix = prefix[:POOL_PREFIX_CHARS]
 
@@ -166,7 +167,11 @@ class RouterQueue:
         """(the model to load next, the loaded models it ends) once its swap may start, else None; the queued requests
         of loaded models that nothing holds back go first. Caller holds the lock."""
         for svc in dict.fromkeys(t.svc for t in self.queue):
-            if not self._held_back(svc):
+            if not self.auto_change_model and svc not in self.active and not self._keeps_loaded_set(svc):
+                # The load that justified waiting for this model is gone (canceled, or the model it
+                # replaced has already swapped in): refuse the batch instead of swapping it in now.
+                self._fail_batch(svc, ModelChangeRefused(self._change_refusal(svc)))
+            elif not self._held_back(svc):
                 self._grant_batch(svc)
         head = next((t.svc for t in self.queue if t.svc not in self.active), None)
         if head is None or self._unloading:
