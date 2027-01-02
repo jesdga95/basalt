@@ -91,10 +91,15 @@ class Exl3Checkpoint(C.Checkpoint):
                         raise S.ConvertError(f"{k} holds {stored:#x}, expected {X.MUL1_MULT:#x} (the mul1 codebook)")
 
 
+_MAX_OPEN_SHARDS = 8  # per job or range scan, independent of the checkpoint's shard count
+
+
 def _read_from(handles: dict, path, dtype, count: int, offset: int) -> np.ndarray:
-    """Read `count` values of `dtype` at `offset` from `path`, reusing one open binary handle per shard."""
+    """Read at an absolute offset, closing the oldest shard before opening another at the limit."""
     fh = handles.get(path)
     if fh is None:
+        if len(handles) >= _MAX_OPEN_SHARDS:
+            handles.pop(next(iter(handles))).close()
         fh = open(path, "rb")
         handles[path] = fh
     fh.seek(offset)
