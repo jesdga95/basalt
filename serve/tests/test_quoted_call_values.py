@@ -149,7 +149,7 @@ class QuotedCallValues(unittest.TestCase):
         def call(value):
             return f"{CALL_START}\n{FUNC_START}write_file>\n{PARAM_START}content>\n{value}\n{PARAM_END}\n{FUNC_END}"
         cut = f"{CALL_START}\n{FUNC_START}write_file>\n{PARAM_START}content>\na {FUNC_END}"
-        for text in (cut, call("one") + "\n" + call("two"), call("one") + "\nI will wait.", call("one") + f"\nUse {PARAM_START}x",
+        for text in (cut, call("one") + "\nI will wait.", call("one") + f"\nUse {PARAM_START}x",
                      CALL_START + "\nSure: " + call("one")[len(CALL_START):]):
             for size in (1, 7, len(text)):
                 with self.subTest(text=text, size=size):
@@ -157,6 +157,23 @@ class QuotedCallValues(unittest.TestCase):
                     events = [e for i in range(0, len(text), size) for e in parser.feed(text[i:i + size])] + parser.finish()
                     self.assertEqual({e.kind for e in events}, {"content"})
                     self.assertEqual("".join(e.text for e in events), text)
+
+    def test_a_call_without_its_closer_ends_before_the_next_call(self):
+        def call(value):
+            return f"{CALL_START}\n{FUNC_START}write_file>\n{PARAM_START}content>\n{value}\n{PARAM_END}\n{FUNC_END}"
+        quoted = f"see:\n{call('x')}\n{call('y')}\n{CALL_END}"         # the same two calls inside a value
+        for text, want in ((call("one") + "\n" + call("two") + f"\n{CALL_END}", ["one", "two"]),
+                           (call("one") + call("two"), ["one", "two"]), (call(quoted) + f"\n{CALL_END}", [quoted])):
+            for stream, size in itertools.product((False, True), (1, 7, len(text))):
+                with self.subTest(text=text, stream=stream, size=size):
+                    parser = OutputParser(thinking=False, tools=[SCHEMA], stream_tools=stream)
+                    events = [e for i in range(0, len(text), size) for e in parser.feed(text[i:i + size])] + parser.finish()
+                    calls = [e.call for e in events if e.kind == "tool_call"]
+                    self.assertEqual([c.arguments["content"] for c in calls], want)
+                    self.assertFalse(any(e.kind == "content" for e in events))
+                    for c in calls if stream else []:
+                        self.assertEqual(json.loads("".join(e.text for e in events if e.kind == "tool_args" and e.call.id == c.id)),
+                                         c.arguments)
 
     def test_a_closer_in_single_characters_ends_an_unstreamed_call(self):
         text = f"{CALL_START}{FUNC_START}write_file>\n{FUNC_END}{CALL_END}after"

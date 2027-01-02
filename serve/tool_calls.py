@@ -171,6 +171,29 @@ def call_end(text: str, final: bool = False) -> int:
             return text.find(CALL_END, pos)
 
 
+def next_call_end(text: str, close: str = CALL_END, opener: str = CALL_START, at: list | None = None) -> int:
+    """Where a call body without its close tag ends: after its own `</function>` (found via param_end), when the next
+    call opens right behind that; -1: no such end. `at`: [position, scan], kept by a caller whose `text` only grows,
+    so that what was read is not read again."""
+    at = at if at is not None else [0, [0, -1]]
+    if not at[0]:
+        if not text.lstrip().startswith(FUNC_START) or ">" not in text:
+            return -1
+        at[0] = text.index(">") + 1
+    while True:
+        rest = text[at[0]:].lstrip()
+        if rest.startswith(FUNC_END):
+            return len(text) - len(rest) + len(FUNC_END) if rest[len(FUNC_END):].lstrip().startswith(opener) else -1
+        gt = rest.find(">")
+        if gt < 0 or not rest.startswith(PARAM_START):
+            return -1
+        end = _param_end_info(rest[gt + 1:], name=rest[len(PARAM_START):gt].strip(), close=close, opener=opener,
+                              scan=at[1])[0]
+        if end < 0:
+            return -1
+        at[:] = len(text) - len(rest) + gt + 1 + end + len(PARAM_END), [0, -1]
+
+
 def tool_choice_of(tool_choice) -> tuple[str, str | None]:
     """A client's `tool_choice` in any API's shape -> ("auto" | "none" | "required" | "named", name).
     OpenAI: "auto" / "none" / "required", {"type": "function", "function": {"name": N}} or the flat
