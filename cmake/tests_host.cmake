@@ -134,6 +134,8 @@ if(Python3_Interpreter_FOUND)
   basalt_cpu_test(NAME pdl_scan_test
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_tools_fixes.py
                           TestPdlScanFile TestPdlRoots TestPdlPlainPath)
+  basalt_cpu_test(NAME device_code_check_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_check_device_code.py)
   basalt_cpu_test(NAME spill_check_test
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_check_spills.py)
 endif()
