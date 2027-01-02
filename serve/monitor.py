@@ -6,7 +6,6 @@ are one call each, so a server update touches at most those few lines. The page 
 """
 from __future__ import annotations
 
-import copy
 import json
 import threading
 import time
@@ -218,7 +217,6 @@ class Monitor:
         self.records = deque(maxlen=RECORDS)
         self.trace = threading.local()                  # .record: this request's record (thread per connection)
         self.lock = svc.status_lock
-        self.offered = ([], [])                         # the last request's tools and their list: a chat resends them
 
     # ------------------------------------------------------------------ lifecycle
     def begin(self, path: str, req: dict):
@@ -228,9 +226,6 @@ class Monitor:
             view = _clip_for_dump(req, [CHARS + 1], set())
         except ValueError:
             text, cut = _truncate(repr(req))
-        tools, offered = self.offered
-        if req.get("tools") != tools:
-            self.offered = (copy.deepcopy(req.get("tools")), offered := _offered(req.get("tools")))
         fmt = req.get("response_format")
         record = {"id": uuid.uuid4().hex[:12], "path": path, "model": req.get("model") or self.svc.model,
                   "started_at": time.time(), "finished_at": None, "state": "queued",
@@ -240,7 +235,7 @@ class Monitor:
                   "output": "", "output_truncated": False,
                   "reasoning": "", "reasoning_truncated": False,
                   "response": "", "response_truncated": False,
-                  "tools": offered,
+                  "tools": _offered(req.get("tools")),
                   "tool_calls": [], "tool_calls_truncated": False, "_slots": {},
                   "error": None, "http_status": None, "usage": {}, "timings": {},
                   "wallclock_s": None, "first_token_s": None,

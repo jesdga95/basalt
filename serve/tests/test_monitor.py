@@ -180,6 +180,15 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual((rec["tool_calls"][0]["id"], rec["tool_calls"][0]["name"]), ("t1", "f"))
         self.assertEqual(json.loads(rec["tool_calls"][0]["arguments"]), {"a": 1})
 
+    def test_a_deep_tool_schema_is_not_copied(self):
+        schema = {}
+        for _ in range(525):
+            schema = {"properties": {"nested": schema}}
+        mon = _monitor()
+        rec = mon.begin("/v1/chat/completions", {"messages": ["x" * CHARS], "tools": [{"name": "a", "parameters": schema}]})
+        mon.finish()
+        self.assertEqual((rec["tools"][0]["name"], rec["input_truncated"]), ("a", True))
+
     def test_offered_tools_are_recorded_with_their_parameters(self):
         mon = _monitor()
         schema = {"type": "object", "required": ["city"], "properties": {
@@ -680,12 +689,6 @@ class MonitorTest(unittest.TestCase):
         ring["self"] = ring
         looped = mon.begin("/v1/chat/completions", {"model": "test-model", "extra": ring})
         self.assertIn("OrderedDict", mon.detail(looped)["input"])
-        mon.finish()
-        tools = [{"type": "function", "function": {"name": "a"}}]
-        mon.begin("/v1/chat/completions", {"model": "test-model", "tools": tools})
-        mon.finish()
-        tools.clear()                                           # the kept list is a copy of the caller's
-        self.assertFalse(mon.detail(mon.begin("/v1/chat/completions", {"model": "test-model", "tools": []}))["tools"])
         mon.finish()
         unread = mon.begin("/v1/chat/completions", {"model": "test-model", "n": 1})
         mon.finish()                                            # no reader: written at the end, and the copy let go
