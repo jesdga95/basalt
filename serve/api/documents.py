@@ -745,6 +745,7 @@ def _docx(root, notes: dict, counted: bool = True) -> str:
         number = f" {marks[mark.tag]}" if counted and not typed and kind != "comment" else ""
         return f" [{kind}{f' by {author}' if author else number}: {text}]" if text else ""
 
+    runs = (f"{_W}r", f"{_M}r")
     texts = (f"{_W}t", f"{_M}t")                                            # built once: words() runs for every element
     symbols = root is not None and used(name for font in root.iter(f"{_W}rFonts") for name in font.attrib.values())
 
@@ -753,7 +754,7 @@ def _docx(root, notes: dict, counted: bool = True) -> str:
         return "".join(out)
 
     def words(node, out: list[str]) -> None:
-        low, high = word_fonts(node) if symbols and node.tag == f"{_W}r" else (None, None)
+        low, high = word_fonts(node) if symbols and node.tag in runs else (None, None)
         for child in node:
             if child.tag in texts:
                 out.append(signs(child.text or "", low, high, high) if low or high else child.text or "")
@@ -788,7 +789,7 @@ def _docx(root, notes: dict, counted: bool = True) -> str:
                 rows = [[" ".join(lines(cell, True)).strip() for cell in inside(row, f"{_W}tc")] for row in inside(child, f"{_W}tr")]
                 found += ["; ".join(" ".join(row) for row in rows)] if in_cell else [" | ".join(row) for row in rows]
             elif child.tag in (f"{_M}oMathPara", f"{_M}oMath"):      # an equation between the paragraphs
-                if text := read([child]):                # a deleted one leaves no line
+                if text := (equation(child, read) or read(child)).strip("\n"):      # a deleted one leaves no line
                     found.append(text)
             elif child.tag in around:
                 found += lines(child, in_cell)

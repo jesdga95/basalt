@@ -129,8 +129,24 @@ class WordEquations(unittest.TestCase):
         self.assertEqual(self.read(f"<w:p><m:oMathPara>{lines}</m:oMathPara></w:p>"), "a=1\nb=2\nc=3")
         between = f"<w:p>{words('first')}</w:p><m:oMathPara>{lines}</m:oMathPara><w:p>{words('last')}</w:p>"
         self.assertEqual(self.read(between), "first\na=1\nb=2\nc=3\nlast")
-        deleted = f"<m:oMathPara><m:oMath><w:del>{r('a')}</w:del></m:oMath></m:oMathPara>"
-        self.assertEqual(self.read(f"<w:p>{words('first')}</w:p>{deleted}<w:p>{words('last')}</w:p>"), "first\nlast")
+        for left in ("", "<w:r><w:br/></w:r>"):
+            deleted = f"<m:oMathPara><m:oMath><w:del>{r('a')}</w:del></m:oMath>{left}</m:oMathPara>"
+            self.assertEqual(self.read(f"<w:p>{words('first')}</w:p>{deleted}<w:p>{words('last')}</w:p>"), "first\nlast")
+
+    def test_an_equation_is_read_beside_a_symbol_font(self):
+        half = f"<m:oMath>{form('f', num='x', den='2')}</m:oMath>"
+        shown = f"<m:oMathPara>{half}</m:oMathPara>"
+        for font, sign in {"Calibri": "a", "Symbol": "α", "Wingdings": "♋"}.items():
+            run = f'<w:r><w:rPr><w:rFonts w:ascii="{font}"/></w:rPr><w:t>a</w:t></w:r>'
+            plain = f"<m:oMath>{run.replace('w:r>', 'm:r>').replace('w:t>', 'm:t>').replace('<w:rPr>', '<m:rPr><m:nor/></m:rPr><w:rPr>')}</m:oMath>"
+            for place, body, text in (("in the line", f"<w:p>{run}{half}</w:p>", f"{sign}\\frac{{x}}{{2}}"),
+                                      ("on its own line", f"<w:p>{run}</w:p><w:p>{shown}</w:p>", f"{sign}\n\\frac{{x}}{{2}}"),
+                                      ("after words", f"<w:p>{run}{shown}</w:p>", f"{sign}\\frac{{x}}{{2}}"),
+                                      ("between paragraphs", f"<w:p>{run}</w:p>{shown}", f"{sign}\n\\frac{{x}}{{2}}"),
+                                      ("with the sign inside", f"<w:p><m:oMathPara><m:oMath>{run}{r('=x')}</m:oMath></m:oMathPara></w:p>", f"{sign}=x"),
+                                      ("as plain text of an equation", f"<w:p>{plain}</w:p>", sign)):
+                with self.subTest(font=font, place=place):
+                    self.assertEqual(self.read(body), text)
 
     def test_the_number_of_an_exercise_comes_before_its_equation(self):
         numbered = '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>'

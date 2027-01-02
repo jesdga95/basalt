@@ -65,7 +65,7 @@ def written(node, read: Callable) -> str | None:
             signs = f"\\mathbf{{{signs}}}" if bold else signs
             return before + (f"\\{alphabet}{{{signs}}}" if alphabet else signs) + after
         case "oMathPara":                                          # each of its equations has a line of its own
-            return "\n".join(filter(None, (read([child]).strip("\n") for child in node)))
+            return "\n".join(filter(None, (read(child).strip("\n") for child in node if child.tag not in _GONE)))
         case "f":
             bar = _setting(node, "type", "bar") != "noBar"
             return f"\\frac{{{part('num')}}}{{{part('den')}}}" if bar else f"{{{part('num')} \\atop {part('den')}}}"
