@@ -1,5 +1,10 @@
 // src/models/qwen4exp/kernels/kv_stream.cu - see include/basalt/models/qwen4exp/kernels/kv_stream.hpp.
+// One translation unit on purpose (includes kv_stream_shared.cuh): keeps private & shared KV streaming in one CUDA
+// module so lazy module load never falls inside a decode window, and reuses disk_ring_wait/disk_copy_staging directly.
+#include "basalt/models/qwen4exp/kernels/kv_stream_shared.hpp"
 #include "kv_stream_resolve.cuh"
+
+#include <atomic>
 
 namespace basalt::kernels {
 namespace {
@@ -17,14 +22,8 @@ __global__ void __launch_bounds__(RT) resolve_kernel(KvStreamMap m, const int32_
 // per thread.
 __device__ void copy_misses(const KvStreamMap& m, const Runs& r, int blk, int nblk) {
     const int need = m.ctl[2];
-    for (int k = blk; k < need; k += nblk) {
-        const long long b = m.miss_block[k], sl = m.miss_slot[k];
-        for (int a = 0; a < r.n; ++a) {
-            const uint4* src = reinterpret_cast<const uint4*>(r.src[a] + b * r.len[a]);
-            uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
-            for (int i = threadIdx.x; i < r.len[a] / 16; i += blockDim.x) dst[i] = src[i];
-        }
-    }
+    for (int k = blk; k < need; k += nblk)
+        copy_runs_unrolled(r, m.miss_block[k], m.miss_slot[k]);
 }
 
 __global__ void copy_kernel(KvStreamMap m, Runs r) {
@@ -56,11 +55,7 @@ __global__ void copy_seg_kernel(QsaSegTable t, QsaShapes s) {
     if (sg.slot < 0 || sg.len <= 0) return;
     const QsaSegSlot& sl = t.slots[sg.slot];
     if (sl.map.ctl == nullptr) return;
-    const Runs r = sl.k_pool != nullptr ? runs_fp16(sl.pools(), sl.host, s)
-                   : sl.k_q80 != nullptr ? runs_k8v5(sl.pools(), sl.host, s)
-                   : sl.k_q4 != nullptr ? runs_q4(sl.pools(), sl.host, s)
-                                        : runs_int8(sl.pools(), sl.host, s);
-    copy_misses(sl.map, r, blockIdx.x, gridDim.x);
+    copy_misses(sl.map, runs_from_slot(sl, s), blockIdx.x, gridDim.x);
 }
 
 __global__ void reset_kernel(KvStreamMap m) {
@@ -444,17 +439,7 @@ bool kv_stage_selected(const QsaAttnPools& stage, const KvHostPools& host, int f
     return true;
 }
 
-KvStreamCounters kv_stream_counters(const KvStreamMap& m) {
-    int32_t c[kKvCtlInts] = {};
-    KvStreamCounters r;
-    if (m.ctl == nullptr || basalt::core::device_copy(c, m.ctl, sizeof(c), cudaMemcpyDeviceToHost) != cudaSuccess) return r;
-    const unsigned long long* u = reinterpret_cast<const unsigned long long*>(c + 4);
-    r.misses = u[0];
-    r.lookups = u[1];
-    r.calls = u[2];
-    r.overflow = c[3] != 0;
-    return r;
-}
+KvStreamCounters kv_stream_counters(const KvStreamMap& m) { return read_kv_counters(m.ctl); }
 
 namespace {
 
@@ -504,183 +489,35 @@ __device__ __forceinline__ void q4_packed_to_stage(const QsaAttnPools& stage, in
                d.half_code_bytes, (int) threadIdx.x, (int) blockDim.x);
 }
 
-__device__ void disk_prepare_part(const KvStreamMap& m, const KvDiskDev& d, int layer) {
-    __shared__ int s_placed, s_overflow, s_disk_n, s_ring_n, s_invalid, s_already_failed;
-    __shared__ int64_t s_flushed;
-    if (threadIdx.x == 0) {
-        s_placed = m.ctl[2];
-        s_overflow = m.ctl[3];
-    }
-    __syncthreads();
-
-    if (s_placed == 0 && s_overflow == 0) {
-        if (threadIdx.x == 0) {
-            d.dev_ctl->active_seq = 0;
-            d.dev_ctl->ring_count = 0;
-            d.dev_ctl->miss_count = 0;
-            d.dev_ctl->prep_failed = 0;
-            d.dev_ctl->wait_failed = 0;
-        }
-        return;
-    }
-
-    if (threadIdx.x == 0) {
-        s_already_failed = d.doorbell->failed != 0 ? 1 : 0;
-        s_flushed = d.flushed_blocks != nullptr ? *d.flushed_blocks : 0;
-        s_disk_n = 0;
-        s_ring_n = 0;
-        s_invalid = 0;
-    }
-    __syncthreads();
-
-    if (s_already_failed != 0) {
-        if (threadIdx.x == 0) {
-            d.dev_ctl->active_seq = 0;
-            d.dev_ctl->ring_count = 0;
-            d.dev_ctl->miss_count = 0;
-            d.dev_ctl->prep_failed = 1;
-            d.dev_ctl->wait_failed = 0;
-        }
-        return;
-    }
-
-    if (s_overflow != 0 || s_placed < 0 || s_placed > d.staging_blocks) {
-        if (threadIdx.x == 0) {
-            d.doorbell->active_seq = 0;
-            d.doorbell->miss_count = 0;
-            d.doorbell->failed = 1;
-            __threadfence_system();
-            d.dev_ctl->active_seq = 0;
-            d.dev_ctl->ring_count = 0;
-            d.dev_ctl->miss_count = 0;
-            d.dev_ctl->prep_failed = 1;
-            d.dev_ctl->wait_failed = 0;
-        }
-        return;
-    }
-
-    for (int i = (int) threadIdx.x; i < s_placed; i += (int) blockDim.x) {
-        const int32_t blk = m.miss_block[i];
-        const int32_t slot = m.miss_slot[i];
-        if (blk < 0 || blk >= d.max_blocks || slot < 0) {
-            atomicExch(&s_invalid, 1);
-            continue;
-        }
-        if ((int64_t) blk < s_flushed) {
-            const int idx = atomicAdd(&s_disk_n, 1);
-            d.miss_blocks[idx] = blk;
-            d.miss_slots[idx] = slot;
-        } else {
-            const int idx = atomicAdd(&s_ring_n, 1);
-            d.ring_blocks[idx] = blk;
-            d.ring_slots[idx] = slot;
-        }
-    }
-    __syncthreads();
-
-    if (threadIdx.x == 0) {
-        if (s_invalid != 0) {
-            d.doorbell->active_seq = 0;
-            d.doorbell->miss_count = 0;
-            d.doorbell->failed = 1;
-            __threadfence_system();
-            d.dev_ctl->active_seq = 0;
-            d.dev_ctl->ring_count = 0;
-            d.dev_ctl->miss_count = 0;
-            d.dev_ctl->prep_failed = 1;
-            d.dev_ctl->wait_failed = 0;
-            return;
-        }
-        uint64_t active_seq = 0;
-        if (s_disk_n > 0) {
-            const uint64_t seq = d.doorbell->gpu_seq + 1;
-            d.doorbell->gpu_seq = seq;
-            d.doorbell->active_seq = seq;
-            d.doorbell->layer = (uint32_t) layer;
-            d.doorbell->miss_count = (uint32_t) s_disk_n;
-            __threadfence_system();
-            d.doorbell->req_seq = seq;
-            __threadfence_system();
-            active_seq = seq;
-        }
-        d.dev_ctl->active_seq = active_seq;
-        d.dev_ctl->ring_count = s_ring_n;
-        d.dev_ctl->miss_count = s_disk_n;
-        d.dev_ctl->prep_failed = 0;
-        d.dev_ctl->wait_failed = 0;
-    }
+__device__ __forceinline__ void disk_ring_copy_one(const QsaAttnPools& slots, const KvHostPools& host, int64_t blk,
+                                                   int64_t dslot, const KvDiskDev& d) {
+    const int64_t rblk = host.ring_blocks > 0 ? (blk % host.ring_blocks) : blk;
+    if (d.fmt == kKvF16) { kv_disk_fp16::ring_copy(slots, host, rblk, dslot, d); return; }
+    if (d.fmt == kKvQ4) { q4_ring_copy(slots, host, rblk, dslot, d); return; }
+    const int half_scale_elems = d.half_scale_bytes / (int) sizeof(uint16_t);
+    copy_vec16(const_cast<int8_t*>(slots.k_q) + dslot * d.half_code_bytes,
+               host.k_q + rblk * d.half_code_bytes, d.half_code_bytes, (int) threadIdx.x, (int) blockDim.x);
+    copy_vec16(const_cast<int8_t*>(slots.v_q) + dslot * d.half_code_bytes,
+               host.v_q + rblk * d.half_code_bytes, d.half_code_bytes, (int) threadIdx.x, (int) blockDim.x);
+    copy_vec16(const_cast<uint16_t*>(slots.k_scale) + dslot * half_scale_elems,
+               host.k_scale + rblk * half_scale_elems, d.half_scale_bytes, (int) threadIdx.x, (int) blockDim.x);
+    copy_vec16(const_cast<uint16_t*>(slots.v_scale) + dslot * half_scale_elems,
+               host.v_scale + rblk * half_scale_elems, d.half_scale_bytes, (int) threadIdx.x, (int) blockDim.x);
 }
 
-__global__ void __launch_bounds__(RT) resolve_disk_kernel(KvStreamMap m, KvDiskDev d, int layer,
-                                                          const int32_t* __restrict__ ids,
-                                                          const int32_t* __restrict__ steps, int cap, int page_size) {
-    pdl_launch_dependents();
-    pdl_wait();
-    if (!resolve_part(m, ids + (long long) blockIdx.y * cap, steps + (long long) blockIdx.y * kStepCount, 1, cap,
-                      page_size, (int) blockIdx.x, (int) gridDim.x, (int) (gridDim.x * gridDim.y)))
-        return;
-    __syncthreads();
-    disk_prepare_part(m, d, layer);
-}
-
-__global__ void disk_ring_wait_kernel(QsaAttnPools slots, KvHostPools host, KvDiskDev d, unsigned long long* abort_word,
-                                      unsigned long long timeout_ns) {
-    pdl_launch_dependents();
-    pdl_wait();
-    // Read only immutable prepare fields; wait failures are written to wait_failed for disk_copy_staging_kernel.
-    const int prep_failed = d.dev_ctl->prep_failed;
-    const int n_ring = (prep_failed == 0) ? d.dev_ctl->ring_count : 0;
-    if (n_ring > 0) {
-        const int half_scale_elems = d.half_scale_bytes / (int) sizeof(uint16_t);
-        for (int idx = (int) blockIdx.x; idx < n_ring; idx += (int) gridDim.x) {
-            const int64_t blk = (int64_t) d.ring_blocks[idx];
-            const int64_t rblk = host.ring_blocks > 0 ? (blk % host.ring_blocks) : blk;
-            const int64_t dslot = (int64_t) d.ring_slots[idx];
-            if (d.fmt == kKvF16) { kv_disk_fp16::ring_copy(slots, host, rblk, dslot, d); continue; }
-            if (d.fmt == kKvQ4) { q4_ring_copy(slots, host, rblk, dslot, d); continue; }
-            copy_vec16(const_cast<int8_t*>(slots.k_q) + dslot * d.half_code_bytes,
-                       host.k_q + rblk * d.half_code_bytes, d.half_code_bytes, (int) threadIdx.x, (int) blockDim.x);
-            copy_vec16(const_cast<int8_t*>(slots.v_q) + dslot * d.half_code_bytes,
-                       host.v_q + rblk * d.half_code_bytes, d.half_code_bytes, (int) threadIdx.x, (int) blockDim.x);
-            copy_vec16(const_cast<uint16_t*>(slots.k_scale) + dslot * half_scale_elems,
-                       host.k_scale + rblk * half_scale_elems, d.half_scale_bytes, (int) threadIdx.x,
-                       (int) blockDim.x);
-            copy_vec16(const_cast<uint16_t*>(slots.v_scale) + dslot * half_scale_elems,
-                       host.v_scale + rblk * half_scale_elems, d.half_scale_bytes, (int) threadIdx.x,
-                       (int) blockDim.x);
-        }
-        __syncthreads();
-    }
-
+__device__ void disk_wait_doorbell(const KvDiskDev& d, unsigned long long* abort_word, unsigned long long timeout_ns) {
     if (blockIdx.x != 0 || threadIdx.x != 0) return;
-    if (prep_failed != 0) {
-        if (abort_word != nullptr) {
-            *abort_word = wait_abort_code_of(kWaitHostRelease, 1, __LINE__, 0);
-            __threadfence_system();
-        }
-        return;
-    }
+    auto abort_host = [&](uint32_t code) {
+        if (abort_word != nullptr) { *abort_word = wait_abort_code_of(kWaitHostRelease, code, __LINE__, 0); __threadfence_system(); }
+    };
+    // Only the waiter needs this immutable flag again. Keeping it live across the ring copies spills on SM121.
+    if (d.dev_ctl->prep_failed != 0) { abort_host(1); return; }
     const uint64_t target = d.dev_ctl->active_seq;
     if (target == 0) return;
-
-    if (d.doorbell->failed != 0) {
-        d.dev_ctl->wait_failed = 1;
-        if (abort_word != nullptr) {
-            *abort_word = wait_abort_code_of(kWaitHostRelease, 1, __LINE__, 0);
-            __threadfence_system();
-        }
-        return;
-    }
+    if (d.doorbell->failed != 0) { d.dev_ctl->wait_failed = 1; abort_host(1); return; }
     const unsigned long long t0 = disk_gtimer_ns();
     while (d.doorbell->done_seq < target) {
-        if (d.doorbell->failed != 0) {
-            d.dev_ctl->wait_failed = 1;
-            if (abort_word != nullptr) {
-                *abort_word = wait_abort_code_of(kWaitHostRelease, 1, __LINE__, 0);
-                __threadfence_system();
-            }
-            return;
-        }
+        if (d.doorbell->failed != 0) { d.dev_ctl->wait_failed = 1; abort_host(1); return; }
         const unsigned long long elapsed = disk_gtimer_ns() - t0;
         if (elapsed >= kWaitPollNs &&
             wait_give_up(abort_word, elapsed, timeout_ns, wait_abort_code_of(kWaitHostRelease, 0, __LINE__, 0))) {
@@ -692,18 +529,10 @@ __global__ void disk_ring_wait_kernel(QsaAttnPools slots, KvHostPools host, KvDi
         __nanosleep(1000);
     }
     __threadfence_system();
-    if (d.doorbell->failed != 0) {
-        d.dev_ctl->wait_failed = 1;
-        if (abort_word != nullptr) {
-            *abort_word = wait_abort_code_of(kWaitHostRelease, 2, __LINE__, 0);
-            __threadfence_system();
-        }
-    }
+    if (d.doorbell->failed != 0) { d.dev_ctl->wait_failed = 1; abort_host(2); }
 }
 
-__global__ void disk_copy_staging_kernel(QsaAttnPools slots, KvDiskDev d) {
-    pdl_launch_dependents();
-    pdl_wait();
+__device__ __forceinline__ void disk_copy_staging_all(const QsaAttnPools& slots, const KvDiskDev& d) {
     const KvDiskDevCtl ctl = *d.dev_ctl;
     const int n_disk = (ctl.prep_failed == 0 && ctl.wait_failed == 0) ? ctl.miss_count : 0;
     if (n_disk <= 0) return;
@@ -723,6 +552,117 @@ __global__ void disk_copy_staging_kernel(QsaAttnPools slots, KvDiskDev d) {
         copy_vec16(const_cast<uint16_t*>(slots.v_scale) + dslot * half_scale_elems, src_scales + half_scale_elems,
                    d.half_scale_bytes, (int) threadIdx.x, (int) blockDim.x);
     }
+}
+
+template <bool MULTI_OWNER, typename Map>
+__device__ void disk_prepare_common(const Map& m, const KvDiskDev& d, int layer_arg) {
+    __shared__ int s_placed, s_overflow, s_disk_n, s_ring_n, s_invalid, s_already_failed;
+    __shared__ int64_t s_flushed_solo;
+    if (threadIdx.x == 0) { s_placed = m.ctl[2]; s_overflow = m.ctl[3]; }
+    __syncthreads();
+
+    auto set_ctl = [&](uint64_t seq, int ring_n, int miss_n, int prep_fail) {
+        d.dev_ctl->active_seq = seq;
+        d.dev_ctl->ring_count = ring_n;
+        d.dev_ctl->miss_count = miss_n;
+        d.dev_ctl->prep_failed = prep_fail;
+        d.dev_ctl->wait_failed = 0;
+    };
+    auto fail_doorbell = [&]() {
+        d.doorbell->active_seq = 0;
+        d.doorbell->miss_count = 0;
+        d.doorbell->failed = 1;
+        __threadfence_system();
+        set_ctl(0, 0, 0, 1);
+    };
+
+    if (s_placed == 0 && s_overflow == 0) { if (threadIdx.x == 0) set_ctl(0, 0, 0, 0); return; }
+    if (threadIdx.x == 0) {
+        s_already_failed = d.doorbell->failed != 0 ? 1 : 0;
+        s_flushed_solo = (!MULTI_OWNER && d.flushed_blocks != nullptr) ? *d.flushed_blocks : 0;
+        s_disk_n = 0; s_ring_n = 0; s_invalid = 0;
+    }
+    __syncthreads();
+    if (s_already_failed != 0) { if (threadIdx.x == 0) set_ctl(0, 0, 0, 1); return; }
+    if (s_overflow != 0 || s_placed < 0 || s_placed > d.staging_blocks ||
+        (MULTI_OWNER && (d.miss_owners == nullptr || d.ring_owners == nullptr || d.flushed_blocks == nullptr ||
+                         d.n_qsa_layers <= 0))) {
+        if (threadIdx.x == 0) fail_doorbell();
+        return;
+    }
+
+    for (int i = (int) threadIdx.x; i < s_placed; i += (int) blockDim.x) {
+        const int32_t blk = m.miss_block[i], slot = m.miss_slot[i];
+        int32_t owner = 0;
+        if constexpr (MULTI_OWNER) {
+            owner = m.miss_owner[i];
+            if (owner < 0 || owner >= m.n_owners) { atomicExch(&s_invalid, 1); continue; }
+        }
+        if (blk < 0 || blk >= d.max_blocks || slot < 0) { atomicExch(&s_invalid, 1); continue; }
+        const int64_t flushed = MULTI_OWNER
+            ? d.flushed_blocks[(int64_t) owner * (int64_t) d.n_qsa_layers + layer_arg]
+            : s_flushed_solo;
+        if ((int64_t) blk < flushed) {
+            const int idx = atomicAdd(&s_disk_n, 1);
+            if constexpr (MULTI_OWNER) d.miss_owners[idx] = owner;
+            d.miss_blocks[idx] = blk; d.miss_slots[idx] = slot;
+        } else {
+            const int idx = atomicAdd(&s_ring_n, 1);
+            if constexpr (MULTI_OWNER) d.ring_owners[idx] = owner;
+            d.ring_blocks[idx] = blk; d.ring_slots[idx] = slot;
+        }
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        if (s_invalid != 0) { fail_doorbell(); return; }
+        uint64_t active_seq = 0;
+        if (s_disk_n > 0) {
+            const uint64_t seq = d.doorbell->gpu_seq + 1;
+            d.doorbell->gpu_seq = seq;
+            d.doorbell->active_seq = seq;
+            d.doorbell->layer = (uint32_t) layer_arg;
+            d.doorbell->miss_count = (uint32_t) s_disk_n;
+            d.doorbell->multi_owner = MULTI_OWNER ? 1u : 0u;
+            __threadfence_system();
+            d.doorbell->req_seq = seq;
+            __threadfence_system();
+            active_seq = seq;
+        }
+        set_ctl(active_seq, s_ring_n, s_disk_n, 0);
+    }
+}
+
+__global__ void __launch_bounds__(RT) resolve_disk_kernel(KvStreamMap m, KvDiskDev d, int layer,
+                                                          const int32_t* __restrict__ ids,
+                                                          const int32_t* __restrict__ steps, int cap, int page_size) {
+    pdl_launch_dependents();
+    pdl_wait();
+    if (!resolve_part(m, ids + (long long) blockIdx.y * cap, steps + (long long) blockIdx.y * kStepCount, 1, cap,
+                      page_size, (int) blockIdx.x, (int) gridDim.x, (int) (gridDim.x * gridDim.y)))
+        return;
+    __syncthreads();
+    disk_prepare_common<false>(m, d, layer);
+}
+
+__global__ void __launch_bounds__(128) disk_ring_wait_kernel(QsaAttnPools slots, KvHostPools host, KvDiskDev d,
+                                                             unsigned long long* abort_word,
+                                                             unsigned long long timeout_ns) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const int n_ring = d.dev_ctl->prep_failed == 0 ? d.dev_ctl->ring_count : 0;
+    if (n_ring > 0) {
+        for (int idx = (int) blockIdx.x; idx < n_ring; idx += (int) gridDim.x)
+            disk_ring_copy_one(slots, host, (int64_t) d.ring_blocks[idx], (int64_t) d.ring_slots[idx], d);
+        __syncthreads();
+    }
+    disk_wait_doorbell(d, abort_word, timeout_ns);
+}
+
+__global__ void __launch_bounds__(128) disk_copy_staging_kernel(QsaAttnPools slots, KvDiskDev d) {
+    pdl_launch_dependents();
+    pdl_wait();
+    disk_copy_staging_all(slots, d);
 }
 
 __global__ void disk_pack_stage_kernel(QsaAttnPools stage, int64_t stage_off, int64_t count, KvDiskDev d) {
@@ -831,3 +771,5 @@ bool kv_disk_select_blocks(const QsaAttnPools& stage, const QsaAttnPools& reside
 }
 
 }  // namespace basalt::kernels
+
+#include "kv_stream_shared.cuh"

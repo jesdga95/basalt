@@ -130,7 +130,9 @@ doesn't tell you how well the LoRA transfers. Compare answers on held-out prompt
 | DeepSeek 4.1 | The attention's latent, query and output projections, the shared expert, the routed experts' down projection, the Engram projection |
 | Hy4-flash, Hy4.1-flash | The attention projections with their gate, the dense MLP, the shared expert, the routed experts' two latent projections, the Engram projection |
 
-A control vector changes the residual stream, on every one of them. One with several directions a layer takes `mode` `project`,
+A control vector changes the residual stream, on every one of them. On DeepSeek 4.1, a `direction.<layer>` tensor may be either
+one hidden width (`5120`, applied to each Hyper-Connection stream independently) or four concatenated streams (`20480`, projected or
+added across all four streams jointly). One with several directions a layer takes `mode` `project`,
 and they must stand at right angles to each other. The start checks this within one file. Two files in one `adapter` list are not
 checked against each other. Their projections are added up, so directions that overlap are subtracted too much; the same direction
 twice at scale 1 is reversed, not removed.

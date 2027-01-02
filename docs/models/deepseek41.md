@@ -31,6 +31,12 @@ python3 tools/convert/convert.py --gguf DeepSeek-V4.1-Flash-1017-UD-Q2_K_XL-0000
     --out DeepSeek-V4.1-Flash-1017-UD-Q2_K_XL.basalt
 ```
 
+When building with `--gguf`, use `--dspark DRAFTER.gguf` to add a standalone `dflash` drafter or `--sections-from BASE.basalt`
+to reuse the base pack's drafter. Match the drafter to the target release. The converter checks the drafter's tensor
+layout and payload bounds, matches its token IDs when it carries a token table, and requires any mask token and ordered
+target layers declared by the target to agree with the drafter. Attaching a drafter with `--into` checks the same
+fields against the destination pack. BF16 and MXFP8 projections are supported, including `fc.weight`.
+
 An NVFP4 pack, `DeepSeek-V4.1-Flash-1017-NVFP4` (about 428 GB, made from NVIDIA's NVFP4 checkpoint), loads too: NVFP4
 routed experts, the FP8 projections as Q8_0, the MXFP4 Engram table (a UD set's Engram may be IQ4_NL, Q2_0, Q4_K,
 Q5_K, Q6_K, MXFP4 or MXFP8). It is meant for
