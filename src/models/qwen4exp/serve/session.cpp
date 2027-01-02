@@ -121,7 +121,7 @@ int Session::max_window() const {
 }
 
 bool Session::skip_draft_for_series(int rows) const {
-    return rows > max_window() && rows == max_lookup_window();
+    return rows > max_window() && (rows == max_lookup_window() || (e_.df_on && rows == e_.ver.series_rows()));
 }
 
 int Session::max_lookup_window() const {

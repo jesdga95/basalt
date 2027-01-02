@@ -1,0 +1,39 @@
+{
+  "submitter": "reval",
+  "date": "2026-12-26",
+  "commit": "14a54d7236",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5080",
+      "vram_gib": 16,
+      "power_w": 450,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 37.9,
+      "sm_mhz": 3082,
+      "mem_mhz": 17051
+    }
+  ],
+  "ram_gib": 62,
+  "cpu": "AMD Ryzen 7 9800X3D, 8 cores",
+  "ram_gbps": 63.3,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 14132.2,
+  "prefill_64k_tps": 19438.9,
+  "decode_tps": 685.4,
+  "decode_conv_tps": 399.5,
+  "decode_struct_tps": 943.5,
+  "decode_prose_tps": 323.6,
+  "accept_conv_pct": 57.7,
+  "accept_struct_pct": 92.5,
+  "accept_prose_pct": 50.8,
+  "draft_len_conv": 2.9,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 1.9,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "Swift-Qwen4-35B-A3B-Heretic by johnlockejrr; 4x16GB 6000 MHz 30-36-36-76"
+}

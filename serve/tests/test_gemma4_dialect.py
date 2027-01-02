@@ -435,6 +435,16 @@ class Parse(unittest.TestCase):
         self.assertEqual(got[-1], ("call", "f", {"x": [item]}))
         self.assertEqual(decode.call_count, 1)
 
+    def test_a_long_quoted_string_in_a_list_is_read_once(self):
+        item = 'if (a < b) { s = "<|"; } \\ 😀, ]\n' * 50
+        text = call("f", "x:[{" + f"old:{QUOTE}{item}{QUOTE},new:{QUOTE}{QUOTE}" + "}," + f'{QUOTE}<|{QUOTE},"a",{QUOTE}b{QUOTE}]')
+        want = ("call", "f", {"x": [{"old": item, "new": ""}, "<|", "a", "b"]})
+        for size in (1, 2, 3, 4, 5, 7, len(text)):
+            with self.subTest(size=size), mock.patch("serve.models.gemma4._scalar", wraps=gemma4._scalar) as scalar:
+                got = merged(parse(text, size, tools=[{"name": "f", "parameters": {}}]))
+                self.assertEqual(got[-1], want)
+                self.assertLess(scalar.call_count, 40)
+
     def test_truncated_and_aborted_long_string_tool_argument(self):
         # Truncated mid-string (and mid-QUOTE): the call stays open where the string was cut.
         payload = "chunk-" * 400

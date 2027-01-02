@@ -386,13 +386,14 @@ int iq_rows_cases(bool vnni, bool bmi2, bool avx512, int& bad, int& compared, st
                 std::vector<std::vector<float>> out(nt, std::vector<float>(kRows, kGuard));
                 float* op[MAXT];
                 for (int t = 0; t < nt; ++t) op[t] = out[(size_t) t].data();
-                const int rungs = (vnni ? 2 : 1) + (bmi2 ? 1 : 0);
-                for (int v = 0; v < rungs; ++v) {
-                    const bool use_vnni = vnni && v == 1;
-                    auto fn = v == 0 ? cpu::iq_exact_256_rows_base : use_vnni ? cpu::iq_exact_256_rows_vnni
-                                                                              : cpu::iq_exact_256_rows_bmi2;
+                struct ExactRung { const char* tag; decltype(&cpu::iq_exact_256_rows_base) fn; };
+                std::vector<ExactRung> rungs = {{"base", cpu::iq_exact_256_rows_base}};
+                if (vnni) rungs.push_back({"vnni", cpu::iq_exact_256_rows_vnni});
+                if (vnni && cpu::cpu_avxvnni_int8_ok()) rungs.push_back({"vnni_i8", cpu::iq_exact_256_rows_vnni_int8});
+                if (bmi2) rungs.push_back({"bmi2", cpu::iq_exact_256_rows_bmi2});
+                for (const auto& rung : rungs) {
                     for (int t = 0; t < nt; ++t) std::fill(out[(size_t) t].begin(), out[(size_t) t].end(), kGuard);
-                    fn(type, blob.data() + f.down_off, f.d_row, kCols, hp, nt, op, r0, r1);
+                    rung.fn(type, blob.data() + f.down_off, f.d_row, kCols, hp, nt, op, r0, r1);
                     for (int t = 0; t < nt; ++t)
                         for (int r = 0; r < kRows; ++r) {
                             const float want = (r >= r0 && r < r1) ? ref[(size_t) t][(size_t) r] : kGuard;
@@ -465,15 +466,16 @@ int iq_rows_cases(bool vnni, bool bmi2, bool avx512, int& bad, int& compared, st
                     std::vector<std::vector<float>> out(kMaxNt, std::vector<float>(kRows, kGuard));
                     float* op[kMaxNt];
                     for (int t = 0; t < kMaxNt; ++t) op[t] = out[(size_t) t].data();
-                    const int rungs = (vnni ? 2 : 1) + (bmi2 ? 1 : 0);
-                    for (int v = 0; v < rungs; ++v) {
-                        const bool use_vnni = vnni && v == 1;
-                        auto fn = v == 0 ? cpu::iq_exact_256_rows_base : use_vnni ? cpu::iq_exact_256_rows_vnni
-                                                                                  : cpu::iq_exact_256_rows_bmi2;
-                        const char* tag = v == 0 ? "base" : use_vnni ? "vnni" : "bmi2";
+                    struct ExactRung { const char* tag; decltype(&cpu::iq_exact_256_rows_base) fn; };
+                    std::vector<ExactRung> rungs = {{"base", cpu::iq_exact_256_rows_base}};
+                    if (vnni) rungs.push_back({"vnni", cpu::iq_exact_256_rows_vnni});
+                    if (vnni && cpu::cpu_avxvnni_int8_ok()) rungs.push_back({"vnni_i8", cpu::iq_exact_256_rows_vnni_int8});
+                    if (bmi2) rungs.push_back({"bmi2", cpu::iq_exact_256_rows_bmi2});
+                    for (size_t v = 0; v < rungs.size(); ++v) {
+                        const auto& rung = rungs[v];
                         for (int t = 0; t < kMaxNt; ++t)
                             std::fill(out[(size_t) t].begin(), out[(size_t) t].end(), kGuard);
-                        fn(gu_type, blob.data(), base_f.gu_row, kCols, ap, nt, op, r0, r1);
+                        rung.fn(gu_type, blob.data(), base_f.gu_row, kCols, ap, nt, op, r0, r1);
                         size_t diff = 0;
                         for (int t = 0; t < kMaxNt; ++t)
                             for (int r = 0; r < kRows; ++r) {
@@ -483,7 +485,7 @@ int iq_rows_cases(bool vnni, bool bmi2, bool avx512, int& bad, int& compared, st
                         ++compared;
                         if (diff) {
                             std::printf("FAIL: iq_exact_256_rows(%d) %s nt=%d differs (%zu)\n", gu_type,
-                                        tag, nt, diff);
+                                        rung.tag, nt, diff);
                             ++bad;
                         }
                         if (nt == 6 && v == 0) {

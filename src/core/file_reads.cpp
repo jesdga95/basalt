@@ -15,9 +15,17 @@ namespace {
 constexpr uint32_t kPiece = 256u << 10;  // split even a single routed expert across the issuing threads
 constexpr int kDepth = 96;               // pieces in flight: dst-aligned pieces hold no staging buffer to wait behind
 constexpr int kPrefetchDepth = 8;        // lower in-flight depth for speculative prefetch so cancel aborts quickly without saturating NVMe
+// Where a few large reads outrun many small ones: the staged piece and the pieces in flight, which bound the staging RAM,
+// and the most whole pages one read lands in place, a routed expert at once.
+constexpr uint32_t kLargePiece = 4u << 20;
+constexpr int kLargeDepth = 8;
+constexpr uint64_t kInPlace = 16ull << 20;
 constexpr int kReaders = 8;              // threads issuing the reads
 constexpr uint64_t kAlign = platform::DirectFile::alignment();
-constexpr size_t kStage = kPiece + kAlign;   // a piece and the alignment its ends round out to
+static_assert(kLargeDepth <= kDepth && kLargePiece % kAlign == 0 && kInPlace % kAlign == 0);
+
+// A piece and the alignment its ends round out to.
+constexpr size_t stage_bytes(uint32_t piece) { return (size_t) piece + kAlign; }
 
 }  // namespace
 
@@ -37,12 +45,16 @@ FileReads::~FileReads() {
     platform::free_aligned(stage_);
 }
 
-bool FileReads::open(const std::string& path, int fd, std::string& err, platform::FileCache cache) {
+bool FileReads::open(const std::string& path, int fd, std::string& err, platform::FileCache cache,
+                     platform::ReadScheduling scheduling) {
     fd_ = fd;
     std::string why;
-    if (direct_.open(path, why, kReaders, cache, fd)) {
+    if (direct_.open(path, why, kReaders, cache, fd, scheduling)) {
+        large_ = direct_.prefers_large_reads();
+        piece_ = large_ ? kLargePiece : kPiece;
+        depth_ = large_ ? kLargeDepth : kDepth;
         if (direct_.needs_alignment()) {   // otherwise every piece lands in its place
-            stage_ = (uint8_t*) platform::alloc_aligned(kStage * kDepth, kAlign);
+            stage_ = (uint8_t*) platform::alloc_aligned(stage_bytes(piece_) * (size_t) depth_, kAlign);
             if (stage_ == nullptr) {
                 err = "cannot allocate the file read buffers";
                 return false;
@@ -303,6 +315,8 @@ bool FileReads::read_buffered(const std::vector<Blob>& blobs, bool speculative, 
 // Each blob in pieces split at page boundaries. If the file needs no alignment, a piece's exact bytes land in their place.
 // Otherwise a piece rounds out to whole pages: one that cannot land in place goes to a staging buffer, its wanted bytes
 // are copied to their place and the buffer takes the next piece.
+// With large reads, a blob that lies in its page as its destination does has only its first and last page staged: the
+// whole pages between them land in place, in as few reads as they fit.
 // A blob is ready only if all its pieces land.
 // A piece the direct read fails goes through the file cache.
 bool FileReads::read_direct(const std::vector<Blob>& blobs, bool speculative, uint64_t prefetch_gen) {
@@ -325,9 +339,12 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs, bool speculative, ui
             const Blob& b = src[i];
             if (is_spec && is_canceled(i)) { complete(b, false); continue; }
             if (b.bytes == 0) { complete(b, true); continue; }
-            const uint64_t end = b.off + b.bytes;
-            for (uint64_t at = b.off / kAlign * kAlign; at < end; at += kPiece) {
-                const uint64_t lo = std::max(at, b.off), hi = std::min(at + kPiece, end);
+            const uint64_t end = b.off + b.bytes, whole_end = end / kAlign * kAlign;
+            const bool in_place = large_ && (b.off - reinterpret_cast<uintptr_t>(b.dst)) % kAlign == 0;
+            for (uint64_t at = b.off / kAlign * kAlign, to = 0; at < end; at = to) {
+                to = at + piece_;
+                if (in_place) to = at >= b.off && at < whole_end ? std::min(at + kInPlace, whole_end) : at + kAlign;
+                const uint64_t lo = std::max(at, b.off), hi = std::min(to, end);
                 const uint64_t from = aligned ? at : lo;
                 const uint64_t stop = aligned ? (hi + kAlign - 1) / kAlign * kAlign : hi;
                 uint8_t* dst = b.dst + (lo - b.off);
@@ -390,21 +407,22 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs, bool speculative, ui
         finish_demand_if_done();
     };
 
+    const size_t stage = stage_bytes(piece_);
     size_t next = 0;
     int in_flight = 0;
-    int piece_of[kDepth] = {};
+    int piece_of[kDepth] = {};   // of the first depth_ entries, as in the arrays below
     bool active[kDepth] = {};
     bool slot_is_demand[kDepth] = {};
     std::string err;
     // Queue the free destinations together. A partial submission owns exactly its accepted prefix.
     int free_buf[kDepth];
-    int available = kDepth;
-    for (int i = 0; i < kDepth; ++i) free_buf[i] = i;
+    int available = depth_;
+    for (int i = 0; i < depth_; ++i) free_buf[i] = i;
     const auto refill = [&]() {
         maybe_adopt_demand();
         const bool promoted = speculative && prefetch_gen > 0 &&
                               prefetch_promoted_gen_.load(std::memory_order_acquire) >= prefetch_gen;
-        const int spec_cap = (!speculative || promoted) ? kDepth : kPrefetchDepth;
+        const int spec_cap = (!speculative || promoted) ? depth_ : std::min(depth_, kPrefetchDepth);
         while (available > 0) {
             const bool have_demand = d_active && d_next < demand_pieces_.size();
             const bool allow_spec = !speculative || promoted || !d_active;
@@ -420,7 +438,7 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs, bool speculative, ui
             while (d_active && d_next < demand_pieces_.size() && (int) count < available) {
                 const int buf = free_buf[available - 1 - (int) count];
                 const Piece& pc = demand_pieces_[d_next];
-                uint8_t* into = pc.direct ? pc.dst : stage_ + (size_t) buf * kStage;
+                uint8_t* into = pc.direct ? pc.dst : stage_ + (size_t) buf * stage;
                 requests[count] = {pc.at, into, pc.length, (uint64_t) buf};
                 batch_idx[count] = d_next++;
                 batch_dem[count] = true;
@@ -438,7 +456,7 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs, bool speculative, ui
                 }
                 const int buf = free_buf[available - 1 - (int) count];
                 const Piece& pc = pieces_[next];
-                uint8_t* into = pc.direct ? pc.dst : stage_ + (size_t) buf * kStage;
+                uint8_t* into = pc.direct ? pc.dst : stage_ + (size_t) buf * stage;
                 requests[count] = {pc.at, into, pc.length, (uint64_t) buf};
                 batch_idx[count] = next++;
                 batch_dem[count] = false;
@@ -480,7 +498,7 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs, bool speculative, ui
                 direct_open_ = false;
             }
             direct_.close();
-            for (int buf = 0; buf < kDepth; ++buf) {
+            for (int buf = 0; buf < depth_; ++buf) {
                 if (active[buf]) {
                     if (slot_is_demand[buf]) {
                         by_cache_demand(demand_pieces_[(size_t) piece_of[buf]]);
@@ -499,7 +517,7 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs, bool speculative, ui
         }
         for (int c = 0; c < n; ++c) {
             if (done[c].tag == platform::DirectFile::WAKE_TAG) continue;
-            if (done[c].tag >= (uint64_t) kDepth) continue;
+            if (done[c].tag >= (uint64_t) depth_) continue;
             const int buf = (int) done[c].tag;
             if (!active[buf]) continue;
             const bool is_dem = slot_is_demand[buf];
@@ -512,7 +530,7 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs, bool speculative, ui
                 if (is_dem) landed_demand(p, true);
                 else landed(p, true);
             } else if (done[c].ok && !p.direct && done[c].bytes >= p.skip + p.copy) {
-                std::memcpy(p.dst, stage_ + (size_t) buf * kStage + p.skip, p.copy);
+                std::memcpy(p.dst, stage_ + (size_t) buf * stage + p.skip, p.copy);
                 if (is_dem) landed_demand(p, true);
                 else landed(p, true);
             } else {

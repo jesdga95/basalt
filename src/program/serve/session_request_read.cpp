@@ -500,6 +500,7 @@ Flow SessionRequest::read_to(int64_t to) {
 // session, so every row's bits are those of the same work run alone. `failed`: a window failed (its ERR is out).
 basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest& pr, bool& failed) {
     basalt::model::ModelSession& ses = rt_.session();
+    if (const basalt::model::Result s = ses.beside_begin(pr.pos); !s.ok()) return s;
     basalt::model::PrefillRequest req = pr;
     std::atomic<int64_t> reached{-1};
     const int64_t base = pr.pos;

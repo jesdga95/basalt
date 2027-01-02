@@ -47,6 +47,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/serve/batch.cpp
   src/models/qwen4exp/serve/commands.cpp
   src/models/qwen4exp/serve/kv.cpp
+  src/models/qwen4exp/serve/kv_budget.cpp
   src/models/qwen4exp/serve/kv_pool_floor.cpp
   src/models/qwen4exp/serve/loans.cpp
   src/models/qwen4exp/serve/loan_moves.cpp
@@ -310,6 +311,11 @@ target_link_libraries(hy4flash_dfly_kernels PUBLIC $<LINK_ONLY:platform> ${_gpu_
 target_sources(model_hy4flash PRIVATE src/models/hy4flash/dfly.cpp src/models/hy4flash/dfly_meta.cpp)
 target_link_libraries(model_hy4flash PUBLIC hy4flash_dfly_kernels)
 if(BUILD_TESTING)
+  add_executable(hy4flash_handoff_test tests/models/hy4flash/handoff_test.cpp)
+  target_include_directories(hy4flash_handoff_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(hy4flash_handoff_test PRIVATE warnings ${_gpu_runtime_target})
+  basalt_gpu_test(NAME hy4flash_handoff_test COMMAND hy4flash_handoff_test)
+  set_tests_properties(hy4flash_handoff_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   add_executable(hy4flash_dfly_test src/models/hy4flash/dfly_test.cpp src/models/hy4flash/dfly_meta.cpp)
   target_include_directories(hy4flash_dfly_test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests/core)
