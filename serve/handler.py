@@ -15,7 +15,7 @@ from serve.api.responses import error_body as responses_error_body
 from serve import web_files
 from serve.api.documents import sources as document_sources
 from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy,
-                                 ModelUnavailable, QueueFull, QueueTimeout, ServerPaused, ServerStarting)
+                                 ModelUnavailable, QueueFull, QueueTimeout, ServerPaused, ServerStarting, WakeBlocked)
 from serve.security import (frame_ancestors, host_allowed, key_matches, may_edit, origin_allowed, page_origin,
                             peer_of, remote_reason)
 from serve.live import AnswerNowRefused
@@ -577,30 +577,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 if path in CONFIG_ROUTES:
                     return self._config_text(path.rpartition("/")[2], req)
                 if path in ("/sleep", "/wake"):
-                    if set(req) == {"model"}:                   # one model, as idle-sleep: its next request wakes it
-                        router.await_model(req["model"])
-                        target = router.service_for(req["model"])
-                        if target is None:
-                            self._json(404, {"error": {"message": "model not found"}})
-                            return
-                        result = router.sleep_model(target, wake=path == "/wake")
-                    elif path == "/sleep" and set(req) == {"wait_s"}:
-                        seconds = req["wait_s"]
-                        if type(seconds) not in (int, float) or not 0 <= seconds <= 3600:
-                            raise ValueError("wait_s must be a number of seconds from 0 to 3600")
-                        result = router.sleep_control(wait_s=seconds)
-                    elif not req:                               # every loaded model, held until POST /wake
-                        result = router.sleep_control(wake=path == "/wake")
-                    else:
-                        extra = ', {"wait_s": SECONDS}' if path == "/sleep" else ""
-                        raise ValueError('send an empty JSON object' + extra + ', or {"model": NAME}')
-                    code = (200 if result in ("asleep", "awake") else 409 if result == "busy"
-                            else 501 if result == "unsupported" else 503)
-                    body = {"status": str(result)}
-                    if getattr(result, "reason", None):                 # a refusal: its numbers, then why
-                        body = {**result.fields, "status": str(result), "reason": result.reason}
-                    self._json(code, body)
-                    return
+                    return self._sleep_request(path, req)
                 if path == "/pause":                             # refuse new requests at once; unload if asked
                     if req and set(req) != {"unload"}:
                         raise ValueError('send an empty JSON object, or {"unload": true|false}')
@@ -825,6 +802,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 self._starting(e)
             except (QueueFull, QueueTimeout) as e:
                 self._queue_refused(e)
+            except WakeBlocked as e:
+                self._json(409, {"error": {"type": "model_busy", "message": str(e)}})
             except (GpuBusy, EngineStarting, ModelUnavailable) as e:
                 self._json(503, {"error": {"type": "server_error", "message": str(e)}})
             except EngineDied as e:                          # before the answer started
