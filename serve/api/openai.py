@@ -11,8 +11,39 @@ import uuid
 from contextlib import closing
 
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, logprobs_part
+from serve.api.responses import ResponsesError, allowed_tool_choice
 from serve.frontend import Event
 from serve.service import Service
+
+
+def _allowlist(choice) -> bool:
+    return isinstance(choice, dict) and choice.get("type") == "allowed_tools"
+
+
+def chat_tool_choice(req, tools):
+    """The offered declarations, choice and raw tools for Chat and /apply-template. Only an offered tool's
+    strict flag can request a grammar. Keep the original request (including calls in history) intact."""
+    choice, raw = req.get("tool_choice"), req.get("tools")
+    if not _allowlist(choice):
+        return tools, choice, raw
+    if "allowed_tools" in choice:
+        raise ValueError("tool_choice: put mode and tools next to type")
+    entries = choice.get("tools")
+    if isinstance(entries, list):
+        for i, entry in enumerate(entries):
+            if (not isinstance(entry, dict) or entry.get("type") != "function"
+                    or "function" in entry or "namespace" in entry):
+                raise ValueError(f"tool_choice.tools[{i}]: expected a flat function reference")
+    # The frontend has unwrapped functions and carried strict onto each declaration. A second
+    # wrapper would give the prompt and the grammar different names for the same function.
+    names = {t["name"]: (None, t["name"], "function") for t in tools or []
+             if t.get("type", "function") == "function" and "function" not in t and "namespace" not in t
+             and t["name"].strip()}
+    try:
+        offered, mode = allowed_tool_choice(choice, tools, names)
+    except ResponsesError as e:
+        raise ValueError(f"{e.param}: {e}") from None
+    return offered, mode, None
 
 
 def checked_return_progress(req: dict) -> bool:
@@ -67,11 +98,19 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     lps: list[dict] = []
     lps_reasoning: list[dict] = []
     lps_tools: dict[int, list[dict]] = {}
+    allowed = {t["name"] for t in tools or []} if _allowlist(req.get("tool_choice")) else None
+    parsed = 0
+    visible = {}                                   # parser call index -> wire index for an allowlist
+
+    def tool_logprobs():
+        if allowed is None:
+            return lps_tools
+        return {visible[i]: entries for i, entries in lps_tools.items() if i in visible}
 
     def chunk(delta, finish=None, *, heartbeat=False):
         choice = {"index": 0, "delta": delta, "finish_reason": finish}
         if want_lp and not heartbeat and (lps or lps_reasoning or lps_tools or delta.get("content") or finish):
-            choice["logprobs"] = logprobs_part(lps, lps_reasoning, lps_tools)
+            choice["logprobs"] = logprobs_part(lps, lps_reasoning, tool_logprobs())
             lps.clear()
             lps_reasoning.clear()
             lps_tools.clear()
@@ -127,6 +166,16 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                     lps_tools.setdefault(index, []).append(entry)
             elif kind == "event":
                 ev: Event = x
+                # Without a grammar a parser can recognize a call outside the offered set. Never announce
+                # it, even in a partial stream. Its logprobs arrive before its events, in parser order.
+                if allowed is not None and ev.call is not None:
+                    permitted = ev.call.name in allowed
+                    if permitted and want_lp and ev.kind in ("tool_start", "tool_call"):
+                        visible[parsed] = streamed.get(ev.call.id, calls)
+                    if ev.kind == "tool_call":
+                        parsed += 1
+                    if not permitted or (ev.kind == "tool_args" and ev.call.id not in streamed):
+                        continue
                 if ev.kind == "reasoning" and ev.text:
                     yield chunk({"reasoning_content": ev.text})
                 elif ev.kind == "content" and ev.text:
@@ -147,7 +196,7 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                     calls += 1
             else:
                 # a call whose final tool_call never came was cut off: not "tool_calls"
-                if lps or lps_reasoning or lps_tools:  # tokens whose text a stop string or the end held back
+                if lps or lps_reasoning or tool_logprobs():  # tokens whose text a stop string or the end held back
                     yield chunk({})
                 whole = calls and streamed.keys() <= finished
                 finish = "tool_calls" if whole and x["finish"] == "stop" else finish_reason(x["finish"])

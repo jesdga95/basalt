@@ -10,6 +10,7 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from serve.api import logprobs  # noqa: E402
 from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
 from serve.frontend import ChatTemplate, forced_call, tool_choice_of  # noqa: E402
@@ -49,7 +50,7 @@ class CallingEngine(MockEngine):
         for t in (self.tok.encode(text) + self.tok.encode("<|im_end|>", parse_special=True))[:max_new]:
             if cancel.is_set():
                 return
-            yield t
+            yield logprobs.token(t, (t, -0.5, [])) if sampling.get(logprobs.REQUEST_KEY) is not None else t
 
 
 FN = [{"type": "function", "function": {"name": "search", "description": "search the web",
@@ -216,6 +217,48 @@ class OpenAI(Base):
     def test_flat_shape_names_a_function(self):
         finish, calls, _ = self.call_of(*self.chat(tool_choice={"type": "function", "name": "search"}), False)
         self.assertEqual((finish, calls), ("tool_calls", [("search", {"q": "2+2"})]))
+
+    def test_allowed_tools_stream_renumbers_calls_and_logprobs(self):
+        from serve.tests.test_logprobs import lp
+
+        hidden = self.opening("done") + "</function>\n</tool_call>"
+        first = self.opening("search") + ARGS
+        second = first.replace("2+2", "3+3")
+        self.engine.ANSWER = hidden + first + hidden + second + hidden
+        choice = {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": "search"}]}
+        code, body = self.chat(tool_choice=choice, stream=True, logprobs=True, **self.NO_THINKING)
+        self.assertEqual(code, 200, body)
+        prompt = self.tok.decode(self.engine.prompts[0])
+        self.assertIn("search the web", prompt)
+        self.assertNotIn('"done"', prompt)
+
+        chunks = [json.loads(line[6:])["choices"][0] for line in body.splitlines() if line.startswith("data: {")]
+        self.assertEqual(chunks[-1]["finish_reason"], "tool_calls")
+        names, args, entries = [], {}, {}
+        for chunk in chunks:
+            delta, probs = chunk["delta"], chunk.get("logprobs") or {}
+            for part in (delta, probs):
+                self.assertFalse(part.get("content") or part.get("reasoning_content"))
+            if not delta and not chunk["finish_reason"]:
+                self.assertNotIn("logprobs", chunk)
+            for call in delta.get("tool_calls") or []:
+                i, fn = call["index"], call["function"]
+                if "name" in fn:
+                    names.append((i, fn["name"]))
+                args[i] = args.get(i, "") + fn.get("arguments", "")
+            for group in probs.get("tool_calls") or []:
+                entries.setdefault(group["index"], []).extend(group["content"])
+        self.assertEqual(names, [(0, "search"), (1, "search")])
+        self.assertEqual({i: json.loads(s) for i, s in args.items()}, {0: {"q": "2+2"}, 1: {"q": "3+3"}})
+        self.assertEqual(entries, {0: [lp(c) for c in first], 1: [lp(c) for c in second]})
+
+    def test_allowed_tools_rejects_undeclared_name_before_streaming(self):
+        choice = {"type": "allowed_tools", "mode": "auto",
+                  "tools": [{"type": "function", "name": "search"}, {"type": "function", "name": "missing"}]}
+        code, body = self.chat(tool_choice=choice, stream=True)
+        self.assertEqual(code, 400, body)
+        self.assertIn("tool_choice.tools[1]", body["error"]["message"])
+        self.assertEqual(self.engine.prompts, [])
 
     def test_cut_by_max_tokens_is_not_a_tool_call(self):
         finish, calls, _ = self.call_of(*self.chat(tool_choice="required", max_tokens=5, **self.NO_THINKING), False)
