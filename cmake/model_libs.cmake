@@ -2,8 +2,16 @@
 # Included from the top-level CMakeLists.txt at its place in the order.
 
 # LoRA adapters and control vectors read from their files (host only)
-add_library(adapter_files STATIC src/adapter/adapter.cpp src/adapter/read_gguf.cpp src/adapter/read_peft.cpp)
-target_link_libraries(adapter_files PUBLIC artifact json platform warnings)
+add_library(adapter_files STATIC src/adapter/adapter.cpp src/adapter/add_expert.cpp src/adapter/read_gguf.cpp src/adapter/read_peft.cpp)
+if(NOT BASALT_ARM64)
+  target_sources(adapter_files PRIVATE src/adapter/add_expert_avx2.cpp)
+  if(MSVC)
+    set_source_files_properties(src/adapter/add_expert_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
+  else()
+    set_source_files_properties(src/adapter/add_expert_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags};-ffp-contract=off")
+  endif()
+endif()
+target_link_libraries(adapter_files PUBLIC artifact json platform warnings Threads::Threads)
 # and held on the cards beside the weights
 add_library(adapter_bank STATIC src/adapter/bank.cpp src/adapter/apply.cpp)
 target_include_directories(adapter_bank PRIVATE ${_gpu_include_directories})
