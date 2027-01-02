@@ -46,7 +46,7 @@ long iq_mmvq_mma_launches();
 /// Every 16-column MMA type on tiles of at most 16 columns, output [ncols][ld]. False leaves y untouched for the
 /// generic path. True only when the MMA kernel actually runs: the gate matches launch_mmvq's MMA preconditions
 /// (ncols >= 2, K % 512 == 0, N % 32 == 0, ld >= N, no old kernels, the device runs the template).
-bool iq_mmvq_aligned(int type, const void* weights, const void* x, float* y, int K, int N, int ncols, int64_t ld,
+bool mmvq_mma_aligned(int type, const void* weights, const void* x, float* y, int K, int N, int ncols, int64_t ld,
                      void* stream);
 
 /// Dequantize `n` contiguous values (n a multiple of 256) to fp16 / fp32.  `scale` (device, NVFP4 only): the

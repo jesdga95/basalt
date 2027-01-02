@@ -109,7 +109,7 @@ void native_product(const Mat& m, const void* bf16, float* y, int64_t ld, int ro
     // native MMVQ adapter when the output is contiguous, IQ types fall back to 8-column iq_mmvq tiles.
     // Q2_K (10) has no native_mmvq kernel, so it goes through iq_mmvq like the IQ types.
     const bool via_iq = native_iq(m.type) || m.type == 10;
-    if (bk::iq_mmvq_aligned(m.type, m.w, b.q8, y, K, N, rows, ld, st)) return;
+    if (bk::mmvq_mma_aligned(m.type, m.w, b.q8, y, K, N, rows, ld, st)) return;
     if (!via_iq && N == ld) return bk::native_mmvq(m.type, m.w, b.q8, y, K, N, rows, st);
     float* dst = N == ld ? y : b.tmp;
     for (int i = 0; i < rows; i += 8) {

@@ -152,7 +152,7 @@ static constexpr bool kMmaType(int t) {
 // generic path. The gate matches launch_mmvq's MMA preconditions exactly (ncols >= 2, K % 512 == 0, N % 32 == 0,
 // ld >= N, no old kernels, the device runs the template), so true means the MMA kernel actually ran. Alignment is
 // not gated: launch_mmvq picks FAST_CP16 only when the rows allow it and uses the plain tile otherwise.
-bool iq_mmvq_aligned(int type, const void* weights, const void* x, float* y, int K, int N, int ncols, int64_t ld,
+bool mmvq_mma_aligned(int type, const void* weights, const void* x, float* y, int K, int N, int ncols, int64_t ld,
                      void* stream) {
     if (!kMmaType(type) || ncols < 2 || K <= 0 || K % 512 || N <= 0 || N % 32 || ld < N || ld > INT32_MAX ||
         iq_old_kernels() || !mmvq_mma_sms())
