@@ -282,14 +282,14 @@ def main(argv):
     BASE_DIR holds docs/community/runs as it was at the commit the branch started from, HEAD_DIR the pull request's added
     and modified run files at the same paths; CHANGED: [[filename, status], ...]."""
     base, head, author, changed, out = argv[1:6]
-    changed = [tuple(c) for c in json.loads(Path(changed).read_text())]
+    changed = [tuple(c) for c in json.loads(Path(changed).read_text(encoding="utf-8"))]
     head_files = {}
     for name, status in changed:
         f = Path(head) / name
         if status in ("added", "modified") and PATH_RE.fullmatch(name) and f.is_file():
             head_files[name] = f.read_text(encoding="utf-8")
     g = run_gate(read_tree(base, RUNS_PREFIX.rstrip("/")), head_files, author, changed, git_known_commit())
-    Path(out).write_text(json.dumps(g.to_json(), allow_nan=False))
+    Path(out).write_text(json.dumps(g.to_json(), allow_nan=False), encoding="utf-8")
     print(g.status)
     for r in g.reasons:
         print(" -", r)

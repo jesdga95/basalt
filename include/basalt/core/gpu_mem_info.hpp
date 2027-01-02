@@ -1,6 +1,4 @@
 // include/basalt/core/gpu_mem_info.hpp - the current device's free and total memory, as a plan may spend it.
-//
-// Header-only, like device_copy.hpp; the host's available memory comes from `platform`.
 #pragma once
 
 #include "basalt/core/device_copy.hpp"
@@ -70,6 +68,15 @@ cudaError_t gpu_mem_info(size_t* free_bytes, size_t* total_bytes);
 /// Minimum WDDM per-process runtime headroom kept free when subtracting a caller's reserve from NVML's physical free
 /// memory (matches the paged-driver stall floor in serve/state.hpp).
 inline constexpr size_t kPagedRuntimeFloor = size_t(256) << 20;
+
+/// Effective free bytes before subtraction. Only a paged discrete GPU with a physical reading can count
+/// the part of the base reserve above the runtime floor against memory the driver already withholds.
+size_t effective_free_for_reserve(size_t runtime_free, size_t total, std::optional<size_t> paged_free,
+                                  size_t base_reserve, size_t runtime_floor = kPagedRuntimeFloor);
+
+/// Like gpu_mem_info, but returns effective free bytes BEFORE subtracting `base_reserve`. To retain a
+/// deficit, subtract the base reserve and any additional headroom in signed arithmetic.
+cudaError_t gpu_mem_info_for_reserve(size_t base_reserve, size_t* free_bytes, size_t* total_bytes);
 
 /// Free memory on a discrete GPU with driver paging (WDDM) available for allocations, given `reserve` bytes of
 /// unallocated headroom the caller keeps free on the card.
