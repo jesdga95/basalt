@@ -1,6 +1,8 @@
 // src/core/loader.cpp - see loader.hpp.
 #include "basalt/core/loader.hpp"
 
+#include "basalt/core/checkpoint_transfer.hpp"
+#include "basalt/core/device.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/f16_bits.hpp"
@@ -215,6 +217,7 @@ std::vector<Mirror> mirrors(const std::vector<LoadItem>& items) {
 
 // A worker's copy stream on one device, and the events that guard its two staging slots.
 struct DevState {
+    bool integrated = false;
     cudaStream_t stream = nullptr;
     cudaEvent_t ev[2] = {nullptr, nullptr};
 };
@@ -240,6 +243,7 @@ struct Loader::Impl {
         auto& m = streams[(size_t) wi];
         if (auto it = m.find(d); it != m.end()) return &it->second;
         DevState s;
+        s.integrated = device_is_integrated(d);
         if (cudaSetDevice(d) != cudaSuccess || cudaStreamCreateWithFlags(&s.stream, cudaStreamNonBlocking) != cudaSuccess ||
             cudaEventCreateWithFlags(&s.ev[0], cudaEventDisableTiming) != cudaSuccess ||
             cudaEventCreateWithFlags(&s.ev[1], cudaEventDisableTiming) != cudaSuccess) {
@@ -753,6 +757,10 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                 if (it.conv != Conv::Copy) {
                     convert(it.conv, src, t.len, w.slot[s].out);
                     src = w.slot[s].out;
+                } else if (it.from && ds->integrated && m.pinned && !host_range_pinned(src)) {
+                    // A direct read of a pageable table can fault on every page. Reuse the file slot until its event fires.
+                    std::memcpy(w.slot[s].raw, src, (size_t) t.len);
+                    src = w.slot[s].raw;
                 }
                 const cudaError_t e = cudaSetDevice(it.device) != cudaSuccess
                                           ? cudaErrorInvalidDevice

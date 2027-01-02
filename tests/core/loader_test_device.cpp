@@ -117,6 +117,15 @@ void device(const TestFile& f) {
             check(cudaMemcpy(bigback.data(), bigd, big.bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
                       std::memcmp(bigback.data(), f.bytes.data() + 4096, big.bytes) == 0,
                   "slot reuse bytes of a long item");
+            // A pageable table also spans both slots and reuses the first for a short tail.
+            LoadPlan table;
+            big.from = f.bytes.data() + 17;
+            big.off = 0;
+            table.add(big);
+            check(loader.run(table, err) &&
+                      cudaMemcpy(bigback.data(), bigd, big.bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                      std::memcmp(bigback.data(), big.from, big.bytes) == 0,
+                  "slot reuse bytes of a pageable table");
             cudaFree(d);
             cudaFree(bigd);
         }
