@@ -87,6 +87,7 @@ if(_qwen4exp_cuobjdump)
   set(_qwen4exp_kernel_archives
     core kernels kernels_tile window_gemm fp8_tma mmq
     prefill_i8 prefill_q8 prefill_fp4 prefill_mxfp8 prefill_stq vision_cuda
+    stq_dense_kernels model_qwen4exp_prompt_attn model_qwen4exp_peer_tiles
     model_qwen4exp_kernels model_qwen4exp_peer model_qwen4exp_hc_fp8_mix model_qwen4exp_prefill model_qwen4exp_moe_fused)
   set(_qwen4exp_stack_inputs)
   foreach(_archive IN LISTS _qwen4exp_kernel_archives)
@@ -116,6 +117,10 @@ if(_qwen4exp_cuobjdump)
   target_compile_definitions(model_qwen4exp PRIVATE BASALT_QWEN4EXP_HAS_KERNEL_STACK)
 endif()
 if(BUILD_TESTING)
+  add_executable(qwen4exp_kernel_stack_test tests/models/qwen4exp/load/kernel_stack_test.cpp)
+  target_include_directories(qwen4exp_kernel_stack_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_kernel_stack_test PRIVATE warnings)
+  basalt_cpu_test(NAME qwen4exp_kernel_stack_test COMMAND qwen4exp_kernel_stack_test)
   # a peer's deal: the experts the main card lacks, then copies of its coldest in the room left (CPU only)
   add_executable(qwen4exp_peer_deal_test tests/models/qwen4exp/load/peer_deal_test.cpp src/model/multi_gpu.cpp
                  src/model/peer_hooks.cpp src/model/split_hooks.cpp)

@@ -1,11 +1,23 @@
-// src/models/qwen4exp/kernel_stack.hpp - the largest stack a kernel of this build uses.
+// src/models/qwen4exp/kernel_stack.hpp - CUDA stack bytes per thread by compute capability.
 #pragma once
 
 #include <cstddef>
 
 namespace basalt::models::qwen4exp {
 
-// Measured from the built kernel archives (cmake/check_kernel_stack.cmake), rounded up to 16 bytes.
-size_t measured_kernel_stack_bytes();
+struct KernelStackLimit { int cc; unsigned bytes; };
+
+// If the card's capability is unavailable, keep the conservative limit across all images.
+template<size_t N>
+constexpr size_t kernel_stack_for(int cc, const KernelStackLimit (&limits)[N]) {
+    size_t largest = 0;
+    for (const auto& entry : limits) {
+        if (entry.cc == cc) return entry.bytes;
+        if (entry.bytes > largest) largest = entry.bytes;
+    }
+    return largest;
+}
+
+size_t measured_kernel_stack_bytes(int cc);
 
 }  // namespace basalt::models::qwen4exp

@@ -101,7 +101,7 @@ public:
     // the prompt path's Gemm handles (prefill/gemm.cu) and the image encoder's set their workspace after their stream
     bool blas_own_workspaces() const override { return true; }
 #ifdef BASALT_QWEN4EXP_HAS_KERNEL_STACK
-    size_t kernel_stack_limit_bytes() const override { return measured_kernel_stack_bytes(); }
+    size_t kernel_stack_limit_bytes(int cc) const override { return measured_kernel_stack_bytes(cc); }
 #endif
 
     // peer: the main card, kDmMaxX peers with their own rings and one more; split: one stage per card (SplitDrive);

@@ -5,6 +5,6 @@
 
 namespace basalt::models::qwen4exp {
 
-size_t measured_kernel_stack_bytes() { return kKernelStackLimitBytes; }
+size_t measured_kernel_stack_bytes(int cc) { return kernel_stack_for(cc, kKernelStackLimits); }
 
 }  // namespace basalt::models::qwen4exp
