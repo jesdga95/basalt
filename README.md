@@ -616,9 +616,9 @@ Installing a release for the first time? Follow the [step-by-step installation g
 
 ## Background / 背景
 
-This branch carries one full day of production field work on **Qwen4-35B-A3B TP2** (dual RTX 2080 Ti 22G, batch 2, MTP draft, ctx 524K): the console's draft/telemetry figures were systematically broken or misleading, and the hero numbers jumped around under multi-slot load. 26 commits on top of current `main` (`588bdc41c`), zero divergence, no forced rebase needed.
+This branch carries one full day of production field work on **Qwen4-35B-A3B TP2** (dual RTX 2080 Ti 22G, batch 2, MTP draft, ctx 524K): the console's draft/telemetry figures were systematically broken or misleading, and the hero numbers jumped around under multi-slot load. Rebased onto upstream `main` (`fa2e02728`) with a linear history and zero divergence.
 
-本分支承载一天生产实测的全部沉淀（Qwen4-35B-A3B TP2，双 2080Ti 22G，batch 2，MTP 草稿，ctx 524K）：控制台草稿/遥测数值曾系统性错乱，多槽负载下 hero 大数字乱跳。26 个提交干净叠在当前 main（`588bdc41c`）之上，零分叉。
+本分支承载一天生产实测的全部沉淀（Qwen4-35B-A3B TP2，双 2080Ti 22G，batch 2，MTP 草稿，ctx 524K）：控制台草稿/遥测数值曾系统性错乱，多槽负载下 hero 大数字乱跳。已线性 rebase 到上游 main（`fa2e02728`）之上，零分叉。
 
 ## Engine side (C++): XSLOT draft telemetry, three breakpoints / 引擎侧：XSLOT 草稿遥测三层断点
 
