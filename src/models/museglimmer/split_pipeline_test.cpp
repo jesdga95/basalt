@@ -12,6 +12,17 @@
 using namespace basalt::models::museglimmer;
 
 void check_split_pipeline(void (*check)(bool, const char*)) {
+    // A graph of forced rows has no logits to reuse when a slot next wants a pick.
+    {
+        basalt::model::BatchWindow w;
+        w.rows = 2;
+        int head[] = {0, 0};
+        const basalt::model::BatchView v{w, nullptr, nullptr, head, 2, nullptr};
+        const auto forced = batch_graph_flags(v, false);
+        head[1] = 1;
+        check(batch_graph_flags(v, false) != forced && batch_graph_flags(v, false) != batch_graph_flags(v, true),
+              "a device-staged graph distinguishes forced rows, a head and a draft commit");
+    }
     // Multi-session 2-card split balances layers and accounts for card-0 pipeline scratch.
     {
         int ndev = 0;

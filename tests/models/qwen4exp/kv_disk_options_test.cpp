@@ -187,16 +187,32 @@ int main() {
         if (bad) ++fail;
     }
 
-    // Concurrent slots rejected.
+    // Concurrent slots are accepted with --kv-disk and size their shared VRAM resident floor to the batch verify window.
     {
         Options o = base_valid();
         o.max_running = 2;
-        if (!expect_err(o, false, "single active conversation", "max_running=2")) ++fail;
+        o.spec = 8;   // verify_window_rows(2, 8) = 16 -> 16 * 514 * 4 = 32,896 cells
+        o.kv_resident = 16 * 514 * 4;
+        if (!expect_null(o, false, "max_running=2 at batch minimum")) ++fail;
+        o.kv_resident = 16 * 514 * 4 - 1;
+        if (!expect_err(o, false, "32896", "max_running=2 below batch minimum")) ++fail;
     }
     {
         Options o = base_valid();
-        o.batch = 2;
-        if (!expect_err(o, false, "single active conversation", "batch=2")) ++fail;
+        o.batch = 4;
+        o.spec = 5;   // verify_window_rows(4, 5) = 20 -> 20 * 514 * 4 = 41,120 cells
+        o.kv = "fp16";
+        o.kv_resident = 20 * 514 * 4;
+        if (!expect_null(o, false, "batch=4 fp16 at batch minimum")) ++fail;
+        o.kv_resident = 20 * 514 * 4 - 1;
+        if (!expect_err(o, false, "41120", "batch=4 fp16 below batch minimum")) ++fail;
+    }
+    {
+        Options o = base_valid();
+        o.batch = 4;
+        o.spec = 1;   // verify_window_rows(4, 1) = 4 -> floor stays at 20,480 cells
+        o.kv_resident = 20480;
+        if (!expect_null(o, false, "batch=4 spec=1 at floor 20480")) ++fail;
     }
 
     // Conversation parking/restoration rejected.
