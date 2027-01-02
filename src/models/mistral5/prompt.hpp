@@ -232,6 +232,8 @@ private:
     bool alloc_scan_fork(bool protect, uint64_t loan_pool, uint64_t margin, uint64_t& untouched, std::string& err);
     void free_all();
     uint64_t work_bytes(int R) const;
+    /// A chunk's own bytes a row in a pass beside chunk 0: its streams and its rows.
+    static uint64_t pass_row_bytes(const Geometry& g) { return (uint64_t) kStreams * g.n_embd * 4 + 2 * 4; }
     uint64_t layout_savings(int rows) const;
 
     Mistral5Model& m_;
@@ -248,7 +250,8 @@ private:
     // halves the host's threads fill, one while the other is on the link. Opened once; null: copied from where they are.
     uint8_t* locked_h_ = nullptr;
     bool locked_asked_ = false;
-    bool choose_group(int pass_chunks, int most, uint64_t& room, std::string& err);
+    static constexpr int kShareChunk = 4096;   // choose_group(): the chunks of a pass that holds more rows than one in groups
+    bool choose_group(int rows, int pass_chunks, int most, uint64_t& room, std::string& err);
     void open_locked();
     bool through_locked(int q, std::string& err);
     int32_t* group_ids_ = nullptr;      // [rows * n_used] the choices of the group in hand

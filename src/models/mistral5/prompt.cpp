@@ -36,9 +36,6 @@ namespace mx = basalt::prefill::mxfp8;
 
 namespace {
 
-// A chunk's own bytes in a pass beside chunk 0: its streams and its rows.
-uint64_t pass_row_bytes(const Geometry& g) { return (uint64_t) kStreams * g.n_embd * 4 + 2 * 4; }
-
 // The prompt products run on one stream. A router's BF16 rows, the experts' latent planes and a
 // dense product's input planes are never live together. Keep disjoint sizes for the tier budget.
 size_t input_bytes(const Geometry& g, int64_t rows, bool share) {
@@ -427,7 +424,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     uint64_t room = 0;   // the most the buffers can have: all that is free and every copy's bytes
     const auto grouped = [&] {
         if (rows <= kGroupFrom) return true;
-        if (!choose_group(pass_chunks, most, room, err)) return false;
+        if (!choose_group(rows, pass_chunks, most, room, err)) return false;
         if (group_ > 0) staged_layers = 0;
         return true;
     };
