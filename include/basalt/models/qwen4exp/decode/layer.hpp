@@ -257,6 +257,12 @@ struct QsaState {
     float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2) rows of idx_dim, `idx_pooled_stride` floats apart
     int64_t idx_pooled_stride = 0;   ///< idx_dim: the state's own rows; layers x idx_dim: a session's layers interleaved
     KvArena* idx_pooled_arena = nullptr;   ///< elastic arena backing `idx_pooled` (non-owning: `kv_group` or `kv_arena`), or null
+    uint8_t* idx_q8 = nullptr;       ///< INT8-g16 decode indexer companion (160 B/block), or null
+    int64_t idx_q8_stride = 0;       ///< 160: contiguous; 160 * layers: a session's layers interleaved
+    KvArena* idx_q8_arena = nullptr; ///< elastic arena backing `idx_q8` (non-owning: `kv_group` or `kv_arena`), or null
+    int32_t* idx_q8_synced = nullptr;///< device watermark: committed blocks [0, *idx_q8_synced) quantized in `idx_q8`
+    mutable int64_t idx_q8_synced_h = 0;   ///< host mirror of `*idx_q8_synced` (derived cache state)
+    mutable bool idx_q8_dev_dirty = false; ///< true when `idx_q8_synced_h` was clamped without a device update
     int32_t* idx_block_pos = nullptr;
 
     float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64
@@ -366,6 +372,8 @@ struct QsaKvGroup {
     /// when a page holds one pooled row; -1: each state keeps its pooled keys in its own range.
     int pooled = -1;
     int64_t pooled_taken = 0;           ///< pooled tenants taken so far
+    int pooled_q8 = -1;                 ///< interleaved INT8-g16 decode indexer companion, or -1
+    int64_t pooled_q8_taken = 0;        ///< idx_q8 tenants taken so far
 };
 void qsa_set_kv_group(QsaKvGroup* group);
 int64_t qsa_kv_elastic();
@@ -407,6 +415,11 @@ void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* i
 /// Zeroes the pools AND the indexer, so a fresh sequence matches the reference's own `zeros()`.  The KV pool
 /// matters even for cells that are never attended, because `kv_gather` reads whatever the selection names.
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream);
+/// Returns true when syncing `st`'s INT8-g16 decode indexer companion up to `committed_blocks` requires a device launch.
+bool qsa_state_idx_q8_needs_sync(const QsaState& st, const ModelGeometry& g, int64_t committed_blocks, bool force = false);
+/// Syncs `st`'s INT8-g16 decode indexer companion up to `committed_blocks` on `stream` (clamps on rewind, quantizes in
+/// batches of kQsaDecQ8SyncStride or immediately when `force` is set or activating from 0).
+void qsa_state_idx_q8_sync(const QsaState& st, const ModelGeometry& g, int64_t committed_blocks, bool force, void* stream);
 /// A prompt-time stage's QSA state: the K/V of every cell in VRAM with the identity page table, and the indexer; none
 /// of the decode state (rope tables, per-token staging).  `qsa_prompt_state_carve` lays its pointers out over `base`
 /// (DEVICE memory, `qsa_prompt_state_bytes` long) and writes nothing; `qsa_prompt_state_clear` zeroes it and writes the

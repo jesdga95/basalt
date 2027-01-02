@@ -53,22 +53,24 @@ struct VerifierDiskTestAccess {   // the verifier's test friend
         v.device_ = 0;
         v.ss_ = v.home_ss_ = &home;
         // An empty graph exercises the real cache without a loaded model.
-        const auto capture = [&] {
+        const auto capture = [&](int q) {
             cudaGraph_t graph = nullptr;
             cudaGraphNode_t node = nullptr;
             if (cudaGraphCreate(&graph, 0) != cudaSuccess) return false;
             const bool ok = cudaGraphAddEmptyNode(&node, graph, nullptr, 0) == cudaSuccess &&
-                            cudaGraphInstantiate(&v.exec_[8], graph, 0) == cudaSuccess;
+                            cudaGraphInstantiate(&v.exec_[q][8], graph, 0) == cudaSuccess;
             cudaGraphDestroy(graph);
             return ok;
         };
         std::string err;
-        if (!capture() || !v.bind_session(&slot, err, true) || !capture()) return false;
+        if (!capture(0) || !v.bind_session(&slot, err, true) || !capture(0) || !capture(1)) return false;
         v.fork_ready_[8] = true;
-        if (!v.bind_session(&home, err) || v.fork_ready_[8]) return false;
-        if (!v.bind_session(&slot, err) || !v.fork_ready_[8]) return false;
-        // A cache entry reassigned to a new session must be captured again.
-        return v.bind_session(&next, err) && v.exec_[8] && v.stale_[8] && !v.fork_ready_[8];
+        if (!v.bind_session(&home, err) || v.fork_ready_[8] || !v.exec_[0][8] || v.exec_[1][8]) return false;
+        if (!v.bind_session(&slot, err) || !v.fork_ready_[8] || !v.exec_[0][8] || !v.exec_[1][8] ||
+            v.stale_[0][8] || v.stale_[1][8]) return false;
+        // A cache entry reassigned to a new session must be captured again (both graph variants).
+        return v.bind_session(&next, err) && v.exec_[0][8] && v.stale_[0][8] &&
+               v.exec_[1][8] && v.stale_[1][8] && !v.fork_ready_[8];
     }
     static bool release_selector() {
         Dflash2Drafter d;

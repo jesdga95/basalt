@@ -254,7 +254,7 @@ bool Verifier::commit_early(std::string& err) {
 }
 
 bool Verifier::can_fork(int T, int64_t pos) const {
-    if (!fork_offsets(T) || !fork_ready_[T] || !exec_[T] || stale_[T] || T > solo_max_t() ||
+    if (!fork_offsets(T) || !fork_ready_[T] || !exec_[0][T] || stale_[0][T] || T > solo_max_t() ||
         !ss_ || ss_->adapter >= 0 || prof_on_ || phase_.active() || T > mid_max_t_ || ple_dev_ ||
         !ss_->ple.ready() || !ple_stage() || !hist_snap_ || g_->ssm_v_heads != 32 ||
         g_->n_qsa_layers() > basalt::kernels::kQsaCommitMaxLayers ||

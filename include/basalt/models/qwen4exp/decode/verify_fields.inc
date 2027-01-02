@@ -137,7 +137,11 @@ private:
     int64_t last_seg_pos0_[basalt::kernels::kVerifyMaxT] = {};   ///< each segment's starting position (for multi-slot kv_disk flush)
     std::chrono::steady_clock::time_point commit_t0_;   ///< commit_slots_begin
     std::vector<int> commit_next_keep_;                 ///< its counts, for the next stage
-    uint64_t bkey(int S) const { return (uint64_t) S << 32 | (ar_off_ ? 1ull << 63 : 0ull) | (adapted_ ? 1ull : 0ull); }
+    uint64_t bkey(int S) const {
+        return (uint64_t) S << 32 | (ar_off_ ? 1ull << 63 : 0ull) | (q8_batch_on_ ? 2ull : 0ull) | (adapted_ ? 1ull : 0ull);
+    }
+    bool q8_on_ = false;                   ///< solo graph variant uses exact INT8-g16 decode QSA selection
+    bool q8_batch_on_ = false;             ///< batch graph variant uses exact INT8-g16 decode QSA selection
     // an adapted window's own graphs and buffers (with a bank only)
     bool adapted_ = false;                 ///< the window being staged, captured or run has an adapter's rows
     std::vector<int> slot_ad_;             ///< set_slot_adapter
@@ -286,8 +290,8 @@ private:
     cudaStream_t ple_s2_ = nullptr;  // the value projection's, beside the key's
     cudaEvent_t ev_ple_fork_ = nullptr, ev_ple_join_ = nullptr, ev_ple_val_ = nullptr;
     bool ple_side_[2][basalt::kernels::kVerifySegMaxT + 1] = {};   // the window's graph computes them there (the host raises h_flag_[8] with the rows), per graph variant (exec_, exec_nr_) and row count
-    cudaGraphExec_t exec_[basalt::kernels::kVerifySegMaxT + 1] = {};
-    cudaGraphExec_t exec_nr_[basalt::kernels::kVerifySegMaxT + 1] = {};   // the doorbell variant of a stage that is all-resident otherwise
+    cudaGraphExec_t exec_[2][basalt::kernels::kVerifySegMaxT + 1] = {};
+    cudaGraphExec_t exec_nr_[2][basalt::kernels::kVerifySegMaxT + 1] = {};   // the doorbell variant of a stage that is all-resident otherwise
     // the commit by its form (every GDN layer, or the first with the later ones lazy) and its row bucket: the commit's
     // kept rows are claimed one at a time, and a bucket's graph holds only that many rows of k/v/g/b per thread
     static constexpr int kCommitBuckets = 3;
@@ -295,8 +299,8 @@ private:
     cudaGraphExec_t commit_exec_[2][kCommitBuckets] = {};
     int last_keep_ = 0;   ///< the last commit's kept rows: the bound of an epoch's commit and its lazy layers
     struct SoloGraphs {
-        cudaGraphExec_t exec[basalt::kernels::kVerifySegMaxT + 1] = {}, exec_nr[basalt::kernels::kVerifySegMaxT + 1] = {}, commit[2][kCommitBuckets] = {};
-        bool stale[basalt::kernels::kVerifySegMaxT + 1] = {}, stale_nr[basalt::kernels::kVerifySegMaxT + 1] = {}, stale_commit[2][kCommitBuckets] = {};   // still pointed at an earlier session
+        cudaGraphExec_t exec[2][basalt::kernels::kVerifySegMaxT + 1] = {}, exec_nr[2][basalt::kernels::kVerifySegMaxT + 1] = {}, commit[2][kCommitBuckets] = {};
+        bool stale[2][basalt::kernels::kVerifySegMaxT + 1] = {}, stale_nr[2][basalt::kernels::kVerifySegMaxT + 1] = {}, stale_commit[2][kCommitBuckets] = {};   // still pointed at an earlier session
         bool fork_ready[kForkMaxT + 1] = {};
         std::vector<uint8_t> in_place[2];   // in_place_
         uint64_t bound = 0;   // when its session was last bound (bind_tick_)
@@ -307,7 +311,7 @@ private:
     // captured); a session bound without one and not given a new one takes the least recently bound slot's set, and each
     // graph is pointed at it on its next capture (cudaGraphExecUpdate of the same work, no new memory).
     SessionState* home_ss_ = nullptr;
-    bool stale_[basalt::kernels::kVerifySegMaxT + 1] = {}, stale_nr_[basalt::kernels::kVerifySegMaxT + 1] = {}, stale_commit_[2][kCommitBuckets] = {};
+    bool stale_[2][basalt::kernels::kVerifySegMaxT + 1] = {}, stale_nr_[2][basalt::kernels::kVerifySegMaxT + 1] = {}, stale_commit_[2][kCommitBuckets] = {};
     /// `graph` into `ex`: an update of a graph that points at another session's state, else a new instance.
     bool place_graph(cudaGraphExec_t& ex, bool& stale, cudaGraph_t graph, unsigned long long flags);
 
@@ -410,6 +414,7 @@ private:
     float* gab_ = nullptr;                                    // a batch window's GDN gates: alpha [T][HV], then beta
     float *qfull_ = nullptr, *qcur_ = nullptr, *kcur_ = nullptr, *vcur_ = nullptr, *idx_raw_L_ = nullptr;
     float *qidx_ = nullptr, *scores_ = nullptr, *attn_ = nullptr, *attn32_ = nullptr, *attn_scratch_ = nullptr;
+    void* q8_scratch_ = nullptr;                              // per-query scratch for exact INT8-g16 decode indexer
     float* tail_snap_ = nullptr;                              // per QSA layer
     int32_t* sel_ = nullptr;
     float *logits_ = nullptr, *w_ = nullptr, *shared_ = nullptr, *parts_ = nullptr, *hit_out_ = nullptr;

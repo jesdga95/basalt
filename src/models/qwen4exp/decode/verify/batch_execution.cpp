@@ -17,6 +17,7 @@
 #include "basalt/models/qwen4exp/kernels/native_ple_postops.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_dec_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/core/progress.hpp"
@@ -94,6 +95,11 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     adapted_ = adapter_of(slots[0]) >= 0;
     for (int s = 1; s < S; ++s)
         if ((adapter_of(slots[s]) >= 0) != adapted_) { err = "verify: a batch window of the base model's rows and an adapter's"; return false; }
+    // Match qsa_select_dec_q8_seg's chunk-based Roofline threshold so all-short batches stay on the 2-launch FP32 graph.
+    const int64_t q8_minb = basalt::kernels::qsa_dec_q8_min_active_blocks(device_, std::min(R, 8));
+    q8_batch_on_ = false;
+    for (int s = 0; s < S; ++s)
+        if (session_idx_q8_active(*slots_[(size_t) slots[s]], g, pos0[s], q8_minb)) { q8_batch_on_ = true; break; }
     // a row count's graphs are captured by its first window, with room made for them first (they are never warmed). The
     // room can send experts out of the cache, which turns the window from the zero-doorbell graph to the doorbell one: the
     // graph is chosen again after it, the doorbell graph's room made in turn, and the choice made last (#1566)
@@ -216,12 +222,15 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
                 return false;
             }
         }
+        for (int sg = 0; sg < S; ++sg) session_idx_q8_sync(*slots_[(size_t) rows[sg]], g, pos[sg], cs_);
         set_head_keep(batch_head_keep(R));
         if (h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
         const Clock::time_point run0 = Clock::now();
         {
             const OnDevice on1(tp_peer_->device_);
             tp_peer_->order_after_commit();
+            for (int sg = 0; sg < S; ++sg)
+                session_idx_q8_sync(*tp_peer_->slots_[(size_t) rows[sg]], g, pos[sg], tp_peer_->cs_);
             if (tp_peer_->h_plan_err_ != nullptr) *(volatile uint32_t*) tp_peer_->h_plan_err_ = 0;
             const cudaError_t le1 = cudaGraphLaunch(tp_peer_->exec_bm_[tp_peer_->bkey(tp_peer_->last_cap_)], tp_peer_->cs_);
             if (le1 != cudaSuccess) {
@@ -303,6 +312,7 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
             return false;
         }
     }
+    for (int sg = 0; sg < S; ++sg) session_idx_q8_sync(*slots_[(size_t) rows[sg]], g, pos[sg], cs_);
     set_head_keep(0);   // the slots sample with their own parameters: every row exact
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
     const Clock::time_point run0 = Clock::now();

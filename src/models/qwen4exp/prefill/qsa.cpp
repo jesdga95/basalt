@@ -13,6 +13,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_dec_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
@@ -434,6 +435,17 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v, bool kv_only) {
               std::to_string(ss.qsa_ord0) + " +" + std::to_string(ss.qsa_alloc) + ", state cells " +
               std::to_string(st.max_cells) + "): " + e.what();
         return false;
+    }
+    if (st.idx_q8 != nullptr && st.idx_q8_synced != nullptr) {
+        const int64_t b1 = (p0 + T) / s.idx_block;
+        const int64_t b0 = std::min(p0 / s.idx_block, st.idx_q8_synced_h);
+        const bool writable = st.idx_q8_arena == nullptr || !st.idx_q8_arena->needs_privatize(b0 * s.idx_block);
+        if (writable && (b1 > b0 || b1 != st.idx_q8_synced_h || st.idx_q8_dev_dirty)) {
+            basalt::kernels::qsa_idx_q8_quantize_range(st.idx_pooled, st.idx_pooled_stride, st.idx_q8,
+                                                       st.idx_q8_stride, b0, b1, st.idx_q8_synced, (int32_t) b1, m.cs);
+            st.idx_q8_synced_h = b1;
+            st.idx_q8_dev_dirty = false;
+        }
     }
     if (st.kv_disk != nullptr && st.kv_disk_layer >= 0) {
         const int64_t b0 = p0 / s.idx_block;

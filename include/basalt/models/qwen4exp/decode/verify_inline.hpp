@@ -149,7 +149,7 @@ inline bool Verifier::has_solo_set(SessionState* s) const {
     for (int f = 0; f < 2; ++f)
         for (int b = 0; b < kCommitBuckets; ++b)
             if (commit_exec_[f][b] != nullptr) return true;
-    return exec_[1] != nullptr;
+    return exec_[0][1] != nullptr || exec_[1][1] != nullptr;
 }
 
 /// The block drafter's taps: once the attention read of layer l + 1 has completed layer l (one of `layers`, slot k),

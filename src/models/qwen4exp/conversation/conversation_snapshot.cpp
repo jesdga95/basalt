@@ -4,6 +4,7 @@
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_dec_q8.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "conversation_checked.hpp"
 #include <cuda_runtime.h>
@@ -360,7 +361,13 @@ ConversationBytes conversation_bytes_over_ring(ConversationBytes base, const voi
 
 namespace {
 // After the authoritative pools are written: the resident copies refill from them before any attention reads.
-bool settle_resident(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error) {
+bool settle_resident(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error,
+                     bool keep_q8_synced = false) {
+    if (!keep_q8_synced && st.idx_q8 != nullptr) {
+        st.idx_q8_synced_h = 0;
+        st.idx_q8_dev_dirty = false;
+        if (st.idx_q8_synced != nullptr) cudaMemsetAsync(st.idx_q8_synced, 0, 4, nullptr);
+    }
     // VRAM slots still contain the outgoing conversation. Resolve must refill
     // them from the restored authoritative pools before any attention reads.
     if (st.kv_mode == 1) qsa_state_evict(st, nullptr);
@@ -462,6 +469,27 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     const auto src = pools(from);
     const auto dst = pools(to);
     const std::array<size_t,5> sizes = {a.data, a.value_data, a.scales, a.value_scales, a.pooled};
+    auto copy_cow_strided = [&](uint8_t* d, size_t to_stride, const uint8_t* s, size_t from_stride, size_t page,
+                                size_t n_pages, uint64_t shared, uint64_t ptr_off) -> bool {
+        size_t start = 0;
+        if (shared > 0 && page > 0 && from_stride == to_stride) {
+            while (start < n_pages && ptr_off + (uint64_t) start * from_stride + page <= shared) ++start;
+            if (start < n_pages && ptr_off + (uint64_t) start * from_stride < shared) {
+                const size_t skip = (size_t) (shared - (ptr_off + (uint64_t) start * from_stride));
+                if (!transfer(d + start * to_stride + skip, s + start * from_stride + skip, page - skip, error))
+                    return false;
+                ++start;
+            }
+        }
+        if (start >= n_pages) return true;
+        const size_t rem = n_pages - start;
+        uint8_t* const d_at = d + start * to_stride;
+        const uint8_t* const s_at = s + start * from_stride;
+        if (from_stride == page && to_stride == page) return transfer(d_at, s_at, rem * page, error);
+        const cudaError_t e = cudaMemcpy2D(d_at, to_stride, s_at, from_stride, page, rem, cudaMemcpyDefault);
+        if (e != cudaSuccess) { error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e); return false; }
+        return true;
+    };
     for (size_t i = 0; i < sizes.size(); ++i) {
         if (sizes[i] && !dst[i]) { error = "conversation snapshot: missing target state buffer"; return false; }
         if (!sizes[i]) continue;
@@ -474,32 +502,33 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
             shared = from.kv_group->shared_prefix_for_ptr(*to.kv_group, src[i], dst[i], ptr_off);
         if (shared == 0 && from.kv_arena != nullptr && to.kv_arena != nullptr)
             shared = from.kv_arena->shared_prefix_for_ptr(*to.kv_arena, src[i], dst[i], ptr_off);
-        const size_t n_pages = page > 0 ? sizes[i] / page : 0;
-        size_t start_page = 0;
-        if (shared > 0 && page > 0 && from_stride == to_stride) {
-            while (start_page < n_pages && ptr_off + (uint64_t) start_page * from_stride + page <= shared) ++start_page;
-            if (start_page < n_pages && ptr_off + (uint64_t) start_page * from_stride < shared) {
-                const uint64_t p_off = ptr_off + (uint64_t) start_page * from_stride;
-                const size_t skip = (size_t) (shared - p_off);
-                const size_t rem = page - skip;
-                if (!transfer(static_cast<uint8_t*>(dst[i]) + start_page * to_stride + skip,
-                              static_cast<const uint8_t*>(src[i]) + start_page * from_stride + skip, rem, error))
-                    return false;
-                ++start_page;
-            }
-        }
-        if (start_page >= n_pages) continue;
-        const size_t rem_pages = n_pages - start_page;
-        uint8_t* const d_at = static_cast<uint8_t*>(dst[i]) + start_page * to_stride;
-        const uint8_t* const s_at = static_cast<const uint8_t*>(src[i]) + start_page * from_stride;
-        if (from_stride == page && to_stride == page) {
-            if (!transfer(d_at, s_at, rem_pages * page, error)) return false;
-        } else {   // pages of the shared ranges are apart: the pages copy as one 2-D copy
-            const cudaError_t e = cudaMemcpy2D(d_at, to_stride, s_at, from_stride, page, rem_pages, cudaMemcpyDefault);
-            if (e != cudaSuccess) { error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e); return false; }
+        if (!copy_cow_strided(static_cast<uint8_t*>(dst[i]), to_stride, static_cast<const uint8_t*>(src[i]), from_stride,
+                              page, page > 0 ? sizes[i] / page : 0, shared, ptr_off))
+            return false;
+    }
+    bool keep_q8_synced = false;
+    if (index && to.idx_q8 != nullptr && from.idx_q8 != nullptr && from.idx_q8_synced_h > 0 &&
+        from.idx_q8_arena != nullptr && to.idx_q8_arena != nullptr) {
+        uint64_t ptr_off = 0;
+        const uint64_t shared = from.idx_q8_arena->shared_prefix_for_ptr(*to.idx_q8_arena, from.idx_q8, to.idx_q8, ptr_off);
+        if (shared > 0) {
+            const size_t row = (size_t) basalt::kernels::kQsaDecQ8RowBytes;
+            const size_t ch = (size_t) basalt::kernels::kQsaDecQ8ChunkBlocks;
+            const size_t n_blks = (size_t) std::min<int64_t>(from.idx_q8_synced_h,
+                                                             upto / basalt::kernels::qsa_real_shapes().idx_block);
+            const size_t fcs = ch * (size_t) from.idx_q8_stride, tcs = ch * (size_t) to.idx_q8_stride;
+            const size_t full = n_blks / ch, rem = n_blks % ch;
+            if (!copy_cow_strided(to.idx_q8, tcs, from.idx_q8, fcs, ch * row, full, shared, ptr_off) ||
+                (rem > 0 && !copy_cow_strided(to.idx_q8 + full * tcs, tcs, from.idx_q8 + full * fcs, fcs, rem * row, 1,
+                                              shared, ptr_off + (uint64_t) full * fcs)))
+                return false;
+            to.idx_q8_synced_h = (int64_t) n_blks;
+            to.idx_q8_dev_dirty = false;
+            basalt::kernels::qsa_idx_q8_set_synced(to.idx_q8_synced, (int32_t) n_blks, nullptr);
+            keep_q8_synced = true;
         }
     }
-    return settle_resident(to, g, upto, error);
+    return settle_resident(to, g, upto, error, keep_q8_synced);
 }
 
 bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,

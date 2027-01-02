@@ -49,6 +49,9 @@ struct QsaSegSlot {
     int32_t* block_pos = nullptr;
     int32_t max_cells = 0;
     int32_t pooled_stride = 0;                        ///< floats from a pooled row to the next
+    uint8_t* idx_q8 = nullptr;                        ///< INT8-g16 decode indexer companion (160 B/block), or null
+    int32_t* idx_q8_synced = nullptr;                 ///< device committed-block watermark for idx_q8, or null
+    int32_t idx_q8_stride = 0;                        ///< bytes from one idx_q8 block to the next (160 or 160 * layers)
     uint8_t *k_q4 = nullptr, *v_q4 = nullptr;   ///< NVFP4 pools; the host copies travel in `host`
     bool kv_fp4 = false;                        ///< the pools hold NVFP4 (E2M1 + E4M3/16)
 

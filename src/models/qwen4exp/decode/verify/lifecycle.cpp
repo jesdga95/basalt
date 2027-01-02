@@ -28,6 +28,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_dec_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
@@ -126,18 +127,22 @@ Verifier::~Verifier() {
     for (cudaStream_t q : qs_)
         if (q) cudaStreamSynchronize(q);
     dm_free();
-    for (auto& e : exec_)
-        if (e) cudaGraphExecDestroy(e);
-    for (auto& e : exec_nr_)
-        if (e) cudaGraphExecDestroy(e);
+    for (auto& row : exec_)
+        for (auto& e : row)
+            if (e) cudaGraphExecDestroy(e);
+    for (auto& row : exec_nr_)
+        for (auto& e : row)
+            if (e) cudaGraphExecDestroy(e);
     for (auto& f : commit_exec_)
         for (auto& e : f)
             if (e) cudaGraphExecDestroy(e);
     for (auto& kv : solo_sets_) {
-        for (auto& e : kv.second.exec)
-            if (e) cudaGraphExecDestroy(e);
-        for (auto& e : kv.second.exec_nr)
-            if (e) cudaGraphExecDestroy(e);
+        for (auto& row : kv.second.exec)
+            for (auto& e : row)
+                if (e) cudaGraphExecDestroy(e);
+        for (auto& row : kv.second.exec_nr)
+            for (auto& e : row)
+                if (e) cudaGraphExecDestroy(e);
         for (auto& row : kv.second.commit)
             for (auto& e : row)
                 if (e) cudaGraphExecDestroy(e);
@@ -209,10 +214,12 @@ void Verifier::give_back() {
     const OnDevice on_device(device_);
     if (cs_) cudaStreamSynchronize(cs_);
     if (cm_) cudaStreamSynchronize(cm_);
-    for (auto& e : exec_)
-        if (e) { cudaGraphExecDestroy(e); e = nullptr; }
-    for (auto& e : exec_nr_)
-        if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    for (auto& row : exec_)
+        for (auto& e : row)
+            if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    for (auto& row : exec_nr_)
+        for (auto& e : row)
+            if (e) { cudaGraphExecDestroy(e); e = nullptr; }
     for (auto& f : commit_exec_)
         for (auto& e : f)
             if (e) { cudaGraphExecDestroy(e); e = nullptr; }
@@ -290,6 +297,8 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, int64_t k, int m
     const bool attn_in_logits = solo && head_form_.i8;
     const uint64_t scores = T * (uint64_t) max_blocks_, scratch = T * (uint64_t) attn_scratch_floats_;
     if (!scores_in_logits) scores_ = b.take<float>(scores);
+    const uint64_t q8_sb = basalt::kernels::qsa_dec_q8_scratch_bytes((int64_t) T, max_blocks_, s);
+    q8_scratch_ = q8_sb > 0 ? b.take<uint8_t>(q8_sb) : nullptr;
     sel_ = b.take<int32_t>(T * (uint64_t) cap_);
     attn_ = b.take<float>(T * NH * HD); attn32_ = b.take<float>(T * NH * HD);
     if (!attn_in_logits) attn_scratch_ = b.take<float>(scratch);

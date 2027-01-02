@@ -16,6 +16,7 @@
 #include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_dec_q8.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
@@ -275,8 +276,12 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
                 qsa_state_evict(ss.qsa_states[ss.qsa_ord0 + j], cs_);
         }
     }
+    // Choose the FP32 or INT8-g16 solo graph on the host from the Roofline threshold so shorter contexts avoid the
+    // 6-launch q8 pipeline and its mode=0 fallback entirely.
+    q8_on_ = session_idx_q8_active(ss, g, pos0, basalt::kernels::qsa_dec_q8_min_active_blocks(device_, T));
+    const int qi = q8_on_ ? 1 : 0;
     // Make room before refresh_ar selects the variant. The loan can move experts out of VRAM.
-    if (T == series_rows_ && !exec_[T] && !exec_nr_[T] && graph_room && !graph_room(kBatchGraphBytes, err)) return false;
+    if (T == series_rows_ && !exec_[qi][T] && !exec_nr_[qi][T] && graph_room && !graph_room(kBatchGraphBytes, err)) return false;
     if (!refresh_ar(err) || !capture(T, err) || !capture_commit(T, err)) return false;
     DecodeGaps& gm = decode_gaps();
     gm.mark(11);
@@ -335,6 +340,10 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         cudaStreamWaitEvent(cs_, wait_ev_, 0);
         wait_ev_ = nullptr;
     }
+    if (session_idx_q8_needs_sync(ss, g, pos0)) {
+        if (commit_pending_) cudaStreamWaitEvent(cs_, commit_done_, 0);
+        session_idx_q8_sync(ss, g, pos0, cs_);
+    }
     *(volatile int32_t*) h_head_from_ = head_sampling_ ? std::clamp(head_from_, 0, T) : T;
     head_from_ = 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -357,7 +366,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         return false;
     }
     progress_at("verify window: launching graph at position", pos0);
-    const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[T] : exec_[T], cs_);
+    const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[qi][T] : exec_[qi][T], cs_);
     if (le == cudaSuccess) progress_at("verify window: post-launch work at position", pos0);
     for (int i = 0; le == cudaSuccess && i < fill; ++i) (void) cudaMemsetAsync(fill_word, 0, 4, cs_);
     in_place_run_ = T == 1 ? (ar_off_ ? 1 : 0) : -1;

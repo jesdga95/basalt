@@ -22,6 +22,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_mid.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_dec_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 
 namespace basalt::core {
@@ -114,6 +115,31 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     // attention chunks (never with Q in dense STQ-Trellis form: the two halves would run on two streams at once)
     const bool qhalf = qsaf_wide && !v_.batch_rec_ && !touched(l, Proj::Q) && !stq_q && (N == 2560 || N == 2048) &&
                        qsa_qproj_half_supported(wq->native_type, wq->native_data, (int) N, (int) (NH * 2 * HD), n);
+    const bool q8_sel = v_.batch_rec_ ? v_.q8_batch_on_ : v_.q8_on_;
+    const bool use_q8 = q8_sel && v_.q8_scratch_ != nullptr && s.idx_dim == 128 && (v_.batch_rec_ || st.idx_q8 != nullptr);
+    auto select_blocks = [&](cudaStream_t sel_s) {
+        if (v_.batch_rec_) {
+            if (use_q8) {
+                PdlScope ps(pdl, true);
+                qsa_select_dec_q8_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.scores_,
+                                      v_.q8_scratch_, v_.sel_, sel_s);
+            } else {
+                qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, sel_s, true);
+                qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, sel_s);
+            }
+        } else {
+            PdlScope pb(pdl);
+            if (use_q8) {
+                qsa_select_dec_q8_solo(st.idx_pooled, st.idx_pooled_stride, st.idx_q8, st.idx_q8_stride, st.idx_q8_synced,
+                                       st.idx_dead, v_.qidx_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.scores_,
+                                       v_.q8_scratch_, v_.sel_, sel_s);
+            } else {
+                qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, v_.qidx_, v_.step_, n, v_.max_blocks_,
+                                 s, v_.scores_, sel_s, -1, true);
+                qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, sel_s);
+            }
+        }
+    };
     // The selection on a branch of its own: both indexer projections in one launch (they read the hc read's output),
     // both posts' indexer halves in one, then the scores and the top-k, each launch after its predecessor. A batch
     // window: the indexer query and its post on V's branch before V (which only the attention waits for), the indexer
@@ -157,8 +183,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
                 kv_post(ia, v_.qs_[2]);
             }
             cudaStreamWaitEvent(v_.qs_[2], v_.qev_[4], 0);
-            qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, v_.qs_[2], true);
-            qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2]);
+            select_blocks(v_.qs_[2]);
         } else {
             PdlScope pz(pdl, true);   // the projections plain after the branch's wait, the rest programmatic
             // Complete blocks consume the budget and the unfinished tail is always included. If the last row
@@ -171,9 +196,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
                                      (const uint16_t*) wiq->data, v_.qidx_, IQ * ID, IQ * ID, N, n, v_.qs_[2],
                                      last, (int) qsa_selection_capacity(s));
             qsa_dec_idx_post(kv_post_args(), qp, n, s, rope_scaling(), v_.qs_[2]);
-            qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, v_.qidx_, v_.step_, n, v_.max_blocks_,
-                             s, v_.scores_, v_.qs_[2], -1, true);
-            qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2]);
+            select_blocks(v_.qs_[2]);
         }
         cudaEventRecord(v_.qev_[2], v_.qs_[2]);
         if (kv_pair) {   // both in one launch
@@ -346,10 +369,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     bool chunk_attn = false;    // the fused chunks run (the gate, if any, is the caller's)
     bool attn_q8 = false;   // the merge wrote the q8_1 rows
     if (v_.batch_rec_) {   // each row selects and attends over its own slot's K/V, from the layer's table
-        if (!qsaf_wide) {   // else on the selection's branch
-            qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, cs, true);
-            qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, cs);
-        }
+        if (!qsaf_wide) select_blocks(cs);   // else on the selection's branch
         stamp(l, 11);
         // KV streaming: resolve active segments into either the shared cross-slot VRAM pool or per-slot pools
         {
@@ -383,16 +403,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
                              gated_merge ? v_.xq_ : nullptr, st.kv_rot);
         }
     } else {
-    if (!qsaf_wide) {   // else on the selection's branch
-        {
-            PdlScope pb(pdl);   // after the query post kernel
-            qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, v_.qidx_, v_.step_, n,
-                             v_.max_blocks_, s, v_.scores_, cs, -1, true);
-        }
-        PdlScope pt(pdl);   // after the scores kernel
-        qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s,
-                       v_.sel_, cs);
-    }
+    if (!qsaf_wide) select_blocks(cs);   // else on the selection's branch
     stamp(l, 11);
     // KV streaming: the n selections' blocks resident (device-side, inside the graph)
     {
@@ -405,7 +416,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     // merge turns each head's output back by the same Hadamard before gating, so it takes these pools too.
     gated_merge = !st.kv_hybrid && qsa_dec_attn_supported(pools, s);
     const bool fork_kv_ok = st.kv_int8 || (st.kv_q4 && st.kv_fp4 && st.kv_rot);
-    if (v_.fork_offsets(n) && !(gated_merge && fork_kv_ok)) v_.fork_ready_[n] = false;
+    if (!v_.q8_on_ && v_.fork_offsets(n) && !(gated_merge && fork_kv_ok)) v_.fork_ready_[n] = false;
     chunk_attn = gated_merge || (fused_q4 && qsa_dec_attn_supported(pools, s));
     attn_q8 = gated_merge;
     PdlScope pa(pdl);   // the chunks after the top-k, the merge after them
