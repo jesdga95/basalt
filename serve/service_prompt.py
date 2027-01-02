@@ -18,7 +18,8 @@ from serve.engine.image_source import POLICY, USAGE as IMAGE_USAGE, VIDEO as VID
 from serve.engine.media_file import image_memo
 from serve.engine.vision import IMAGE_WAITING_BYTES, VIDEO_REQUEST_BYTES, _unlink_quietly
 from serve.engine.vision_debug import image_size
-from serve.service_core import EFFORT_TEXT, LIVE_EVERY_S, LIVE_MIN_S, READ_PRINT_EVERY, _refuse_images, slot_tag
+from serve.service_core import (EFFORT_TEXT, LIVE_EVERY_S, LIVE_MIN_S, READ_PRINT_EVERY, _refuse_images, info_line,
+                                slot_tag)
 
 
 # what an earlier picture or video that cannot be read becomes in the prompt
@@ -395,8 +396,8 @@ class ServicePrompt:
                     raise
                 return self._prompt_ids(kept, tools, kwargs, force, image_access, media_of(kept), retry=False)
             tokens = sum(r for r in results if isinstance(r, int))
-            print(f"[server] images={len(images)} videos={len(videos)} image_tokens={tokens} "
-                  f"vision_mode={self.vision.mode} media_ms={ms:.1f}", flush=True)
+            info_line(f"[server] images={len(images)} videos={len(videos)} image_tokens={tokens} "
+                      f"vision_mode={self.vision.mode} media_ms={ms:.1f}")
             # each video's marker becomes its groups' text before the prompt is tokenized
             if videos:
                 spliced = []
@@ -589,7 +590,7 @@ class ServicePrompt:
             # the engine's average over the tokens it read for this request (a reused prefix is not in it)
             pp = getattr(self.engine, "prefill_tok_s_mean", None) if pr and pr[1] else None
             speed = f" {pp:.0f}t/s" if pp and pp > 0 else ""
-            print(f"[server] {slot_tag(slot)} read  pp={done}{speed} {now - started:.0f}s", flush=True)
+            info_line(f"[server] {slot_tag(slot)} read  pp={done}{speed} {now - started:.0f}s")
         else:
             with self.live_lock:
                 due = now - self.live_at >= LIVE_EVERY_S
@@ -597,7 +598,7 @@ class ServicePrompt:
                     self.live_at = now
             line = self.live_line(now) if due else None
             if line:
-                print(line, flush=True)
+                info_line(line)
         return now
 
     def _without_unreadable(self, messages, image_access) -> list | None:
