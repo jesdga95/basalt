@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -17,7 +18,7 @@ import convert_splice  # noqa: E402
 import verify_pack  # noqa: E402
 from arch import deepseek41  # noqa: E402
 from gguf_writer import GGUFWriter  # noqa: E402
-from model_file import SECTION_ALIGN, ModelFile  # noqa: E402
+from model_file import SECTION_ALIGN, ModelFile, resplit  # noqa: E402
 from test_dspark_validation import TOKENS, write_fixture_header  # noqa: E402
 
 N_EXPERT, N_LAYERS, ROWS = 4, 2, 5
@@ -289,12 +290,16 @@ class DeepSeek41Test(unittest.TestCase):
         self.assertEqual(meta["vision"]["mmproj"], "vision/mmproj")
         self.assertEqual(meta["vision"]["mmproj_bytes"], proj.stat().st_size)
 
-    def drafter(self, fc="BF16"):
+    def drafter(self, fc="BF16", *, name="dspark.gguf", fill=b"\7"):
         # Keep the real validation path and shrink only storage for these file operations.
-        draft = self.t / "dspark.gguf"
+        draft = self.t / name
+        draft.parent.mkdir(parents=True, exist_ok=True)
         self.enterContext(patch.object(deepseek41, "_dspark_geometry", side_effect=lambda t: (t.shape[0], 1)))
-        write_fixture_header(draft, changes={"fc.weight": ([10240, 5120], fc)},
-                             metadata={"dflash.target_layers": ([0, 1], "array:i32")}, payload=True)
+        header = write_fixture_header(draft, changes={"fc.weight": ([10240, 5120], fc)},
+                                      metadata={"dflash.target_layers": ([0, 1], "array:i32")}, payload=True)
+        with draft.open("r+b") as f:
+            f.seek(header.data_start)
+            f.write(fill * (draft.stat().st_size - header.data_start))
         return draft
 
     def incomplete_drafter(self):
@@ -303,7 +308,7 @@ class DeepSeek41Test(unittest.TestCase):
         g.add("dflash.block_count", 3, "u32")
         g.add_raw("fc.weight", [32, 2], "Q8_0", b"\7" * 68)
         g.add_f32("enc.output_norm.weight", np.arange(64, dtype=np.float32))
-        return g.write(self.t / "dspark.gguf")
+        return g.write(self.t / "incomplete.gguf")
 
     def test_dspark_becomes_its_own_section(self):
         d = self.drafter()
@@ -372,7 +377,8 @@ class DeepSeek41Test(unittest.TestCase):
             convert.convert(self.args(dspark=str(self.drafter(fc="F16"))))
 
     def into_args(self, **kw):
-        d = dict(into=str(self.t / "out.basalt"), dspark=None, undo_dir=str(self.t / "undo"), roll_back=False)
+        d = dict(into=str(self.t / "out.basalt"), dspark=None, undo_dir=str(self.t / "undo"), roll_back=False,
+                 replace_dspark=False)
         d.update(kw)
         return type("A", (), d)()
 
@@ -432,6 +438,187 @@ class DeepSeek41Test(unittest.TestCase):
             preflight.assert_not_called()
         self.assertEqual(pack.read_bytes(), original)
         self.assertFalse((self.t / "undo").exists())
+
+    def test_replace_requires_previous_dspark_before_preflight(self):
+        convert.convert(self.args())
+        pack = self.t / "out.basalt"
+        before = pack.read_bytes()
+        with patch.object(convert_splice, "dspark_source") as preflight:
+            with self.assertRaisesRegex(SystemExit, "no dspark/gguf section to replace"):
+                convert.add_dspark(self.into_args(dspark=str(self.drafter()), replace_dspark=True))
+            preflight.assert_not_called()
+        self.assertEqual(pack.read_bytes(), before)
+        self.assertFalse((self.t / "undo").exists())
+
+    def test_changed_dspark_during_replace_preserves_pack(self):
+        convert.convert(self.args(dspark=str(self.drafter())))
+        pack = self.t / "out.basalt"
+        before = pack.read_bytes()
+        draft = self.drafter(name="corrected.gguf", fill=b"\x13")
+        append = convert_splice.append_section
+
+        def change_before_copy(*args, **kwargs):
+            with draft.open("r+b") as f:
+                f.seek(-1, 2)
+                f.write(b"\x29")
+            return append(*args, **kwargs)
+
+        with patch.object(convert_splice, "append_section", change_before_copy):
+            with self.assertRaisesRegex(SystemExit, "input changed while appending dspark/gguf"):
+                convert.add_dspark(self.into_args(dspark=str(draft), replace_dspark=True))
+        self.assertEqual(pack.read_bytes(), before)
+
+    def test_replace_dspark_rejects_truncated_gguf_before_writing(self):
+        from gguf_reader import GGUFFile
+        convert.convert(self.args(dspark=str(self.drafter())))
+        pack = self.t / "out.basalt"
+        original = pack.read_bytes()
+        drafter = self.drafter(name="corrected.gguf", fill=b"\x13")
+        data = drafter.read_bytes()
+        start = GGUFFile(drafter).data_start
+        for size in (start - 1, start, start + 1):
+            with self.subTest(size=size):
+                drafter.write_bytes(data[:size])
+                undo = self.t / f"undo-{size}"
+                with self.assertRaisesRegex(SystemExit, "truncated"):
+                    convert.add_dspark(self.into_args(dspark=str(drafter), undo_dir=str(undo), replace_dspark=True))
+                self.assertEqual(pack.read_bytes(), original)
+                self.assertFalse(undo.exists())
+
+    def test_replace_dspark_cli_and_rollback(self):
+        old_drafter = self.drafter()
+        new_drafter = self.drafter(name="corrected.gguf", fill=b"\x13")
+        convert.convert(self.args(dspark=str(old_drafter)))
+        pack = self.t / "out.basalt"
+        undo = self.t / "undo"
+        original = pack.read_bytes()
+        before = ModelFile(str(pack))
+        command = [sys.executable, convert.__file__, "--into", str(pack), "--undo-dir", str(undo)]
+        attach = ["--dspark", str(new_drafter)]
+        replace = [*attach, "--replace-dspark"]
+        for args in (attach, [*replace, "--dry-run"], ["--replace-dspark", "--dspark", str(self.gguf)],
+                     [*replace, "--trunk", "q8"], [*replace, "--mmproj=other.gguf"], [*replace, "--workers", "16"]):
+            with self.subTest(args=args):
+                failed = subprocess.run([*command, *args], capture_output=True, text=True)
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertEqual(pack.read_bytes(), original)
+                self.assertFalse(undo.exists())
+        # Run the CLI in process so it sees the same reduced tensor geometry as the writer.
+        with patch.object(sys, "argv", [*command[1:], *replace]), patch.object(convert, "_PART_CUT", None):
+            convert.main()
+        after = ModelFile(str(pack))
+        self.assertEqual(set(after.names()), set(before.names()))
+        for name in after.names():
+            self.assertTrue(after.verify(name), name)
+            if name not in ("meta", "dspark/gguf"):
+                self.assertEqual(after.sections[name], before.sections[name], name)
+        self.assertEqual(after.read("dspark/gguf"), new_drafter.read_bytes())
+        meta = json.loads(after.read("meta"))
+        self.assertEqual(meta["dspark"]["bytes"], new_drafter.stat().st_size)
+        self.assertEqual(meta["sources"][-1]["path"], new_drafter.name)
+        restored = subprocess.run([*command, "--roll-back"], capture_output=True, text=True)
+        self.assertEqual(restored.returncode, 0, restored.stderr)
+        self.assertEqual(pack.read_bytes(), original)
+
+    def test_replace_dspark_rejects_corrupt_old_section_on_rollback(self):
+        old_drafter = self.drafter()
+        new_drafter = self.drafter(name="corrected.gguf", fill=b"\x13")
+        convert.convert(self.args(dspark=str(old_drafter)))
+        pack = self.t / "out.basalt"
+        off, size = ModelFile(str(pack)).section("dspark/gguf")
+        convert.add_dspark(self.into_args(dspark=str(new_drafter), replace_dspark=True))
+        with pack.open("r+b") as f:
+            f.seek(off + size - 1)
+            byte = f.read(1)
+            f.seek(off + size - 1)
+            f.write(bytes([byte[0] ^ 1]))
+        corrupted = pack.read_bytes()
+        live = ModelFile(str(pack))
+        for name in live.names():
+            self.assertTrue(live.verify(name), name)
+        with self.assertRaises(SystemExit):
+            convert.add_dspark(self.into_args(roll_back=True))
+        self.assertEqual(pack.read_bytes(), corrupted)
+
+    def test_attach_then_replace_dspark_rolls_back_in_order(self):
+        self._attach_then_replace(legacy=False)
+
+    def test_legacy_attach_then_replace_dspark_rolls_back_in_order(self):
+        self._attach_then_replace(legacy=True)
+
+    def _attach_then_replace(self, *, legacy):
+        first = self.drafter()
+        second = self.drafter(name="second.gguf", fill=b"\x13")
+        convert.convert(self.args())
+        pack = self.t / "out.basalt"
+        original = pack.read_bytes()
+        undo_a, undo_b = (str(self.t / name) for name in ("undo-a", "undo-b"))
+        convert.add_dspark(self.into_args(dspark=str(first), undo_dir=undo_a))
+        if legacy:
+            (Path(undo_a) / "appended-header.bin").unlink()
+        once = pack.read_bytes()
+        convert.add_dspark(self.into_args(dspark=str(second), undo_dir=undo_b, replace_dspark=True))
+        twice = pack.read_bytes()
+        with self.assertRaises(SystemExit):
+            convert.add_dspark(self.into_args(undo_dir=undo_a, roll_back=True))
+        self.assertEqual(pack.read_bytes(), twice)
+        convert.add_dspark(self.into_args(undo_dir=undo_b, roll_back=True))
+        self.assertEqual(pack.read_bytes(), once)
+        convert.add_dspark(self.into_args(undo_dir=undo_a, roll_back=True))
+        self.assertEqual(pack.read_bytes(), original)
+
+    def test_attach_undo_rejects_another_attachment_with_the_same_layout(self):
+        convert.convert(self.args())
+        pack = self.t / "out.basalt"
+        first = self.drafter()
+        convert.add_dspark(self.into_args(dspark=str(first)))
+        convert.add_dspark(self.into_args(roll_back=True))
+        other = self.drafter(fill=b"\x13")
+        convert.add_dspark(self.into_args(dspark=str(other), undo_dir=str(self.t / "another")))
+        current = pack.read_bytes()
+        with self.assertRaises(SystemExit):
+            convert.add_dspark(self.into_args(roll_back=True))
+        self.assertEqual(pack.read_bytes(), current)
+
+    def test_replace_dspark_rolls_back_in_order(self):
+        first = self.drafter()
+        second = self.drafter(name="second.gguf", fill=b"\x13")
+        third = self.drafter(name="third.gguf", fill=b"\x29")
+        convert.convert(self.args(dspark=str(first)))
+        pack = self.t / "out.basalt"
+        original = pack.read_bytes()
+        undo_a, undo_b = (str(self.t / name) for name in ("undo-a", "undo-b"))
+        convert.add_dspark(self.into_args(dspark=str(second), undo_dir=undo_a, replace_dspark=True))
+        once = pack.read_bytes()
+        convert.add_dspark(self.into_args(dspark=str(third), undo_dir=undo_b, replace_dspark=True))
+        twice = pack.read_bytes()
+        with self.assertRaises(SystemExit):
+            convert.add_dspark(self.into_args(undo_dir=undo_a, roll_back=True))
+        self.assertEqual(pack.read_bytes(), twice)
+        convert.add_dspark(self.into_args(undo_dir=undo_b, roll_back=True))
+        self.assertEqual(pack.read_bytes(), once)
+        convert.add_dspark(self.into_args(undo_dir=undo_a, roll_back=True))
+        self.assertEqual(pack.read_bytes(), original)
+
+    def test_replace_dspark_resplit_copy_preserves_sections(self):
+        old_drafter = self.drafter()
+        new_drafter = self.drafter(name="corrected.gguf", fill=b"\x13")
+        convert.convert(self.args(dspark=str(old_drafter)))
+        pack = self.t / "out.basalt"
+        convert.add_dspark(self.into_args(dspark=str(new_drafter), replace_dspark=True))
+        replaced = ModelFile(str(pack))
+        out = self.t / "resplit"
+        out.mkdir()
+        limit = 17 << 20
+        parts = resplit(str(pack), str(out), limit)
+        self.assertEqual(len(parts), 2)
+        self.assertTrue(all(Path(part).stat().st_size <= limit for part in parts))
+        copied = ModelFile(parts[0])
+        self.assertEqual(set(copied.names()), set(replaced.names()))
+        for name in copied.names():
+            self.assertTrue(copied.verify(name), name)
+            self.assertEqual(copied.read(name), replaced.read(name), name)
+        self.assertEqual(copied.read("dspark/gguf"), new_drafter.read_bytes())
 
     def test_foreign_mmproj_is_refused(self):
         with self.assertRaises(SystemExit):

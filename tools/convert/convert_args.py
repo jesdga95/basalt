@@ -1,6 +1,7 @@
 """Converter options and validation shared by the conversion paths."""
 import argparse
 import json
+import sys
 from pathlib import Path
 
 import qwen4moe_spec as Q4
@@ -13,6 +14,16 @@ def checkpoint_model_type(d: Path) -> str | None:
     if not cfg.is_file():
         return None
     return json.loads(cfg.read_text(encoding="utf-8")).get("model_type")
+
+
+def check_replace_dspark(a, ap) -> None:
+    if not a.replace_dspark:
+        return
+    # In-place replacement accepts only these options, even if an extra option repeats its default.
+    allowed = {"--replace-dspark", "--dspark", "--into", "--undo-dir"}
+    extra = any(arg.startswith("--") and arg.partition("=")[0] not in allowed for arg in sys.argv[1:])
+    if extra or not (a.into and a.undo_dir and a.dspark):
+        ap.error("--replace-dspark takes --dspark, --into and --undo-dir, and nothing else")
 
 
 def parse_args(description):
@@ -37,6 +48,8 @@ def parse_args(description):
     ap.add_argument("--into", metavar="PACK.basalt", help="with --dspark, --dfly, --drafter or --dmtp: add it to this pack, whose other sections stay as they are")
     ap.add_argument("--undo-dir", metavar="DIR", help="with --into: a new directory for what --roll-back restores")
     ap.add_argument("--roll-back", action="store_true", help="with --into and --undo-dir: restore the pack as it was")
+    ap.add_argument("--replace-dspark", action="store_true",
+                    help="with --dspark, --into and --undo-dir: replace the existing dspark/gguf section in a deepseek41 pack")
     ap.add_argument("--out", help="the .basalt file to write")
     ap.add_argument("--max-part-gb", type=float, default=480, metavar="GB",
                     help="largest file of a pack, in GB of 10^9 bytes (default 480; Hugging Face takes 500): a pack over it "
@@ -177,4 +190,5 @@ def parse_args(description):
         or (not a.gguf and not (a.requant_dense_q6k or a.exl3 or a.checkpoint))
     ):
         ap.error("--dry-run goes with --gguf conversion only")
+    check_replace_dspark(a, ap)
     return ap, a

@@ -480,6 +480,51 @@ class ModelFileAppendUndoTest(unittest.TestCase):
             self.assertTrue(m.verify("extra"))
             self.assertEqual(m.read("extra"), src.read_bytes())
 
+    def test_undo_refuses_invalid_saved_metadata_ranges(self):
+        from model_file import ENTRY, HEADER, SECTION_ALIGN
+
+        for replace in (False, True):
+            with self.subTest(replace=replace), tempfile.TemporaryDirectory() as tmp:
+                pack, src, undo = (Path(tmp) / name for name in ("model.basalt", "new.bin", "undo"))
+                self._make_pack(pack, b"A" * 1024, b'{"v":1}')
+                dense_off, _ = ModelFile(str(pack)).section("dense")
+                src.write_bytes(b"B" * 512)
+                append_section(str(pack), "dense" if replace else "extra", str(src), b'{"v":2}', str(undo), replace=replace)
+                edited = pack.read_bytes()
+                saved = undo / "header.bin"
+                header = bytearray(saved.read_bytes())
+                pos = HEADER.size + ENTRY.size
+                name, meta_off, *rest = ENTRY.unpack_from(header, pos)
+                for off in (0, dense_off, meta_off - 1, meta_off + SECTION_ALIGN):
+                    with self.subTest(offset=off):
+                        ENTRY.pack_into(header, pos, name, off, *rest)
+                        saved.write_bytes(header)
+                        with self.assertRaises(ValueError):
+                            undo_append(str(pack), str(undo))
+                        self.assertEqual(pack.read_bytes(), edited)
+
+    def test_undo_interrupted_replacement_needs_the_original_header(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pack, src, undo = (Path(tmp) / name for name in ("model.basalt", "new.bin", "undo"))
+            self._make_pack(pack, b"A" * 1024, b'{"v":1}')
+            before = pack.read_bytes()
+            src.write_bytes(b"B" * 512)
+            append_section(str(pack), "dense", str(src), b'{"v":2}', str(undo), replace=True)
+            edited = pack.read_bytes()
+            record = undo / "replacement-header.bin"
+            for size in (0, HEADER_BYTES // 2):
+                with self.subTest(size=size):
+                    record.write_bytes(edited[:size])
+                    pack.write_bytes(edited)
+                    with self.assertRaises(ValueError):
+                        undo_append(str(pack), str(undo))
+                    self.assertEqual(pack.read_bytes(), edited)
+
+                    # Interrupted while writing the record, before switching the pack header.
+                    pack.write_bytes(before + edited[len(before):])
+                    undo_append(str(pack), str(undo))
+                    self.assertEqual(pack.read_bytes(), before)
+
     def test_undo_append_refuses_wrong_pack_and_corrupt_undo_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)

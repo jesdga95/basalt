@@ -644,7 +644,10 @@ def add_dspark(a) -> None:
         meta = json.loads(m.read("meta"))
         if not isinstance(meta, dict) or meta.get("arch") != "deepseek41":
             raise ValueError("expected a deepseek41 pack")
-        if "dspark/gguf" in m.sections:
+        replace = getattr(a, "replace_dspark", False)
+        if replace and "dspark/gguf" not in m.sections:
+            raise ValueError("pack has no dspark/gguf section to replace")
+        if not replace and "dspark/gguf" in m.sections:
             raise ValueError("pack already has a dspark/gguf section")
         draft, digest = dspark_source(dspark, dspark_target(meta))
         sources = meta.setdefault("sources", [])
@@ -654,7 +657,8 @@ def add_dspark(a) -> None:
             sources.append(draft)
         meta["dspark"] = dspark_record(draft["size"])
         new_meta = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        append_section(str(pack), "dspark/gguf", str(dspark), new_meta, a.undo_dir, expected_digest=digest)
+        append_section(str(pack), "dspark/gguf", str(dspark), new_meta, a.undo_dir,
+                       replace=replace, expected_digest=digest)
     except (S.ConvertError, ValueError, KeyError, OSError, struct.error) as e:
         die(f"cannot add DSpark to {pack}: {e}")
     m = ModelFile(str(pack))
