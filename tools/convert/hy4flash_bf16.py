@@ -565,7 +565,9 @@ def build(a, Job, DryWriter, fingerprint, source_record, source_tensors, export_
         raise SystemExit(f"convert: {e}")
     finally:
         if pool is not None:
-            pool.shutdown(wait=False, cancel_futures=True)
+            # Verification can fork a fresh pool next. Join the writer's threads before success,
+            # but let a failed conversion discard its partial output without waiting for running jobs.
+            pool.shutdown(wait=ok, cancel_futures=True)
         if not ok and not dry:
             try:
                 w.f.close()
