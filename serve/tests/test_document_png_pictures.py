@@ -198,10 +198,19 @@ class StoredPngs(unittest.TestCase):
         with mock.patch("pypdf.apply_configuration", wraps=pypdf.apply_configuration) as more:
             self.assertEqual([shape(p) for p in read(mixed)[1]], [("JPEG", 4000, 6000)])
         self.assertEqual(more.call_count, 1)
+        tie = {"Im0": colour, "Photo": jpeg_xobject(jpeg(*size))}
+        jpeg_first = make_scans([FULL_PAGE % b"Photo" + b"q 200 0 0 200 20 580 cm /Im0 Do Q"], tie)
+        png_first = make_scans([FULL_PAGE % b"Im0" + b"q 200 0 0 200 20 580 cm /Photo Do Q"], tie)
+        with mock.patch("pypdf.apply_configuration", wraps=pypdf.apply_configuration) as more:
+            self.assertEqual([shape(p) for p in read(jpeg_first)[1]], [("JPEG", *size)])
+            self.assertEqual([shape(p) for p in read(png_first)[1]], [("PNG", *size)])
+        self.assertEqual(more.call_count, 2)
         with mock.patch("pypdf.apply_configuration"):
             del pypdf.apply_configuration             # an older pypdf has none, and keeps only its JPEG limit
             self.check(pdf(colour), want)
             self.check(mixed, want)
+            self.check(jpeg_first, want)
+            self.check(png_first, want)
 
 
 class OtherPictures(unittest.TestCase):
