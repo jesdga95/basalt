@@ -475,8 +475,9 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
             return;
         }
     }
-    if (!avx512 && avx2 && f.tail == 0 && (nt >= 2 || avxvnni) && f.n_embd > 0 && f.n_embd % 256 == 0 &&
-        iq256_supported(f.gu_type)) {
+    // Single-token IQ3_XXS gate/up loses to the ggml dot on cores without fast gathers.
+    if (!avx512 && avx2 && f.tail == 0 && f.n_embd > 0 && f.n_embd % 256 == 0 && iq256_supported(f.gu_type) &&
+        (nt >= 2 || (avxvnni && (f.gu_type != GGML_TYPE_IQ3_XXS || iq256_gathers_vnni())))) {
         gu_rows_iq_exact_256(f, blob, act, nt, ff, r0, r1);
         return;
     }

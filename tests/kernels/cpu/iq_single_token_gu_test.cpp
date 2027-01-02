@@ -50,10 +50,13 @@ void counted_iq_exact_256_rows(int type, const uint8_t* w, size_t row_bytes, int
 
 }  // namespace
 
+static int gather_override = -1;
+#define iq256_gathers_vnni() (gather_override < 0 ? iq256_gathers_vnni() : gather_override != 0)
 #define ggml_get_type_traits_cpu counted_traits
 #define iq1_256_rows counted_iq1_256_rows
 #define iq_exact_256_rows counted_iq_exact_256_rows
 #include "kernels/cpu/native_expert.cpp"
+#undef iq256_gathers_vnni
 #undef ggml_get_type_traits_cpu
 #undef iq1_256_rows
 #undef iq_exact_256_rows
@@ -266,7 +269,9 @@ int run_gu_case(const GuCase& c, bool check_speed) {
 
     // Every gate and up row goes through exactly one path.
     g_dots = g_iq1_rows = g_iq256_rows = 0;
+    gather_override = c.want_iq256 != 0;
     native_gu_rows(f, blob.data(), one_act, 1, native_op, 0, kCols);
+    gather_override = -1;
     const bool fast = c.want_iq1 + c.want_iq256 > 0;
     const int64_t want_dots = (int64_t) (2 - c.want_iq1 - c.want_iq256) * kCols;
     const int64_t want_iq1 = (int64_t) c.want_iq1 * kCols;
@@ -320,7 +325,7 @@ int main(int argc, char** argv) {
     }
     std::vector<GuCase> gu_cases;
     if (vnni) {
-        // With AVX-VNNI, all exact IQ1/IQ2/IQ3/IQ4_XS gate/up formats take the exact VNNI kernel at nt=1.
+        // Exercise both IQ3_XXS dispatch decisions even when a worker stays on one kind of core.
         // Gate >=1.05x on formats with a wide margin across gather and non-gather AVX-VNNI modes; check >=0.95x
         // on formats whose non-gather mode sits near parity with ggml's AVX2 dot.
         gu_cases = {
@@ -330,6 +335,7 @@ int main(int argc, char** argv) {
             {17, 17, "IQ2_XS_gu_vnni", 0, 2, 0.95},
             {22, 22, "IQ2_S_gu_vnni", 0, 2, 0.95},
             {18, 18, "IQ3_XXS_gu_vnni", 0, 2, 0.95},
+            {18, 18, "IQ3_XXS_gu_no_gather", 0, 0, 0.0},
             {21, 21, "IQ3_S_gu_vnni", 0, 2, 1.05},
             {23, 23, "IQ4_XS_gu_vnni", 0, 2, 0.95},
             {22, 18, "IQ2_S_IQ3_XXS_mixed_vnni", 0, 2, 0.0},
