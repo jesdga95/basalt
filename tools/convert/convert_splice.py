@@ -614,8 +614,11 @@ def dspark_source(path: Path, target_kv: dict, *, dry: bool = False) -> tuple[di
             if not dry:
                 f.seek(0)
                 digest = hashlib.file_digest(f, "sha256").digest()
-            if stamp(os.fstat(f.fileno())) != before or stamp(path.stat()) != before:
-                raise S.ConvertError(f"{path}: DSpark input changed during preflight")
+            # Windows can report different file IDs through stat and fstat. Compare like handles,
+            # keeping the original open so a replacement cannot reuse its file ID.
+            with path.open("rb") as current:
+                if stamp(os.fstat(f.fileno())) != before or stamp(os.fstat(current.fileno())) != before:
+                    raise S.ConvertError(f"{path}: DSpark input changed during preflight")
     except OSError as e:
         raise S.ConvertError(f"{path}: {e}") from e
     return record, digest

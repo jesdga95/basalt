@@ -5,7 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -117,7 +117,8 @@ class DSparkValidationTest(unittest.TestCase):
               patch.object(deepseek41, "check_dspark_tensors") as validate,
               patch.object(convert_job, "FINGERPRINT_BYTES", edge)):
             record, digest = convert_splice.dspark_source(self.draft, target)
-        open_file.assert_called_once_with(self.draft, "rb")
+        # The second handle checks identity only. All content comes from the first.
+        self.assertEqual(open_file.call_args_list, [call(self.draft, "rb")] * 2)
         validate.assert_called_once()
         parsed, target_kv = validate.call_args.args
         self.assertEqual(parsed.metadata, header.metadata)
@@ -131,6 +132,26 @@ class DSparkValidationTest(unittest.TestCase):
                 original[:edge] + original[-edge:] + struct.pack("<Q", len(original))).hexdigest(),
         })
         self.assertEqual(digest, hashlib.sha256(original).digest())
+
+    def test_preflight_compares_handle_metadata_even_when_path_stat_differs(self):
+        self.write_header()
+        info = self.draft.stat()
+        # On Windows the path and open handle can report different file identifiers.
+        with (patch.object(Path, "stat", return_value=type(info)((info.st_mode, info.st_ino ^ 1, *info[2:]))),
+              patch.object(deepseek41, "check_dspark_tensors")):
+            record, digest = convert_splice.dspark_source(self.draft, {}, dry=True)
+        self.assertEqual(record["size"], info.st_size)
+        self.assertIsNone(digest)
+
+    def test_preflight_rejects_replaced_drafter_of_same_size(self):
+        self.write_header()
+        other = self.draft.with_name("other.gguf")
+        other.write_bytes(self.draft.read_bytes())
+        with (self.draft.open("rb") as original, other.open("rb") as replacement,
+              patch.object(Path, "open", side_effect=[original, replacement]),
+              patch.object(deepseek41, "check_dspark_tensors")):
+            with self.assertRaisesRegex(ConvertError, "DSpark input changed during preflight"):
+                convert_splice.dspark_source(self.draft, {}, dry=True)
 
     def test_preflight_rejects_changed_drafter(self):
         self.write_header()
