@@ -16,20 +16,18 @@
 namespace basalt::kernels::cpu {
 namespace {
 
-// UE4M3 scale as ggml's dot decodes it (nvfp4_scale in ggml_cpu_dots.c), one entry per 7-bit code.  Built at compile
-// time: this file is compiled with vector extensions, and a static constructor here would run before the CPU is checked.
-struct ScaleLut {
-    float v[128];
-    constexpr ScaleLut() : v{} {
-        for (uint32_t x = 0; x < 128; ++x) {
-            const uint32_t e = x >> 3, m = x & 7;
-            if (x == 0 || x == 0x7F) v[x] = 0.0f;
-            else if (e == 0) v[x] = (float) m * (1.0f / 1024.0f);
-            else v[x] = std::bit_cast<float>((uint32_t) (((e + 119) << 23) | (m << 20)));
-        }
-    }
-};
-constexpr ScaleLut kLut{};
+// Decode four 7-bit UE4M3 scale bytes into fp32 in pure SIMD, bit-for-bit identical to ggml's nvfp4_scale:
+// x == 0 or 0x7F -> 0.0f; e == 0 (1..7) -> m * (1/1024); else ((e + 119) << 23) | (m << 20) == (x << 20) + (119 << 23).
+inline __m128 decode_ue4m3_4(const uint8_t* dp) {
+    uint32_t d4;
+    std::memcpy(&d4, dp, 4);
+    const __m128i u = _mm_and_si128(_mm_cvtepu8_epi32(_mm_cvtsi32_si128((int) d4)), _mm_set1_epi32(0x7F));
+    const __m128i is_sub = _mm_cmpgt_epi32(_mm_set1_epi32(8), u);
+    const __m128i is_nan = _mm_cmpeq_epi32(u, _mm_set1_epi32(0x7F));
+    const __m128 normal = _mm_castsi128_ps(_mm_add_epi32(_mm_slli_epi32(u, 20), _mm_set1_epi32(119 << 23)));
+    const __m128 sub = _mm_mul_ps(_mm_cvtepi32_ps(u), _mm_set1_ps(1.0f / 1024.0f));
+    return _mm_andnot_ps(_mm_castsi128_ps(is_nan), _mm_blendv_ps(normal, sub, _mm_castsi128_ps(is_sub)));
+}
 
 constexpr int kMaxN = 16384;
 constexpr int kMaxT = 8;
@@ -121,10 +119,9 @@ inline Blk decode(const block_nvfp4* x) {
         b.ab = _mm256_sign_epi8(b.wb, b.wb);
     }
 #endif
-    const float s0 = kLut.v[x->d[0] & 0x7F], s1 = kLut.v[x->d[1] & 0x7F], s2 = kLut.v[x->d[2] & 0x7F],
-                s3 = kLut.v[x->d[3] & 0x7F];
-    b.sa = pair_bcast(s0, s2);
-    b.sb = pair_bcast(s1, s3);
+    const __m128 s = decode_ue4m3_4(x->d);
+    b.sa = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_permute_ps(s, 0x00)), _mm_permute_ps(s, 0xAA), 1);
+    b.sb = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_permute_ps(s, 0x55)), _mm_permute_ps(s, 0xFF), 1);
     return b;
 }
 

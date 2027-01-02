@@ -14,10 +14,17 @@ constexpr int prefetch_ahead = 2048;
 // back (index l in bits 7l..7l+6); byte l of the result is sign byte l, as the table lookups place it.
 inline uint64_t ksigns8(uint64_t x) {
     const uint64_t s = _pdep_u64(x, 0x7F7F7F7F7F7F7F7Full);
+#ifdef BASALT_IQ512_GFNI
+    // One GF(2) byte-affine transform: bits 0..6 pass through unchanged, bit 7 is parity(bits 0..6).
+    const __m128i v = _mm_cvtsi64_si128((long long) s);
+    const __m128i mat = _mm_cvtsi64_si128(0x010204081020407FLL);
+    return (uint64_t) _mm_cvtsi128_si64(_mm_gf2p8affine_epi64_epi8(v, mat, 0));
+#else
     uint64_t p = s ^ (s >> 4);
     p ^= p >> 2;
     p ^= p >> 1;
     return s | ((p & 0x0101010101010101ull) << 7);
+#endif
 }
 
 inline __m512i scales2(int sa, int sb) {

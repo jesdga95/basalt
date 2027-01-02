@@ -232,6 +232,55 @@ int test_rows_type(const char* tag, KqRowsFn fn, ggml_type type, int rows, int c
     return failures;
 }
 
+// All-zero or all-one Q3_K codes give -4 and +3. Exercise both signs of the four-byte dot
+// and the signed scale (-32 / +31), including y = -128 where masked negation would wrap.
+int test_q3_k_extremes(const char* tag, KqRowsFn fn) {
+    constexpr int cols = 256, rows = 9;
+    const size_t rb = ggml_row_size(GGML_TYPE_Q3_K, cols);
+    std::vector<uint8_t> w(rows * rb, 0);
+    const uint16_t one_h = 0x3c00u;
+    for (int r = 0; r < rows; ++r) {
+        uint8_t* row = w.data() + r * rb;
+        // block_q3_K: hmask[32], qs[64], scales[12], d (2)
+        std::memset(row, r & 1 ? 0xff : 0x00, 96);          // hmask + qs: all-1 -> q=7 (+3), all-0 -> q=0 (-4)
+        std::memset(row + 96, r & 2 ? 0xff : 0x00, 12);     // scales: all-1 -> 63-32=+31, all-0 -> 0-32=-32
+        std::memcpy(row + 108, &one_h, sizeof(one_h));
+    }
+    std::vector<uint8_t> act[2];
+    const void* ap[8];
+    float out[8][rows] = {};
+    float* op[8];
+    for (int t = 0; t < 2; ++t) {
+        const int a = t ? 127 : -128;
+        const float one = 1.f;
+        act[t].resize(ggml_row_size(GGML_TYPE_Q8_K, cols));
+        std::memcpy(act[t].data(), &one, sizeof(one));
+        std::memset(act[t].data() + 4, a, cols);
+        const int16_t sum = (int16_t) (16 * a);
+        for (int j = 0; j < 16; ++j) std::memcpy(act[t].data() + 4 + cols + 2 * j, &sum, sizeof(sum));
+    }
+    for (int t = 0; t < 8; ++t) {
+        ap[t] = act[t & 1].data();
+        op[t] = out[t];
+    }
+    for (int span : {5, rows}) {
+        for (int nt : {1, 2, 4, 8}) {
+            std::memset(out, 0, sizeof(out));
+            fn(GGML_TYPE_Q3_K, w.data(), rb, cols, ap, nt, op, 0, span);
+            for (int t = 0; t < nt; ++t)
+                for (int r = 0; r < span; ++r) {
+                    const float want = (float) (cols * (r & 1 ? 3 : -4) * (r & 2 ? 31 : -32) * ((t & 1) ? 127 : -128));
+                    if (out[t][r] != want) {
+                        std::printf("FAIL q3_K[%s] span=%d nt=%d row=%d got %g expected %g\n", tag, span, nt, r,
+                                    out[t][r], want);
+                        return 1;
+                    }
+                }
+        }
+    }
+    return 0;
+}
+
 // All-zero or all-one Q6_K codes give -32 and +31. Exercise both signs of the four-byte dot
 // and the signed scale, including the largest possible positive partial sum, 4 * 32 * 128.
 int test_q6_k_extremes(const char* tag, KqRowsFn fn) {
@@ -720,10 +769,17 @@ int main(int argc, char** argv) {
         failures += test_kq512_extremes(t);
     }
 
+    failures += test_q3_k_extremes("base", kq256_rows_base);
+    if (vnni) failures += test_q3_k_extremes("vnni", kq256_rows_vnni);
+    if (vnni8) failures += test_q3_k_extremes("vnni_int8", kq256_rows_vnni_int8);
+    failures += test_q3_k_extremes("disp", kq256_rows);
+    if (avx512) failures += test_q3_k_extremes("avx512", kq512_rows);
+
     failures += test_q6_k_extremes("base", kq256_rows_base);
     if (vnni) failures += test_q6_k_extremes("vnni", kq256_rows_vnni);
     if (vnni8) failures += test_q6_k_extremes("vnni_int8", kq256_rows_vnni_int8);
     failures += test_q6_k_extremes("disp", kq256_rows);
+    if (avx512) failures += test_q6_k_extremes("avx512", kq512_rows);
     for (int cols : {4096, 4352}) {  // nb=16 (16*8=128 exact cap) and nb=17 (17*8=136 fallback)
         failures += test_rows_type("base", kq256_rows_base, GGML_TYPE_Q6_K, 29, cols, 90 + (uint32_t) cols);
         if (vnni) failures += test_rows_type("vnni", kq256_rows_vnni, GGML_TYPE_Q6_K, 29, cols, 90 + (uint32_t) cols);

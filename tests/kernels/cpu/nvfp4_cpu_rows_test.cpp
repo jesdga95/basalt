@@ -3,6 +3,7 @@
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/nvfp4_avx2.hpp"
 #include "basalt/kernels/cpu/nvfp4_avx512.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -316,10 +317,62 @@ int check_native_softcap(int type) {
                 bad ? "FAIL" : "PASS");
     return bad;
 }
+void run_bench(const std::vector<Mode>& modes) {
+    constexpr int kRows = 640, kCols = 2560;
+    const size_t stride = ggml_row_size(GGML_TYPE_NVFP4, kCols);
+    const size_t up = stride * kRows;
+    std::vector<uint8_t> weights(2 * up);
+    std::mt19937 rng(2027);
+    for (size_t i = 0; i < weights.size(); i += 36) {
+        for (int k = 0; k < 4; ++k) weights[i + k] = (uint8_t) (0x20 + (rng() % 32));
+        for (int k = 4; k < 36; ++k) weights[i + k] = (uint8_t) rng();
+    }
+    const auto* q = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0);
+    std::vector<std::vector<uint8_t>> packed(8, std::vector<uint8_t>(ggml_row_size(GGML_TYPE_Q8_0, kCols)));
+    std::vector<float> x(kCols);
+    std::normal_distribution<float> nd(0.f, 0.25f);
+    const void* act[8];
+    for (int t = 0; t < 8; ++t) {
+        for (float& v : x) v = nd(rng);
+        q->from_float(x.data(), packed[t].data(), kCols);
+        act[t] = packed[t].data();
+    }
+    std::vector<std::vector<float>> outv(8, std::vector<float>(kRows));
+    float* out[8];
+    for (int t = 0; t < 8; ++t) out[t] = outv[t].data();
+
+    std::printf("\n=== NVFP4 CPU Rows Microbench (rows=%d, cols=%d, 1 thread, median of 7) ===\n", kRows, kCols);
+    std::printf("%-10s %-8s %4s %10s %10s\n", "Mode", "Op", "nt", "us/call", "GB/s");
+    for (Mode m : modes) {
+        if (m == Mode::Avx2Disp) continue;
+        for (bool gate : {true, false}) {
+            const double bytes = (double) (gate ? 2 * up : up);
+            for (int nt : {1, 2, 4, 8}) {
+                const int reps = nt <= 2 ? 12 : 6;
+                run_mode(m, gate, weights.data(), stride, up, kCols, act, nt, out, 0, kRows);
+                std::vector<double> us;
+                for (int tr = 0; tr < 7; ++tr) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    for (int r = 0; r < reps; ++r)
+                        run_mode(m, gate, weights.data(), stride, up, kCols, act, nt, out, 0, kRows);
+                    const double dt = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+                    us.push_back(dt / reps);
+                }
+                std::sort(us.begin(), us.end());
+                const double med = us[us.size() / 2];
+                std::printf("%-10s %-8s %4d %10.1f %10.2f\n", mode_name(m), gate ? "gate/up" : "down", nt, med,
+                            bytes / (med * 1e3));
+            }
+        }
+    }
+}
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     if (!cpu::cpu_avx2_ok()) return 77;
+    bool bench = false;
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--bench") == 0) bench = true;
     std::vector<Mode> modes = {Mode::Avx2Base, Mode::Avx2Disp};
     if (cpu::cpu_avxvnni_ok()) modes.push_back(Mode::Avx2Dpbusd);
     if (cpu::cpu_avxvnni_int8_ok()) modes.push_back(Mode::Avx2Vnni);
@@ -347,5 +400,6 @@ int main() {
     }
     bad += check_native_softcap(GGML_TYPE_Q8_0);
     bad += check_native_softcap(GGML_TYPE_NVFP4);
+    if (bad == 0 && bench) run_bench(modes);
     return bad ? 1 : 0;
 }
