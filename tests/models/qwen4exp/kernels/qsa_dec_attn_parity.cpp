@@ -449,12 +449,16 @@ int main(int argc, char** argv) {
         const k::QsaAttnPools a = pools_of(6);
         const auto hq = down(q, (size_t) NH * D);
         const auto hqf = down(qfull, (size_t) NH * 2 * D);
+        std::vector<float> hqf_poison(hqf.size());
+        for (size_t i = 0; i < hqf.size(); ++i) hqf_poison[i] = -hqf[i] - 3.0f;
+        float* qfull_cand = dalloc<float>((size_t) NH * 2 * D);
         cudaStream_t st_prod = nullptr;
         ck(cudaStreamCreate(&st_prod), "st_prod");
-        cudaEvent_t e0, e1, ev_gate;
+        cudaEvent_t e0, e1, ev_gate, ev_poison;
         ck(cudaEventCreate(&e0), "e0");
         ck(cudaEventCreate(&e1), "e1");
         ck(cudaEventCreate(&ev_gate), "ev_gate");
+        ck(cudaEventCreate(&ev_poison), "ev_poison");
         char* flush = nullptr;
         const size_t fn = 256u << 20;
         ck(cudaMalloc(&flush, fn), "malloc flush");
@@ -507,15 +511,20 @@ int main(int argc, char** argv) {
                         for (int c = 0; c < w; ++c) hid[c] = start + c;
                         up(ids, hid);
                         up(steps, hs);
-                        // Predecessor GPU path (qsa_decode_attn_batch + FWHT + gate)
+                        // Predecessor GPU path reads its own stable qfull (never written by st_prod)
                         k::qsa_decode_attn_batch(q, a, ids, steps, dcap, scfg, scr, out_ref, 1, st);
                         if (rot) k::fwht256_inplace_cuda(out_ref, cfg.nh, st);
                         k::native_qsa_gate_apply(out_ref, qfull, gated_ref, cfg.nh, D, st);
-                        // Real cross-stream producer for merge_after event
-                        ck(cudaMemcpyAsync(qfull, hqf.data(), hqf.size() * 4, cudaMemcpyHostToDevice, st_prod), "qf prod");
+                        // Poison separate qfull_cand on st, then let delayed st_prod overwrite it before recording ev_gate
+                        ck(cudaMemcpyAsync(qfull_cand, hqf_poison.data(), hqf.size() * 4, cudaMemcpyHostToDevice, st), "qf poison");
+                        ck(cudaEventRecord(ev_poison, st), "rec poison");
+                        ck(cudaStreamWaitEvent(st_prod, ev_poison, 0), "prod wait poison");
+                        if (w == 1250 && masked == 0)
+                            ck(cudaMemsetAsync(flush, (w + rot) & 255, 16u << 20, st_prod), "prod delay");
+                        ck(cudaMemcpyAsync(qfull_cand, hqf.data(), hqf.size() * 4, cudaMemcpyHostToDevice, st_prod), "qf prod");
                         ck(cudaEventRecord(ev_gate, st_prod), "rec gate");
-                        k::qsa_dec_attn(q, a, ids, steps, dcap, scfg, scr, out_new, 1, st, qfull, gated_new, xq_fm, (void*) ev_gate, rot != 0, true);
-                        // Independent gate + q8_1 verification from candidate's own out_new (separates gate/q8_1 bugs from MMA diff)
+                        k::qsa_dec_attn(q, a, ids, steps, dcap, scfg, scr, out_new, 1, st, qfull_cand, gated_new, xq_fm, (void*) ev_gate, rot != 0, true);
+                        // Independent gate + q8_1 verification from candidate's own out_new using stable qfull
                         k::native_qsa_gate_apply(out_new, qfull, gated_fm, cfg.nh, D, st);
                         k::native_quantize_q8_1(gated_new, xq_ref, cfg.nh * D, 1, st);
                         ck(cudaStreamSynchronize(st), "sync nvfp4 draft");
@@ -703,6 +712,30 @@ int main(int argc, char** argv) {
             std::printf("nvfp4 draft %-6s graph replay 1250->20000->0->6081->1250: %s\n", cfg.name, gok ? "ok (bitwise)" : "FAIL");
             cudaGraphExecDestroy(ge); cudaGraphDestroy(gr);
         }
+        // Negative cross-stream sync check: omitting merge_after wait MUST fail when st_prod is delayed
+        {
+            q4::active_shape_index_ref() = q4::kFlashShape;
+            const size_t nhd = (size_t) NH * D;
+            std::vector<int32_t> hs(k::kStepCount);
+            k::qsa_step_fill(hs.data(), 1249, s); hs[k::kStepWidth] = 1250;
+            for (int c = 0; c < 1250; ++c) hid[c] = c;
+            up(p.table, table); up(ids, hid); up(steps, hs);
+            ck(cudaMemcpyAsync(qfull_cand, hqf_poison.data(), hqf.size() * 4, cudaMemcpyHostToDevice, st), "neg poison");
+            ck(cudaEventRecord(ev_poison, st), "neg rec poison");
+            ck(cudaStreamWaitEvent(st_prod, ev_poison, 0), "neg prod wait");
+            ck(cudaMemsetAsync(flush, 0x5a, 64u << 20, st_prod), "neg prod delay");
+            ck(cudaMemcpyAsync(qfull_cand, hqf.data(), hqf.size() * 4, cudaMemcpyHostToDevice, st_prod), "neg qf prod");
+            // Intentionally pass merge_after = nullptr: candidate must read poisoned qfull_cand and differ from stable qfull
+            k::qsa_dec_attn(q, a, ids, steps, dcap, s, scr, out_new, 1, st, qfull_cand, gated_new, nullptr, nullptr, true, true);
+            k::native_qsa_gate_apply(out_new, qfull, gated_fm, NH, D, st);
+            ck(cudaStreamSynchronize(st), "neg sync st");
+            ck(cudaStreamSynchronize(st_prod), "neg sync prod");
+            const auto g_nowait = down(gated_new, nhd), g_stable = down(gated_fm, nhd);
+            const bool omitted_wait_failed = std::memcmp(g_nowait.data(), g_stable.data(), nhd * 4) != 0;
+            if (!omitted_wait_failed) ++g_fail;
+            std::printf("nvfp4 draft merge_after negative check (omitting wait fails): %s\n",
+                        omitted_wait_failed ? "ok (failed as expected)" : "FAIL (unexpectedly matched)");
+        }
         // Large-capacity test (cap=65600, w=65537 -> 257 active chunks > THREADS=256 in draft_merge) + extreme E4M3/E2M1 values
         {
             q4::active_shape_index_ref() = q4::kFlashShape;
@@ -767,57 +800,68 @@ int main(int argc, char** argv) {
             cudaFree(detb); cudaFree(dev); cudaFree(dek);
         }
         q4::active_shape_index_ref() = saved_shape;
-        // microbench NVFP4 draft window 32768 and 1250 (warm and cold L2) on kFlash
+        // microbench NVFP4 draft window 32768 and 1250 (warm and cold L2) on kFlash and kA3b against previous fused dispatch
         up(p.table, table);
-        for (const int w : {32768, 1250}) {
-            std::vector<int32_t> hs(k::kStepCount);
-            k::qsa_step_fill(hs.data(), w - 1, s);
-            hs[k::kStepWidth] = w;
-            for (int c = 0; c < w; ++c) hid[c] = c;
-            up(ids, hid);
-            up(steps, hs);
-            for (int on = 0; on < 2; ++on) {
-                for (int cold = 0; cold < 2; ++cold) {
-                    double tot = 0;
-                    const int it_n = cold ? 50 : iters;
-                    auto call = [&] {
-                        if (on) k::qsa_dec_attn(q, a, ids, steps, dcap, s, scr, out_new, 1, st, qfull, gated_new, nullptr, nullptr, true, true);
-                        else {
-                            k::qsa_decode_attn_batch(q, a, ids, steps, dcap, s, scr, out_ref, 1, st);
-                            k::fwht256_inplace_cuda(out_ref, NH, st);
-                            k::native_qsa_gate_apply(out_ref, qfull, gated_ref, NH, D, st);
+        for (const auto& cfg : cfgs) {
+            q4::active_shape_index_ref() = cfg.idx;
+            k::QsaShapes scfg = s;
+            scfg.n_head = cfg.nh;
+            for (const int w : {32768, 1250}) {
+                std::vector<int32_t> hs(k::kStepCount);
+                k::qsa_step_fill(hs.data(), w - 1, scfg);
+                hs[k::kStepWidth] = w;
+                for (int c = 0; c < w; ++c) hid[c] = c;
+                up(ids, hid);
+                up(steps, hs);
+                const char* labels[3] = {"prev fused dispatch", "unfused reference", "new draft tc"};
+                for (int mode = 0; mode < 3; ++mode) {
+                    for (int cold = 0; cold < 2; ++cold) {
+                        double tot = 0;
+                        const int it_n = cold ? 50 : iters;
+                        auto call = [&] {
+                            if (mode == 2) k::qsa_dec_attn(q, a, ids, steps, dcap, scfg, scr, out_new, 1, st, qfull, gated_new, nullptr, nullptr, true, true);
+                            else if (mode == 0) k::qsa_dec_attn(q, a, ids, steps, dcap, scfg, scr, out_new, 1, st, qfull, gated_new, nullptr, nullptr, true, false);
+                            else {
+                                k::qsa_decode_attn_batch(q, a, ids, steps, dcap, scfg, scr, out_ref, 1, st);
+                                k::fwht256_inplace_cuda(out_ref, cfg.nh, st);
+                                k::native_qsa_gate_apply(out_ref, qfull, gated_ref, cfg.nh, D, st);
+                            }
+                        };
+                        for (int i = 0; i < 5; ++i) call();
+                        ck(cudaStreamSynchronize(st), "warmup");
+                        if (!cold) cudaEventRecord(e0, st);
+                        for (int it = 0; it < it_n; ++it) {
+                            if (cold) {
+                                cudaMemsetAsync(flush, it, fn, st);
+                                cudaEventRecord(e0, st);
+                            }
+                            call();
+                            if (cold) {
+                                cudaEventRecord(e1, st);
+                                cudaEventSynchronize(e1);
+                                float ms = 0;
+                                cudaEventElapsedTime(&ms, e0, e1);
+                                tot += ms;
+                            }
                         }
-                    };
-                    for (int i = 0; i < 5; ++i) call();
-                    ck(cudaStreamSynchronize(st), "warmup");
-                    if (!cold) cudaEventRecord(e0, st);
-                    for (int it = 0; it < it_n; ++it) {
-                        if (cold) {
-                            cudaMemsetAsync(flush, it, fn, st);
-                            cudaEventRecord(e0, st);
-                        }
-                        call();
-                        if (cold) {
+                        if (!cold) {
                             cudaEventRecord(e1, st);
                             cudaEventSynchronize(e1);
                             float ms = 0;
                             cudaEventElapsedTime(&ms, e0, e1);
-                            tot += ms;
+                            tot = ms;
                         }
+                        std::printf("   bench %-6s %5d, %-19s %s: %7.2f us/call\n", cfg.name, w, labels[mode],
+                                    cold ? "cold (L2 flushed)" : "warm (back-to-back)", tot / it_n * 1000.0);
                     }
-                    if (!cold) {
-                        cudaEventRecord(e1, st);
-                        cudaEventSynchronize(e1);
-                        float ms = 0;
-                        cudaEventElapsedTime(&ms, e0, e1);
-                        tot = ms;
-                    }
-                    std::printf("   bench nvfp4 draft %5d, %-18s %s: %7.2f us/call\n", w, on ? "tensor cores" : "reference kernel",
-                                cold ? "cold (L2 flushed, event-timed)" : "warm (back to back)      ", tot / it_n * 1000.0);
                 }
             }
         }
+        q4::active_shape_index_ref() = saved_shape;
+        ck(cudaStreamSynchronize(st_prod), "final sync prod");
         cudaFree(flush);
+        cudaFree(qfull_cand);
+        cudaEventDestroy(ev_poison);
         cudaEventDestroy(ev_gate);
         cudaEventDestroy(e0);
         cudaEventDestroy(e1);
