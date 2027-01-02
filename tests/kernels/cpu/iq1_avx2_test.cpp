@@ -287,7 +287,11 @@ void run_bench() {
     const int cols = 5120;
     std::printf("\n=== AVX2 / AVX-VNNI Multi-Token IQ1_S / IQ1_M Microbench (rows=%d, cols=%d, 1 thread, median of 5) ===\n",
                 rows, cols);
-    if (vnni) {
+    const bool vnni_i8 = vnni && cpu_avxvnni_int8_ok();
+    if (vnni_i8) {
+        std::printf("%-8s %4s %10s %10s %10s %10s %10s %9s\n", "Format", "nt", "ggml_us", "avx_vnni", "vnni_int8",
+                    "i8_GB/s", "vs_ggml", "vs_vnni");
+    } else if (vnni) {
         std::printf("%-8s %4s %10s %10s %10s %10s %9s %9s\n", "Format", "nt", "ggml_us", "avx2_base", "avx_vnni",
                     "vnni_GB/s", "vs_ggml", "vs_base");
     } else {
@@ -309,7 +313,8 @@ void run_bench() {
             const int reps = nt <= 2 ? 8 : 4;
             iq1_256_rows_base((int) type, w.data(), rb, cols, ap, nt, op, 0, rows);
             if (vnni) iq1_256_rows_vnni((int) type, w.data(), rb, cols, ap, nt, op, 0, rows);
-            std::vector<double> g_us, b_us, v_us;
+            if (vnni_i8) iq1_256_rows_vnni_int8((int) type, w.data(), rb, cols, ap, nt, op, 0, rows);
+            std::vector<double> g_us, b_us, v_us, i8_us;
             for (int trial = 0; trial < 5; ++trial) {
                 auto t0 = std::chrono::steady_clock::now();
                 for (int it = 0; it < reps; ++it)
@@ -330,10 +335,23 @@ void run_bench() {
                     auto t4 = std::chrono::steady_clock::now();
                     v_us.push_back(std::chrono::duration<double, std::micro>(t4 - t3).count() / reps);
                 }
+                if (vnni_i8) {
+                    auto t5 = std::chrono::steady_clock::now();
+                    for (int it = 0; it < reps; ++it)
+                        iq1_256_rows_vnni_int8((int) type, w.data(), rb, cols, ap, nt, op, 0, rows);
+                    auto t6 = std::chrono::steady_clock::now();
+                    i8_us.push_back(std::chrono::duration<double, std::micro>(t6 - t5).count() / reps);
+                }
             }
             std::sort(g_us.begin(), g_us.end());
             std::sort(b_us.begin(), b_us.end());
-            if (vnni) {
+            if (vnni_i8) {
+                std::sort(v_us.begin(), v_us.end());
+                std::sort(i8_us.begin(), i8_us.end());
+                const double gbs = weight_bytes / (i8_us[2] * 1e3);
+                std::printf("%-8s %4d %10.1f %10.1f %10.1f %10.2f %9.2fx %8.2fx\n", ggml_type_name(type), nt, g_us[2],
+                            v_us[2], i8_us[2], gbs, g_us[2] / i8_us[2], v_us[2] / i8_us[2]);
+            } else if (vnni) {
                 std::sort(v_us.begin(), v_us.end());
                 const double gbs = weight_bytes / (v_us[2] * 1e3);
                 std::printf("%-8s %4d %10.1f %10.1f %10.1f %10.2f %8.2fx %8.2fx\n", ggml_type_name(type), nt, g_us[2],
@@ -356,9 +374,10 @@ int main(int argc, char** argv) {
         return 77;
     }
     const bool vnni = cpu_avxvnni_ok();
+    const bool vnni_i8 = vnni && cpu_avxvnni_int8_ok();
     const bool bmi2 = cpu_bmi2_fast_ok();
-    std::printf("iq1_avx2_test: %s, AVX-VNNI %s, fast BMI2 %s\n", cpu_name().c_str(), vnni ? "yes" : "no",
-                bmi2 ? "yes" : "no");
+    std::printf("iq1_avx2_test: %s, AVX-VNNI %s, AVX-VNNI-INT8 %s, fast BMI2 %s\n", cpu_name().c_str(),
+                vnni ? "yes" : "no", vnni_i8 ? "yes" : "no", bmi2 ? "yes" : "no");
     int failures = 0;
     for (ggml_type t : {GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M}) {
         failures += test_rows("base", iq1_256_rows_base, t, 37, 256, 100 + (uint64_t) t);
@@ -370,6 +389,10 @@ int main(int argc, char** argv) {
         if (vnni) {
             failures += test_rows("vnni", iq1_256_rows_vnni, t, 37, 256, 100 + (uint64_t) t);
             failures += test_rows("vnni", iq1_256_rows_vnni, t, 29, 2304, 200 + (uint64_t) t);
+        }
+        if (vnni_i8) {
+            failures += test_rows("vnni_i8", iq1_256_rows_vnni_int8, t, 37, 256, 100 + (uint64_t) t, iq1_256_rows_base);
+            failures += test_rows("vnni_i8", iq1_256_rows_vnni_int8, t, 29, 2304, 200 + (uint64_t) t, iq1_256_rows_base);
         }
         failures += test_rows("disp", iq1_256_rows, t, 29, 2304, 250 + (uint64_t) t);
     }

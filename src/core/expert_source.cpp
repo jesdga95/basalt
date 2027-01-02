@@ -181,7 +181,9 @@ uint64_t budget_lend_room(uint64_t budget_bytes, uint64_t complement_bytes) {
 }
 
 uint64_t complement_lend_room(bool derived_roof, bool peer_start, uint64_t budget_bytes, uint64_t complement_bytes) {
-    return derived_roof && peer_start ? 0 : budget_lend_room(budget_bytes, complement_bytes);
+    (void) derived_roof;
+    (void) peer_start;
+    return budget_lend_room(budget_bytes, complement_bytes);
 }
 
 uint64_t pinned_arena_roof(uint64_t room, uint64_t total_ram) {
@@ -612,6 +614,71 @@ bool FileExpertSource::pin_cache_complement(
     return finish_complement(loader.unbuffered(), err);
 }
 
+void FileExpertSource::pin_landed_complement() {
+    PendingComplement& pc = pending_complement_;
+    if (!pc.pin_after_reads) return;
+    pc.pin_after_reads = false;
+    void* arena = complement_arena_;
+    const uint64_t bytes = complement_bytes_;
+    const uint8_t* device = nullptr;
+    uint64_t partial_pin = 0, locked = 0, lock_off = 0;
+    std::vector<uint64_t> slice_at;
+    std::vector<const uint8_t*> slice_dev;
+    std::string& note = pc.note;
+    const auto reg_t0 = std::chrono::steady_clock::now();
+    if (pc.register_arena) {
+        // The private complement pins slice-first: a single whole-range registration of a multi-GiB arena can
+        // stall inside the driver under memory pressure, while the ~1 GiB slices in pc.bounds progress one by
+        // one. The shared arena keeps the whole-range attempt.
+        RamPin rp = complement_shared_.valid()
+                        ? pin_ram(arena, complement_shared_.capacity(), bytes, pc.bounds, /*mapped=*/true, &device)
+                        : pin_ram(complement_allocation_, pc.bounds, /*mapped=*/true, &device, /*slice_first=*/true);
+        if (rp.allocation_backed) {
+            partial_pin = bytes;
+            note = "CUDA-pinned through host VMM";
+        } else {
+            partial_pin = std::min(bytes, rp.registered_bytes);
+            lock_off = rp.lock_off;
+            locked = rp.locked_bytes;
+            slice_at = std::move(rp.slice_starts);
+            slice_dev = std::move(rp.slice_devices);
+            if (rp.sliced || rp.capped) {
+                note = "registered " + std::to_string(partial_pin >> 20) + " MiB in " +
+                       std::to_string(slice_at.size()) + " ranges";
+                if (rp.capped) note += "; " + rp.cap_why;
+                if (!rp.refused.empty()) note += "; CUDA registration refused (" + rp.refused + ")";
+            } else if (device != nullptr) {
+                note = "page-locked and mapped";
+            } else {
+                note = "page-locking refused (" + rp.refused + ")";
+            }
+            if (!rp.lock_note.empty()) note += "; " + rp.lock_note;
+        }
+    } else {
+        // no memory the driver could register: the copy is locked in the working set instead
+        const basalt::platform::LockResult lr = basalt::platform::lock_resident((uint8_t*) arena, bytes);
+        locked = lr.locked_bytes;
+        note += (note.empty() ? "" : "; ") + lr.note;
+    }
+    pc.register_arena = false;
+    pc.reg_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - reg_t0).count();
+    complement_device_ = device;
+    complement_slice_at_ = std::move(slice_at);
+    complement_slice_dev_ = std::move(slice_dev);
+    complement_pinned_ = partial_pin > 0 && bytes > 0;
+    complement_pin_limit_ = partial_pin;
+    complement_partial_ = partial_pin > 0;
+    complement_locked_ = locked;
+    complement_lock_off_ = lock_off;
+}
+
+uint64_t FileExpertSource::pin_pending() const {
+    const PendingComplement& pc = pending_complement_;
+    if (!pc.pin_after_reads || !pc.register_arena) return 0;
+    if (complement_shared_.valid()) return complement_shared_.capacity();
+    return complement_allocation_.needs_registration() ? complement_allocation_.capacity() : 0;
+}
+
 const uint8_t* FileExpertSource::host_at(uint64_t off, uint64_t bytes) const {
     if (off < complement_bytes_)
         return complement_host_ != nullptr && bytes <= complement_bytes_ - off ? complement_host_ + (size_t) off : nullptr;
@@ -735,10 +802,9 @@ bool FileExpertSource::pinned_logical(int64_t layer, int64_t expert) const {
 }
 
 bool FileExpertSource::pcie_layer_logical(int64_t layer) const {
-    if (!logical_mode_) return pcie_layer(layer);
-    if (complement_ready_ && complement_pinned_ && !unpinned_ && complement_device_ != nullptr)
-        return layer >= 0 && layer < n_layers_;
-    return pinned_logical(layer, 0) && device_alias(layer, 0) != nullptr;
+    // The first expert may be absent from the packed plan even when other experts have mapped slices.
+    if (logical_mode_ && (unpinned_ || !complement_pinned_ || complement_pin_limit_ < complement_bytes_)) return false;
+    return pcie_layer(layer);
 }
 
 uint64_t FileExpertSource::pinned_bytes_logical() const {
@@ -758,20 +824,37 @@ const uint8_t* FileExpertSource::device_alias(int64_t layer, int64_t expert) con
     if (!pinned(layer, expert)) return nullptr;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     const uint64_t off = complement_offsets_[index];
-    if (off < complement_bytes_ && complement_device_ == nullptr) return nullptr;
     if (off >= homes_start()) {
         const int r = detail::home_region_find(homes_, off, blob_bytes_at(layer, expert));
-        return r >= 0 ? homes_[(size_t) r].device + (size_t) (off - homes_[(size_t) r].base) : nullptr;
+        return r >= 0 && homes_[(size_t) r].device != nullptr
+                   ? homes_[(size_t) r].device + (size_t) (off - homes_[(size_t) r].base)
+                   : nullptr;
     }
-    if (off >= complement_bytes_) return top_device_ + (size_t) (off - complement_bytes_);
-    return complement_slice_at_.empty() ? complement_device_ + (size_t) off :
-        ram_pin_alias(complement_slice_at_, complement_slice_dev_, off);
+    if (off >= complement_bytes_)
+        return top_device_ != nullptr ? top_device_ + (size_t) (off - complement_bytes_) : nullptr;
+    if (!complement_slice_at_.empty())
+        return ram_pin_alias(complement_slice_at_, complement_slice_dev_, off);
+    return complement_device_ != nullptr ? complement_device_ + (size_t) off : nullptr;
 }
 
 bool FileExpertSource::pcie_layer(int64_t layer) const {
-    if (complement_ready_ && complement_pinned_ && !unpinned_ && complement_device_ != nullptr)
-        return layer >= 0 && layer < n_layers_;
-    return device_alias(layer, 0) != nullptr;
+    if (layer < 0 || layer >= n_layers_) return false;
+    if (complement_ready_) {
+        if (complement_pinned_ && !unpinned_ && complement_host_ != nullptr) {
+            if (!complement_slice_at_.empty()) {
+                if (complement_slice_at_.size() == complement_slice_dev_.size()) {
+                    for (const uint8_t* dev : complement_slice_dev_)
+                        if (dev != nullptr) return true;
+                }
+            } else if (complement_device_ != nullptr) {
+                return true;
+            }
+        }
+        if (top_pinned_ && top_device_ != nullptr) return true;
+        for (const detail::HomeRegion& r : homes_)
+            if (r.pinned && r.device != nullptr) return true;
+    }
+    return false;
 }
 
 }  // namespace basalt::core

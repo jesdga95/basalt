@@ -195,7 +195,8 @@ static void prediction_recovery() {
         using Blob = int;
         bool attempted = false, pending = false, landed = false;
         ~Reader() { CHECK(!pending); }
-        bool open(const std::string&, int fd, std::string& err) {
+        bool open(const std::string&, int fd, std::string& err, basalt::platform::FileCache cache) {
+            CHECK(cache == (fd == 2 ? basalt::platform::FileCache::BypassOnLinux : basalt::platform::FileCache::Bypass));
             CHECK(!attempted);   // a failed open leaves resources owned by this instance
             attempted = true;
             if (fd >= 0) return true;
@@ -221,7 +222,7 @@ static void prediction_recovery() {
     // Predictions can open a fresh reader before the first demand read.
     {
         PromptFileReads<Reader> fresh;
-        CHECK(fresh.prime(2, "", 1, {1}, [](std::string&) { return true; }, err));
+        CHECK(fresh.prime(2, "", 2, {1}, [](std::string&) { return true; }, err, basalt::platform::FileCache::BypassOnLinux));
         CHECK(fresh.finish(2));
     }
     // No disk access required yet. A failed prediction setup must leave demand free to retry.
@@ -780,6 +781,43 @@ int main() {
         // 8. Invalid rates return 0 cleanly.
         CpuPrefillRates bad{};
         CHECK(cpu_prefill_take(bad, ram_short, 4000, 0.0, blob, row_b, row_b, 12288) == 0);
+    }
+
+    {   // the copy-ahead choice of a layer and the bytes of its buffer
+        const std::vector<uint32_t> rows = {0, 5, 9, 5, 0, 0, 7, 0};          // experts 1..3 and 6 had rows last chunk
+        const std::vector<int> tier_order = {7, 6, 5, 4, 3, 2, 1, 0};         // the tier's order of use
+        const std::vector<uint8_t> ram = {1, 1, 0, 1, 1, 0, 1, 1};            // 2 is on a card, 5 on the file
+        const auto ram_only = [&](int e) { return ram[(size_t) e] != 0; };
+        const auto ranked = [&](int r) { return tier_order[(size_t) r]; };
+        // seen first, most rows first (2 is skipped: a card holds it), a tie to the lower id; then the tier's order
+        CHECK((stq_ahead_pick(rows, 8, ram_only, ranked) == std::vector<int>{6, 1, 3, 7, 4, 0}));
+        CHECK((stq_ahead_pick(rows, 2, ram_only, ranked) == std::vector<int>{6, 1}));      // the cap cuts the seen ones
+        CHECK((stq_ahead_pick(rows, 4, ram_only, ranked) == std::vector<int>{6, 1, 3, 7}));
+        CHECK(stq_ahead_pick(rows, 0, ram_only, ranked).empty());
+        CHECK(stq_ahead_pick(rows, 8, [](int) { return false; }, ranked).empty());       // nothing in RAM only
+        const std::vector<uint32_t> none(8, 0);                                            // a first chunk: the tier's order alone
+        CHECK((stq_ahead_pick(none, 3, ram_only, ranked) == std::vector<int>{7, 6, 4}));
+        CHECK((stq_ahead_pick(rows, 8, ram_only, [](int) { return 99; }) == std::vector<int>{6, 1, 3}));   // an id out of range is left
+        // the count: half the buffer on a prompt's first chunk, all of it after, an expert for every 32 rows at most
+        CHECK(stq_ahead_count(4096, false) == kStqAhead / 2 && stq_ahead_count(16384, false) == kStqAhead / 2);
+        CHECK(stq_ahead_count(16384, true) == kStqAhead && stq_ahead_count(4096, true) == kStqAhead);
+        CHECK(stq_ahead_count(2048, false) == 64 && stq_ahead_count(2048, true) == 64 && stq_ahead_count(3072, true) == 96);
+        CHECK(stq_ahead_count(kStqAheadFrom, true) == kStqAheadFrom / 32);
+        // of those, what the link brings in the time measured: 0.8 of 0.004 ms a row at half a millisecond a copy
+        CHECK(stq_ahead_fit(64, 2048, 0.004, 0.5) == 13 && stq_ahead_fit(64, 8192, 0.004, 0.5) == 52);
+        CHECK(stq_ahead_fit(64, 16384, 0.004, 0.5) == 64);                                     // never over the cap
+        CHECK(stq_ahead_fit(64, 2048, 0, 0) == 8 && stq_ahead_fit(64, 2048, 0, 0.5) == 1);     // nothing measured; no time at all
+        CHECK(stq_ahead_fit(0, 2048, 0.004, 0.5) == 0);
+        Dims sd;
+        sd.native_experts = false;
+        sd.stq_dq_bytes = 1;
+        sd.expert_blob_bytes = 7ull << 20;
+        CHECK(stq_ahead_bytes(sd, kStqAheadFrom) == (uint64_t) kStqAhead * sd.expert_blob_bytes);
+        CHECK(stq_ahead_bytes(sd, kStqAheadFrom - 1) == 0);   // a short workspace has none
+        Dims nd = sd;
+        nd.native_experts = true;                              // some layer runs the MMQ products: none
+        CHECK(stq_ahead_bytes(nd, kMaxChunk) == 0);
+        CHECK(workspace_bytes(sd, kMaxChunk) == fixed_bytes(sd, kMaxChunk) + per_token_bytes(sd) * (uint64_t) kMaxChunk);   // no plan counts the buffer
     }
 
     if (g_fail) return 1;

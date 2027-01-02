@@ -240,10 +240,24 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
     b.cur = f((int64_t) R * E); b.xn = f((int64_t) R * E); b.attn = f((int64_t) R * E);
     b.e = b.cur; b.mlp = b.attn; b.mlp2 = b.xn;
     b.attn_raw = f((int64_t) A * E);
-    b.qa = f((int64_t) A * g_.q_lora); b.qan = f((int64_t) A * g_.q_lora); b.q = f((int64_t) A * max_heads_ * g_.qk_dim);
-    b.kvraw = f((int64_t) A * kRowWidth); b.qabs = f((int64_t) A * max_heads_ * g_.kv_lora);
-    b.qcur = f((int64_t) A * max_heads_ * kRowWidth); b.olat = f((int64_t) A * max_heads_ * g_.kv_lora);
-    b.vout = f((int64_t) A * max_heads_ * g_.v_dim); b.gate = f((int64_t) A * max_heads_ * g_.v_dim);
+    // The prompt's Engram, attention and expert rows take turns in one allocation (ctxp::prompt_scratch). Every other set
+    // keeps each of them apart: a batch window's graphs also run the olat rows past the window's, zeros since make_wide.
+    // So does a prompt with a second card: a peer writes its share of pair_rows from its own streams.
+    ctxp::PromptScratchDims sd;
+    sd.rows = R; sd.step_rows = A; sd.heads = max_heads_;
+    sd.qk_dim = g_.qk_dim; sd.v_dim = g_.v_dim; sd.rank = g_.kv_lora;
+    sd.n_embd = E; sd.n_used = g_.n_used; sd.n_latent = g_.n_latent;
+    const ctxp::PromptScratch ps = ctxp::prompt_scratch(sd);
+    const bool share = (count || &b == &big_) && !split_ && (!tier_ || !tier_->peer());
+    uint8_t* const shared = share ? (uint8_t*) f((int64_t) (ps.bytes / 4)) : nullptr;   // b.dev frees it, once
+    const auto rows_at = [&](const ctxp::PromptSlice& s) -> float* {
+        if (!share) return f((int64_t) (s.bytes / 4));
+        return shared && !count ? (float*) (shared + s.at) : nullptr;
+    };
+    b.qa = f((int64_t) A * g_.q_lora); b.qan = f((int64_t) A * g_.q_lora); b.q = rows_at(ps.q);
+    b.kvraw = f((int64_t) A * kRowWidth); b.qabs = rows_at(ps.qabs);
+    b.qcur = rows_at(ps.qcur); b.olat = rows_at(ps.olat);
+    b.vout = rows_at(ps.vout); b.gate = rows_at(ps.gate);
     b.ik = f((int64_t) A * g_.idx_dim); b.ikn = f((int64_t) A * g_.idx_dim); b.ivt = f((int64_t) A * g_.idx_dim);
     b.igt = f((int64_t) A * g_.idx_dim); b.iq = f((int64_t) A * g_.idx_heads * g_.idx_dim); b.iw = f((int64_t) A * g_.idx_heads);
     b.icells = (int32_t*) f((int64_t) A * cells_stride_);
@@ -292,9 +306,9 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
     b.rlog = f((int64_t) R * g_.n_expert); b.rw = f((int64_t) R * 16); b.ids = (int32_t*) f((int64_t) R * 16);
     b.xlat = f((int64_t) R * g_.n_latent); b.lat_out = f((int64_t) R * g_.n_latent); b.moe_out = b.xn; b.sh = b.cur;
     const int64_t eraw_row = m_.pack().engram.present ? (int64_t) m_.pack().engram.n_cols() * m_.pack().engram.row_values : 0;
-    b.erows = f((int64_t) A * g_.n_embd); b.ekv = f((int64_t) A * 5 * E); b.evalid = f(A);
+    b.erows = rows_at(ps.erows); b.ekv = rows_at(ps.ekv); b.evalid = f(A);
     b.eraw = eraw_row > 0 ? (uint8_t*) f(((int64_t) A * eraw_row + 3) / 4) : nullptr;
-    b.pair_rows = f((int64_t) R * g_.n_used * g_.n_latent);
+    b.pair_rows = rows_at(ps.pair_rows);
     b.pair_map = (int32_t*) f((int64_t) R * g_.n_used); // the identity maps are the ids of MMQ products: a tile reads the ids of its 128 columns, past the last row of the product
     b.pair_ident = (int32_t*) f((int64_t) R * g_.n_used + kMmqTile);
     b.mmq_ident = (int32_t*) f(A + kMmqTile);

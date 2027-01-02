@@ -87,6 +87,17 @@ class ConfigCheck(unittest.TestCase):
         self.assertEqual(self.check({"version": 2, "engine": {"ram-reserve-mib": 0, "conversation-cache-slots": 4},
                                      "models": [{"model": "m"}]}), [])
 
+    def test_an_engine_integer_without_its_value_is_refused(self):
+        # true is a bare flag, and a word that starts with "--" is the next flag
+        for key, value in (("max-context", True), ("max-context", "--kv"), ("ram-reserve-mib", True)):
+            for where, doc in (("engine", {"engine": {key: value}, "models": [{"model": "m"}]}),
+                               ("models[0]", {"models": [{"model": "m", key: value}]})):
+                with self.subTest(key=key, value=value, where=where):
+                    errors = self.check({"version": 2, **doc})
+                    self.assertEqual([(e["path"], e["message"]) for e in errors], [(where, f"--{key} needs a value")])
+        self.assertEqual(self.check({"version": 2, "engine": {"max-context": False, "route-prior": True},
+                                     "models": [{"model": "m"}]}), [])
+
     def pack(self, arch):
         path = self.here / f"{arch}.basalt"
         writer = ModelWriter(str(path))

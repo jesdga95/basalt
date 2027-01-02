@@ -7,8 +7,6 @@
 // or destroyed.
 #pragma once
 
-#include "basalt/platform/memory.hpp"
-
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -70,9 +68,5 @@ private:
     void* region_ = nullptr;        ///< what the OS returned for the mapping, which may precede data_ (Windows)
     uint64_t region_bytes_ = 0;
 };
-
-/// Locks [p, p + bytes) of a mapped view into RAM after asking the OS to read it in, and reports how far it got
-/// (see lock_resident). Used for a table that decode touches at random.
-LockResult lock_view(void* p, uint64_t bytes, const LockProgress& progress = nullptr);
 
 }  // namespace basalt::platform

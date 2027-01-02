@@ -47,6 +47,17 @@ void LoanReturnState::clear() {
     claimed_ = landed = published = 0;
 }
 
+std::vector<LentEntry> LoanReturnState::finish_partial(size_t landed_count, std::vector<int32_t>& residency,
+                                                       int64_t live_slots) {
+    const size_t end = std::min(entries.size(), std::max(landed_count, published));
+    publish_loan_return(entries, published, end, residency);
+    std::vector<LentEntry> keep;
+    for (size_t i = end; i < entries.size(); ++i)
+        if (entries[i].second >= 0 && entries[i].second < live_slots) keep.push_back(entries[i]);
+    clear();
+    return keep;
+}
+
 void LoanReturnState::end_window(const std::vector<float>& usage) {
     // Usage decays between rounds. Its increase within this window identifies the experts
     // just routed, independent of previous requests and the prompt's usage seed.
@@ -66,6 +77,20 @@ void publish_loan_return(const std::vector<LentEntry>& entries, size_t published
         const auto& [expert, slot] = entries[i];
         residency[(size_t) expert] = slot;
     }
+}
+
+size_t loan_return_landed_entries(size_t recorded_batches, size_t entry_count) {
+    const size_t full = entry_count / kLoanReturnBatch;
+    const size_t needed = full + (entry_count % kLoanReturnBatch != 0 ? 1 : 0);
+    if (recorded_batches >= needed) return entry_count;
+    return std::min(entry_count, recorded_batches * kLoanReturnBatch);
+}
+
+void retain_lent_slots_below(std::vector<LentEntry>& lent, int64_t& lent_chunk, int64_t live_slots) {
+    lent.erase(std::remove_if(lent.begin(), lent.end(),
+                              [&](const LentEntry& e) { return e.second < 0 || e.second >= live_slots; }),
+               lent.end());
+    if (lent.empty()) lent_chunk = 0;
 }
 
 int64_t plan_routed_trades(const float* use, const int32_t* slot, const uint8_t* in_ram, const uint8_t* lent_out,
