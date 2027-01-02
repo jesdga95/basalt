@@ -99,7 +99,9 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         DmPlan* P = v_.dm_->plan;
         if (tty != 0) {   // MXFP8/NVFP4: CUDA0's groups (P->counts[0]) on the tiles, from the layer input's float rows
             v_.landed_glue_ = false;
-            PdlScope ps(pdl, !dm_fused);   // fused router triggers PDL directly; plain route finishes before the first tile launch
+            // Single-GPU fused router triggers PDL directly; in peer mode keep the first tile launch plain so the
+            // high-priority ring stream can wake the peer before the tile grid occupies the SMs.
+            PdlScope ps(pdl, !dm_fused || v_.dm_->pdev >= 0);
             tiles(P->ptr, P->start, P->counts, P->dst, P->tok, parts_out);
         } else if (glue_on) {
             DmGlueArgs ga;

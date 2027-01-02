@@ -22,7 +22,7 @@ void SessionRequest::pass_blocks(bool rows) {
 // near the prompt's end: the cut would leave a short part of its own, as at the turn's checkpoint.
 void SessionRequest::limit_parts() {
     const int64_t lag = rt_.session().checkpoint_lag_rows();
-    if (!rt_.session().prefill_pictures_as_text() || rt_.session().prompt_fold_window() > 1 || rt_.session().prefill_yieldable()) return;
+    if (!rt_.session().prefill_pictures_as_text() || rt_.session().prefill_yieldable()) return;
     int64_t* late = late_media_;
     for (int64_t* cut : {&media_prefix_at, &media_at})
         if (*cut != turn_at && lag_turn_checkpoint(*cut, *cut, n - 1, lag)) *late++ = std::exchange(*cut, -1);
@@ -42,9 +42,22 @@ Flow SessionRequest::read_to(int64_t to) {
     }
     // The checkpoint this part ends with. A turn checkpoint the model may save behind its read end is read past to the
     // last prompt token: the cut would leave a short part of its own (with the model's own chunking, same rows, same bits).
+    // Rows that fold into the slots' windows after it keep the cut.
     int64_t ck_to = part_checkpoint(to) ? to : -1;
-    if (rt_.session().prompt_fold_window() <= 1 && !rt_.session().prefill_yieldable() &&
-        lag_turn_checkpoint(to, turn_at, n - 1, rt_.session().checkpoint_lag_rows())) {
+    const auto batch_read = [&] { return batch_first || (runtime_.slot0_solo() && runtime_.admit_slot == 0); };
+    const auto fold_window = [&] {
+        if (as_text && !blocks_.empty()) return 1;   // keep pictures and their text on the same prompt path
+        const int rows = rt_.session().prompt_fold_window();
+        if (rows <= 1 || !rt_.session().prompt_fold_with_company()) return rows;
+        // alone, the prompt reads in one go: sharing windows pays beside other requests
+        bool company = runtime_.admit_hold;   // BGEN more=1: the server has another request waiting for admission
+        for (const BSlot& sl : rt_.bs) company = company || (sl.active && !sl.pend.empty());
+        return company && batch_read() ? rows : 1;   // only a request that reads in a batch slot folds
+    };
+    const int64_t fold_max = std::min<int64_t>(kWindowReadMax, rt_.session().prompt_fold_read_limit());
+    const auto folds_from = [&](int64_t from) { return n - 1 - from <= fold_max && rt_.session().prompt_fold_at(from, n - 1 - from); };
+    if (!rt_.session().prefill_yieldable() && lag_turn_checkpoint(to, turn_at, n - 1, rt_.session().checkpoint_lag_rows()) &&
+        !(folds_from(turn_at) && fold_window() > 1)) {
         ck_to = turn_at;
         to = n - 1;
     }
@@ -79,13 +92,8 @@ Flow SessionRequest::read_to(int64_t to) {
             return Flow::next;
         }
     }
-    int fw = rt_.session().prompt_fold_window();
-    const bool batch = batch_first || (runtime_.slot0_solo() && runtime_.admit_slot == 0);
-    if (fw > 1 && rt_.session().prompt_fold_with_company()) {   // alone, the prompt reads in one go: sharing windows pays beside other requests
-        bool company = runtime_.admit_hold;   // BGEN more=1: the server has another request waiting for admission
-        for (const BSlot& sl : rt_.bs) company = company || (sl.active && !sl.pend.empty());
-        if (!company || !batch) fw = 1;   // only a request that reads in a batch slot folds
-    }
+    const int fw = ck_to >= 0 && ck_to < to ? 1 : fold_window();   // (a read past its checkpoint saves it behind its last row)
+    const bool batch = batch_read();
     // the short tail after a turn checkpoint is read by the first decode window itself, not as a part of its own:
     // positions at..n-1 as one window with the rows before the last forced (decode_loop.hpp)
     if (fw <= 1 && !req_decode_only && tail_in_first_window(at, turn_at, to, n, rt_.session().first_window_rows()) &&
@@ -94,8 +102,7 @@ Flow SessionRequest::read_to(int64_t to) {
         at = to;
         return Flow::proceed;
     }
-    const int64_t fold_max = std::min<int64_t>(kWindowReadMax, rt_.session().prompt_fold_read_limit());
-    if (fw > 1 && to > at && n - 1 - at <= fold_max && next_block_ >= blocks_.size() && ppl == nullptr) {
+    if (fw > 1 && to > at && folds_from(at) && next_block_ >= blocks_.size() && ppl == nullptr) {
         // The slot reads the remaining text in batch windows, stopping at its turn checkpoint before the reply header.
         if (batch && !req_decode_only &&
             (to == n - 1 || fold_turn_prefix(at, to, turn_at, rt_.session().prompt_fold_turn_limit(),
@@ -500,6 +507,7 @@ Flow SessionRequest::read_to(int64_t to) {
 // session, so every row's bits are those of the same work run alone. `failed`: a window failed (its ERR is out).
 basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest& pr, bool& failed) {
     basalt::model::ModelSession& ses = rt_.session();
+    if (const basalt::model::Result s = ses.beside_begin(pr.pos); !s.ok()) return s;
     basalt::model::PrefillRequest req = pr;
     std::atomic<int64_t> reached{-1};
     const int64_t base = pr.pos;

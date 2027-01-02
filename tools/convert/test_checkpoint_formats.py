@@ -66,9 +66,8 @@ class Mxfp8DenseTest(unittest.TestCase):
         np.testing.assert_array_equal(dn.bytes("blk.0.hc_attn_norm.weight").view("<f4"), v["norm"] + 1)
 
     def test_quantized_streams(self):
-        import multiprocessing
         dn, v = self.dense(), self.v
-        with multiprocessing.Pool(2) as pool:
+        with S.worker_pool(2) as pool:
             z = b"".join(dn.chunks("blk.0.attn_gate.weight", pool))
             o = b"".join(dn.chunks("blk.0.ssm_out.weight", pool))
             dw = b"".join(dn.chunks("blk.0.ffn_down_shexp.weight", pool))

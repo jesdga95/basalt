@@ -7,6 +7,7 @@
 #include <fstream>
 #include <limits>
 #include <sstream>
+#include <system_error>
 
 namespace basalt::platform {
 
@@ -281,8 +282,13 @@ bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, c
     auto visible_group = [](const std::filesystem::path& top, const std::string& rel) {
         const std::string sub = rel.substr(rel.rfind('/', 0) == 0 ? 1 : 0);
         if (sub.empty()) return top;
-        auto path = (top / sub).lexically_normal();
-        if (path.string().rfind(top.string(), 0) != 0 || !std::filesystem::is_directory(path)) return top;
+        // A namespace-relative path can point outside the visible hierarchy.
+        const auto group = std::filesystem::path(sub).lexically_normal();
+        if (group.is_absolute() || *group.begin() == "..") return top;
+        auto path = (top / group).lexically_normal();
+        std::error_code ec;
+        const bool ok = std::filesystem::is_directory(path, ec);
+        if (ec || !ok) return top;
         return path;
     };
     auto account = [&](uint64_t cap, uint64_t room, uint64_t raw_room, uint64_t current, uint64_t file,

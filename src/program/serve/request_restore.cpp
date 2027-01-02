@@ -164,7 +164,7 @@ int64_t Request::find_picture_gone() const {
 
 Flow Request::load_disk(const basalt::core::ConversationStore::Match& m, uint64_t, bool in_files,
                         basalt::core::SavedConversation& out, std::string& error, bool& ok) {
-    ok = runtime_.disk.load(m, out, error, in_files ? &incoming_kv : nullptr);
+    ok = runtime_.disk.load(m, out, error, in_files ? &incoming_kv : nullptr, &incoming_disk_blocks);
     return Flow::proceed;
 }
 
@@ -447,6 +447,7 @@ Flow Request::restore() {
                                   : basalt::core::conversation_refusal(why).c_str());
         } else if (!loaded) {
             incoming_kv.reset();
+            incoming_disk_blocks = {};
             basalt::log::warn("basalt serve", "conversation cache: reading from disk failed (%s); the file is "
                               "dropped", de.c_str());
         } else {
@@ -523,8 +524,9 @@ Flow Request::restore() {
             if (!held) runtime_.err = "its checkpoint is gone";
         }
         const BSlot& source = runtime_.bs[(size_t) slot_source];
+        const int64_t suffix = (int64_t) ids32.size() - 1 - slot_tokens;
         const bool copied_tail = held && slot_ck && slot_chain == &source.checks && !geni && ppl == nullptr && runtime_.req_imgs.empty() &&
-                      idle_tail(source, slot_source, slot_tokens, ids32, runtime_.idle_copy_limit(), eligible);
+                      idle_tail(source, slot_source, slot_tokens, ids32, runtime_.idle_copy_limit(slot_tokens, suffix), eligible);
         if (!held || !runtime_.copy_from_slot(slot_source, copied_tail ? nullptr : slot_ck, runtime_.err)) {
             // the main session may be half written: read this prompt from the start, unless the room below lets it be copied
             const std::string why = std::move(runtime_.err);
@@ -541,7 +543,8 @@ Flow Request::restore() {
             // is then read back from RAM or disk), or the request waits. One more try then, from wherever the start is held now.
             const bool was_admitted = room_admitted_;
             if (!was_admitted) {
-                runtime_.slot_session(slot_b).kv_trim(0);
+                runtime_.limit_disk_prefix(std::max(slot_b, 0), 0);
+                runtime_.slot_session(std::max(slot_b, 0)).kv_trim(0);
                 runtime_.park_keep = -1;
                 admit_reused_ = slot_tokens;
                 if (const Flow flow = admit_room(); flow != Flow::proceed) return flow;
@@ -642,7 +645,8 @@ Flow Request::restore() {
         admit_reused_ = resume;
         if (const Flow flow = admit_room(); flow != Flow::proceed) {
             if (slot_source >= 0) {
-                runtime_.slot_session(slot_b).kv_trim(0);
+                runtime_.limit_disk_prefix(std::max(slot_b, 0), 0);
+                runtime_.slot_session(std::max(slot_b, 0)).kv_trim(0);
                 runtime_.live.clear();
                 runtime_.live_imgs.clear();
                 runtime_.live_ok = false;
@@ -733,6 +737,7 @@ Flow Request::restore() {
         }
     }
     if (resume == 0) {
+        runtime_.limit_disk_prefix(std::max(own_slot, 0), 0);
         if (!session_reset()) return Flow::error;
         runtime_.checks.clear();
     }
@@ -745,6 +750,7 @@ Flow Request::restore() {
     read_from = resume;
     drop_stale_reuse();   // another session may have overwritten the cells since
     runtime_.conversations->limit_reuse(read_from, &runtime_.slot_session(std::max(slot_b, 0)));
+    runtime_.limit_disk_prefix(std::max(slot_b, 0), read_from);
     runtime_.pp_total = n;
     runtime_.pp_from = read_from;
     runtime_.pp_reached = read_from;

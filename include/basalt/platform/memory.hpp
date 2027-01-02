@@ -29,6 +29,10 @@ using LockProgress = std::function<void(uint64_t done)>;
 /// locked in chunks (a prefix stays locked when a later chunk is refused) and `progress` hears each one finish.
 LockResult lock_resident(void* p, uint64_t bytes, const LockProgress& progress = nullptr);
 
+/// Locks [p, p + bytes) of a mapped view into RAM after asking the OS to read it in, and reports how far it got
+/// (see lock_resident). Used for a table that decode touches at random.
+LockResult lock_view(void* p, uint64_t bytes, const LockProgress& progress = nullptr);
+
 /// Undo lock_resident for the same region (best effort).
 void unlock_resident(void* p, uint64_t bytes);
 

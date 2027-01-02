@@ -4,7 +4,8 @@
 // Direct peer writes (PUSH) into a 4-slot ring buffer and system-scope release/acquire monotonic epoch flags, so
 // captured CUDA graphs replay without host updates.  The mailboxes and flags sit in the peer's VRAM (TpLink::P2P,
 // UVA + cudaDeviceEnablePeerAccess) or in one mapped pinned host region both cards address (TpLink::Host, for a pair
-// without P2P); the kernels are the same, only the addresses differ.
+// without P2P).  In a host-memory pair opened with `lines`, the decode sums of a few rows have a kernel of their own,
+// without flags (TpSync::my_lines); the other kernels are the same on both links, only the addresses differ.
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -44,6 +45,21 @@ struct TpSync {
     uint64_t* my_words = nullptr;   ///< P2P with `words`: local VRAM [kSlots * max_f32_elems / 4], four BF16 a word that
                                     ///< is its own arrival flag (tp_sync.cuh, kWordEmpty until the peer writes it)
     uint64_t* peer_words = nullptr; ///< the peer's my_words
+
+    // Host memory with `lines`: the decode all-reduce of 1..kLineRows rows of kLineWidth values as words that carry
+    // their own arrival tag, so a card reads the peer's partial while its own is still on the link.  Each row count has
+    // a ring of kSlots slots of its own: every word of a slot is written again each turn, so the tag of the turn before
+    // never passes for this one's.  Unless a sum failed, a slot is never written while this rank reads it: the peer
+    // writes a slot's next turn only after three more sums of this row count, and each of those waits for words this
+    // rank sends once it is done with the slot.
+    static constexpr int kLineRows = 8;
+    static constexpr int kLineWidth = 2048;
+    static constexpr int kLineWords = kLineWidth / 2 + kLineWidth / 64;   ///< a row: two FP32 a word, then the lent bits
+    static constexpr size_t line_ring(int rows) { return (size_t) kSlots * kLineWords * (rows * (rows - 1) / 2); }
+    uint64_t* my_lines = nullptr;   ///< host region [line_ring(kLineRows + 1)], written by the peer
+    uint64_t* peer_lines = nullptr; ///< the peer's my_lines
+    static constexpr int kLineBlocks = 4;
+    uint64_t* line_epoch = nullptr; ///< local VRAM [kLineRows][kLineBlocks]: each ring's turn, a counter per block
 
     // Separate epoch/signal pair for rank-1 -> rank-0 LM head logit / top-k push
     uint64_t* head_epoch = nullptr;
@@ -102,9 +118,9 @@ struct TpSync {
 /// streams and events (with `sliced_f32`, an FP32 all-gather receive area instead of the BF16 one); a decode pair of
 /// 65536 or more a slot also has rank 0's head top-k inbox. `packed`: the prompt pair of the packed all-reduce
 /// (tp_packed_*), with a send area in place of the all-gather one.  With `words`, a P2P pair also has the inbox of
-/// self-flagging words.
+/// self-flagging words.  With `lines`, a host-memory pair also has the rings of tagged words (my_lines).
 bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_t sliced_elems, TpLink link,
-                   std::string& err, bool sliced_f32 = false, bool packed = false, bool words = false);
+                   std::string& err, bool sliced_f32 = false, bool packed = false, bool words = false, bool lines = false);
 
 /// Frees paired TP=2 sync buffers.
 void tp_sync_free(TpSync pair[2]);
@@ -116,10 +132,10 @@ void tp_sync_abort(const TpSync& sync);
 bool tp_sync_timed_out(const TpSync& sync);
 
 /// After a failed window: raises the abort word (so no wait of the pair still spins), waits up to `wait_ms` for both
-/// cards to finish their work, then zeroes the pair's counters, flags and host epochs, empties its word inbox and clears
-/// the abort and timeout words, so the next all-reduce starts as the first did.  Nothing to do (true) when the pair did
-/// not fail.  False with `err` when a card did not finish in time or reports an error: the cards no longer agree, and the
-/// engine ends.
+/// cards to finish their work, then zeroes the pair's counters, flags, tagged words and host epochs, empties its word
+/// inbox and clears the abort and timeout words, so the next all-reduce starts as the first did.  Nothing to do (true)
+/// when the pair did not fail.  False with `err` when a card did not finish in time or reports an error: the cards no
+/// longer agree, and the engine ends.
 bool tp_sync_recover(TpSync pair[2], int wait_ms, std::string& err);
 
 /// Deterministic 2-GPU FP32 All-Reduce (`out = rank0_in + rank1_in`, in-place safe). n_elems must be divisible by 4;

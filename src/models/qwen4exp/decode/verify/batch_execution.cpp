@@ -233,7 +233,13 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
         }
         ar_handoff();
         tp_peer_->ar_handoff();
-        if (!sample_rows(R, err, false)) return false;
+        if (!sample_rows(R, err, false)) {
+            // both ranks' windows are launched and running: drain them before reporting the failure, as the
+            // ple_defer failure above does, so the next window does not launch beside a finished-but-unwaited one
+            (void) cudaStreamSynchronize(cs_);
+            { const OnDevice on1(tp_peer_->device_); (void) cudaStreamSynchronize(tp_peer_->cs_); }
+            return false;
+        }
         if (taps_hook_) {
             const std::function<void()> f = std::move(taps_hook_);
             taps_hook_ = nullptr;
@@ -367,12 +373,14 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
     // the sampling is queued behind the window's graph before the host waits for it: the picks' launches overlap the graph's
     // tail instead of following its wait (the stream orders them; a window that fails is discarded whole, its picks with it)
     const bool tail_sample = le_ >= g.n_layers;
-    if (tail_sample && !sample_rows(R, err, false)) return false;
+    std::string head_err;   // even a failed head must wait for the window and its peers before the fold ends
+    const bool head_ok = !tail_sample || sample_rows(R, head_err, false);
     progress_at("verify batch: waiting for the GPU to finish the window", R);
     const cudaError_t se = cudaStreamSynchronize(cs_);
     ms_stage_run += ms_since(run0);
     const bool dm_ok = !dm || dm_end(err);
     if (!window_intact(err) || !dm_ok) return false;
+    if (!head_ok) { err = head_err; return false; }
     if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
     if (!basalt::core::cuda_drain_error("the batch window's end")) {
         err = "verify batch: an error latched at the window's end";
@@ -476,9 +484,7 @@ int Verifier::batch_head_keep(int S) const {
         const SamplerParams& sp = slot_sp_[(size_t) last_rows_[t]];
         if (sp.logit_bias != nullptr) return 0;
         if (sp.n_drawn > 0) return 0;
-        if (bh_d_ != nullptr && sp.penalty_last_n > 0 &&
-            (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f))
-            return 0;
+        if (bh_d_ != nullptr && penalized(sp)) return 0;
         const bool greedy = sp.greedy || sp.temperature <= 0.0f;
         if (greedy) {
             any_greedy = true;

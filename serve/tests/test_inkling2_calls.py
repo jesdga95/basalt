@@ -147,6 +147,22 @@ class Xml(unittest.TestCase):
         for width in WIDTHS:
             self.assertEqual([g for g in merged(run(body, width)) if g[0] != "args"], [want], width)
 
+    def test_greater_than_in_code_does_not_rescan_the_parameter(self):
+        from serve.models import inkling2
+
+        parser = Inkling2Parser(tools=TOOLS)
+        start = HEADER + TEXT + '<invoke name="edit_file"><parameter name="new_string">'
+        events = parser.feed(start + "x")
+        with mock.patch.object(inkling2, "parse_xml", wraps=inkling2.parse_xml) as scan:
+            for _ in range(32):
+                events += parser.feed(" -> y >= z")
+            scan.assert_not_called()
+        for c in "</parameter></invoke>" + END:
+            events += parser.feed(c)
+        events += parser.finish()
+        args = {"new_string": "x" + " -> y >= z" * 32}
+        self.assertEqual([e.call.arguments for e in events if e.kind == "tool_call"], [args])
+
     def test_a_close_inside_a_value_is_the_value(self):
         args = {"path": "a.xml", "old_string": "<a>1</parameter>\nmore", "new_string": "x</invoke> y"}
         for width in WIDTHS:
