@@ -393,6 +393,7 @@ class ServiceCore:
         self.min_free_vram_mib = 0
         self.before_load = None
         self.vram_reserve = None                         # last POST /v1/vram reserve (None: the start's)
+        self._vram_override_applied = False              # what the process has, independent of requests while asleep
         self.reasoning_budget_tokens = 0                 # default thinking budget (0: none)
         self.reasoning_wrap_up_mode = "model"
         self.answer_room: str | int = "auto"             # answer reserve when thinking: "auto" or a fixed token count (0: none)

@@ -213,9 +213,11 @@ class ServiceLoad:
             raise
         if again:
             print("[server] engine running again", flush=True)
+        self._vram_override_applied = False              # a fresh process already uses the startup reserve
         if self.vram_reserve is not None and hasattr(self.engine, "vram"):   # reapply the last reserve
             try:
                 self.engine.vram(self.vram_reserve)
+                self._vram_override_applied = True
             except (ValueError, EngineDied) as e:
                 print(f"[server] warning: VRAM reserve of {self.vram_reserve} MiB not applied ({e})", flush=True)
 
@@ -275,6 +277,7 @@ class ServiceLoad:
                 return None
             reserve_mib = job["reserve_mib"]
             if not self.loaded():
+                self._vram_override_applied = False
                 self.vram_reserve = reserve_mib
                 out = {"status": "not loaded", "reserve_mib": reserve_mib, "note": "applied when the model loads"}
             elif getattr(self.engine, "asleep", False) is True:   # its process is suspended: a command would never be read
@@ -282,6 +285,7 @@ class ServiceLoad:
                 out = {"status": "asleep", "reserve_mib": reserve_mib, "note": "applied when the model wakes"}
             else:
                 got = self.engine.vram(reserve_mib)
+                self._vram_override_applied = reserve_mib is not None
                 self.vram_reserve = reserve_mib
                 cache = f"expert cache {got['expert_cache_mib']} of {got.get('expert_cache_full_mib')} MiB " \
                     if got.get("expert_cache_mib") is not None else ""
@@ -452,11 +456,14 @@ class ServiceLoad:
             return False
         print(f"[server] model awake in {time.time() - t:.1f} s (driver restore {self.engine.restore_s:.1f} s)",
               flush=True)
-        if self.vram_reserve is not None and hasattr(self.engine, "vram"):   # a POST /v1/vram that came while it slept
+        reserve = self.vram_reserve
+        if (reserve is not None or self._vram_override_applied) and hasattr(self.engine, "vram"):
             try:
-                self.engine.vram(self.vram_reserve)
+                self.engine.vram(reserve)
+                self._vram_override_applied = reserve is not None
             except (ValueError, EngineDied) as e:
-                print(f"[server] warning: VRAM reserve of {self.vram_reserve} MiB not applied ({e})", flush=True)
+                target = "startup VRAM reserve" if reserve is None else f"VRAM reserve of {reserve} MiB"
+                print(f"[server] warning: {target} not applied ({e})", flush=True)
         return True
 
     WAKE_VRAM_WAIT_S = 15.0                              # for memory just released elsewhere
