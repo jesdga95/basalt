@@ -227,12 +227,19 @@ window takes the drafts that pay: of the windows of 1 to 6 rows, the one with th
 chances (calibrated by how often drafts of that chance were accepted) and the round times this machine measured for each window
 size (`include/basalt/spec/draft_policy.hpp`). The block drafts at most one token more than the last window used, and at least 2.
 `--spec N` caps the window (default 8, the most; 6, the last accepted token plus the whole block, with `--suffix-draft 0`).
-`--spec 0` turns it off. Each drafter stage keeps its 32 most routed experts (`--draft-experts`, default 32; 64, 96, 128 or 0 for all), ranked by
-`data/profiles/deepseek41-dspark-3x128.prof`, the same file for a pack with fewer routed experts of its own. The start line:
+`--spec 0` turns it off. Each drafter stage keeps its 32 most routed experts (`--draft-experts`, default 32; 64, 96, 128
+or 0 for all). The ranking in `data/profiles/deepseek41-dspark-3x128.prof` applies even to packs with fewer target experts.
+If you request fewer than 128 experts and the ranking is missing, empty or invalid, startup and `--gpu-plan` warn and
+account for all 128 experts per stage. This can take several GiB more VRAM. The startup line shows the number actually loaded.
 
 ```
 basalt deepseek41: drafter on GPU 0: 2.41 GiB, 32 of 128 experts per stage, windows of at most 6 tokens (--spec 0: off)
 ```
+
+The drafter uses a 128-token attention window and a SwiGLU clamp of 10 for routed and shared experts. The router uses
+sqrtsoftplus (GGUF gate ID `4`), normalizes the selected expert weights and scales them by 1.5. Older GGUFs may omit
+these settings. The loader rejects conflicting values, target layer or mask IDs outside the target model's ranges, and
+overlapping tensor data.
 
 ### What it costs
 
