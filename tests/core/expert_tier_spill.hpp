@@ -1,6 +1,172 @@
 // Mixed card, RAM and file lookup coverage using the synthetic pack in expert_tier_test.cpp.
 #pragma once
 
+#include "basalt/core/ram_classes.hpp"
+
+#include <utility>
+
+// RAM places that file reads fill, of one size and in size classes: every expert lies at its page offset in the file, so
+// unbuffered reads land in place, and inside its own place, whichever expert the place held before. The pack starts off a
+// page and its experts are no whole pages. With nothing in the file the experts are packed without slack.
+static int check_ram_places(const std::string& path) {
+    constexpr uint64_t page = core::policy::kPlaceSlack, lead = 784;
+    constexpr int kQ6K = 14, kRam = 12;
+    const uint64_t wide = kernels::native_expert_layout(kQ6K, kQ6K, kDim, kDim).bytes;
+    const uint64_t narrow = kernels::native_expert_layout(kQ4K, kQ4K, kDim, kDim).bytes;
+    CHECK(wide % page != 0 && narrow < wide);
+    for (const bool mixed : {false, true}) {
+        const auto bytes_of = [&](int e) { return mixed && e % 2 != 0 ? narrow : wide; };
+        std::vector<uint8_t> data(lead);
+        std::vector<core::ExpertTierSpec::Layer> layers((size_t) kLayers);
+        Lcg rng{2468};
+        for (auto& ly : layers) {
+            ly.gu_type = kQ6K;
+            ly.d_type = kQ6K;
+            ly.offset = data.size() - lead;   // in the pack's expert range, which starts at `lead`
+            ly.blob_bytes = wide;
+            for (int e = 0; e < kExperts; ++e) {
+                const size_t at = data.size();
+                if (mixed) {
+                    const int type = e % 2 != 0 ? kQ4K : kQ6K;
+                    ly.expert_gu_type.push_back(type);
+                    ly.expert_up_type.push_back(type);
+                    ly.expert_d_type.push_back(type);
+                    ly.expert_offset.push_back(at - lead - ly.offset);
+                    ly.expert_bytes.push_back(bytes_of(e));
+                }
+                data.resize(at + (size_t) bytes_of(e));
+                for (size_t i = at; i < data.size(); ++i) data[i] = (uint8_t) rng.next();
+            }
+        }
+        const auto off_of = [&](int l, int e) {
+            const auto& ly = layers[(size_t) l];
+            return lead + ly.offset + (mixed ? ly.expert_offset[(size_t) e] : (uint64_t) e * wide);
+        };
+        {
+            std::ofstream f(path, std::ios::binary | std::ios::trunc);
+            f.write((const char*) data.data(), (std::streamsize) data.size());
+        }
+        const int fd = platform::open_fd_utf8(path);
+        CHECK(fd >= 0);
+        if (fd < 0) return 1;
+        const auto spec_of = [&](int ram) {
+            core::ExpertTierSpec spec;
+            spec.area = "basalt test";
+            spec.name = mixed ? "test-places-classes" : "test-places";
+            spec.n_layers = kLayers;
+            spec.n_expert = kExperts;
+            spec.top_k = 4;
+            spec.n_embd = kDim;
+            spec.n_ff = kDim;
+            spec.layers = layers;
+            spec.path = path;
+            spec.fd = fd;
+            spec.range = core::FileRange(path, lead, data.size() - lead);
+            spec.diag_tier_ram = ram;
+            spec.diag_tier_vram = kSlots;
+            spec.diag_tier_frozen = ram != kRam;
+            spec.keep_homes = true;   // experts [0, kSlots) on the card, the next `ram` in RAM
+            return spec;
+        };
+        std::string err;
+        {
+            auto tier_p = std::make_unique<core::ExpertTier>(spec_of(kRam));
+            auto& tier = *tier_p;
+            core::LoadPlan plan;
+            if (!tier.open({}, nullptr, plan, err) || !load_tier(tier, plan, err)) {
+                std::fprintf(stderr, "RAM places setup: %s\n", err.c_str());
+                return 1;
+            }
+            CHECK(tier.spill().experts == kLayers * (kExperts - kSlots - kRam));
+            std::vector<uint64_t> all, off_card, in_ram;
+            for (int e = 0; e < kExperts; ++e) {
+                all.push_back(bytes_of(e));
+                if (e >= kSlots) off_card.push_back(bytes_of(e));
+                if (e >= kSlots && e < kSlots + kRam) in_ram.push_back(bytes_of(e));
+            }
+            const uint64_t experts = mixed ? core::policy::tiered_class_span_bytes({narrow, wide}, all, off_card, in_ram, true)
+                                           : (kRam + 1) * wide;
+            const uint64_t span = experts + (kRam + 1) * page;   // of a layer: the places, the free one with them
+            CHECK(tier.ram_bytes() == kLayers * span);
+            CHECK(platform::kPreferHostVmm ? plan.planned_ram_bytes <= kLayers * span : plan.planned_ram_bytes == kLayers * span);
+
+            std::vector<const uint8_t*> base((size_t) kLayers, nullptr);
+            const auto check_places = [&] {
+                for (int l = 0; l < kLayers; ++l) {
+                    std::vector<std::pair<const uint8_t*, const uint8_t*>> held;
+                    for (int e = 0; e < kExperts; ++e) {
+                        const uint8_t* const p = tier.ram_blob(l, e);
+                        if (p == nullptr) continue;
+                        CHECK((off_of(l, e) - reinterpret_cast<uintptr_t>(p)) % page == 0);
+                        CHECK(std::memcmp(p, data.data() + off_of(l, e), (size_t) bytes_of(e)) == 0);
+                        held.push_back({p, p + bytes_of(e)});
+                    }
+                    std::sort(held.begin(), held.end());
+                    CHECK(!held.empty());
+                    if (held.empty()) continue;
+                    // at the start the first place is taken: its page is where the layer's places begin
+                    const uint8_t*& from = base[(size_t) l];
+                    if (from == nullptr) from = held.front().first - reinterpret_cast<uintptr_t>(held.front().first) % page;
+                    CHECK(held.front().first >= from && held.back().second <= from + span);
+                    for (size_t i = 1; i < held.size(); ++i) CHECK(held[i - 1].second <= held[i].first);
+                }
+            };
+            check_places();
+
+            std::vector<uint64_t> last((size_t) kLayers * (kRam + 1), page);   // [layer, place] its last expert's page offset
+            int changed = 0, homes_in_ram = 0;
+            for (int t = 0; t < core::policy::kPromoteUses + 28; ++t) {
+                tier.begin_token(1);
+                for (int l = 0; l < kLayers; ++l) {
+                    // two experts that earn a card slot, whose homes move to RAM, and two that mostly come from the file
+                    const int32_t ids[] = {kExperts - 2, kExperts - 1, (int32_t) (kSlots + rng.next() % 16),
+                                           (int32_t) (kSlots + 16 + rng.next() % 16)};
+                    core::ExpertTier::Lookup lk;
+                    tier.pump(l, 0);
+                    const bool ok = tier.lookup(l, ids, 4, lk, err) && tier.await_reads(err);
+                    CHECK(ok);
+                    if (!ok) return 1;
+                    for (int i = 0; i < 4; ++i)
+                        if (lk.reading[i]) CHECK(lk.host[i] != nullptr && lk.host[i] == tier.ram_blob(l, ids[i]));
+                    tier.promote(l, lk);
+                    tier.mark_gap(nullptr);
+                    tier.pump(-1, 3);
+                }
+                tier.settle();
+                check_places();
+                for (int l = 0; l < kLayers; ++l)
+                    for (int e = 0; e < kExperts; ++e) {
+                        const int32_t place = tier.ram_table()[(size_t) (l * kExperts + e)];
+                        if (place < 0) continue;
+                        uint64_t& was = last[(size_t) (l * (kRam + 1) + place)];
+                        const uint64_t now = off_of(l, e) % page;
+                        changed += was != page && was != now;
+                        was = now;
+                        homes_in_ram += e < kSlots;
+                    }
+            }
+            CHECK(changed > 0 && homes_in_ram > 0);
+        }
+        {
+            auto tier_p = std::make_unique<core::ExpertTier>(spec_of(kExperts - kSlots));
+            auto& tier = *tier_p;
+            core::LoadPlan plan;
+            if (!tier.open({}, nullptr, plan, err) || !load_tier(tier, plan, err)) {
+                std::fprintf(stderr, "packed RAM places setup: %s\n", err.c_str());
+                return 1;
+            }
+            uint64_t packed = mixed ? 0 : wide;   // a layer of one size keeps a free place beside its homes
+            for (int e = kSlots; e < kExperts; ++e) packed += bytes_of(e);
+            CHECK(tier.spill().experts == 0 && tier.ram_bytes() == kLayers * packed);
+            for (int l = 0; l < kLayers; ++l)
+                for (int e = kSlots; e + 1 < kExperts; ++e) CHECK(tier.ram_blob(l, e + 1) == tier.ram_blob(l, e) + bytes_of(e));
+        }
+        platform::close_fd(fd);
+        std::remove(path.c_str());
+    }
+    return 0;
+}
+
 static int check_spill(const std::string& path, int fd, const std::vector<uint8_t>& data, uint64_t blob) {
     // A card hit, a ready RAM hit and a file read in the same layer. Only the ready hit can be fetched.
     // Cover scalar and row-aware windows, the default policy and the frozen placement.

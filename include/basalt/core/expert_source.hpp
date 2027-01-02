@@ -130,6 +130,8 @@ int home_region_find(const std::vector<HomeRegion>& regions, uint64_t off, uint6
 /// Whether any expert's place lies in the region.
 bool home_region_used(const HomeRegion& r, const std::vector<uint64_t>& offsets);
 
+struct FileExpertSourceTestAccess;
+
 }  // namespace detail
 
 
@@ -449,6 +451,7 @@ public:
     int64_t reads() const override { return reads_.load(std::memory_order_relaxed); }
 
 private:
+    friend struct detail::FileExpertSourceTestAccess;
     struct AdviseWorker;
     mutable std::unique_ptr<AdviseWorker> advise_worker_;
     mutable std::mutex advise_mu_;
@@ -533,6 +536,7 @@ private:
         int64_t n_slots = 0, lend_from_slot = -1;
         size_t additional_gpu = 0;
         bool pin_after_reads = false;   ///< pinned or locked once the reads have landed
+        bool pin_requested = false;     ///< caller requested page-locked RAM
         bool register_arena = false;    ///< by a registration with the driver (else a working-set lock)
         std::vector<uint64_t> bounds;   ///< where a refused registration may be cut
     } pending_complement_;

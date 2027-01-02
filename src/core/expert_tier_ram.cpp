@@ -207,7 +207,8 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                                                                        held_sizes, ram_moves());
                 std::vector<uint64_t>& off = place_off_[(size_t) l];
                 off.push_back(0);
-                for (const uint64_t cap : plan_l.slot_caps) off.push_back(off.back() + cap);
+                const uint64_t slack = core::policy::place_slack(homes_);
+                for (const uint64_t cap : plan_l.slot_caps) off.push_back(off.back() + cap + slack);
                 if (unique_swap_ > 0) {
                     // Each place takes the capacity of the slot it may lend (the deepest slots of this layer). A home
                     // swap can replace a slot's expert with one of the slot's full size, so the slot's capacity is the
@@ -219,7 +220,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                         const int32_t slot = (int32_t) (base_lo_[(size_t) l] + (size_t) k);
                         const uint64_t cap = slot_cap(l, slot);
                         unique_swap_places_[(size_t) l].push_back((int32_t) (off.size() - 1));
-                        off.push_back(off.back() + cap);
+                        off.push_back(off.back() + cap + slack);
                     }
                 }
                 for (size_t i = 0; i < held_experts.size(); ++i)
@@ -550,10 +551,11 @@ bool ExpertTier::init_sparse_down(std::string& err, bool permute) {
 // That preserves the hot GPU set while freeing the duplicate RAM places for file experts.
 uint64_t ExpertTier::unique_swap_bytes(const core::policy::Homes& h) const {
     if (unique_swap_ <= 0) return 0;
+    const uint64_t slack = core::policy::place_slack(h);
     uint64_t sum = 0;
     if (place_off_.size() == (size_t) n_layers_ && unique_swap_places_.size() == (size_t) n_layers_) {
         for (int l = 0; l < n_layers_; ++l)
-            for (int32_t p : unique_swap_places_[(size_t) l]) sum += place_cap(l, p);
+            for (int32_t p : unique_swap_places_[(size_t) l]) sum += place_cap(l, p) + slack;
         return sum;
     }
     // Before load_ram(): size the runway from the deepest ranks the base slots hold (set_base is uniform here).
@@ -562,7 +564,7 @@ uint64_t ExpertTier::unique_swap_bytes(const core::policy::Homes& h) const {
         const int64_t bn = counts[(size_t) l];
         const int64_t take = std::min<int64_t>(unique_swap_, bn);
         for (int64_t i = 0; i < take; ++i)
-            sum += (blob_bytes_at(l, ranked(l, (int) (bn - 1 - i))) + 255) / 256 * 256;
+            sum += (blob_bytes_at(l, ranked(l, (int) (bn - 1 - i))) + slack + 255) / 256 * 256;
     }
     return sum;
 }

@@ -432,7 +432,7 @@ bool ExpertTier::lend_unique(uint64_t miss) {
             }
             const int32_t place = swap[pick];
             swap.erase(swap.begin() + (ptrdiff_t) pick);
-            if (const cudaError_t ce = cudaMemcpyAsync(place_ptr(l, place), slot_ptr((int32_t) s), (size_t) bytes,
+            if (const cudaError_t ce = cudaMemcpyAsync(place_ptr(l, place, e), slot_ptr((int32_t) s), (size_t) bytes,
                                                        cudaMemcpyDeviceToHost, copy_stream_); ce != cudaSuccess) {
                 basalt::log::error(s_.area.c_str(), "tier unique lend copy: %s", cudaGetErrorString(ce));
                 tier_failed_ = true;
@@ -524,7 +524,7 @@ bool ExpertTier::restore_unique_lent(std::string& err) {
     }
     for (const UniqueLent& u : restoring) {
         const uint64_t bytes = blob_bytes_at(u.layer, u.expert);
-        if (const cudaError_t ce = cudaMemcpyAsync(const_cast<uint8_t*>(slot_ptr(u.slot)), place_ptr(u.layer, u.place),
+        if (const cudaError_t ce = cudaMemcpyAsync(const_cast<uint8_t*>(slot_ptr(u.slot)), place_ptr(u.layer, u.place, u.expert),
                                                    (size_t) bytes, cudaMemcpyHostToDevice, copy_stream_); ce != cudaSuccess) {
             err = s_.name + ": failed to restore a lent unique home: " + cudaGetErrorString(ce);
             tier_failed_ = true;

@@ -37,6 +37,7 @@ IMAGE_END = "<image|>"
 OWN_TOKENS = (BOS, EOS, "<pad>", "<|turn>", END_TURN, "<|think|>", CHANNEL, CLOSE, "<|tool>", "<tool|>", CALL, CALL_END,
               RESPONSE, "<tool_response|>", QUOTE, IMAGE, IMAGE_PAD, IMAGE_END, "<|audio>", "<|audio|>", "<audio|>", "<|video|>")
 MARK0 = 0xF2500                         # the marks of the dialect's own tokens while a message is rendered
+_RAW_DECODE = json.JSONDecoder().raw_decode
 _NUMBER = re.compile(r"-?\d+(\.\d+)?([eE][+-]?\d+)?")
 _UNICODE_ESCAPE = re.compile(r"u[0-9a-fA-F]{0,4}")
 _STRING_BODY = re.compile(r'(?:[^"\\\x00-\x1f]+|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*')    # the inside of a JSON string
@@ -64,7 +65,7 @@ def _skip_ws(s: str, i: int) -> int:
 def _json_str(s: str, i: int):
     """Parse a JSON double-quoted string at `s[i:]`, returning (value, end) or None if incomplete."""
     try:
-        return json.JSONDecoder().raw_decode(s, i)
+        return _RAW_DECODE(s, i)
     except json.JSONDecodeError as e:
         if e.pos >= len(s) or "Unterminated string" in e.msg:
             return None

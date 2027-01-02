@@ -111,7 +111,7 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
     busy_[(size_t) slot] = 1;
     stamp_[(size_t) layer * n_expert_ + e] = tick_;
     uint8_t* dst = const_cast<uint8_t*>(slot_ptr(slot));
-    uint8_t* const home_to = home ? place_ptr(layer, place) : nullptr;
+    uint8_t* const home_to = home ? place_ptr(layer, place, o) : nullptr;
     cudaError_t ce = cudaSuccess;
     const auto pieces = [&](uint8_t* to, const uint8_t* from, uint64_t len, cudaMemcpyKind kind) {
         const uint64_t piece = whole ? len : core::policy::kPieceBytes;
