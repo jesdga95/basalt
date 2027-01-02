@@ -399,6 +399,33 @@ def input_messages(req: dict, late_system: bool = False) -> list[dict]:
         charge(len(content.encode()))
         return content
 
+    def join_text(a: str, b: str) -> str:
+        if not a or not b:
+            return a + b
+        return a + ("" if a.endswith("\n") or b.startswith("\n") else "\n") + b
+
+    def flush_thinking(target: dict) -> None:
+        if thinking:
+            extra = "".join(thinking)
+            thinking.clear()
+            target["reasoning_content"] = join_text(target.get("reasoning_content", ""), extra)
+
+    def append_content(target: dict, content) -> None:
+        if not content:
+            return
+        prev = target["content"]
+        if not prev:
+            target["content"] = content
+        elif isinstance(prev, str) and isinstance(content, str):
+            target["content"] = join_text(prev, content)
+        else:
+            left = list(prev) if isinstance(prev, list) else [{"type": "text", "text": prev}]
+            right = list(content) if isinstance(content, list) else [{"type": "text", "text": content}]
+            if left[-1].get("type") == "text" and right[0].get("type") == "text":
+                left[-1] = {**left[-1], "text": join_text(left[-1]["text"], right[0]["text"])}
+                right = right[1:]
+            target["content"] = left + right
+
     def turn(content=""):
         nonlocal open_turn
         open_turn = {"role": "assistant", "content": content}
@@ -407,6 +434,12 @@ def input_messages(req: dict, late_system: bool = False) -> list[dict]:
             thinking.clear()
         messages.append(open_turn)
         return open_turn
+
+    def call_turn() -> dict:
+        if open_turn is not None:
+            flush_thinking(open_turn)
+            return open_turn
+        return turn()
 
     for i, item in enumerate(items):
         param = f"input[{i}]"
@@ -419,7 +452,11 @@ def input_messages(req: dict, late_system: bool = False) -> list[dict]:
                 raise ResponsesError(f"unknown message role {role!r}", param + ".role")
             content = _content(item.get("content"), param + ".content")
             if role == "assistant":
-                turn(content)
+                if open_turn is not None and open_turn.get("tool_calls"):
+                    flush_thinking(open_turn)
+                    append_content(open_turn, content)
+                else:
+                    turn(content)
             else:
                 open_turn = None
                 thinking.clear()
@@ -427,9 +464,11 @@ def input_messages(req: dict, late_system: bool = False) -> list[dict]:
         elif kind == "reasoning":
             text = _reasoning_text(item, param)
             if text:
-                if open_turn is not None and (open_turn.get("tool_calls") or open_turn["content"]):
-                    open_turn = None                 # thinking starts a new model turn
+                if open_turn is not None and not open_turn.get("tool_calls") and open_turn["content"]:
+                    open_turn = None                 # thinking after a finished text turn starts a new model turn
                 thinking.append(text)
+                if open_turn is not None and open_turn.get("tool_calls"):
+                    flush_thinking(open_turn)
         elif kind in ("function_call", "custom_tool_call"):
             name = item.get("name")
             if not isinstance(name, str) or not name:
@@ -446,7 +485,7 @@ def input_messages(req: dict, late_system: bool = False) -> list[dict]:
                 args = _arguments(item.get("arguments"), param + ".arguments")
             else:
                 args = {"input": item.get("input") if isinstance(item.get("input"), str) else ""}
-            target = open_turn if open_turn is not None and not thinking else turn()
+            target = call_turn()
             target.setdefault("tool_calls", []).append({"function": {"name": name, "arguments": args},
                                                         "_call_id": call_id})
         elif kind in ("function_call_output", "custom_tool_call_output"):
@@ -464,7 +503,7 @@ def input_messages(req: dict, late_system: bool = False) -> list[dict]:
             args = item.get("arguments")
             if not isinstance(args, dict):
                 args = _search_arguments(args)
-            target = open_turn if open_turn is not None and not thinking else turn()
+            target = call_turn()
             target.setdefault("tool_calls", []).append({"function": {"name": "tool_search", "arguments": args},
                                                         "_call_id": call_id})
         elif kind == "tool_search_output":
