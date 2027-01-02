@@ -143,8 +143,32 @@ static void check_spill_misses() {
     CHECK(use_misses < lru_misses);
 }
 
+static void check_place_slack() {
+    CHECK(place_slack({30, 0, 55, 299}) == kPlaceSlack);
+    CHECK(place_slack({30, 0, 354, 0}) == 0 && place_slack({0, 0, 384, 0}) == 0);
+
+    // Whatever the pack's offsets and the experts' size, an expert starts in its place at its page offset in the file.
+    for (const uint64_t blob : std::vector<uint64_t>{1, 144, 4096, 110592, 161280, 3342336, (14ull << 20) + 3584})
+        for (const uint64_t lead : std::vector<uint64_t>{0, 7, 784, 4095, (2ull << 20) + 64})
+            for (uint64_t place = 0; place < 5; ++place)
+                for (uint64_t e = 0; e < 17; ++e) {
+                    const uint64_t at = place * (blob + kPlaceSlack), off = lead + e * blob, shift = place_shift(off, at);
+                    CHECK(shift < kPlaceSlack);   // so the expert ends before the next place
+                    CHECK((at + shift) % kPlaceSlack == off % kPlaceSlack);
+                }
+
+    // Places that take every expert off the cards have no slack. One expert more, and all of them do.
+    static constexpr uint64_t one = 100000;
+    const auto fit = [](uint64_t room) { return [room](uint64_t slack) { return (int) (room / (one + slack)); }; };
+    CHECK(ram_slots_with_slack(20, fit(20 * one)) == 20);
+    CHECK(ram_slots_with_slack(21, fit(20 * one)) == 19);
+    CHECK(ram_slots_with_slack(21, fit(20 * (one + kPlaceSlack))) == 20);
+    CHECK(ram_slots_with_slack(21, fit(0)) == 0 && ram_slots_with_slack(0, fit(0)) == 0);
+}
+
 int main() {
     check_ram_victims();
+    check_place_slack();
     check_spill_misses();
 
     // admission window: only a repeat inside the window counts, the first miss never does
@@ -483,6 +507,19 @@ int main() {
         CHECK(halvings == 10);
         CHECK(!use_half_life(0, kUseHalfLife - 1));
         CHECK(use_half_life(kUseHalfLife - 1, 1));
+        // kPromoteUses gate stays active on single-card/peer spilling tiers and plain-LRU splits;
+        // only use-gated layer-split stages (split_stage && victim_half_life > 0 && admit_margin > 0) bypass it.
+        for (bool split : {false, true}) {
+            CHECK(!spill_uses_promote_gate(false, 0, 0, 0, split));
+            CHECK(!spill_uses_promote_gate(false, 0, 256, 2, split));
+            CHECK(!spill_uses_promote_gate(true, 2, 0, 0, split));
+            CHECK(!spill_uses_promote_gate(true, 2, 256, 2, split));
+            CHECK(spill_uses_promote_gate(true, 0, 0, 0, split));
+            CHECK(spill_uses_promote_gate(true, 0, 256, 0, split));
+            CHECK(spill_uses_promote_gate(true, 0, 0, 2, split));
+        }
+        CHECK(spill_uses_promote_gate(true, 0, 256, 2, false));
+        CHECK(!spill_uses_promote_gate(true, 0, 256, 2, true));
     }
 
     // victims by use: the counts saturate and halve once per period however the tokens come in windows; fewer lookups give
@@ -555,10 +592,11 @@ int main() {
         using basalt::platform::FileCache;
         for (const bool several_cards : {false, true}) {
             CHECK(refill_cache(true, several_cards, 27, 27) == FileCache::Use);
-            CHECK(refill_cache(true, several_cards, 27, 26) == FileCache::BypassOnLinux);
+            for (const bool ram_given : {false, true})   // a cache too small for them all is read around
+                CHECK(refill_cache(ram_given, several_cards, 27, 26) == FileCache::Bypass);
         }
-        CHECK(refill_cache(false, true, 27, 100) == FileCache::Bypass);
-        CHECK(refill_cache(false, false, 27, 100) == FileCache::BypassOnLinux);
+        CHECK(refill_cache(false, true, 27, 27) == FileCache::Bypass);
+        CHECK(refill_cache(false, false, 27, 27) == FileCache::BypassOnLinux);
     }
 
     // split_ram_share: a split card's tier owns only a slice of the model's layers and shares the machine's expert RAM
@@ -788,165 +826,7 @@ int main() {
                 CHECK(lead_dup_in_layer(base, h.ram, h.peer, places) == want);
             }
     }
-    // the estimate is the load's count: both sums equal the experts the card's slots take past the RAM head
-    {
-        const int base[] = {285, 285, 285, 255, 273, 261, 202, 196, 219, 166, 178, 166, 184, 172, 202,
-                            148, 196, 160, 214, 202, 190, 148, 160, 160, 166, 166, 196, 214, 383};
-        const Homes h = plan_homes(512, 0, 406, 106, 208);
-        int total = 0, check = 0;
-        for (int b : base) {
-            total += lead_dup_in_layer(b, h.ram, h.peer, 208);
-            check += std::max(0, std::min(b, 208) - h.ram);
-        }
-        CHECK(total == check);
-        // layers differ, so a uniform count (every layer at the widest) is not the load's count
-        CHECK(total < (int) (sizeof(base) / sizeof(base[0])) * 102);
-        // a layer with fewer slots than the head adds nothing
-        CHECK(lead_dup_in_layer(100, h.ram, h.peer, 208) + lead_dup_in_layer(285, h.ram, h.peer, 208) == 102);
-    }
-    // the free RAM bounds the duplicate: the most places whose bytes fit, from the head up to what is wanted
-    {
-        const int base[] = {285, 255, 202, 166, 383};
-        const auto bytes_for = [&](int places) {
-            uint64_t sum = 0;
-            for (int b : base) sum += (uint64_t) lead_dup_in_layer(b, 106, 406, places) * 3342336ull;
-            return sum;
-        };
-        CHECK(lead_places_fit(106, 208, 0, bytes_for) == 106);                         // no room: none
-        CHECK(lead_places_fit(106, 208, ~0ull, bytes_for) == 208);                     // room to spare: all wanted
-        CHECK(lead_places_fit(106, 208, bytes_for(150), bytes_for) == 150);            // exactly 150 places
-        CHECK(lead_places_fit(106, 208, bytes_for(150) - 1, bytes_for) == 149);        // a byte short: one fewer
-        CHECK(lead_places_fit(106, 208, bytes_for(208) + 1, bytes_for) == 208);
-        CHECK(lead_places_fit(106, 106, ~0ull, bytes_for) == 106);                     // nothing wanted past the head
-        CHECK(lead_places_fit(106, 50, ~0ull, bytes_for) == 106);                      // never below the head
-    }
-    // the seed and the restore stamp with the hottest newest, so a lend keeps the hottest and a take-back returns them first
-    {
-        const uint64_t top = 1000;
-        std::vector<uint64_t> st;
-        for (int64_t put = 0; put < 208; ++put) st.push_back(seed_stamp(top, put));
-        CHECK(st.front() == top && st.back() == top - 207);
-        for (size_t i = 1; i < st.size(); ++i) CHECK(st[i] < st[i - 1]);
-        std::vector<int> order(st.size());
-        for (size_t i = 0; i < order.size(); ++i) order[i] = (int) i;
-        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return st[(size_t) a] > st[(size_t) b]; });
-        for (size_t i = 0; i < order.size(); ++i) CHECK(order[i] == (int) i);   // newest first is rank order
-        CHECK(seed_stamp(3, 5) >= 1);   // never 0, which bulk_place reads as no stamp
-    }
-    // prompt-share tuning budget preserves per-card asymmetric reserves before growing above base_peer
-    {
-        constexpr uint64_t MiB = 1ull << 20;
-        const uint64_t base_peer = 400 * MiB, acc_keep = 400 * MiB;
-        // Two peers with identical 2,600 MiB free VRAM and asymmetric reserves {450 MiB, 2,600 MiB}:
-        // peer 0 can grow above base_peer while leaving 450 + 400 MiB free; peer 1 is capped at base_peer.
-        const uint64_t b0 = peer_share_tune_budget(2600 * MiB, base_peer, 450 * MiB, acc_keep, 0);
-        const uint64_t b1 = peer_share_tune_budget(2600 * MiB, base_peer, 2600 * MiB, acc_keep, 0);
-        CHECK(b0 == 2150 * MiB);
-        CHECK(b1 == base_peer);
-        // When post-pin free VRAM is already below the pre-pin reserve, candidates <= base_peer still fit (freeing VRAM)
-        // while keeping acc_keep intact, and growth above base_peer stays blocked.
-        const uint64_t b_tight = peer_share_tune_budget(359 * MiB, 404 * MiB, 600 * MiB, acc_keep, 0);
-        CHECK(b_tight == 363 * MiB && b_tight < 404 * MiB);
-        // Prefill keep adds to both acc_keep and grow_keep without double counting.
-        const uint64_t b_pf = peer_share_tune_budget(2600 * MiB, base_peer, 450 * MiB, acc_keep, 200 * MiB);
-        CHECK(b_pf == 1950 * MiB);
-        // Extreme shortage yields 0.
-        CHECK(peer_share_tune_budget(100 * MiB, 200 * MiB, 600 * MiB, acc_keep, 0) == 0);
-    }
-    // landed file reads: all to the card beside a running CPU batch, else about two thirds; a lone big one to the CPU
-    for (int nc = 0; nc <= 6; ++nc) {
-        const int idle[] = {0, 1, 1, 2, 3, 3, 4};
-        CHECK(ssd_gpu_want(nc, nc, false, false) == idle[nc]);
-        CHECK(ssd_gpu_want(nc, nc, true, false) == nc && ssd_gpu_want(nc, nc, true, true) == nc);
-        CHECK(ssd_gpu_want(nc, nc, false, true) == std::max(nc - 1, 0));
-        CHECK(ssd_gpu_want(nc, 0, false, false) == 0 && ssd_gpu_want(nc, 0, true, false) == 0);
-    }
-    CHECK(ssd_gpu_want(6, 2, false, false) == 2 && ssd_gpu_want(6, 3, true, false) == 3);   // never past the eligible
-    CHECK(ssd_gpu_want(4, 1, false, true) == 1);
-    // explicit --resident-budget-gib warning fires only when available RAM room cuts the budget and leaves experts file-backed
-    {
-        constexpr uint64_t GiB = 1ull << 30;
-        CHECK(!resident_budget_limited_by_ram(0, 8 * GiB, 10));                      // automatic sizing (no explicit budget)
-        CHECK(!resident_budget_limited_by_ram(13 * GiB, 8 * GiB, 0));                // all off-card experts fit in RAM
-        CHECK(!resident_budget_limited_by_ram(13 * GiB, 13 * GiB, 10));              // user budget itself was the limit
-        CHECK(!resident_budget_limited_by_ram(13 * GiB, 20 * GiB, 10));              // ample free RAM above budget
-        CHECK(!resident_budget_limited_by_ram(13 * GiB, 8 * GiB, 10, true));         // --diag-tier-ram overrides budget
-        CHECK(resident_budget_limited_by_ram(13 * GiB, 9 * GiB, 1));                 // explicit budget cut with file spill
-        CHECK(resident_budget_limited_by_ram(13 * GiB, 0, 64));                      // zero available RAM room with spill
-    }
-    // swap_sizes_of_ranks with include_peer=true covers sizes shared by (Main || Peer) and Ram,
-    // including peer-only sizes and copies-only tiers (h.main == 0, h.peer > 0).
-    {
-        const uint64_t sz[12] = {100, 100, 200, 200, 300, 300, 100, 200, 300, 400, 200, 300};
-        const auto at = [&](int r) { return sz[r]; };
-        // Main=[0..2) (100), Peer=[2..6) (200, 300), Ram=[6..12) (100, 200, 300, 400)
-        const Homes h_both{2, 4, 6, 0};
-        const auto main_only = swap_sizes_of_ranks(h_both, 12, at);
-        CHECK(main_only == std::vector<uint64_t>({100}));
-        const auto with_peer = swap_sizes_of_ranks(h_both, 12, at, 0, true);
-        CHECK(with_peer == std::vector<uint64_t>({100, 200, 300}));
-        // Copies-only main (h.main == 0, copies == 2): Ram=[0..2) + [6..12), Peer=[2..6) (200, 300)
-        const Homes h_copies{0, 4, 8, 0};
-        CHECK(swap_sizes_of_ranks(h_copies, 12, at, 2, false).empty());
-        CHECK(swap_sizes_of_ranks(h_copies, 12, at, 2, true) == std::vector<uint64_t>({200, 300}));
-    }
-    // PeerMoveGate: starvation-free round-robin gating when n_layers > cap (7 layers with cap = 6)
-    {
-        PeerMoveGate g;
-        // 6 layers with cap = 6 bypasses the gate completely.
-        CHECK(g.allow(5, 6, 6, 6, true));
-        CHECK(g.gate == -1 && g.cap_layer == -1);
-        // 7 layers with cap = 6: layers 0..5 fill the cap, layer 6 defers and records cap_layer = 6.
-        size_t in_flight = 0;
-        for (int l = 0; l < 6; ++l) {
-            CHECK(g.allow(l, 7, in_flight, 6, false));
-            ++in_flight;
-        }
-        CHECK(!g.allow(6, 7, in_flight, 6, false));
-        CHECK(g.cap_layer == 6 && g.gate == -1);
-        // Next window after backlog drains: early layers 0..5 yield until layer 6 gets its turn.
-        g.next_window();
-        CHECK(g.gate == 6 && g.cap_layer == -1);
-        in_flight = 0;
-        for (int l = 0; l < 6; ++l) CHECK(!g.allow(l, 7, in_flight, 6, false));
-        CHECK(g.gate == 6);
-        CHECK(g.allow(6, 7, in_flight, 6, false));
-        CHECK(g.gate == -1 && g.cap_layer == -1);
-        // A busy layer is skipped without tripping cap_layer; subsequent uncapped window lets layer 0 run.
-        CHECK(!g.allow(2, 7, 0, 6, true));
-        CHECK(g.cap_layer == -1);
-        g.next_window();
-        CHECK(g.gate == -1);
-        CHECK(g.allow(0, 7, 0, 6, false));
-        // reset() clears both gate and cap_layer.
-        CHECK(!g.allow(6, 7, 6, 6, false));
-        CHECK(g.cap_layer == 6);
-        g.next_window();
-        CHECK(g.gate == 6);
-        g.reset();
-        CHECK(g.gate == -1 && g.cap_layer == -1);
-    }
-
-    // Several layers miss the same window. Remember the first miss even if the backlog
-    // persists through a whole window, then resume after a skipped layer and wrap to zero.
-    {
-        PeerMoveGate g;
-        for (int l = 6; l < 15; ++l) CHECK(!g.allow(l, 15, 6, 6, false));
-        g.next_window();
-        for (int l = 0; l < 15; ++l) CHECK(!g.allow(l, 15, 6, 6, false));
-        g.next_window();
-        for (int l = 0; l < 6; ++l) CHECK(!g.allow(l, 15, 0, 6, false));
-        // Layer 6 has no work this time, so layer 7 must clear the gate.
-        for (int l = 7; l < 13; ++l) CHECK(g.allow(l, 15, l - 7, 6, false));
-        CHECK(!g.allow(13, 15, 6, 6, false));
-        CHECK(!g.allow(14, 15, 6, 6, false));
-        g.next_window();
-        for (int l = 0; l < 13; ++l) CHECK(!g.allow(l, 15, 0, 6, false));
-        CHECK(g.allow(13, 15, 0, 6, false));
-        CHECK(g.allow(14, 15, 1, 6, false));
-        g.next_window();
-        CHECK(g.allow(0, 15, 0, 6, false));
-    }
+#include "tier_policy_test_extra.inc"
 
     if (g_fail) return 1;
     std::printf("tier_policy_test: ok\n");

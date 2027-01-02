@@ -202,7 +202,8 @@ bool ExpertTier::open_split(const std::vector<SplitStage>& stages, core::LoadPla
             if (p.any_per_expert && d >= left && p.peer_slots == 0) return p.compact_ram_total;
             if (p.any_per_expert && dev_homes > 0 && d >= left - std::min(p.main_homes, left))
                 return t->cold_ram_bytes(dev_homes);
-            return (uint64_t) (d + 1) * p.one_each_ram;
+            const bool spills = d < left - std::min(p.main_homes, left);
+            return (uint64_t) (d + 1) * t->ram_each(p, spills ? core::policy::kPlaceSlack : 0);
         }
         const int left = t->n_expert_ - std::min(p.peer_slots, t->n_expert_);
         const int homed = std::min(p.main_homes, left);
@@ -227,9 +228,11 @@ bool ExpertTier::open_split(const std::vector<SplitStage>& stages, core::LoadPla
         if (p.any_per_expert && budget_b >= p.compact_ram_total) return t->n_expert_;
         if (p.any_per_expert && dev_homes > 0 && budget_b >= cold_ram_total) return t->n_expert_ - dev_homes;
         if (!t->ram_class_caps_.empty()) return t->tiered_ram_places(budget_b, dev_homes);
-        const uint64_t places = budget_b / p.one_each_ram;
-        const uint64_t slots = places > 0 ? places - 1 : 0;
-        return (int) std::min<uint64_t>(slots, (uint64_t) t->n_expert_);
+        return core::policy::ram_slots_with_slack(t->n_expert_ - dev_homes, [&](uint64_t slack) {
+            const uint64_t places = budget_b / t->ram_each(p, slack);
+            const uint64_t slots = places > 0 ? places - 1 : 0;
+            return (int) std::min<uint64_t>(slots, (uint64_t) t->n_expert_);
+        });
     };
 
     std::vector<uint64_t> demand(ns, 0);
@@ -261,7 +264,7 @@ bool ExpertTier::open_split(const std::vector<SplitStage>& stages, core::LoadPla
             const int homed = std::min(p.main_homes, left);
             const bool want_copies = ram_cap[c] < 0 ? explicit_copies_fit : (ram_cap[c] >= left + homed);
             demand[c] = demand_for_stage(c, want_copies);
-            split_in[c] = {demand[c], p.one_each_ram};
+            split_in[c] = {demand[c], t->ram_each(p, core::policy::kPlaceSlack)};   // its floor binds only where experts spill
         }
         const std::vector<uint64_t> budgets = core::policy::split_ram_budgets(split_in, effective_room);
         for (size_t c = 0; c < ns; ++c) {
@@ -341,7 +344,7 @@ bool ExpertTier::open_split(const std::vector<SplitStage>& stages, core::LoadPla
                            ? ((h.main + h.peer) > 0 ? t->cold_ram_bytes(h.main + h.peer) : p.compact_ram_total)
                      : h.file > 0 && !t->ram_class_caps_.empty()
                            ? t->tiered_ram_bytes_for(h, t->base_counts_for(h.main > 0 ? h.main : p.copies, h.main == 0))
-                           : ((uint64_t) h.ram + ram_extra) * p.one_each_ram;
+                           : ((uint64_t) h.ram + ram_extra) * t->ram_each(p, core::policy::place_slack(h));
         total_est_ram += est_ram[c];
     }
     const uint64_t eff_ram_reserve = platform::effective_ram_reserve(hm, ram_reserve, true);

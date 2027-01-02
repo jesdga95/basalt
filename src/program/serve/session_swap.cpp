@@ -47,6 +47,8 @@ bool SessionRuntime::swap_out(int b) {
         sl.swap_state.clear();
         return false;
     }
+    if (conversations) conversations->limit_reuse(0, &s);
+    limit_disk_prefix(b, 0);
     s.kv_trim(0);
     sl.swapped = true;
     if ((size_t) b < pool_ready_.size()) pool_ready_[(size_t) b] = 0;
@@ -312,6 +314,11 @@ bool SessionRuntime::enc_command(const std::string& cmd) {
             holds[0].positions = std::max<int64_t>(holds[0].positions, (int64_t) ids.size());
             holds[0].active = holds[0].active || solo_busy;
         }
+        for (size_t b = 0; b < holds.size(); ++b)
+            if ((b >= bs.size() || !bs[b].swapped) && !holds[b].active) {
+                if (conversations) conversations->limit_reuse(holds[b].positions, sessions_[b].get());
+                limit_disk_prefix((int) b, holds[b].positions);
+            }
         session().images_begin(holds);
     };
     struct ImagesDone {

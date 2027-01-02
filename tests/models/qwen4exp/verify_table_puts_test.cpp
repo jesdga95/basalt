@@ -177,6 +177,34 @@ int main() {
         if (!expect(c.publish() == TablePuts::Skipped && c.dev.calls == 0, "an odd table length took the puts"))
             return 1;
     }
+    {   // refresh_cpu_warm_layers: skip layers covered across main + primary peer + further peers
+        using basalt::core::verify_detail::refresh_cpu_warm_layers;
+        constexpr int L = 4, NE = 8;
+        std::vector<int32_t> r0(L * NE, -1), r1(L * NE, -1), rx(L * NE, -1);
+        // Layer 0: all on main; Layer 1: split main + peer1; Layer 2: split main + peer1 + xpeer;
+        // Layer 3: one expert uncovered (-1 across all GPUs).
+        for (int e = 0; e < NE; ++e) r0[e] = e;
+        for (int e = 0; e < NE; ++e) (e < 4 ? r0 : r1)[NE + e] = e;
+        for (int e = 0; e < NE; ++e) (e < 2 ? r0 : (e < 5 ? r1 : rx))[2 * NE + e] = e;
+        for (int e = 0; e < NE - 1; ++e) (e < 4 ? r0 : r1)[3 * NE + e] = e;
+        std::vector<uint8_t> has_cpu;
+        refresh_cpu_warm_layers(r0.data(), r1.data(), {rx.data()}, L, NE, has_cpu);
+        if (!expect(has_cpu == std::vector<uint8_t>({0, 0, 0, 1}), "multi-GPU coverage")) return 1;
+        // Without xpeer, layer 2 has uncovered experts.
+        refresh_cpu_warm_layers(r0.data(), r1.data(), {}, L, NE, has_cpu);
+        if (!expect(has_cpu == std::vector<uint8_t>({0, 0, 1, 1}), "two-GPU coverage")) return 1;
+        // Dynamic eviction on layer 1 flips 0 -> 1; restoring flips 1 -> 0.
+        r0[NE + 0] = -1;
+        refresh_cpu_warm_layers(r0.data(), r1.data(), {rx.data()}, L, NE, has_cpu);
+        if (!expect(has_cpu == std::vector<uint8_t>({0, 1, 0, 1}), "dynamic eviction")) return 1;
+        r0[NE + 0] = 0;
+        refresh_cpu_warm_layers(r0.data(), r1.data(), {rx.data()}, L, NE, has_cpu);
+        if (!expect(has_cpu == std::vector<uint8_t>({0, 0, 0, 1}), "restored coverage")) return 1;
+        // Unknown sentinel kMirrorUnknown (< 0) is conservatively treated as uncovered.
+        r0[0] = kMirrorUnknown;
+        refresh_cpu_warm_layers(r0.data(), nullptr, {}, L, NE, has_cpu);
+        if (!expect(has_cpu == std::vector<uint8_t>({1, 1, 1, 1}), "unknown sentinel conservative")) return 1;
+    }
     std::printf("verify table puts: ok\n");
     return 0;
 }

@@ -143,11 +143,16 @@ bool Session::init_tp2(std::string& err) {
                 for (int i = 0; i < n_kv; ++i) {
                     const KvFmt fmt = (mtp && i == g_.sdsa_layers()) ? KvFmt::Bf16 : m_.kv_fmt();
                     const uint64_t row_b = (uint64_t) kv_row_bytes(fmt);
-                    uint8_t* p = (uint8_t*) pk.add(row_b, m_.context(), er, /*host_vmm=*/true, /*all_devices=*/true,
-                                                   &host_devs);
+                    uint8_t* p = (uint8_t*) pk.add(row_b, m_.context(), er, /*host_vmm=*/true, /*shareable=*/false,
+                                                   /*all_devices=*/true, &host_devs);
                     if (!p) return false;
                     kv_layers.push_back(p);
                     kv_layer_cs.push_back((int64_t) row_b);
+                }
+                // A local cudaMalloc fallback in ElasticArray would leave the second rank without access.
+                if (!pk.host_vmm(kv_layers.size())) {
+                    er = "tensor-mode KV requires shared host-VMM ranges on both GPUs";
+                    return false;
                 }
             } else {
                 // Rank 1 aliases Rank 0's immutable host-VMM pointers; r1_.pk owns only Rank 1's VRAM idx_cells and fixed state.

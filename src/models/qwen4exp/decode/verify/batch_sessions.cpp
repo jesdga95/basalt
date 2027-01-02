@@ -101,6 +101,9 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         return false;
     }
     batch_stream_ = false;
+    batch_shared_ = false;
+    batch_disk_ = false;
+    shared_maps_.assign((size_t) nQ, KvSharedMap{});
     for (int64_t l = lb_; l < le_; ++l) {
         if (!is_qsa_layer(*g_, l)) continue;
         int64_t qi = 0;
@@ -110,7 +113,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
             const QsaState& st = x->qsa_states[qi];
             const bool packed4 = st.kv_q4 && st.kv_rot && st.kv_mode <= 1 && !st.kv_hybrid && !st.kv_k8v5;
             if ((st.kv_mode > 1 || (st.kv_rot && !st.kv_k8v5) || st.kv_hybrid || st.kv_q4) && !packed4) {
-                err = "verify: batch windows need INT8, K8V5, NVFP4 or resident FP16 K/V";
+                err = "verify: batch windows need INT8, FP16, K8V5 or NVFP4 K/V";
                 return false;
             }
             const int mode = qsa_kv_mode_code(st);
@@ -119,16 +122,16 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
                 err = "verify: batch slots must share one K/V format";
                 return false;
             }
-            // FP16 is supported by the batch chain only resident: the streamed resolve copies the quantized pools.
-            if (!st.kv_int8 && !st.kv_k8v5 && !st.kv_q4 && st.kv_mode != 0) {
-                err = "verify: a batch window's FP16 K/V must be resident (drop --kv-resident)";
-                return false;
-            }
             if (st.kv_mode == 1 && st.n_slots < basalt::kernels::kKvStreamMinSlots) {
                 err = "verify: a streamed slot holds too few pages for the resolve; raise --kv-resident";
                 return false;
             }
             batch_stream_ = batch_stream_ || st.kv_mode == 1;
+            if (st.kv_mode == 1 && st.shared_map.ctl != nullptr) {
+                batch_shared_ = true;
+                shared_maps_[(size_t) qi] = st.shared_map;
+            }
+            if (st.kv_mode == 1 && st.kv_disk != nullptr) batch_disk_ = true;
         }
     }
     const SlotsArena at(*g_, S, max_t_);
@@ -179,7 +182,11 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     slot_sp_.assign(slots.size(), sampling_);   // greedy until set_slot_sampling
     slot_ad_.assign(slots.size(), -1);
     basalt::log::info("basalt verify", "batch windows of up to %lld sequences (layers [%lld, %lld))%s", (long long) S,
-                 (long long) lb_, (long long) le_, batch_stream_ ? ", the slots' K/V streamed from RAM" : "");
+                 (long long) lb_, (long long) le_,
+                 (batch_shared_ && batch_disk_) ? ", the slots' K/V sharing a disk-backed VRAM pool"
+                 : batch_disk_ ? ", the slots' K/V streamed from disk"
+                 : batch_shared_ ? ", the slots' K/V sharing a VRAM pool"
+                 : batch_stream_ ? ", the slots' K/V streamed from RAM" : "");
     return true;
 }
 
@@ -245,6 +252,15 @@ bool Verifier::warm_session(SessionState* s, std::string& err, bool fresh) {
     if (!bind_session(s, err, fresh)) return false;
     bool ok = refresh_ar(err) && capture_commit(solo_max_t(*s), err);   // every bucket up to the widest
     for (int T = 1; ok && T <= solo_max_t(*s); ++T) ok = capture(T, err);
+    // The DFlash slot budgets one additional full series graph at startup. If it
+    // cannot be captured, ordinary windows are already ready and remain usable.
+    if (ok && df_taps_ && series_rows_) {
+        std::string why;
+        if (!capture_commit(series_rows_, why) || !capture(series_rows_, why)) {
+            basalt::log::warn("basalt verify", "series disabled: %s", why.c_str());
+            series_rows_ = 0;
+        }
+    }
     std::string e2;
     if (!bind_session(home, e2) && ok) { err = e2; return false; }
     return ok;

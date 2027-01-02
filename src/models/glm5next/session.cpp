@@ -14,6 +14,7 @@
 #include "basalt/core/window_sync.hpp"
 #include "basalt/core/device_copy.hpp"          // device_copy, a parked conversation's cells
 #include "basalt/core/cell_copy.hpp"
+#include "basalt/core/head_draws.hpp"           // redraw_counter
 #include "basalt/core/gpu_mem_info.hpp"         // gpu_mem_info, the card room a window is sized from
 #include "basalt/core/conversation_cache.hpp"   // ConversationKv, what a parked conversation keeps by position
 #include "basalt/core/checkpoint_regions.hpp"   // RunningState
@@ -255,7 +256,8 @@ model::Result GlmSession::resample_row(int row, const uint32_t* allow_mask, cons
     kernels::SamplerParams sp = sampling_;
     sp.logit_bias = bias ? d_resample_bias_ : (bias_on_ ? d_bias_ : nullptr);
     sp.allow_mask = allow_mask ? d_mask_ : nullptr;
-    sp.counter = draws_++;   // a fresh draw, so the row does not pick what its undrawn draw already picked
+    // another draw than the refused pick's, so the row does not pick what that one already picked
+    sp.counter = core::redraw_counter(sp.counter + (uint64_t) row, allow_mask != nullptr, bias != nullptr);
     kernels::sample_tokens(src, 1, n_vocab_, nullptr, 0, sp, pick_, stream_);
     int32_t got = -1;
     if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(stream_) != cudaSuccess ||
@@ -421,7 +423,6 @@ model::Result GlmSession::decode_window(const model::DecodeRequest& r) {
         // The chain the engine asked for, on each row. The logits and the picks are both device buffers, which is what
         // sample_tokens requires of them.
         kernels::SamplerParams sp = *r.sampling;
-        sp.counter = draws_++;
         sp.logit_bias = bias_on_ ? d_bias_ : nullptr;
         kernels::sample_tokens(rows > 1 ? f->row_logits() : logits_, rows, n_vocab_, nullptr, 0, sp, pick_, stream_);
         if (cudaGetLastError() != cudaSuccess ||

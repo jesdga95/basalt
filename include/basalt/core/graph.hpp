@@ -80,6 +80,8 @@ public:
 
 private:
     void reset();
+    void* capture_stream_ = nullptr;   // the stream begin() captured on, while a capture is active
+    bool capturing_ = false;
     cudaGraph_t graph_ = nullptr;
     cudaGraphExec_t exec_ = nullptr;
     cudaEvent_t done_ = nullptr;

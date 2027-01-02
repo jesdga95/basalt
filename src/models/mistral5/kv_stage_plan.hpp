@@ -22,6 +22,15 @@ constexpr uint64_t kv_stage_loan_bytes_for(uint64_t full_ctx, uint64_t kv_end, u
     return 0;
 }
 
+// Each tensor rank stages one layer through the end of the prompt, including a reused prefix.
+// total_tokens can include later parts of the same read. VRAM KV needs no staging.
+constexpr uint64_t tp_kv_stage_bytes(bool host, int64_t context, int64_t pos, int rows, int total_tokens, uint64_t row_bytes) {
+    if (!host || pos < 0 || pos >= context || rows <= 0) return 0;
+    const int left = total_tokens > rows ? total_tokens : rows;
+    const int64_t end = left < context - pos ? pos + left : context;
+    return kv_stage_loan_bytes((uint64_t) end, row_bytes, UINT64_MAX, 0);
+}
+
 constexpr bool kv_stage_loan_fits(uint64_t kv_end, uint64_t row_bytes, uint64_t cap) {
     if (kv_end == 0 || row_bytes == 0) return true;
     return kv_end <= cap / row_bytes;

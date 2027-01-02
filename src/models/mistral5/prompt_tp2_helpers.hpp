@@ -4,7 +4,6 @@
 
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/expert_tier.hpp"
-#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/memcpy_batch.hpp"
 #include "basalt/log.hpp"
 #include "basalt/kernels/elementwise.hpp"
@@ -82,7 +81,6 @@ struct TpRankPf {
     int kv_pass_layer = -1;
     bool kv_copy_pending = false;
     bool kv_stage_en = false;
-    uint64_t kv_free_floor = 0;
     uint8_t* staging = nullptr;
     int stage_n = 0;
     std::vector<std::vector<TpStaged>> ram;
@@ -252,7 +250,7 @@ inline uint64_t rank_work_bytes(const Mistral5Model& m, int rows, bool need_xln,
 }
 
 inline cudaError_t alloc_rank_pf(const Mistral5Model& m, TpRankPf& p, int rows, int stage_n, bool need_xln,
-                                 bool sp = false) {
+                                 bool sp = false, uint64_t kv_bytes = 0) {
     uint64_t off = 0;
     alignas(256) static uint8_t mark[256];
     lay_tp_pf_arena(m, p, rows, need_xln, [&](size_t b) -> void* {
@@ -268,6 +266,13 @@ inline cudaError_t alloc_rank_pf(const Mistral5Model& m, TpRankPf& p, int rows, 
         cur += align256(b);
         return ptr;
     }, sp);
+    if (kv_bytes) {
+        if (const cudaError_t e = cudaMalloc(&p.kv_stage, kv_bytes); e != cudaSuccess) return e;
+        p.kv_stage_cap = kv_bytes;
+        if (const auto e = cudaStreamCreateWithFlags(&p.kv_copy, cudaStreamNonBlocking); e != cudaSuccess) return e;
+        if (const auto e = cudaEventCreateWithFlags(&p.kv_src_ready, cudaEventDisableTiming); e != cudaSuccess) return e;
+        if (const auto e = cudaEventCreateWithFlags(&p.kv_copied, cudaEventDisableTiming); e != cudaSuccess) return e;
+    }
     p.plan_rows = 0, p.stage_n = stage_n;
     if (stage_n > 0) {
         const size_t bytes = 2 * (size_t) stage_n * m.stage_slot() + 4096;
@@ -299,56 +304,8 @@ inline uint8_t* stage_tp_kv_begin(TpRankPf& p, int layer, const uint8_t* src, in
                                   int64_t pass_rows, size_t row_bytes, cudaStream_t st) {
     p.kv_copy_pending = false;
     if (!p.kv_stage_en || !src || chunk_rows <= 0 || row_bytes == 0) return nullptr;
-    if (!p.kv_copy && cudaStreamCreateWithFlags(&p.kv_copy, cudaStreamNonBlocking) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return nullptr;
-    }
-    if (!p.kv_src_ready && cudaEventCreateWithFlags(&p.kv_src_ready, cudaEventDisableTiming) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return nullptr;
-    }
-    if (!p.kv_copied && cudaEventCreateWithFlags(&p.kv_copied, cudaEventDisableTiming) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return nullptr;
-    }
-    const size_t min_bytes = (size_t) chunk_rows * row_bytes;
-    const size_t want_bytes = (size_t) std::max(chunk_rows, pass_rows) * row_bytes;
-    if (want_bytes > p.kv_stage_cap) {
-        const uint64_t keep = p.kv_free_floor + (16ull << 20);
-        size_t free_b = 0, total_b = 0;
-        if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return min_bytes <= p.kv_stage_cap ? p.kv_stage : nullptr;
-        }
-        const bool want_fits = free_b > keep && want_bytes <= free_b - keep;
-        if (want_fits || min_bytes > p.kv_stage_cap) {
-            if (p.kv_stage) {
-                if (cudaStreamSynchronize(st) != cudaSuccess || cudaStreamSynchronize(p.kv_copy) != cudaSuccess)
-                    return nullptr;
-                cudaFree(p.kv_stage);
-                p.kv_stage = nullptr;
-                p.kv_stage_cap = 0;
-                p.kv_pass_layer = -1;
-                p.kv_pass_staged = 0;
-                if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
-                    (void) cudaGetLastError();
-                    return nullptr;
-                }
-            }
-            size_t alloc_bytes = (free_b > keep && want_bytes <= free_b - keep) ? want_bytes : min_bytes;
-            if (free_b <= keep || alloc_bytes > free_b - keep) {
-                basalt::log::warn("basalt mistral5", "tp2 kv_stage skipped: need %zu MiB, free %zu MiB (keep %llu MiB)",
-                                  alloc_bytes >> 20, free_b >> 20, (unsigned long long) (keep >> 20));
-                return nullptr;
-            }
-            if (cudaMalloc(&p.kv_stage, alloc_bytes) != cudaSuccess) {
-                (void) cudaGetLastError();
-                basalt::log::warn("basalt mistral5", "tp2 kv_stage cudaMalloc(%zu MiB) failed", alloc_bytes >> 20);
-                return nullptr;
-            }
-            p.kv_stage_cap = alloc_bytes;
-        }
-    }
+    if ((uint64_t) std::max(chunk_rows, pass_rows) > p.kv_stage_cap / row_bytes)
+        throw std::runtime_error("tensor-mode prompt exceeds the reserved KV staging buffer");
     if (layer < 0 || layer != p.kv_pass_layer || src != p.kv_pass_src || chunk_rows < p.kv_pass_staged) {
         p.kv_pass_staged = 0;
     }
@@ -360,10 +317,7 @@ inline uint8_t* stage_tp_kv_begin(TpRankPf& p, int layer, const uint8_t* src, in
             cudaStreamWaitEvent(p.kv_copy, p.kv_src_ready, 0) != cudaSuccess ||
             cudaMemcpyAsync(p.kv_stage + off, src + off, len, cudaMemcpyDefault, p.kv_copy) != cudaSuccess ||
             cudaEventRecord(p.kv_copied, p.kv_copy) != cudaSuccess) {
-            (void) cudaGetLastError();
-            p.kv_pass_layer = -1;
-            p.kv_pass_staged = 0;
-            return nullptr;
+            throw std::runtime_error("tensor-mode prompt failed to stage host KV");
         }
         p.kv_pass_layer = layer;
         p.kv_pass_src = src;
@@ -375,7 +329,8 @@ inline uint8_t* stage_tp_kv_begin(TpRankPf& p, int layer, const uint8_t* src, in
 
 inline void stage_tp_kv_wait(TpRankPf& p, cudaStream_t st) {
     if (!p.kv_copy_pending) return;
-    (void) cudaStreamWaitEvent(st, p.kv_copied, 0);
+    if (cudaStreamWaitEvent(st, p.kv_copied, 0) != cudaSuccess)
+        throw std::runtime_error("tensor-mode prompt failed to wait for host KV");
     p.kv_copy_pending = false;
 }
 

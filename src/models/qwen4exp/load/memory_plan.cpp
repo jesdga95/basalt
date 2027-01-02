@@ -59,7 +59,7 @@ constexpr uint64_t kMiB = 1ull << 20;
 
 // The session sizes use the same KV format and resident window as run_engine. Clear both on the way out.
 struct KvSwitches {
-    KvSwitches(const std::string& kv, int64_t resident, const std::string& disk_dir, int window_rows) {
+    KvSwitches(const std::string& kv, int64_t resident, const std::string& disk_dir, int window_rows, int shared_slots = 1) {
         basalt::core::qsa_set_kv_int8(kv == "int8");
         basalt::core::qsa_set_kv_fp4(kv == "nvfp4");
         basalt::core::qsa_set_kv_hybrid(kv == "k8v4");
@@ -68,6 +68,7 @@ struct KvSwitches {
         basalt::core::qsa_set_kv_disk_dir(disk_dir);
         // the streamed KV's floor and the disk's staging follow the window this run resolves
         basalt::core::qsa_set_kv_window_rows(window_rows);
+        basalt::core::qsa_set_kv_shared_slots(shared_slots);
     }
     ~KvSwitches() {
         basalt::core::qsa_set_kv_int8(false);
@@ -77,6 +78,7 @@ struct KvSwitches {
         basalt::core::qsa_set_kv_resident(0);
         basalt::core::qsa_set_kv_disk_dir("");
         basalt::core::qsa_set_kv_window_rows(0);   // back to main's 8
+        basalt::core::qsa_set_kv_shared_slots(1);
     }
 };
 
@@ -475,8 +477,10 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
         if (!core::Dflash2Config::from_meta(meta, g, k.srcs.dflash2.bytes, k.dc, err)) return refuse(err);
         const core::Json* d2 = meta.get("dflash2");
         k.dflash2_book = tensor_bytes(d2 ? d2->get("tensors") : nullptr, "candidate_selector.predecessor_codebook");
-        if (o.gpus.mode != program::GpuMode::Tensor)
-            k.dflash2_all = core::Dflash2Drafter::plan_bytes(k.dc, g, sessions, window_rows(o), k.srcs.dflash2.bytes, head);
+        if (o.gpus.mode != program::GpuMode::Tensor) {
+            const int taps = generate::dflash_series(o, g, o.plan_spec) ? generate::kDflashSeriesRows : window_rows(o);
+            k.dflash2_all = core::Dflash2Drafter::plan_bytes(k.dc, g, sessions, taps, k.srcs.dflash2.bytes, head);
+        }
     }
     k.has_mtp = !k.srcs.mtp_dense.empty() && !k.srcs.mtp_dense_index.empty() && !k.srcs.mtp_experts.empty() && !k.dflash2;
     if (k.has_mtp) k.draft = core::MtpDrafter::draft_geometry(core::MtpFiles::from(k.srcs), g);
@@ -564,7 +568,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // every size below is the asked KV format's: the sessions', the floor's conversations' (read by plan_kv_floor) and the
     // drafter's.  The window width follows the asked batch: if the run's slots fall back to solo, the start narrows
     // --spec back to this window (sessions.cpp) and never widens past it, so no run outgrows the sized page tables
-    const KvSwitches kv_switches(ask.kv, raw_o.kv_resident, raw_o.kv_disk, cli::kv_stream_window_rows(raw_o));
+    const int plan_shared =
+        (raw_o.serve && raw_o.batch > 1 && cli::kv_has_batch_kernels(ask.kv, (int) raw_o.kv_resident)) ? raw_o.batch : 1;
+    const KvSwitches kv_switches(ask.kv, raw_o.kv_resident, raw_o.kv_disk, cli::kv_stream_window_rows(raw_o),
+                                 plan_shared);
     const PlanPack& k = ask.reads->get<PlanPack>([&](PlanPack& t) { read_pack(ask, raw_o, split, t); });
     if (!k.reason.empty()) {
         p.reason = k.reason;
@@ -690,18 +697,22 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.host.pinned += (uint64_t) (o.serve ? sessions : 1) * core::session_host_bytes(g, want);
         // The kv-disk tier's shared backing store is one allocation per start when streaming is active
         // (matching session_init's slots < pages check): add its pinned, pageable, and VRAM bytes once.
-        if (!o.kv_disk.empty() && (ask.kv == "int8" || ask.kv == "fp16") && o.kv_resident > 0 && g.n_qsa_layers() > 0) {
+        if (!o.kv_disk.empty() && (ask.kv == "int8" || ask.kv == "fp16" || ask.kv == "nvfp4") &&
+            o.kv_resident > 0 && g.n_qsa_layers() > 0) {
             const basalt::kernels::QsaShapes sh = basalt::core::qsa_shapes(g);
+            const int n_disk_slots = std::max(basalt::core::qsa_kv_shared_slots(), 1);
             const int64_t pages = (want + sh.page_size - 1) / sh.page_size;
             const int64_t slots =
                 (std::max(o.kv_resident, basalt::core::qsa_kv_resident_min()) + sh.page_size - 1) / sh.page_size;
-            if (slots < pages) {
+            if (slots < pages * (int64_t) n_disk_slots) {
                 const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
                 const int n_qsa = (int) std::max<int64_t>(g.n_layers / I, g.n_qsa_layers() > 0 ? 1 : 0);
                 const basalt::kernels::KvDiskBytes b = basalt::kernels::kv_disk_bytes(
                     sh, n_qsa, pages,
                     basalt::kernels::kv_disk_staging_blocks(sh, basalt::core::qsa_kv_window_rows()),
-                    ask.kv == "fp16" ? basalt::kernels::kKvF16 : basalt::kernels::kKvInt8);
+                    ask.kv == "fp16"   ? basalt::kernels::kKvF16
+                    : ask.kv == "nvfp4" ? basalt::kernels::kKvQ4
+                                        : basalt::kernels::kKvInt8, n_disk_slots);
                 p.host.pinned += b.pinned;
                 p.host.pageable += b.pageable;
                 c.workspace += b.vram;
@@ -746,7 +757,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                                                 (int64_t) experts_bytes, window_b);
     const int explicit_rows =
         generate::explicit_partial_window_rows(o.serve, n_cards == 1, o.batch, spec, r.expert_cache, n_experts);
-    const int rows = explicit_rows > 0 ? explicit_rows : auto_rows;
+    if (k.dflash2 && generate::dflash_series(o, g, spec)) la.series_bytes = generate::series_bytes(la, k.dc.block);
+    const int rows = la.series_bytes ? generate::kDflashSeriesRows : explicit_rows > 0 ? explicit_rows : auto_rows;
     r.window_rows = rows;
     const uint64_t graph_budget =
         generate::batch_graph_budget(rows, sizing_free - fixed - window_b(rows) - (int64_t) experts_bytes, batch_windows);

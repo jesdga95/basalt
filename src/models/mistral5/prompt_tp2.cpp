@@ -5,6 +5,7 @@
 
 #include "basalt/core/device_take.hpp"
 #include "basalt/core/tp_prompt_coord.hpp"
+#include "models/mistral5/kv_stage_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/log.hpp"
@@ -98,9 +99,9 @@ void TpPromptPath::destroy() {
     tp_.reset();
 }
 
-bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int64_t pos0,
+bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int64_t pos0, uint64_t kv_bytes,
                             const std::function<bool()>& stop_fn, bool& windows, std::string& err) {
-    if (!begin(rows, windows, err)) return false;
+    if (!begin(rows, kv_bytes, windows, err)) return false;
     if (windows) return true;
     for (int r = 0; r < 2; ++r) { tp_->rk[r].kv_pass_layer = -1; tp_->rk[r].kv_pass_staged = 0; }
 
@@ -612,6 +613,8 @@ bool Session::prefill_tp2(const model::PrefillRequest& r, std::string& err) {
     if (!settle(r.pos, err)) return false;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     m_.draft_ctx(r.tokens, r.n_tokens, -1, stream_);
+    const uint64_t kv_bytes = tp_kv_stage_bytes(m_.kv_host_vmm(), m_.context(), r.pos, r.n_tokens, r.total_tokens,
+                                                kv_row_bytes(m_.kv_fmt()));
     int done = 0;
     bool windows = false;
     for (int t0 = 0; t0 < r.n_tokens;) {
@@ -626,7 +629,7 @@ bool Session::prefill_tp2(const model::PrefillRequest& r, std::string& err) {
             n = std::min(w_.R, n);
             if (!forward_tp2(r.tokens + t0, n, at, 0, 0, err)) return false;
         } else {
-            if (!tp_prompt_->run_pass(*this, r.tokens + t0, n, at, r.stop, windows, err)) {
+            if (!tp_prompt_->run_pass(*this, r.tokens + t0, n, at, kv_bytes, r.stop, windows, err)) {
                 if (err == "cancelled") {
                     err.clear();
                     break;

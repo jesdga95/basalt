@@ -22,11 +22,15 @@ bool fail(std::string& err, const char* what, cudaError_t e) {
 CapturedGraph& CapturedGraph::operator=(CapturedGraph&& o) noexcept {
     if (this != &o) {
         reset();
+        capture_stream_ = o.capture_stream_;
+        capturing_ = o.capturing_;
         graph_ = o.graph_;
         exec_ = o.exec_;
         done_ = o.done_;
         nodes_ = o.nodes_;
         status_ = o.status_;
+        o.capture_stream_ = nullptr;
+        o.capturing_ = false;
         o.graph_ = nullptr;
         o.exec_ = nullptr;
         o.done_ = nullptr;
@@ -36,6 +40,17 @@ CapturedGraph& CapturedGraph::operator=(CapturedGraph&& o) noexcept {
 }
 
 void CapturedGraph::reset() {
+    // A capture left active (the body threw between begin and end, so end never ran) must be ended and its
+    // partial graph destroyed: a stream left in capture fails every capture after it until the process ends.
+    if (capturing_) {
+        cudaGraph_t junk = nullptr;
+        // Invalidating the capture also makes EndCapture fail. Keep that cleanup error
+        // out of the next record's check of the body's CUDA status.
+        if (cudaStreamEndCapture((cudaStream_t) capture_stream_, &junk) != cudaSuccess) (void) cudaGetLastError();
+        if (junk) cudaGraphDestroy(junk);
+        capturing_ = false;
+        capture_stream_ = nullptr;
+    }
     // Destroying the executable can defer cleanup until outstanding launches complete.
     // Callers must order reuse of captured buffers independently of graph destruction.
     if (exec_) { cudaGraphExecDestroy(exec_); exec_ = nullptr; }
@@ -48,11 +63,16 @@ bool CapturedGraph::begin(void* stream, std::string& err) {
     if (graph_ || exec_) { err = "begin: this CapturedGraph is already recorded"; return false; }
     const cudaError_t e = cudaStreamBeginCapture((cudaStream_t) stream, cudaStreamCaptureModeThreadLocal);
     if (e != cudaSuccess) { status_ = e; return fail(err, "cudaStreamBeginCapture", e); }
+    capture_stream_ = stream;
+    capturing_ = true;
     return true;
 }
 
 bool CapturedGraph::end(void* stream, std::string& err, Priority priority) {
     cudaError_t e = cudaStreamEndCapture((cudaStream_t) stream, &graph_);
+    // EndCapture also ends an invalidated capture. Never end it again during destruction.
+    capturing_ = false;
+    capture_stream_ = nullptr;
     if (e != cudaSuccess) { graph_ = nullptr; status_ = e; return fail(err, "cudaStreamEndCapture", e); }
 
     nodes_ = 0;
@@ -116,13 +136,8 @@ bool GraphRegistry::record(LayerType type, int n_tokens, const std::function<voi
     // The body must not have failed silently.  An error state left on the stream would make EndCapture
     // succeed with a broken graph, so it is checked and cleared first.
     const cudaError_t body_err = cudaGetLastError();
-    if (body_err != cudaSuccess) {
-        // Abandon the capture without instantiating anything.
-        cudaGraph_t junk = nullptr;
-        cudaStreamEndCapture((cudaStream_t) stream_, &junk);
-        if (junk) cudaGraphDestroy(junk);
-        return fail(err, "the capture body left a CUDA error", body_err);
-    }
+    // Let g abandon the capture, just as it does when the body throws.
+    if (body_err != cudaSuccess) return fail(err, "the capture body left a CUDA error", body_err);
     if (!g.end(stream_, err)) return false;
 
     graphs_.emplace(k, std::move(g));

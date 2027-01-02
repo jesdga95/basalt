@@ -242,7 +242,7 @@ void Verifier::size_window(int64_t n_vocab, const ModelGeometry& g, int64_t max_
 
 // On one card dm_init builds the tail even when every expert starts resident. Uniform NVFP4 never needs
 // the peer-coverage fallback, so after a loan every row still writes directly into parts_ (record_moe).
-static bool device_window(const ModelGeometry& g, int64_t k, int rows) {
+bool Verifier::device_window(const ModelGeometry& g, int64_t k, int rows) {
     using namespace basalt::kernels;
     if (basalt::models::qwen4exp::shape_index() != basalt::models::qwen4exp::kA3bShape ||
         rows < 2 || rows > kVerifyDmMaxRows || k <= 0 || k > kDmCap / rows || diagnostics().zero_doorbell)
@@ -285,13 +285,14 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, int64_t k, int m
     qfull_ = b.take<float>(T * NH * 2 * HD); qcur_ = b.take<float>(T * NH * HD);
     kcur_ = b.take<float>(T * NKV * HD); vcur_ = b.take<float>(T * NKV * HD);
     idx_raw_L_ = b.take<float>(nQ * T * ID); qidx_ = b.take<float>(T * IQ * ID);
-    // The block scores are dead once the top-k has written sel_, and the head writes its logits after the last layer: one
-    // buffer holds both. The screened Q6_K head may leave a row's logits unwritten, so there the scores keep their own.
+    // The screened Q6_K head can leave rows unwritten. TP rank 1 has no local logits.
     const bool scores_in_logits = tp_rank_ != 1 && !(head_on_ && head_form_.vproxy_bytes > 0);
-    if (!scores_in_logits) scores_ = b.take<float>(T * (uint64_t) max_blocks_);
+    const bool attn_in_logits = solo && head_form_.i8;
+    const uint64_t scores = T * (uint64_t) max_blocks_, scratch = T * (uint64_t) attn_scratch_floats_;
+    if (!scores_in_logits) scores_ = b.take<float>(scores);
     sel_ = b.take<int32_t>(T * (uint64_t) cap_);
     attn_ = b.take<float>(T * NH * HD); attn32_ = b.take<float>(T * NH * HD);
-    attn_scratch_ = b.take<float>(T * (uint64_t) attn_scratch_floats_);
+    if (!attn_in_logits) attn_scratch_ = b.take<float>(scratch);
     tail_snap_ = b.take<float>(nQ * TS);
     logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
     const bool device_only = solo && device_window(g, k, max_t);
@@ -314,9 +315,13 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, int64_t k, int m
     head_mixed_ = b.take<float>(T * N); head_inj_ = b.take<float>(HC);
     sh_gate_ = b.take<float>(T * (uint64_t) g.ffn_width());
     sh_up_ = b.take<float>(T * (uint64_t) g.ffn_width()); sh_g_ = b.take<float>(T + 4);
-    if (tp_rank_ != 1)
-        head_logits_ = b.take<float>(T * (uint64_t) (scores_in_logits ? std::max(n_vocab_, max_blocks_) : n_vocab_));
-    if (scores_in_logits) scores_ = head_logits_;
+    // Keep scores and attention disjoint even under PDL. The solo int8 head overwrites every row
+    // after the last attention merge on the same stream. Commits read neither QSA buffer.
+    Bump qsa = b;
+    if (scores_in_logits) scores_ = qsa.take<float>(scores);
+    if (attn_in_logits) attn_scratch_ = qsa.take<float>(scratch);
+    if (tp_rank_ != 1) head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
+    b.used = std::max(b.used, qsa.used);
     if (head_on_ && head_form_.vproxy_bytes > 0) {
         vhead_scratch_ = b.take<uint8_t>(basalt::kernels::q6k_vhead_scratch_bytes());
         head_from_d_ = b.take<int32_t>(4);

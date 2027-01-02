@@ -29,12 +29,16 @@ void iq256_gu_rows_bmi2(int ggml_type, const uint8_t* blob, size_t gu_row, size_
                         int nt, float* const* ff, int r0, int r1);
 void iq256_gu_rows_vnni(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
                         int nt, float* const* ff, int r0, int r1);
+void iq256_gu_rows_vnni_int8(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
+                             int nt, float* const* ff, int r0, int r1);
 void iq256_rows_base(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
                      float* const* out, int r0, int r1);
 void iq256_rows_bmi2(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
                      float* const* out, int r0, int r1);
 void iq256_rows_vnni(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
                      float* const* out, int r0, int r1);
+void iq256_rows_vnni_int8(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
+                          float* const* out, int r0, int r1);
 
 /// The rows of IQ3_S, IQ3_XXS and IQ2_S in one kernel mode, for the tests: 0 decodes each 32-value half alone, 1 a
 /// 64-value group at a time with its grid rows gathered. Both modes give the same bits; other formats ignore the mode.
@@ -44,12 +48,16 @@ void iq256_gu_rows_mode_bmi2(int mode, int ggml_type, const uint8_t* blob, size_
                              const void* const* act, int nt, float* const* ff, int r0, int r1);
 void iq256_gu_rows_mode_vnni(int mode, int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,
                              const void* const* act, int nt, float* const* ff, int r0, int r1);
+void iq256_gu_rows_mode_vnni_int8(int mode, int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,
+                                  const void* const* act, int nt, float* const* ff, int r0, int r1);
 void iq256_rows_mode_base(int mode, int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
                           float* const* out, int r0, int r1);
 void iq256_rows_mode_bmi2(int mode, int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
                           float* const* out, int r0, int r1);
 void iq256_rows_mode_vnni(int mode, int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
                           float* const* out, int r0, int r1);
+void iq256_rows_mode_vnni_int8(int mode, int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
+                               float* const* out, int r0, int r1);
 
 /// out[t][r] = w_r . a[t] for the iq256_supported formats, every token bit for bit ggml's single-token dot.
 /// The exact dispatcher uses `_vnni`, then `_bmi2` for one token on a fast-PDEP CPU, then `_base`; multi-token calls
@@ -62,6 +70,8 @@ void iq_exact_256_rows_bmi2(int ggml_type, const uint8_t* w, size_t row_bytes, i
                             float* const* out, int r0, int r1);
 void iq_exact_256_rows_vnni(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
                             float* const* out, int r0, int r1);
+void iq_exact_256_rows_vnni_int8(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
+                                 float* const* out, int r0, int r1);
 
 /// out[t][r] = w_r . h[t] for IQ4_NL (type 20) rows against Q8_0 activations (ggml's block_q8_0).
 /// IQ4_NL is a 32-value-block format, so this does not go through iq256_rows (QK_K blocks, Q8_K acts).
@@ -76,5 +86,7 @@ void iq4nl256_down_rows_bmi2(const uint8_t* w, size_t row_bytes, int n, const vo
                              float* const* out, int r0, int r1);
 void iq4nl256_down_rows_vnni(const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt,
                              float* const* out, int r0, int r1);
+void iq4nl256_down_rows_vnni_int8(const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt,
+                                  float* const* out, int r0, int r1);
 
 }  // namespace basalt::kernels::cpu
