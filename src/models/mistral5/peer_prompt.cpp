@@ -333,11 +333,14 @@ const int32_t* PeerPrompt::launch(int l, const void* xq_lat, const int32_t* ids,
     uint8_t* h_id = h_xq + xq_b;
     uint8_t* h_out = host_bounce_ + out_off;
 
-    auto ck = [&](cudaError_t ce, const char* what) {
-        if (ce == cudaSuccess) return;
+    const auto reset_launch = [&] {
         (void) cudaSetDevice(main_dev);
         last_layer_ = -1;
         last_card_ = -1;
+    };
+    auto ck = [&](cudaError_t ce, const char* what) {
+        if (ce == cudaSuccess) return;
+        reset_launch();
         throw std::runtime_error(std::string("mistral5 peer prompt ") + what + ": " + cudaGetErrorString(ce));
     };
 
@@ -368,8 +371,14 @@ const int32_t* PeerPrompt::launch(int l, const void* xq_lat, const int32_t* ids,
         }
         const bool colmajor_dn = m_.tier() && m_.tier()->fmt(l).sparse_down;
         const bool down_sectors = m_.tier() && m_.tier()->fmt(l).down_sectors;
-        expert_products(g, c.eb, c.up_ptrs + (size_t) l * NE, c.dn_ptrs + (size_t) l * NE, xq_in, n,
-                        c.ids + (size_t) r0 * k, n, (int64_t) n * k, c.ex_rows, c.st, colmajor_dn, down_sectors);
+        try {
+            expert_products(g, c.eb, c.up_ptrs + (size_t) l * NE, c.dn_ptrs + (size_t) l * NE, xq_in, n,
+                            c.ids + (size_t) r0 * k, n, (int64_t) n * k, c.ex_rows, c.st, colmajor_dn, down_sectors);
+        } catch (...) {
+            // The sort and product kernels can throw before ck sees an error. Prompt cleanup runs on the main card.
+            reset_launch();
+            throw;
+        }
         // Preserve the routed slot index even when every slot in a row goes to this peer.
         const size_t stride = (size_t) k * LT * sizeof(float);
         ck(cudaMemcpyAsync(h_out + r0 * stride, c.ex_rows, n * stride, cudaMemcpyDeviceToHost, c.st), "D2H peer rows");

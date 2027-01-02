@@ -475,6 +475,8 @@ class Router(RouterQueue, RouterStatus):
             self._sleep_control = True
             self._unloading = svcs[-1]
         replicas = [r for svc in svcs for r in self.replicas_for(svc)]
+        previous = [(r, r.external_sleep) for r in replicas] if len(replicas) > 1 else []
+        complete = False
         try:
             result = "not loaded"
             if wake:
@@ -486,17 +488,13 @@ class Router(RouterQueue, RouterStatus):
                         break
             else:
                 results = []
-                try:
-                    for replica in replicas:
-                        results.append(replica.sleep(external=True))
-                        if results[-1] not in ("asleep", "not loaded"):
-                            break
-                    result = results[-1] if results[-1] not in ("asleep", "not loaded") else (
-                        "asleep" if "asleep" in results else "not loaded")
-                finally:
-                    if len(replicas) > 1 and result != "asleep":
-                        for replica in replicas:     # a part held is no hold: the others wake on their next request
-                            replica.external_sleep = False
+                for replica in replicas:
+                    results.append(replica.sleep(external=True))
+                    if results[-1] not in ("asleep", "not loaded"):
+                        break
+                result = results[-1] if results[-1] not in ("asleep", "not loaded") else (
+                    "asleep" if "asleep" in results else "not loaded")
+            complete = result in ("awake", "asleep")
             with self.cv:
                 if result == "awake":
                     for svc in svcs:
@@ -508,6 +506,11 @@ class Router(RouterQueue, RouterStatus):
             return result
         finally:
             with self.cv:
+                # A failed group operation keeps the previous hold. A later sleep must also check
+                # any engines already restored before a wake failed.
+                if not complete:
+                    for replica, held in previous:
+                        replica.external_sleep = held
                 self.slept = [svc for svc in svcs if any(r.external_sleep for r in self.replicas_for(svc))]
                 self._sleep_control = False
                 self._unloading = None
@@ -608,33 +611,52 @@ class Router(RouterQueue, RouterStatus):
         return "not loaded"
 
     def _unload_pool(self, primary, svc, idle_for) -> str:
-        replicas = (svc,) if idle_for is not None else self.pools[primary]
+        pool = self.pools[primary]
+        replicas = (svc,) if idle_for is not None else pool
+
+        def update_active():
+            if primary in self.active and not any(r.loaded() for r in pool):
+                self.active.pop(primary)
+            self.cv.notify_all()
+
         with self.cv:
             if self.swap or self._unloading or (primary in self.active and self.busy[primary]) or any(
                     t.svc is primary for t in self.queue):
                 return "busy"
-            if idle_for is not None and primary not in self.active:
-                return "not loaded"
-            self._unloading = primary
+            gone = idle_for is not None and not svc.loaded()
+            if not gone:
+                self._unloading = primary
+            elif primary in self.active:
+                update_active()  # the last process may have exited before its timer ran
+        if gone:
+            if self.cache is not None:
+                with self.park_lock:
+                    if svc in self.cache:
+                        self.prune()
+            return "not loaded"
         results = []
+        handled = set()
         try:
-            if self.cache is not None and idle_for is None:
+            if self.cache is not None:
                 with self.park_lock:
                     self.prune()
                     for replica in replicas:
                         if replica in self.cache:
-                            self._evict(replica, "unloaded")
-                            results.append("unloaded")
-            results.extend(replica.unload(idle_for=idle_for) for replica in replicas)
+                            handled.add(replica)
+                            if idle_for is not None and time.time() - (
+                                    replica.last_request_at or replica.started_at) < idle_for:
+                                results.append("busy")
+                            else:
+                                self._evict(replica, "unloaded" if idle_for is None else f"idle {idle_for:.0f} s")
+                                results.append("unloaded")
+            results.extend(replica.unload(idle_for=idle_for) for replica in replicas if replica not in handled)
             if "busy" in results:
                 return "busy"
             return "unloaded" if "unloaded" in results else "not loaded"
         finally:
             with self.cv:
-                if idle_for is None and all(not r.loaded() for r in replicas):
-                    self.active.pop(primary, None)
                 self._unloading = None
-                self.cv.notify_all()
+                update_active()
 
     def vram(self, reserve_mib):
         """POST /v1/vram: the reserve is the machine's, so every loaded model applies it, and a model loaded later too.
