@@ -142,6 +142,12 @@ void check_split_pipeline(void (*check)(bool, const char*)) {
     check(Session::one_row_slots(false) == Session::kOneRowSlots &&
               Session::one_row_slots(true) == 2 * Session::kOneRowSlots,
           "one_row_slots doubles for 2-card split pipeline (16 -> 32)");
+    check(!Session::split_pipeline_worthwhile_rule(true, 2, 32, 8) &&
+              !Session::split_pipeline_worthwhile_rule(true, 4, 64, 8),
+          "split overlap is off under the Windows driver model");
+    check(Session::split_pipeline_worthwhile_rule(false, 4, 32, 8) &&
+              !Session::split_pipeline_worthwhile_rule(false, 2, 2, 8),
+          "split overlap keeps the row and slot rule off Windows");
 
     // Split pipeline stage-0 capability guard: rejects active LoRA adapters, stale adapted_ state, and non-2-card/broken states.
     check(Session::stage0_capable(basalt::adapter::Bank::kBase, false, 2, 0, 1, 4, true, false),
