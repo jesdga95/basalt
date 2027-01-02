@@ -8,6 +8,7 @@
 #include "models/qwen4exp/cli/options.hpp"
 #include "context.hpp"
 #include "elastic_plan.hpp"
+#include "late_bytes.hpp"
 #include "split_budget.hpp"
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -351,9 +352,9 @@ int sessions(Context& context) {
         if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {
             if (ss.kv_disk != nullptr) {
                 const basalt::kernels::QsaShapes sh = basalt::core::qsa_shapes(g);
+                const int kv_fmt = basalt::core::qsa_kv_format(ss.qsa_states[ss.qsa_primary()]);
                 const basalt::kernels::KvDiskBytes plan = basalt::kernels::kv_disk_bytes(
-                    sh, (int) ss.qsa_alloc, ss.kv_disk->max_blocks(), ss.kv_disk->staging_blocks(),
-                    basalt::core::qsa_kv_int8() ? basalt::kernels::kKvInt8 : basalt::kernels::kKvF16);
+                    sh, (int) ss.qsa_alloc, ss.kv_disk->max_blocks(), ss.kv_disk->staging_blocks(), kv_fmt);
                 const basalt::kernels::KvDiskBytes actual = ss.kv_disk->actual_bytes();
                 basalt::log::info("basalt generate", "KV streaming (disk): %lld of %lld cells per QSA layer in VRAM, "
                                   "dir=%s (direct_io=%d, %.1f MiB RAM ring+scales)",
@@ -766,8 +767,9 @@ int sessions(Context& context) {
     if (!o.dflash2.empty() && o.spec >= 2) {
         // tensor mode: the drafter runs whole on rank 0, from rank 0's taps (the stream is replicated on both ranks)
         const basalt::core::ModelGeometry& df_g = tp_on ? context.tp->g_full : g;
+        const int taps = dflash_series(o, g, o.spec) ? kDflashSeriesRows : window_rows(o);
         if (!dflash2.load(srcs.dflash2, srcs.mtp_draft_vocab, model_file.meta(), df_g, std::max(o.batch, 1),
-                          basalt::models::qwen4exp::window_rows(o), err, multi_gpu)) {
+                          taps, err, multi_gpu)) {
             basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
             return 1;
         }

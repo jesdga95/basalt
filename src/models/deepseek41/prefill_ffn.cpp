@@ -32,6 +32,11 @@ PrefillFfnImpl::~PrefillFfnImpl() {
     if (dq_st_) cudaStreamDestroy(dq_st_);
     if (blas_) cublasDestroy(blas_);
     for (cudaEvent_t e : pf_events_) cudaEventDestroy(e);
+    if (nx_ready_) cudaEventDestroy(nx_ready_);
+    if (nx_free_) cudaEventDestroy(nx_free_);
+    for (AheadTimes& t : nx_times_)
+        for (cudaEvent_t ev : {t.start, t.end, t.need})
+            if (ev) cudaEventDestroy(ev);
     for (const auto& o : pf_out_) cudaEventDestroy(o.first);
     for (Stage& b : stage_) {
         if (b.copied) cudaEventDestroy(b.copied);
@@ -100,6 +105,55 @@ basalt::prefill::iq::Geom PrefillFfnImpl::iq_geom(int il, const ExpertLayer& el,
     g.down_off = L.down_off;
     g.clamp = g_.clamp_exp[(size_t) il];
     return g;
+}
+
+// The copy-ahead buffer, taken at the first long layer: by then every part of the workspace is allocated, so it takes only
+// what really is left beside the margin, and never costs a prompt its chunk size.  Without it the read is as before.
+void PrefillFfnImpl::take_ahead() {
+    nx_tried_ = true;
+    // not with a peer card: its planner prices the RAM experts, and one copied ahead would leave its list unpriced
+    if (!tier_ || !all_stq_ || m_.cards() != 1 || tier_->peer() || file_stride_ || cap_ < prefillp::kStqAheadFrom) return;
+    const size_t bytes = slot_ * (size_t) prefillp::kStqAhead;
+    const uint64_t margin = std::max<uint64_t>(prefillp::kMargin, tier_->free_floor());
+    size_t free_b = 0, total_b = 0;
+    const bool known = cudaMemGetInfo(&free_b, &total_b) == cudaSuccess;
+    const bool room = known && free_b >= bytes + margin;
+    const bool on = room && dev(nx_buf_, bytes) &&
+                    cudaEventCreateWithFlags(&nx_ready_, cudaEventDisableTiming) == cudaSuccess &&
+                    cudaEventCreateWithFlags(&nx_free_, cudaEventDisableTiming) == cudaSuccess &&
+                    std::all_of(std::begin(nx_times_), std::end(nx_times_), [](AheadTimes& t) {
+                        return cudaEventCreate(&t.start) == cudaSuccess && cudaEventCreate(&t.end) == cudaSuccess &&
+                               cudaEventCreate(&t.need) == cudaSuccess;
+                    });
+    if (on) {
+        nx_slot_.assign((size_t) g_.n_expert, -1);
+        rows_seen_.assign((size_t) g_.n_layers, std::vector<uint32_t>((size_t) g_.n_expert, 0));
+        basalt::log::info("basalt deepseek41", "prompt chunks of %d: copies ahead: up to %d experts a layer, %zu MiB", cap_,
+                          prefillp::kStqAhead, bytes >> 20);
+    } else {
+        drop_ahead();   // taken, but an event was not
+        basalt::log::info("basalt deepseek41", "prompt chunks of %d: no copies ahead: %zu MiB free, they need %zu MiB beside %zu MiB",
+                          cap_, free_b >> 20, bytes >> 20, (size_t) (margin >> 20));
+        if (!known || room) cudaGetLastError();   // a call of ours failed: the read goes on without the buffer
+    }
+}
+
+bool PrefillFfnImpl::drop_ahead() {
+    const bool held = nx_buf_ != nullptr;
+    if (held) {
+        cudaDeviceSynchronize();   // nothing queued reads or fills it
+        cudaFree(nx_buf_);
+        dev_.erase(std::remove(dev_.begin(), dev_.end(), (void*) nx_buf_), dev_.end());
+        nx_buf_ = nullptr;
+        nx_layer_ = -1;
+    }
+    for (cudaEvent_t* ev : {&nx_ready_, &nx_free_, &nx_times_[0].start, &nx_times_[0].end, &nx_times_[0].need, &nx_times_[1].start,
+                            &nx_times_[1].end, &nx_times_[1].need}) {
+        if (*ev) cudaEventDestroy(*ev);
+        *ev = nullptr;
+    }
+    for (AheadTimes& t : nx_times_) t.layer = -1;
+    return held;
 }
 
 #include "prefill_ffn_init.inc"

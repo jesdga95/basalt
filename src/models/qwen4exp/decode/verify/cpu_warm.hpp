@@ -27,6 +27,8 @@ struct CpuWarm {
     int layer = 0, n_tok = 0;
     const uint8_t* xq = nullptr;                      ///< the ring's q8_1 rows, tokens back to back
     const int32_t* res0 = nullptr, *res1 = nullptr;   ///< the layer's CUDA0 / peer residency (res1 may be null)
+    std::vector<const int32_t*> xres;                 ///< further peers' residency rows for `layer`
+    std::vector<uint8_t> layer_has_cpu;               ///< [n_layers]: 1 when layer has an expert not held on any GPU
     std::vector<float> logits;                        ///< [kVerifyDmMaxRows][n_expert]
     alignas(64) std::atomic<int> arrive{0};
     alignas(64) std::atomic<int> ready{0};

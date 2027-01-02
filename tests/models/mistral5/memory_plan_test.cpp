@@ -143,16 +143,17 @@ int main() {
                      gpu * layers, peer * layers, cache_fits ? "" : "cache floor lost. ", p.reason.c_str(), p.why.c_str());
         ++failures;
     };
-    // The card holds 143 copies per layer or 86 homes. One byte short of full RAM coverage switches to homes.
+    // The card holds 143 copies per layer or 86 homes. One byte short of full RAM coverage switches to homes. With experts
+    // in the file the budget also pays for the places' slack.
     check(GiB, 11, 86);
-    check(30 * GiB, 344, 86);
+    check(30 * GiB, 343, 86);
     check(unit - 1, 0, 86);
     check(experts * unit - 1, experts - 86, 86);
     check(experts * unit, experts, 143);
     check(64 * GiB, experts, 143);
     check(0, experts, 143);
     check(0, experts, 16, 448);
-    check(30 * GiB, 344, 16, 448);
+    check(30 * GiB, 343, 16, 448);
 
     // Keep the file cache beside both reserves, pin tracking and one spare, even with a large cap.
     available = 12 * GiB;

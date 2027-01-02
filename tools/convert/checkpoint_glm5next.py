@@ -10,7 +10,6 @@ for `tools/convert/convert.py --sections-from BASE.basalt --checkpoint DIR --out
 from __future__ import annotations
 
 import json
-import multiprocessing
 import os
 import pathlib
 import struct
@@ -153,7 +152,7 @@ def build(a, Job, source_record) -> None:
                 continue
             job.file(name, str(src), *base.section(name))
 
-        with multiprocessing.Pool(workers) as pool:
+        with S.worker_pool(workers) as pool:
             def expert_chunks():
                 for res in bounded_imap(pool, _expert_job, expert_jobs(), workers * 2):
                     if isinstance(res, str):

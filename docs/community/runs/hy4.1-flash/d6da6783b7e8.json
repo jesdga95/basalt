@@ -1,0 +1,38 @@
+{
+  "submitter": "blakkd",
+  "date": "2026-12-27",
+  "commit": "2f74f9bdb1",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Hy4.1-flash",
+  "gpus": [
+    {
+      "name": "RTX PRO 4500 Blackwell",
+      "vram_gib": 32,
+      "power_w": 200,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 28.2,
+      "sm_mhz": 2955,
+      "mem_mhz": 16365
+    }
+  ],
+  "ram_gib": 78,
+  "cpu": "AMD Ryzen 9 5950X, 16 cores",
+  "ram_gbps": 41.4,
+  "os": "Linux",
+  "quant": "STQ_P1_W18_N64",
+  "kv": "int8",
+  "prefill_16k_tps": 1298.3,
+  "prefill_64k_tps": 890.3,
+  "decode_tps": 67.4,
+  "decode_conv_tps": 42.2,
+  "decode_struct_tps": 84.6,
+  "decode_prose_tps": 43.8,
+  "accept_conv_pct": 72.6,
+  "accept_struct_pct": 99.1,
+  "accept_prose_pct": 62.4,
+  "draft_len_conv": 1.2,
+  "draft_len_struct": 6.7,
+  "draft_len_prose": 0.8,
+  "engine_args": "--gpu 0 --max-context 56544 --kv int8"
+}

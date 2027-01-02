@@ -3,20 +3,12 @@
 //
 //     dm_seen_reset_test
 //
-// The combine's gate (dec_moe_combine) blocks while `cpu_seen != ring`, and `ring` is layer-relative - it restarts at
-// 1 every window (record_moe.cpp:39).  cpu_seen is zeroed once at allocation and nothing else clears it, so the word
-// the previous window's last combine wrote survives into the next one.
-//
-// How far that reaches: every layer's combine ends by overwriting cpu_seen with its own clean ring (native_moe.cu),
-// so a stale word from the previous window is only ever read at ring 1 - the stage's first layer.  At rings 2..R the
-// gate reads the ring the previous layer just wrote (g-1, which never equals g) and waits correctly.  A stale word can
-// therefore only cause an early pass when the stage is a single layer (R == 1, so the previous window's last ring is
-// 1) - and qwen4exp never runs one: a stage holds 48 layers on one GPU, ~16+ per stage when split (layout.hpp,
-// expert_resources.cpp).  The reset is invariant hygiene rather than a live-bug fix: it pins cpu_seen to 0 at the
-// start of every window, a value no ring ever takes (rings start at 1), so no leftover word can match the gate.
-//
-// These tests drive the reset and the gate it protects: a stale word in, 0 out; and the gate satisfied early only in
-// the degenerate single-layer case the reset rules out.
+// The combine waits for cpu_seen == ring. Rings start at 1 on each stage in every window.
+// Each layer writes its own ring, so for a multi-layer stage the previous window ends at R > 1,
+// and each subsequent layer reads the preceding layer's ring. A single-layer stage ends at 1,
+// the very value the first combine of the next window waits for. For example, a two-card split
+// with --diag-gpu-cut 1 can put a single 640-wide layer on the first stage. When that stage
+// has CPU misses, dm_begin must clear the word before the next window can read it.
 #include "../../../src/models/qwen4exp/decode/verify/expert_plan.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 
@@ -77,7 +69,7 @@ struct VerifierDiskTestAccess {   // the verifier's test friend
 
         // A leftover word from a previous window.  6 is a smoke value for "some ring": the reset must clear whatever
         // the last window left, and no ring value (1..R) may survive into the next one.  (A stale word can only cause
-        // an early pass at ring 1, which needs a single-layer stage qwen4exp never runs; see the header.)
+        // an early pass at ring 1, which needs a single-layer stage. See the header.)
         const unsigned int stale_ring = 6;
         unsigned int* cseen = nullptr;
         if (cudaMalloc((void**) &cseen, 4) != cudaSuccess) { why = "cudaMalloc cseen"; return false; }
@@ -118,9 +110,9 @@ struct VerifierDiskTestAccess {   // the verifier's test friend
 
         std::string err;
         const bool ok = v.dm_begin(err, nullptr);
-        cudaStreamSynchronize(s);
         unsigned int after = 1;
-        const bool read_after = cudaMemcpy(&after, cseen, 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+        const bool read_after = cudaStreamSynchronize(s) == cudaSuccess &&
+                                cudaMemcpy(&after, cseen, 4, cudaMemcpyDeviceToHost) == cudaSuccess;
 
         // Detach before tearing down.  ~Verifier would otherwise sync cs_ (the stream is destroyed below) and dm_free
         // would free cseen / h_w and `delete` the stack `d` - every one of these is owned and freed by this function.
@@ -182,16 +174,16 @@ struct VerifierDiskTestAccess {   // the verifier's test friend
 
         // Window W: walk the stage's rings, leaving cseen == R (the last layer's clean ring).
         ring_walk_kernel<<<1, 1, 0, s>>>(cseen, R);
-        cudaStreamSynchronize(s);
         unsigned int after_window = 1;
-        const bool read_window = cudaMemcpy(&after_window, cseen, 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+        const bool read_window = cudaStreamSynchronize(s) == cudaSuccess &&
+                                cudaMemcpy(&after_window, cseen, 4, cudaMemcpyDeviceToHost) == cudaSuccess;
 
         // The fix: dm_begin clears the word so window W+1 starts the combine from 0.
         std::string err;
         const bool ok = v.dm_begin(err, nullptr);
-        cudaStreamSynchronize(s);
         unsigned int after_reset = 1;
-        const bool read_reset = cudaMemcpy(&after_reset, cseen, 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+        const bool read_reset = cudaStreamSynchronize(s) == cudaSuccess &&
+                                cudaMemcpy(&after_reset, cseen, 4, cudaMemcpyDeviceToHost) == cudaSuccess;
 
         v.dm_ = nullptr;
         v.cs_ = nullptr;
@@ -237,9 +229,9 @@ struct VerifierDiskTestAccess {   // the verifier's test friend
         cudaStream_t s = nullptr;
         if (cudaStreamCreate(&s) != cudaSuccess) { cudaFree(d_out); cudaFree(cseen); why = "cudaStreamCreate"; return false; }
         gate_spin_kernel<<<1, 1, 0, s>>>(cseen, ring, limit, d_out);
-        cudaStreamSynchronize(s);
         int stale_iters = -1;
-        const bool read_stale = cudaMemcpy(&stale_iters, d_out, sizeof(int), cudaMemcpyDeviceToHost) == cudaSuccess;
+        const bool read_stale = cudaStreamSynchronize(s) == cudaSuccess &&
+                                cudaMemcpy(&stale_iters, d_out, sizeof(int), cudaMemcpyDeviceToHost) == cudaSuccess;
         cudaStreamDestroy(s);
         cudaFree(d_out);
         cudaFree(cseen);
@@ -294,11 +286,10 @@ struct VerifierDiskTestAccess {   // the verifier's test friend
 
         std::string err;
         const bool ok = v.dm_begin(err, nullptr);
-        cudaStreamSynchronize(s);
         gate_spin_kernel<<<1, 1, 0, s>>>(cseen, ring, limit, d_out);
-        cudaStreamSynchronize(s);
         int reset_iters = -1;
-        const bool read_reset = cudaMemcpy(&reset_iters, d_out, sizeof(int), cudaMemcpyDeviceToHost) == cudaSuccess;
+        const bool read_reset = cudaStreamSynchronize(s) == cudaSuccess &&
+                                cudaMemcpy(&reset_iters, d_out, sizeof(int), cudaMemcpyDeviceToHost) == cudaSuccess;
 
         v.dm_ = nullptr;
         v.cs_ = nullptr;

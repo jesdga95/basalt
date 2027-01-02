@@ -471,6 +471,39 @@ __device__ __forceinline__ void copy_vec16(void* dst, const void* src, int bytes
     for (int i = lane; i < n; i += stride) d[i] = s[i];
 }
 
+// NVFP4 disk blocks (kKvQ4): packed groups with their inline E4M3 scales, no scale runs. Same layout as the FP16
+// helpers in kv_disk_fp16.cuh, on the pool's k_q4 / v_q4 planes.
+__device__ __forceinline__ void q4_ring_copy(QsaAttnPools slots, KvHostPools host, int64_t rblk, int64_t dslot,
+                                             const KvDiskDev& d) {
+    copy_vec16(const_cast<uint8_t*>(slots.k_q4) + dslot * d.half_code_bytes,
+               host.k_q4 + rblk * d.half_code_bytes, d.half_code_bytes, (int) threadIdx.x, (int) blockDim.x);
+    copy_vec16(const_cast<uint8_t*>(slots.v_q4) + dslot * d.half_code_bytes,
+               host.v_q4 + rblk * d.half_code_bytes, d.half_code_bytes, (int) threadIdx.x, (int) blockDim.x);
+}
+
+__device__ __forceinline__ void q4_staging_to_slot(const QsaAttnPools& slots, int64_t dslot, const uint8_t* src,
+                                                   const KvDiskDev& d) {
+    copy_vec16(const_cast<uint8_t*>(slots.k_q4) + dslot * d.half_code_bytes, src, d.half_code_bytes,
+               (int) threadIdx.x, (int) blockDim.x);
+    copy_vec16(const_cast<uint8_t*>(slots.v_q4) + dslot * d.half_code_bytes, src + d.half_code_bytes,
+               d.half_code_bytes, (int) threadIdx.x, (int) blockDim.x);
+}
+
+__device__ __forceinline__ void q4_stage_to_packed(const QsaAttnPools& stage, int64_t sslot, uint8_t* dst,
+                                                   const KvDiskDev& d) {
+    copy_vec16(dst, stage.k_q4 + sslot * d.half_code_bytes, d.half_code_bytes, (int) threadIdx.x, (int) blockDim.x);
+    copy_vec16(dst + d.half_code_bytes, stage.v_q4 + sslot * d.half_code_bytes, d.half_code_bytes,
+               (int) threadIdx.x, (int) blockDim.x);
+}
+
+__device__ __forceinline__ void q4_packed_to_stage(const QsaAttnPools& stage, int64_t sslot, const uint8_t* src,
+                                                   const KvDiskDev& d) {
+    copy_vec16(const_cast<uint8_t*>(stage.k_q4) + sslot * d.half_code_bytes, src, d.half_code_bytes,
+               (int) threadIdx.x, (int) blockDim.x);
+    copy_vec16(const_cast<uint8_t*>(stage.v_q4) + sslot * d.half_code_bytes, src + d.half_code_bytes,
+               d.half_code_bytes, (int) threadIdx.x, (int) blockDim.x);
+}
+
 __device__ void disk_prepare_part(const KvStreamMap& m, const KvDiskDev& d, int layer) {
     __shared__ int s_placed, s_overflow, s_disk_n, s_ring_n, s_invalid, s_already_failed;
     __shared__ int64_t s_flushed;
@@ -604,6 +637,7 @@ __global__ void disk_ring_wait_kernel(QsaAttnPools slots, KvHostPools host, KvDi
             const int64_t rblk = host.ring_blocks > 0 ? (blk % host.ring_blocks) : blk;
             const int64_t dslot = (int64_t) d.ring_slots[idx];
             if (d.fmt == kKvF16) { kv_disk_fp16::ring_copy(slots, host, rblk, dslot, d); continue; }
+            if (d.fmt == kKvQ4) { q4_ring_copy(slots, host, rblk, dslot, d); continue; }
             copy_vec16(const_cast<int8_t*>(slots.k_q) + dslot * d.half_code_bytes,
                        host.k_q + rblk * d.half_code_bytes, d.half_code_bytes, (int) threadIdx.x, (int) blockDim.x);
             copy_vec16(const_cast<int8_t*>(slots.v_q) + dslot * d.half_code_bytes,
@@ -676,8 +710,9 @@ __global__ void disk_copy_staging_kernel(QsaAttnPools slots, KvDiskDev d) {
     const int half_scale_elems = d.half_scale_bytes / (int) sizeof(uint16_t);
     for (int idx = (int) blockIdx.x; idx < n_disk; idx += (int) gridDim.x) {
         const int64_t dslot = (int64_t) d.miss_slots[idx];
-        const uint8_t* src_codes = d.stage_codes + (int64_t) idx * 2 * (int64_t) d.half_code_bytes;
+        const uint8_t* src_codes = d.stage_codes + (int64_t) idx * (int64_t) d.page_bytes;
         if (d.fmt == kKvF16) { kv_disk_fp16::staging_to_slot(slots, dslot, src_codes, d); continue; }
+        if (d.fmt == kKvQ4) { q4_staging_to_slot(slots, dslot, src_codes, d); continue; }
         const uint16_t* src_scales = d.stage_scales + (int64_t) idx * 2 * half_scale_elems;
         copy_vec16(const_cast<int8_t*>(slots.k_q) + dslot * d.half_code_bytes, src_codes, d.half_code_bytes,
                    (int) threadIdx.x, (int) blockDim.x);
@@ -694,8 +729,9 @@ __global__ void disk_pack_stage_kernel(QsaAttnPools stage, int64_t stage_off, in
     const int half_scale_elems = d.half_scale_bytes / (int) sizeof(uint16_t);
     for (int64_t idx = (int64_t) blockIdx.x; idx < count; idx += (int64_t) gridDim.x) {
         const int64_t sslot = stage_off + idx;
-        uint8_t* dst_codes = d.stage_codes + idx * 2 * (int64_t) d.half_code_bytes;
+        uint8_t* dst_codes = d.stage_codes + idx * (int64_t) d.page_bytes;
         if (d.fmt == kKvF16) { kv_disk_fp16::stage_to_packed(stage, sslot, dst_codes, d); continue; }
+        if (d.fmt == kKvQ4) { q4_stage_to_packed(stage, sslot, dst_codes, d); continue; }
         uint16_t* dst_scales = d.stage_scales + idx * 2 * half_scale_elems;
         copy_vec16(dst_codes, stage.k_q + sslot * d.half_code_bytes, d.half_code_bytes, (int) threadIdx.x,
                    (int) blockDim.x);
@@ -713,8 +749,9 @@ __global__ void disk_unpack_stage_kernel(QsaAttnPools stage, int64_t stage_off, 
     const int half_scale_elems = d.half_scale_bytes / (int) sizeof(uint16_t);
     for (int64_t idx = (int64_t) blockIdx.x; idx < count; idx += (int64_t) gridDim.x) {
         const int64_t sslot = stage_off < 0 ? (int64_t) d.miss_slots[idx] : stage_off + idx;
-        const uint8_t* src_codes = d.stage_codes + idx * 2 * (int64_t) d.half_code_bytes;
+        const uint8_t* src_codes = d.stage_codes + idx * (int64_t) d.page_bytes;
         if (d.fmt == kKvF16) { kv_disk_fp16::packed_to_stage(stage, sslot, src_codes, d); continue; }
+        if (d.fmt == kKvQ4) { q4_packed_to_stage(stage, sslot, src_codes, d); continue; }
         const uint16_t* src_scales = d.stage_scales + idx * 2 * half_scale_elems;
         copy_vec16(const_cast<int8_t*>(stage.k_q) + sslot * d.half_code_bytes, src_codes, d.half_code_bytes,
                    (int) threadIdx.x, (int) blockDim.x);
@@ -737,8 +774,8 @@ void kv_stream_resolve_disk(KvStreamMap m, const QsaAttnPools& slots, const KvHo
         basalt::log::error("basalt", "kv_stream_resolve_disk: %lld slots < %d resolve block", (long long) m.n_slots, RT);
         std::exit(1);
     }
-    if (disk.fmt == kKvInt8 && s.n_head_kv * s.page_size * (s.head_dim / KV_Q8_GROUP) * 2 % 16 != 0) {
-        basalt::log::error("basalt", "kv_stream_resolve_disk: a block's scale run must be a multiple of 16 bytes");
+    if ((disk.half_code_bytes % 16) != 0 || (disk.half_scale_bytes % 16) != 0) {
+        basalt::log::error("basalt", "kv_stream_resolve_disk: a block's K/V runs must be multiples of 16 bytes");
         std::exit(1);
     }
     unsigned long long* abort_word = wait_abort_device_word();
