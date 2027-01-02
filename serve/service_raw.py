@@ -21,14 +21,18 @@ class ServiceRaw:
 
 
     def run_raw(self, text, max_new, sampling, cancel, session=None, live=None,
-                pin_session=False, generated=None) -> Iterator[tuple[str, object]]:
+                pin_session=False, generated=None, keep_embeddings=False) -> Iterator[tuple[str, object]]:
         """The raw-completion path (/v1/completions, /api/v1/generate): `text` is the model's prompt as sent -
         no template, no thinking, no tool parsing; what the model writes is what the client gets.  Yields
         ("piece", str) per decoded piece, ("ping", None) as heartbeat, ("done", {...}) last (finish,
         completion_tokens, prompt_tokens, reused, timings).  `text` may be a PromptText (the engine tokenizes)
         or a list of ids.  The server's sampling defaults fill the fields the request leaves out, as on the chat path.
         `generated`, when a list, collects the reply's token ids (the stop token excluded) as they are generated -
-        the streaming session continues its context with them."""
+        the streaming session continues its context with them. `keep_embeddings` leaves the embeddings file in
+        place for a streaming session that will reuse it; the session owner removes it when the session ends."""
+        max_new = self.output_cap(max_new)
+        if isinstance(text, PromptText):
+            text.max_new = max_new
         sampling = self.with_defaults(sampling)
         par = bool(getattr(self.engine, "batch", 0))
         st = {} if par else self.status
@@ -155,7 +159,7 @@ class ServiceRaw:
                                     if stops.hit is not None:
                                         piece = piece or ""
                                 if piece:
-                                    self._note_text(n, piece, st, rate, par)
+                                    self._note_text(n, piece, st, rate)
                                     yield "piece", piece
                                     last_out = time.monotonic()
                                 elif time.monotonic() - last_out >= KEEPALIVE_S:
@@ -253,7 +257,7 @@ class ServiceRaw:
                                 self.status.update(busy=False)
                                 self.status.pop("tail", None)
         finally:
-            if emb:
+            if emb and not keep_embeddings:
                 Path(emb).unlink(missing_ok=True)
         if stops is not None and stops.hit is None and stops.held:
             yield "piece", stops.flush()                # the held tail was not a stop string
@@ -263,12 +267,11 @@ class ServiceRaw:
             done["stop_sequence"] = stops.hit
         yield "done", done
 
-    def _note_text(self, n, piece, st, rate, par) -> None:
+    def _note_text(self, n, piece, st, rate) -> None:
         """The raw path's per-piece status note (run() notes parsed events; there are none here)."""
         now = time.time()
         with self.status_lock:
             st.update(generated=n, phase="answering", tail=(st.get("tail", "") + piece)[-40:])
             if st.get("first_token") is None:
                 st["first_token"] = now
-            if par:
-                rate.append((now, n))
+            rate.append((now, n))

@@ -15,6 +15,9 @@
 // the position its last proposal read from and reads on from it while the history keeps reproducing it: a cursor
 // hit needs no search and cannot answer with another occurrence of the same suffix. The cursor is state like
 // last_match, and every rebuild of the history clears it.
+// A reply that renames something leaves its source at every place the old name stands. The tokens the source has there and
+// the ones the reply wrote instead are a rename: the next such place is proposed with the new name, and the cursor
+// crosses it. Only a source in the prompt has renames: where a reply copies its own rows, the difference is content.
 #pragma once
 
 #include <cstddef>
@@ -43,9 +46,17 @@ public:
         return room < lookup ? (int) room : lookup;
     }
 
+    /// Whether equality-conditioned lookup adoption must be blocked for this request and draft batch.
+    /// The guard is only needed when sampling with drawn drafts enabled and the draft producer either
+    /// reported drawn drafts or left their origin unknown.
+    static constexpr bool lookup_needs_guard(bool sampled, bool draw_drafts, bool origin_known,
+                                             bool origin_drawn) noexcept {
+        return sampled && draw_drafts && (!origin_known || origin_drawn);
+    }
+
     /// Whether a lookup proposal may replace neural drafts when `allow_override` is false.
-    /// Under sampling, conditioning adoption on `lookup0 == draft0` changes whether row 0 uses the p/q check
-    /// or a direct draw from p, biasing the marginal away from `lookup0`.
+    /// Under sampling with drawn drafts, conditioning adoption on `lookup0 == draft0` changes whether row 0 uses
+    /// the p/q check or a direct draw from p, biasing the marginal away from `lookup0`.
     static constexpr bool lookup_adopt_allowed(int n_draft, int32_t lookup0, int32_t draft0,
                                                bool allow_override, bool sampled) noexcept {
         if (n_draft <= 0 || allow_override) return true;
@@ -126,10 +137,36 @@ private:
     size_t max_cap_ = 1;
     size_t used_[2] = {0, 0};   // the slots in use in table_ and long_
     int last_match_ = 0;
-    /// Where the last proposal read from: the index in hist_ of the next expected continuation token, advanced one
-    /// per accepted token by append() and re-verified backwards by every proposal. 0 means no active cursor, which
-    /// is a safe sentinel: a search locks only a source min_match_ deep or deeper, and that leaves next >= min_match_.
-    size_t cursor_next_ = 0;
+    /// Where the last proposal read from, advanced by append() for every accepted token the source reproduces.
+    struct Cursor {
+        /// The index in hist_ of the next expected continuation token. 0 means no active cursor, which is a safe
+        /// sentinel: a search locks only a source min_match_ deep or deeper, and that leaves next >= min_match_.
+        size_t next = 0;
+        int match = 0;               // the tokens reproduced up to here, a rename's included
+        int rename = -1, written = 0;   // inside a rename: which one, and how many of its new tokens have come
+    };
+    Cursor cursor_;
+    static constexpr int kRenames = 8, kRenameLen = 8;   // how many are kept, and the most tokens on either side of one
+    struct Rename {
+        int32_t from[kRenameLen] = {}, to[kRenameLen] = {};
+        int n_from = 0, n_to = 0;    // n_from 0: none
+    };
+    struct Renames {
+        Rename kept[kRenames];
+        int evict = 0;               // the one a new rename replaces when none is free
+        size_t prompt = 0;           // the history's tokens that are the prompt
+        size_t source = 0, reply = 0;   // the last break: where the source stood (0: none open), where the reply went on
+    };
+    Renames renames_;
+    /// The token the cursor expects; enters the rename that stands there. `at` reads the history, `end` is its size.
+    template <class At> static int32_t expect(Cursor& c, const Renames& r, const At& at, size_t end);
+    /// False: `token` is not the one expected. The cursor stays, inside the rename if it entered one.
+    template <class At> static bool follow(Cursor& c, const Renames& r, int32_t token, const At& at, size_t end);
+    template <class At> static int read(Cursor c, const Renames& r, const At& at, size_t end, int max_k, int32_t* out);
+    /// One more token of the history, the one at `end`: append() on the drafter's own state, propose_after() on a copy.
+    template <class At> static void advance(Cursor& c, Renames& r, const At& at, size_t end);
+    /// After a break: has the reply come back to its source?
+    template <class At> static void learn_rename(Cursor& c, Renames& r, const At& at, size_t end);
 };
 
 }  // namespace basalt::spec

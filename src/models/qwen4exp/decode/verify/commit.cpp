@@ -9,6 +9,7 @@
 #include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
@@ -263,8 +264,10 @@ bool Verifier::can_fork(int T, int64_t pos) const {
     if (pos < 0 || pos + T > s.idx_top_k || s.n_head != s.n_head_kv * 8) return false;
     for (int i = 0; i < g_->n_qsa_layers(); ++i) {
         const auto& k = ss_->qsa_states[i];
-        if (k.kv_mode || k.kv_rot || !k.kv_int8 || !k.k_q || !k.v_q || !k.k_scale || !k.v_scale || k.kv_disk ||
-            k.kv_hybrid || k.kv_k8v5 || pos + T > k.max_cells || !k.page_table) return false;
+        const bool ok_int8 = !k.kv_mode && !k.kv_rot && k.kv_int8 && k.k_q && k.v_q && k.k_scale && k.v_scale;
+        const bool ok_fp4 = !k.kv_mode && k.kv_q4 && k.kv_fp4 && k.kv_rot && k.k_q4 && k.v_q4;
+        if ((!ok_int8 && !ok_fp4) || k.kv_disk || k.kv_hybrid || k.kv_k8v5 || pos + T > k.max_cells || !k.page_table)
+            return false;
     }
     return true;
 }
@@ -284,9 +287,12 @@ void Verifier::keep_fork(int src, int dst) {
     p.layers = (int) g.n_gdn_layers(); p.qsa = (int) g.n_qsa_layers(); p.mt = max_t_;
     p.first = (int) last_pos0_; p.from = src; p.to = dst;
     p.page = (int) s.page_size; p.kv_heads = (int) s.n_head_kv; p.width = (int) s.head_dim;
+    p.nvfp4_row_bytes = (p.qsa > 0 && ss_->qsa_states[0].kv_q4 && ss_->qsa_states[0].kv_fp4)
+                            ? (int) kv_q4_bytes_per_head((int) s.head_dim)
+                            : 0;
     for (int i = 0; i < p.qsa; ++i) {
         auto& r = ss_->qsa_states[i];
-        p.pool[i] = {r.k_q, r.v_q, r.k_scale, r.v_scale, r.page_table};
+        p.pool[i] = {r.k_q, r.v_q, r.k_scale, r.v_scale, r.k_q4, r.v_q4, r.page_table};
     }
     p.mixed = head_mixed_;
     p.logits = head_logits_;
@@ -383,20 +389,24 @@ bool Verifier::commit(int n_keep, std::string& err, int parts) {
         }
     if ((orig_parts & 1) && ss_->kv_disk != nullptr && next_ == nullptr) {
         const int64_t complete_blocks = (fl_.pos0 + n_keep) / shapes_of(*g_).page_size;
-        bool synced_cm = false;
-        for (int64_t qi = ss_->qsa_ord0; qi < ss_->qsa_ord0 + ss_->qsa_alloc; ++qi) {
-            const QsaState& qst = ss_->qsa_states[qi];
-            if (qst.kv_disk == nullptr || qst.kv_disk_layer < 0) continue;
-            const int64_t prev_fl = qst.kv_disk->flushed_blocks(qst.kv_disk_layer);
-            if (complete_blocks - prev_fl < 64) continue;
-            if (!qst.kv_disk->flush_committed(qst.kv_disk_layer, complete_blocks, err)) return false;
-            if (!synced_cm && commit_pending_) {
-                cudaStreamWaitEvent(cs_, commit_done_, 0);
-                synced_cm = true;
+        if (!ss_->kv_disk->prefetch_enabled()) {
+            if (!ss_->kv_disk->flush_slot_layers(ss_->kv_disk_slot, complete_blocks, err, 64)) return false;
+        } else {
+            bool synced_cm = false;
+            for (int64_t qi = ss_->qsa_ord0; qi < ss_->qsa_ord0 + ss_->qsa_alloc; ++qi) {
+                const QsaState& qst = ss_->qsa_states[qi];
+                if (qst.kv_disk == nullptr || qst.kv_disk_layer < 0) continue;
+                const int64_t prev_fl = qst.kv_disk->flushed_blocks(qst.kv_disk_layer);
+                if (complete_blocks - prev_fl < 64) continue;
+                if (!qst.kv_disk->flush_committed(qst.kv_disk_layer, complete_blocks, err)) return false;
+                if (!synced_cm && commit_pending_) {
+                    cudaStreamWaitEvent(cs_, commit_done_, 0);
+                    synced_cm = true;
+                }
+                basalt::kernels::kv_disk_idx_q8p_quantize_range(qst.idx_pooled, qst.idx_pooled_stride,
+                                                                qst.kv_disk->prefetch_dev(qst.kv_disk_layer), prev_fl,
+                                                                complete_blocks, cs_);
             }
-            basalt::kernels::kv_disk_idx_q8p_quantize_range(qst.idx_pooled, qst.idx_pooled_stride,
-                                                            qst.kv_disk->prefetch_dev(qst.kv_disk_layer), prev_fl,
-                                                            complete_blocks, cs_);
         }
     }
     ms_commit += ms_since(t0);

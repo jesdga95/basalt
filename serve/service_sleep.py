@@ -1,8 +1,39 @@
 """Whether an engine may be held asleep: the RAM its GPU state would take and the floor that leaves."""
 from __future__ import annotations
 
+import ctypes
+import os
+
 from serve.service_core import RamShort
 from serve.util import vram
+
+
+class _MemoryStatusEx(ctypes.Structure):
+    _fields_ = [
+        ("dwLength", ctypes.c_uint32),
+        ("dwMemoryLoad", ctypes.c_uint32),
+        ("ullTotalPhys", ctypes.c_uint64),
+        ("ullAvailPhys", ctypes.c_uint64),
+        ("ullTotalPageFile", ctypes.c_uint64),
+        ("ullAvailPageFile", ctypes.c_uint64),
+        ("ullTotalVirtual", ctypes.c_uint64),
+        ("ullAvailVirtual", ctypes.c_uint64),
+        ("ullAvailExtendedVirtual", ctypes.c_uint64),
+    ]
+
+
+def _windows_available_ram_mib() -> int | None:
+    """Available physical RAM on Windows in MiB via GlobalMemoryStatusEx; None elsewhere or on failure."""
+    if os.name != "nt":
+        return None
+    try:
+        stat = _MemoryStatusEx()
+        stat.dwLength = ctypes.sizeof(stat)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+            return None
+        return int(stat.ullAvailPhys >> 20)
+    except Exception:
+        return None
 
 
 def meminfo_mib(field: str) -> int | None:
@@ -30,9 +61,11 @@ def arc_evictable_mib() -> int:
 
 
 def available_ram_mib() -> int | None:
-    """MemAvailable and what the ZFS cache gives back, in MiB."""
+    """Available host RAM in MiB (/proc/meminfo + evictable ZFS ARC on Linux, GlobalMemoryStatusEx on Windows)."""
     avail = meminfo_mib("MemAvailable")
-    return None if avail is None else avail + arc_evictable_mib()
+    if avail is not None:
+        return avail + arc_evictable_mib()
+    return _windows_available_ram_mib()
 
 
 class ServiceSleep:

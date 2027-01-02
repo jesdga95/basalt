@@ -56,7 +56,6 @@ def from_checkpoint(a) -> None:
     every other tensor converted once from BF16, the n-gram table from FP8 or NVFP4, metadata and tokenizer from the
     checkpoint's files); drafter and vision are copied from BASE byte for byte, but for an MTP layer whose
     hyper-connection matrices only BASE's hc_fp8 holds, which is left out."""
-    import multiprocessing
     import checkpoint as C
     out = Path(a.out)
     src = Path(a.sections_from) if a.sections_from else None
@@ -151,7 +150,7 @@ def from_checkpoint(a) -> None:
     job = Job(w)
     ok = False
     try:
-        with tempfile.TemporaryDirectory() as tmp, multiprocessing.Pool(a.workers) as pool, contextlib.ExitStack() as stack:
+        with tempfile.TemporaryDirectory() as tmp, S.worker_pool(a.workers) as pool, contextlib.ExitStack() as stack:
             import tokenizer
             tokenizer.extract_metadata(kv, Path(tmp))
             print("writing sections:", flush=True)
@@ -375,7 +374,6 @@ def from_exl3(a) -> None:
     to the forms the engine reads, the n-gram table's rows byte for byte when the checkpoint has its file (BASE's
     table otherwise); the GGUF metadata, tokenizer, drafter and vision are copied from BASE, but not BASE's dense_i8,
     head_i8 and hc_fp8, nor an MTP layer that cannot run without hc_fp8."""
-    import multiprocessing
     import checkpoint as C
     import exl3_checkpoint as E
     out, src = Path(a.out), Path(a.sections_from)
@@ -447,7 +445,7 @@ def from_exl3(a) -> None:
     copied = [n for n in base.names() if n not in replaced]
     ok = False
     try:
-        with multiprocessing.Pool(a.workers) as pool:
+        with S.worker_pool(a.workers) as pool:
             print("writing sections:", flush=True)
             for name in base.names():
                 if name == "experts":
@@ -537,7 +535,6 @@ def from_exl3(a) -> None:
 
 def requant_dense(a) -> None:
     """BASE with its Q8_0 dense projections written as Q6_K; every other section and tensor is copied byte for byte."""
-    import multiprocessing
     out, src = Path(a.out), Path(a.requant_dense_q6k)
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
@@ -561,7 +558,7 @@ def requant_dense(a) -> None:
     job = Job(w)
     ok = False
     try:
-        with multiprocessing.Pool(a.workers) as pool:
+        with S.worker_pool(a.workers) as pool:
             for name in base.names():
                 if name == "meta":
                     continue

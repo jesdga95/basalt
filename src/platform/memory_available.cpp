@@ -7,6 +7,7 @@
 #include <fstream>
 #include <limits>
 #include <sstream>
+#include <system_error>
 
 namespace basalt::platform {
 
@@ -74,6 +75,12 @@ uint64_t zoneinfo_cma_bytes_from_text(const std::string& zoneinfo, uint64_t page
 }
 
 uint64_t zoneinfo_cma_bytes(const std::string& path_arg) {
+    // The zone totals change far less often than CmaFree. Bound repeated procfs walks during
+    // admission, but keep sampling the live free counters and always reread explicit fixtures.
+    using Clock = std::chrono::steady_clock;
+    static thread_local Clock::time_point expires = Clock::time_point::min();
+    static thread_local uint64_t cached = 0;
+    if (path_arg.empty() && Clock::now() < expires) return cached;
     const std::string path = path_arg.empty() ? zoneinfo_path() : path_arg;
     if (path.empty()) return 0;
     std::ifstream in(path);
@@ -86,7 +93,13 @@ uint64_t zoneinfo_cma_bytes(const std::string& path_arg) {
     const long p = sysconf(_SC_PAGE_SIZE);
     const uint64_t page = p > 0 ? (uint64_t) p : 4096ull;
 #endif
-    return zoneinfo_cma_bytes_from_text(text.str(), page);
+    if (!text || in.bad()) return 0;
+    const uint64_t bytes = zoneinfo_cma_bytes_from_text(text.str(), page);
+    if (path_arg.empty()) {
+        cached = bytes;
+        expires = Clock::now() + std::chrono::seconds(1);
+    }
+    return bytes;
 }
 
 #if defined(_WIN32)
@@ -253,7 +266,8 @@ struct LoadMemorySample {
 
 bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, const std::string& self_cgroup_arg,
                                 const std::string& cgroup_root_arg, const std::string& arcstats_arg,
-                                const std::string& zoneinfo_arg = "", LoadMemorySample* sample = nullptr) {
+                                const std::string& zoneinfo_arg = "", LoadMemorySample* sample = nullptr,
+                                bool need_pinnable = true) {
     m = HostMemory{};
     const std::string meminfo = meminfo_arg.empty() ? basalt::platform::meminfo_path() : meminfo_arg;
     const std::string self_cgroup = self_cgroup_arg.empty() ? basalt::platform::self_cgroup_path() : self_cgroup_arg;
@@ -292,7 +306,7 @@ bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, c
     // counts in them is pinnable: the CMA area is left out, or CmaFree where that is the larger. On Linux 6.19+/7.0+
     // with default-on KHO scratch, /proc/meminfo reports CmaTotal: 0 kB despite multi-GiB MIGRATE_CMA pageblocks;
     // fall back to /proc/zoneinfo's static per-zone `cma` page counts so `pinnable` stays stable across page-cache state.
-    if (cma_total == 0) {
+    if (need_pinnable && cma_total == 0) {
         if (meminfo_arg.empty() || !zoneinfo_arg.empty()) {
             const uint64_t zone_cma = zoneinfo_cma_bytes(zoneinfo_arg);
             if (zone_cma > 0) {
@@ -334,8 +348,13 @@ bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, c
     auto visible_group = [](const std::filesystem::path& top, const std::string& rel) {
         const std::string sub = rel.substr(rel.rfind('/', 0) == 0 ? 1 : 0);
         if (sub.empty()) return top;
-        auto path = (top / sub).lexically_normal();
-        if (path.string().rfind(top.string(), 0) != 0 || !std::filesystem::is_directory(path)) return top;
+        // A namespace-relative path can point outside the visible hierarchy.
+        const auto group = std::filesystem::path(sub).lexically_normal();
+        if (group.is_absolute() || *group.begin() == "..") return top;
+        auto path = (top / group).lexically_normal();
+        std::error_code ec;
+        const bool ok = std::filesystem::is_directory(path, ec);
+        if (ec || !ok) return top;
         return path;
     };
     auto account = [&](uint64_t cap, uint64_t room, uint64_t raw_room, uint64_t current, uint64_t file,
@@ -402,7 +421,8 @@ bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, c
 
 HostMemory sample_memory(LoadMemorySample* sample = nullptr) {
     HostMemory m;
-    if (read_host_available_memory(m, "", "", "", "", "", sample)) return m;
+    // The load watchdog and available_memory only consume the available and commit readings.
+    if (read_host_available_memory(m, "", "", "", "", "", sample, false)) return m;
     m = os_memory();
     if (sample) *sample = {sample->floor, m.physical().available, "OS fallback", {}};
     return m;

@@ -27,6 +27,8 @@ bool SessionRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string
             return false;
         }
         ckd_finish();
+        if (conversations) conversations->limit_reuse(0, &session());
+        limit_disk_prefix(active_slot(), 0);
         const Result r = session().copy_idle_end(*sessions_[(size_t) b], pos);
         if (!r.ok()) { e = r.message; return false; }
         return true;
@@ -43,7 +45,11 @@ bool SessionRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string
     const int64_t pos = (int64_t) at->ids.size();
     auto& source = *sessions_[(size_t) b];
     Result result{Status::NotImplemented, "the sessions cannot copy these cells directly"};
-    if (session().can_copy_cells_from(source, pos)) result = session().copy_cells_from(source, pos);
+    if (session().can_copy_cells_from(source, pos)) {
+        if (conversations) conversations->limit_reuse(0, &session());
+        limit_disk_prefix(active_slot(), 0);
+        result = session().copy_cells_from(source, pos);
+    }
     if (result.ok()) {
         result = restore_running_from(at->state_a, pos);
         if (result.ok()) result = session().set_history(at->ids.data(), pos);
@@ -75,7 +81,8 @@ bool SessionRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string
             return false;
         }
         const size_t estimate = cells + 2 * state + sizeof(ConvCheckpoint);
-        if (!capture_admit(estimate, untiered_park_floor()) || !conversations->make_room(estimate)) {
+        if (!capture_admit(estimate - 2 * at->state_bytes(), untiered_park_floor()) ||   // the image shares the states
+            !conversations->make_room(estimate)) {
             e = "the RAM tier has no room for a shared checkpoint";
             return false;
         }
@@ -88,12 +95,13 @@ bool SessionRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string
     }
 
     const int64_t captured = (int64_t) image->live.ids.size();
+    limit_disk_prefix(active_slot(), 0);
     result = session().restore_cells(image->kv, captured);
     if (result.ok()) result = restore_running_from(at->state_a, pos);
     if (result.ok()) result = session().set_history(at->ids.data(), pos);
     // The source image stays immutable, including when the destination refuses it.
     (void) conversations->put_back(std::move(*image), park_slots());
-    conversations->limit_reuse(0);
+    conversations->limit_reuse(0, &session());
     if (!result.ok()) { e = result.message; return false; }
     return true;
 }

@@ -133,6 +133,7 @@ inline ToolForm atem_form() {
     f.call_start = "<atem";
     f.call_note = " constrain=";
     f.think_to = "self";
+    f.text_recipients = {"user", "commentary"};
     return f;
 }
 

@@ -121,6 +121,19 @@ class TestPromptPrefixCache(unittest.TestCase):
         svc = Service(_StubEngine(), tok, tmpl, dialect=Mistral5())
         return svc, tok
 
+    def test_branching_from_a_complete_entry_keeps_the_original_ids(self):
+        cache = PromptPrefixCache()
+        tok = ByteTokenizer()
+        root = cache.encode(tok, "root", (), ())
+        for suffix in ("left", "right"):
+            branch = cache.encode(tok, "root" + suffix, (), (4,))
+            expected = tok.encode("root" + suffix)
+            self.assertEqual(branch, expected)
+            self.assertEqual(branch.geni_str, ",".join(map(str, expected)))
+            branch.clear()
+            self.assertEqual(cache.encode(tok, "root", (), ()), root)
+        self.assertEqual(cache.misses, 1)
+
     def test_multiturn_append_byte_identical_and_incremental(self):
         svc, tok = self._service()
         msgs = [
@@ -644,6 +657,17 @@ class TestPromptPrefixCache(unittest.TestCase):
         self.assertIsNone(uc.get(u_big))
         self.assertIsNotNone(uc.get(u2))
         self.assertEqual(uc._bytes, 70)
+
+    def test_data_uri_hash_cache_counts_multibyte_keys_at_limit(self):
+        from serve.engine.media_file import DataUriHashCache
+        source = "data:,é"
+        raw = b"\xc3\xa9"
+        size = len(source.encode("utf-8")) + len(raw)
+        for limit in (size - 1, size):
+            with self.subTest(limit=limit):
+                cache = DataUriHashCache(max_bytes=limit)
+                cache.put(source, raw, "key")
+                self.assertEqual(cache.get(source), (raw, "key") if limit == size else None)
 
     def test_prefix_bound_helpers_edge_cases(self):
         self.assertEqual(_common_prefix_len("", "", 0), 0)

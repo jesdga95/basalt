@@ -5,7 +5,6 @@ planes on tiny synthetic checkpoints.
     python3 -m unittest discover -s tools/convert -p 'test_checkpoint_gemma4.py'"""
 import concurrent.futures
 import json
-import multiprocessing
 import sys
 import tempfile
 import unittest
@@ -436,7 +435,7 @@ class TextNvfp4AndMxfp8(unittest.TestCase):
             vals, h, moe_ff, n_exp = self._write_moe_checkpoint(d)
             ck = C.Checkpoint(d)
             exp = G.Experts(ck, frozenset({1}))
-            with multiprocessing.Pool(1) as pool:
+            with S.worker_pool(1) as pool:
                 got = b"".join(exp.chunks(pool))
             with mock.patch.object(fp4q_cuda, "rows_bf16", new=lambda *_: None):
                 cpu_fallback = b"".join(G._job(j) for j in exp.jobs())
@@ -501,7 +500,7 @@ class TextNvfp4AndMxfp8(unittest.TestCase):
             (d / "config.json").write_text(json.dumps({"model_type": "gemma4", "text_config": tc}))
             ck = C.Checkpoint(d)
             plan = G.Plan(ck, None, mlp_nvfp4=True)
-            with multiprocessing.Pool(1) as pool:
+            with S.worker_pool(1) as pool:
                 got = b"".join(plan.chunks("blk.0.ffn_gate.weight", pool))
             with mock.patch.object(fp4q_cuda, "rows_bf16", new=lambda *_: None), \
                  mock.patch.object(S, "bounded_imap", side_effect=lambda _pool, fn, jobs, _depth: (fn(j) for j in jobs)):
@@ -578,7 +577,7 @@ class HeadEmbeddingTest(unittest.TestCase):
             want_sc = Q.f8q_row_scales(np.abs(emb).max(-1))
             want_codes = Q.e4m3_round(emb.astype(np.float64) / want_sc.astype(np.float64)[:, None]).tobytes()
             self.assertEqual(plan.float_bytes("output.scale"), want_sc.astype("<f4").tobytes())
-            with multiprocessing.Pool(1) as pool:
+            with S.worker_pool(1) as pool:
                 self.assertEqual(b"".join(plan.chunks("output.weight", pool)), want_codes)
 
     def test_untied_head_uses_lm_head_and_keeps_embed_tokens(self):
@@ -597,7 +596,7 @@ class HeadEmbeddingTest(unittest.TestCase):
             want_sc = Q.f8q_row_scales(np.abs(head).max(-1))
             want_codes = Q.e4m3_round(head.astype(np.float64) / want_sc.astype(np.float64)[:, None]).tobytes()
             self.assertEqual(plan.float_bytes("output.scale"), want_sc.astype("<f4").tobytes())
-            with multiprocessing.Pool(1) as pool:
+            with S.worker_pool(1) as pool:
                 got_codes = b"".join(plan.chunks("output.weight", pool))
             self.assertEqual(got_codes, want_codes)
             emb_sc = Q.f8q_row_scales(np.abs(emb).max(-1))

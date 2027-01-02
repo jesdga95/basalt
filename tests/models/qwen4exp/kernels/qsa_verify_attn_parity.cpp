@@ -142,11 +142,9 @@ int main(int argc, char** argv) {
         {"16 slots x 8 sparse", std::vector<int>(16, 8), 5000, true},
         {"32 slots x 8 sparse", std::vector<int>(32, 8), 5000, true},
     };
-    if (!fp4) {
-        wins.push_back({"solo, split across pages", {8}, 1919, false, 1});
-        wins.push_back({"solo, split at tail", {6}, 125, false, 4});
-        wins.push_back({"solo, split at width", {3}, 2041, false, 1});
-    }
+    wins.push_back({"solo, split across pages", {8}, 1919, false, 1});
+    wins.push_back({"solo, split at tail", {6}, 125, false, 4});
+    wins.push_back({"solo, split at width", {3}, 2041, false, 1});
     for (const Win& w : wins) {
         const int nseg = (int) w.len.size();
         std::vector<k::QsaSeg> rows(MAXR), segs(MAXR, k::QsaSeg{-1, 0, 0, 0});
@@ -224,6 +222,8 @@ int main(int argc, char** argv) {
                 k::qsa_dec_attn(q, pools[0], ids, steps, cap, s, scr, attn[1], R, cs, qfull, gat[1], xq[1], nullptr, fp4);
             }
         };
+        // Solo attention can inherit arbitrary logits from the preceding window.
+        if (!w.seg) ck(cudaMemsetAsync(scr, 0xff, sf * R * sizeof(float), cs), "poison attention scratch");
         window();
         ck(cudaStreamSynchronize(cs), "window");
         const size_t n = (size_t) R * NH * HD;

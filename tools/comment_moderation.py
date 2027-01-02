@@ -64,7 +64,7 @@ def api(endpoint, **payload):
     if payload:
         args.extend(["--input", "-"])
     result = subprocess.run(args, input=json.dumps(payload) if payload else None,
-                            capture_output=True, text=True, timeout=30)
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
     if result.returncode:
         raise RuntimeError("GitHub API request failed")
     data = json.loads(result.stdout)

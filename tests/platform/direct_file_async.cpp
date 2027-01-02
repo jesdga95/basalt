@@ -24,6 +24,7 @@
 using basalt::platform::DirectFile;
 using basalt::platform::Completion;
 using basalt::platform::FileCache;
+using basalt::platform::ReadScheduling;
 
 static void check(bool ok, const char* why) { if (!ok) throw std::runtime_error(why); }
 struct FileCloser { void operator()(std::FILE* f) const { std::fclose(f); } };
@@ -229,6 +230,52 @@ static void test_mapped_elsewhere() {
     check(view->data()[file_bytes - 1] == 'z', "the view changed under the reads");
 }
 
+/// Reads of many pages beside a touched view, with every open: one whole, one short at an end of the file inside a page.
+/// Only Windows asks for such reads, and only around the cache.
+static void test_long_reads_beside_a_view() {
+    using namespace basalt::platform;
+    const uint32_t page = DirectFile::alignment();
+    constexpr uint32_t span = 4u << 20;
+    const uint64_t file_bytes = (uint64_t) span + 3 * page + 1234;
+    Fixture fx(2 * span / page, 0);
+    std::string bytes((size_t) file_bytes, 0);
+    for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = (char) (i * 31 + i / page);
+    {
+        std::ofstream output(fx.name, std::ios::binary | std::ios::trunc);
+        output.write(bytes.data(), (std::streamsize) bytes.size());
+        check((bool) output, "cannot write the test contents");
+    }
+    std::string why;
+    std::optional<MappedFile> view = MappedFile::open_ro(fx.name, &why);
+    check(view.has_value() && view->size() == file_bytes, "cannot map the test file");
+    check(std::memcmp(view->data(), bytes.data(), bytes.size()) == 0, "the view differs from the file");
+    for (const FileCache cache : {FileCache::Bypass, FileCache::BypassOnLinux, FileCache::Use}) {
+        DirectFile f;
+        std::string error;
+        call_ok(f.open(fx.name, error, 2, cache), error, "open for long reads");
+#if defined(_WIN32)
+        check(f.prefers_large_reads() == f.bypasses_cache(), "an unbuffered open must prefer large reads");
+        if (cache != FileCache::Bypass) check(!f.prefers_large_reads(), "a buffered open prefers large reads");
+#else
+        check(!f.prefers_large_reads(), "large reads preferred where small ones run side by side");
+#endif
+        std::memset(fx.memory, 0, 2 * (size_t) span);
+        for (unsigned i = 0; i < 2; ++i)
+            call_ok(f.submit((uint64_t) i * span, fx.at((size_t) i * (span / page)), span, i, error), error, "submit a long read");
+        bool seen[2]{};
+        for (unsigned got = 0; got < 2; ++got) {
+            Completion c;
+            check(f.wait(&c, 1, 5000) == 1 && c.ok, "a long read failed");
+            check(c.tag < 2 && !seen[c.tag], "a long read repeated or wrong");
+            seen[c.tag] = true;
+            check(c.bytes == (c.tag == 0 ? span : (uint32_t) (file_bytes - span)), "a long read has the wrong length");
+        }
+        check(std::memcmp(fx.memory, bytes.data(), bytes.size()) == 0, "a long read's data mismatch");
+        f.close();
+        check(!f.prefers_large_reads(), "a closed file prefers large reads");
+    }
+}
+
 #if defined(_WIN32)
 // ----------------------------------------------------------------------------------- Windows stress tests
 
@@ -381,41 +428,44 @@ static void test_unbuffered_descriptor() {
 #endif
 
 /// `close` must not return while a read can still write: a caller that abandons a prefill releases its buffers as
-/// soon as close returns. No read here is ever waited on, so all of them are still queued or in flight when close
-/// runs.
-static void test_close_with_reads_in_flight() {
-    const uint32_t page = DirectFile::alignment();
-    const unsigned pages = 128;   // more than the issuers can have finished by the time close runs
-    Fixture fx(pages, 'x');
+/// soon as close returns. The caller closes the file before collecting any completions.
+static void test_close_with_reads_in_flight(ReadScheduling scheduling, uint32_t read_size) {
+    constexpr unsigned reads = 128;
+    const unsigned pages_per_read = read_size / DirectFile::alignment();
+    Fixture fx(reads * pages_per_read, 'x');
     DirectFile f;
     std::string error;
-    call_ok(f.open(fx.name, error), error, "open");
-    for (unsigned i = 0; i < pages; ++i)
-        call_ok(f.submit((uint64_t) i * page, fx.at(i), page, i, error), error, "submit");
+    call_ok(f.open(fx.name, error, 0, FileCache::Bypass, -1, scheduling), error, "open");
+    for (unsigned i = 0; i < reads; ++i)
+        call_ok(f.submit((uint64_t) i * read_size, fx.at(i * pages_per_read), read_size, i, error), error, "submit");
     f.close();
     check(!f.is_open(), "close left the file open");
     // No write, late completion or otherwise, may land in the caller's buffer once close has returned.
-    std::memset(fx.memory, 0, (size_t) pages * page);
+    std::memset(fx.memory, 0, (size_t) reads * read_size);
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    for (unsigned i = 0; i < pages; ++i)
-        check(fx.at(i)[0] == 0 && fx.at(i)[page - 1] == 0, "a read wrote into the buffer after close");
+    for (unsigned i = 0; i < reads; ++i) {
+        const char* data = fx.at(i * pages_per_read);
+        check(data[0] == 0 && data[read_size - 1] == 0, "a read wrote into the buffer after close");
+    }
     // close() reaped the requests back into the free list, so these cycles reuse them: a request handed out
     // twice would put two reads on one slot and lose or repeat a completion.
     for (int cycle = 0; cycle < 3; ++cycle) {
         call_ok(f.open(fx.name, error), error, "reopen");
-        for (unsigned i = 0; i < pages; ++i)
-            call_ok(f.submit((uint64_t) i * page, fx.at(i), page, i, error), error, "submit after reopen");
-        std::vector<bool> seen(pages, false);
+        for (unsigned i = 0; i < reads; ++i)
+            call_ok(f.submit((uint64_t) i * read_size, fx.at(i * pages_per_read), read_size, i, error), error,
+                    "submit after reopen");
+        std::vector<bool> seen(reads, false);
         unsigned got = 0;
-        while (got < pages) {
+        while (got < reads) {
             Completion c[16];
             const int n = f.wait(c, 16, 5000);
             check(n > 0, "completion timeout after reopen");
             for (int i = 0; i < n; ++i) {
-                check(c[i].tag < pages && !seen[c[i].tag], "wrong or repeated completion after reopen");
+                check(c[i].tag < reads && !seen[c[i].tag], "wrong or repeated completion after reopen");
                 seen[c[i].tag] = true; ++got;
-                check(c[i].ok && c[i].bytes == page, "incorrect completion after reopen");
-                check(fx.at(c[i].tag)[0] == 'x' && fx.at(c[i].tag)[page - 1] == 'x', "read data mismatch after reopen");
+                check(c[i].ok && c[i].bytes == read_size, "incorrect completion after reopen");
+                const char* data = fx.at(c[i].tag * pages_per_read);
+                check(data[0] == 'x' && data[read_size - 1] == 'x', "read data mismatch after reopen");
             }
         }
         f.close();
@@ -477,6 +527,93 @@ static void test_wait_bounds_and_wakes(unsigned max) {
     Completion extra;
     check(f.wait(&extra, 1, 0) == 0, "extra completion after every one was returned");
     f.close();
+}
+
+#if defined(__linux__)
+// This assertion is opt-in: run the test alone in a cgroup v2 unit with I/O PSI enabled.
+static long long io_full_pressure_us() {
+    std::ifstream cgroup("/proc/self/cgroup");
+    std::string line;
+    while (std::getline(cgroup, line)) {
+        if (!line.starts_with("0::")) continue;
+        std::ifstream pressure("/sys/fs/cgroup" + line.substr(3) + "/io.pressure");
+        while (std::getline(pressure, line)) {
+            if (!line.starts_with("full ")) continue;
+            const auto total = line.find("total=");
+            if (total != std::string::npos) return std::stoll(line.substr(total + 6));
+        }
+    }
+    throw std::runtime_error("cgroup v2 I/O pressure unavailable");
+}
+#endif
+
+static long long test_indefinite_idle_wake(DirectFile& f, bool check_psi) {
+    long long delta = 0;
+#if defined(__linux__)
+    long long before = 0;
+    if (check_psi) before = io_full_pressure_us();
+#endif
+    // The delayed wake must release a waiter that had no read to submit.
+    std::jthread waker([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(check_psi ? 500 : 20));
+        f.wake();
+    });
+    Completion c;
+    check(f.wait(&c, 1, -1) == 1 && c.tag == DirectFile::WAKE_TAG && c.ok && c.bytes == 0,
+          "indefinite idle wake lost or corrupt");
+#if defined(__linux__)
+    if (check_psi) delta = io_full_pressure_us() - before;
+#endif
+    waker.join();
+    check(f.wait(&c, 1, 0) == 0, "extra completion after idle wake");
+    return delta;
+}
+
+/// Idle before and after a burst deep enough to start the read shards; every genuine read still completes.
+static void test_indefinite_idle_after_reads(bool check_psi) {
+    using basalt::platform::ReadRequest;
+    constexpr unsigned pages = 300;
+    const uint32_t page = DirectFile::alignment();
+    Fixture fx(pages, 'k');
+    DirectFile f;
+    std::string error;
+    call_ok(f.open(fx.name, error), error, "open for idle test");
+    const long long before = test_indefinite_idle_wake(f, check_psi);
+    std::memset(fx.memory, 0, (size_t) pages * page);
+    std::vector<ReadRequest> reqs(pages);
+    for (unsigned i = 0; i < pages; ++i)
+        reqs[i] = ReadRequest{(uint64_t) i * page, fx.at(i), page, i};
+    check(f.submit_batch(reqs.data(), reqs.size(), error) == pages, "submit idle-test burst");
+    std::vector<bool> seen(pages, false);
+    unsigned received = 0;
+    while (received < pages) {
+        Completion batch[32];
+        const int n = f.wait(batch, 32, -1);
+        check(n > 0, "indefinite read wait lost a completion");
+        for (int i = 0; i < n; ++i) {
+            const Completion& c = batch[i];
+            check(c.ok && c.bytes == page && c.tag < pages && !seen[c.tag], "wrong read completion");
+            seen[c.tag] = true;
+            ++received;
+            for (unsigned k = 0; k < page; ++k) check(fx.at(c.tag)[k] == 'k', "idle-test read data mismatch");
+        }
+    }
+    const long long after = test_indefinite_idle_wake(f, check_psi);
+    f.close();
+    check(!f.is_open(), "idle test close failed");
+    call_ok(f.open(fx.name, error), error, "idle test reopen");
+    std::memset(fx.at(0), 0, page);
+    call_ok(f.submit(0, fx.at(0), page, 1000, error), error, "idle test submit after reopen");
+    Completion c;
+    check(f.wait(&c, 1, -1) == 1 && c.ok && c.bytes == page && c.tag == 1000, "idle test reopen read failed");
+    for (unsigned k = 0; k < page; ++k) check(fx.at(0)[k] == 'k', "idle test reopen read data mismatch");
+    f.close();
+    if (check_psi) {
+        std::printf("500 ms idle waits, I/O full PSI delta: %lld us before, %lld us after %u reads\n",
+                    before, after, pages);
+        check(before >= 0 && before < 100000 && after >= 0 && after < 100000,
+              "idle wake accounted as I/O stall");
+    }
 }
 
 /// Batch submission past the ring capacity (600 pages), partial validation failure, and immediate wake poll.
@@ -544,7 +681,7 @@ static void test_submit_batch_and_overflow() {
 }
 
 /// Large reads are handed out although small ones submitted after them keep completing.
-static void test_large_reads_beside_small_ones() {
+static void test_large_reads_beside_small_ones(ReadScheduling scheduling) {
     using basalt::platform::ReadRequest;
     const uint32_t page = DirectFile::alignment();
     constexpr unsigned batch = 4, singles = 4;
@@ -558,7 +695,7 @@ static void test_large_reads_beside_small_ones() {
     }
     DirectFile f;
     std::string error;
-    call_ok(f.open(fx.name, error), error, "open for mixed reads");
+    call_ok(f.open(fx.name, error, 0, FileCache::Bypass, -1, scheduling), error, "open for mixed reads");
     std::vector<ReadRequest> reqs(batch);
     for (unsigned i = 0; i < batch; ++i)
         reqs[i] = ReadRequest{(uint64_t) i * span * page, fx.at(i * span), span * page, i};
@@ -571,13 +708,22 @@ static void test_large_reads_beside_small_ones() {
     for (unsigned i = 0; i < singles; ++i) single(batch + i);
     std::this_thread::sleep_for(std::chrono::milliseconds(20));   // and so do these
     unsigned landed = 0, open = singles;
+    bool seen_large[batch] = {};
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
     while (landed < batch || open > 0) {
         check(std::chrono::steady_clock::now() < deadline, "a landed read was held back by later ones");
         Completion c;
         check(f.wait(&c, 1, 5000) == 1 && c.ok, "mixed read failed");
+        check(c.tag < batch + singles, "mixed read has the wrong tag");
         check(c.bytes == (c.tag < batch ? span * page : page), "mixed read has the wrong length");
-        if (c.tag < batch) { ++landed; continue; }
+        if (c.tag < batch) {
+            check(!seen_large[c.tag], "large read completed twice");
+            seen_large[c.tag] = true;
+            const char* data = fx.at(c.tag * span);
+            check(data[0] == 'x' && data[c.bytes - 1] == 'x', "large read data mismatch");
+            ++landed;
+            continue;
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));   // the other single reads land meanwhile
         if (landed < batch) single(c.tag);
         else --open;
@@ -736,78 +882,102 @@ static void test_failed_read_names_error() {
     f.close();
 }
 
-int main() {
-    const std::string name = temp_path();
-    void* memory = DirectFile::alloc_aligned(4096 * 18);
-    try {
-        check(memory != nullptr, "buffer allocation");
-        {
-            std::ofstream f(name, std::ios::binary);
-            const std::string bytes(4096 * 16 + 17, 'x');
-            f.write(bytes.data(), (std::streamsize) bytes.size());
-            check(f.is_open() && (bool) f, ("cannot write the test file to " + name).c_str());
-        }
-        DirectFile f;
-        std::string error;
-        call_ok(f.open(name, error), error, "open");
 #if defined(__linux__)
-        const auto t_start = std::chrono::steady_clock::now();
-        Completion timed;
-        for (int j = 0; j < 20; ++j) check(f.wait(&timed, 1, 1) == 0, "unexpected completion");
-        const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t_start).count();
-        std::printf("20 idle 1ms waits: %lld us\n", (long long)micros);
-        check(micros >= 18000, "1 ms positive wait behaves as a poll");
-#endif
-        check(f.needs_alignment(), "a default open must need alignment");
-        check(!f.submit(1, memory, 4096, 0, error), "unaligned request accepted");
-        for (unsigned i = 0; i < 17; ++i)
-            call_ok(f.submit(i * 4096, static_cast<char*>(memory) + i * 4096, 4096, i, error), error, "submit");
-        std::vector<bool> seen(17);
-        unsigned count = 0;
-        while (count < 17) {
-            Completion c[17]; int n = f.wait(c, 17, 5000);
-            check(n > 0, "completion timeout");
-            for (int i = 0; i < n; ++i) {
-                check(c[i].tag < 17 && !seen[c[i].tag], "wrong or repeated completion");
-                seen[c[i].tag] = true; ++count;
-                check(c[i].ok && c[i].bytes == (c[i].tag == 16 ? 17u : 4096u), "incorrect full/EOF completion");
-                check(static_cast<char*>(memory)[c[i].tag * 4096] == 'x', "read data mismatch");
-            }
-        }
-        std::jthread waker([&] { f.wake(); });
-        Completion c; check(f.wait(&c, 1, 5000) == 1 && c.tag == DirectFile::WAKE_TAG, "wake lost");
-        waker.join();
-        call_ok(f.submit(0, memory, 4096, 99, error), error, "submit before close");
-        f.close(); // Must drain outstanding buffer writes before returning.
-        std::memset(memory, 0, 4096);
-        call_ok(f.open(name, error), error, "reopen");
-        check(f.wait(&c, 1, 0) == 0, "stale completion on reopen");
-        call_ok(f.submit(0, memory, 4096, 100, error), error, "submit after reopen");
-        check(f.wait(&c, 1, 5000) == 1 && c.ok && c.tag == 100, "reopened read failed");
-        f.close();
-        test_bounded_opens();
-        test_mapped_elsewhere();
-        test_failed_read_names_error();
-        test_close_with_reads_in_flight();
-        const unsigned maxes[] = {1u, 2u, 3u, 7u, 17u};   // one slot and a batch across the boundary
-        for (unsigned max : maxes) test_wait_bounds_and_wakes(max);
-        test_submit_batch_and_overflow();
-        test_large_reads_beside_small_ones();
-#if defined(__linux__)
-        test_deep_batch_without_descriptors();
-#endif
-#if defined(_WIN32)
-        test_buffered_waiters();
-        test_unaligned_buffered_reads();
-        test_unbuffered_descriptor();
-#else
-        test_buffered_fallback_on_tmpfs();
-#endif
-        DirectFile::free_aligned(memory); std::remove(name.c_str());
-        std::cout << "direct_file_async: passed queued/batched reads, short EOF, wake, close drain, reopen, beside a view\n";
-        return 0;
-    } catch (const std::exception& e) {
-        DirectFile::free_aligned(memory); std::remove(name.c_str());
-        std::cerr << e.what() << '\n'; return 1;
-    }
+/// Synthetic sysfs tree covering physical NVMe, partitioned disks, unencrypted md raid0/raid1/linear (whole and
+/// partitioned, including partition slaves), and rejections (parity raid5, dm-crypt, md over dm, virtual, empty, loop).
+static void test_sysfs_direct_physical_block() {
+    namespace fs = std::filesystem;
+    const fs::path root = fs::path(temp_path() + ".sysfs");
+    struct Cleanup { fs::path p; ~Cleanup() { std::error_code ec; fs::remove_all(p, ec); } } cleanup{root};
+    const auto write_text = [](const fs::path& p, const char* s) {
+        fs::create_directories(p.parent_path());
+        std::ofstream f(p);
+        f << s;
+        check((bool) f, "write fake sysfs file");
+    };
+    const fs::path blk = root / "block";
+    fs::create_directories(blk);
+    const auto link_dev = [&](const char* dev_id, const char* rel_target) {
+        fs::create_directories((blk / rel_target).lexically_normal());
+        fs::create_symlink(rel_target, blk / dev_id);
+    };
+
+    // Physical NVMe drives and a partition on nvme0n1
+    link_dev("259:0", "../devices/pci0000:00/nvme0n1");
+    write_text(root / "devices/pci0000:00/nvme0n1/dev", "259:0\n");
+    link_dev("259:1", "../devices/pci0000:00/nvme1n1");
+    write_text(root / "devices/pci0000:00/nvme1n1/dev", "259:1\n");
+    link_dev("259:2", "../devices/pci0000:00/nvme0n1/nvme0n1p1");
+    write_text(root / "devices/pci0000:00/nvme0n1/nvme0n1p1/partition", "1\n");
+
+    // Unencrypted md raid0 over 2 physical NVMe drives + partition md0p1
+    link_dev("9:0", "../devices/virtual/block/md0");
+    write_text(root / "devices/virtual/block/md0/dev", "9:0\n");
+    write_text(root / "devices/virtual/block/md0/md/level", "raid0\n");
+    write_text(root / "devices/virtual/block/md0/slaves/nvme0n1/dev", "259:0\n");
+    write_text(root / "devices/virtual/block/md0/slaves/nvme1n1/dev", "259:1\n");
+    link_dev("259:10", "../devices/virtual/block/md0/md0p1");
+    write_text(root / "devices/virtual/block/md0/md0p1/partition", "1\n");
+
+    // Unencrypted md raid1 over a disk partition (nvme0n1p1) and linear over physical drive
+    link_dev("9:1", "../devices/virtual/block/md1");
+    write_text(root / "devices/virtual/block/md1/md/level", "raid1\n");
+    write_text(root / "devices/virtual/block/md1/slaves/nvme0n1p1/dev", "259:2\n");
+    link_dev("9:2", "../devices/virtual/block/md2");
+    write_text(root / "devices/virtual/block/md2/md/level", "linear\n");
+    write_text(root / "devices/virtual/block/md2/slaves/nvme0n1/dev", "259:0\n");
+
+    // Rejections: parity raid5, dm-crypt, md raid0 over dm, virtual loop, empty md slaves, self-loop md
+    link_dev("9:5", "../devices/virtual/block/md5");
+    write_text(root / "devices/virtual/block/md5/md/level", "raid5\n");
+    write_text(root / "devices/virtual/block/md5/slaves/nvme0n1/dev", "259:0\n");
+
+    link_dev("253:0", "../devices/virtual/block/dm-0");
+    fs::create_directories(root / "devices/virtual/block/dm-0/dm");
+
+    link_dev("9:6", "../devices/virtual/block/md6");
+    write_text(root / "devices/virtual/block/md6/md/level", "raid0\n");
+    write_text(root / "devices/virtual/block/md6/slaves/dm-0/dev", "253:0\n");
+
+    link_dev("7:0", "../devices/virtual/block/loop0");
+
+    link_dev("9:7", "../devices/virtual/block/md7");
+    write_text(root / "devices/virtual/block/md7/md/level", "raid0\n");
+    fs::create_directories(root / "devices/virtual/block/md7/slaves");
+
+    link_dev("9:8", "../devices/virtual/block/md8");
+    write_text(root / "devices/virtual/block/md8/md/level", "raid0\n");
+    write_text(root / "devices/virtual/block/md8/slaves/md8/dev", "9:8\n");
+
+    const std::string sroot = blk.string();
+    using basalt::platform::detail::is_direct_physical_block_in;
+    check(is_direct_physical_block_in(259, 0, sroot.c_str()), "physical nvme must qualify");
+    check(is_direct_physical_block_in(259, 2, sroot.c_str()), "physical nvme partition must qualify");
+    check(is_direct_physical_block_in(9, 0, sroot.c_str()), "unencrypted md raid0 over physical nvme must qualify");
+    check(is_direct_physical_block_in(259, 10, sroot.c_str()), "partition on unencrypted md raid0 must qualify");
+    check(is_direct_physical_block_in(9, 1, sroot.c_str()), "unencrypted md raid1 over partition slave must qualify");
+    check(is_direct_physical_block_in(9, 2, sroot.c_str()), "unencrypted md linear over physical nvme must qualify");
+    check(!is_direct_physical_block_in(9, 5, sroot.c_str()), "parity md raid5 must be rejected");
+    check(!is_direct_physical_block_in(253, 0, sroot.c_str()), "dm device must be rejected");
+    check(!is_direct_physical_block_in(9, 6, sroot.c_str()), "md over dm slave must be rejected");
+    check(!is_direct_physical_block_in(7, 0, sroot.c_str()), "virtual loop device must be rejected");
+    check(!is_direct_physical_block_in(9, 7, sroot.c_str()), "md with empty slaves must be rejected");
+    check(!is_direct_physical_block_in(9, 8, sroot.c_str()), "cyclic md slave graph must be rejected");
+    check(!is_direct_physical_block_in(999, 999, sroot.c_str()), "missing sysfs entry must be rejected");
+    constexpr auto direct = ReadScheduling::InlineOnPhysical;
+    check(is_direct_physical_block_in(259, 0, sroot.c_str(), direct), "inline policy must keep physical NVMe");
+    check(is_direct_physical_block_in(259, 2, sroot.c_str(), direct), "inline policy must keep physical partitions");
+    check(!is_direct_physical_block_in(9, 0, sroot.c_str(), direct), "inline policy must keep shards on md");
+    check(!is_direct_physical_block_in(259, 10, sroot.c_str(), direct), "inline policy must keep shards on md partitions");
+
+    // Every member must resolve, even when other drives in the array qualify.
+    const fs::path member = root / "devices/virtual/block/md0/slaves/extra";
+    fs::create_directories(member);
+    check(!is_direct_physical_block_in(9, 0, sroot.c_str()), "md with an incomplete slave entry must be rejected");
+    write_text(member / "dev", "253:0\n");
+    check(!is_direct_physical_block_in(9, 0, sroot.c_str()), "md with mixed physical and dm slaves must be rejected");
+    std::cout << "direct_file_async: passed Linux sysfs direct-physical block classification (19 cases)\n";
 }
+#endif
+
+#include "direct_file_async_main.inc"

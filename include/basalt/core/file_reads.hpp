@@ -37,10 +37,10 @@ public:
     FileReads& operator=(const FileReads&) = delete;
 
     /// `fd` identifies the open pack and supplies reads through the file cache. `path` names it in diagnostics.
-    /// The process also maps the pack, so `Bypass` runs one read at a time on NTFS: it is for a tier whose RAM is sized
-    /// to what the machine has left.
+    /// `Use` is for a file whose reads the cache has the room to keep: around it, every read goes to the disk.
     bool open(const std::string& path, int fd, std::string& err,
-              platform::FileCache cache = platform::FileCache::BypassOnLinux);
+              platform::FileCache cache = platform::FileCache::Bypass,
+              platform::ReadScheduling scheduling = platform::ReadScheduling::Automatic);
     bool is_open() const { return thread_.joinable(); }
     /// Whether the reads go around the file cache: as `open` asked (the reads are asynchronous either way);
     /// a file that refused the direct open reads through `fd`.
@@ -57,7 +57,8 @@ public:
     /// Waits until more of the entries marked in `reading` have landed, and moves their marks to `landed`, which holds no
     /// others. Entry i of `n` is the blob of `states[index[i]]`; entries may share one. Returns how many landed, 0 when none
     /// was left, -1 when a blob could not be read (the marks mean nothing then). Still call `wait` to drain the batch.
-    int next_landed(const ReadState* states, const int* index, bool* reading, bool* landed, int n);
+    /// With `wait` false it returns at once: 0 also while every entry left is still out, which keep their marks.
+    int next_landed(const ReadState* states, const int* index, bool* reading, bool* landed, int n, bool wait = true);
 
 private:
     struct Piece {
@@ -76,7 +77,10 @@ private:
 
     platform::DirectFile direct_;
     int fd_ = -1;
-    uint8_t* stage_ = nullptr;    ///< kDepth aligned buffers of one piece each; null if the file needs no alignment
+    bool large_ = false;          ///< few long reads instead of many short ones (DirectFile::prefers_large_reads)
+    uint32_t piece_ = 0;          ///< the longest read, except of whole pages that land in place while `large_`
+    int depth_ = 0;               ///< the most reads in flight
+    uint8_t* stage_ = nullptr;    ///< depth_ aligned buffers of one piece each; null if the file needs no alignment
     std::vector<Piece> pieces_;
     std::thread thread_;
     std::mutex mu_;

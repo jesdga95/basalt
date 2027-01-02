@@ -76,7 +76,7 @@ void check_stq_sizing(const basalt::model::GpuCards& c) {
             for (const auto kv : {KvType::I8, KvType::N4, KvType::F8}) {
                 basalt::model::MemoryPlan plan;
                 plan_split_memory(ask, ps, 262144, kv, plan);
-                const uint64_t expected = shared_bytes(ps.geo, 0, kv, 1, false, ps.has_stq, false, kRows, false, -1, false, true);
+                const uint64_t expected = attach_bytes(ps, 0, kv, 1, false, kRows, false, 0, false, true);
                 check(plan.cards.size() == 2 && plan.cards[0].workspace == expected,
                       "split workspace also stays bounded at 256K");
             }
@@ -100,7 +100,7 @@ void check_stq_sizing(const basalt::model::GpuCards& c) {
                 return p;
             };
             const auto wide = plan();
-            const uint64_t full = shared_bytes(g, 0, KvType::I8, 1, true, false, false, 64, false, -1, false, true);
+            const uint64_t full = attach_bytes(nv, 0, KvType::I8, 1, true, 64, false, 0, false, true);
             const uint64_t text = full - basalt::core::cuda_malloc_bytes(64 * g.vocab_rows() * sizeof(float));
             check(wide.cards.size() == 2 && wide.cards[0].workspace == text &&
                       wide.cards[1].workspace == later_card_bytes(g, 1, true, false, false, 64),
@@ -126,8 +126,7 @@ void check_stq_sizing(const basalt::model::GpuCards& c) {
             ask.req.spec = 16;
             check(base.cards.size() == 2, "the ordinary split fits at the reference cut");
             if (base.cards.size() == 2 && wide.cards.size() == 2) {
-                const auto bytes = [](const auto& card) { return card.weights + card.workspace + card.kv; };
-                const double share = (double) bytes(base.cards[0]) / (double) (bytes(base.cards[0]) + bytes(base.cards[1]));
+                const double share = (double) base.cards[0].used() / (double) (base.cards[0].used() + base.cards[1].used());
                 ask.req.gpus.diag_cut = 0;
                 ask.req.gpus.given = {share, 1.0 - share};
                 const auto by_share = plan();
@@ -139,9 +138,9 @@ void check_stq_sizing(const basalt::model::GpuCards& c) {
             }
             for (size_t i = 0; i < wide.cards.size(); ++i) {
                 const auto& w = wide.cards[i];
-                ask.cards[i].free = w.weights + w.workspace + w.kv + w.reserve - 1;
+                ask.cards[i].free = w.used() + w.reserve - 1;
                 const auto narrow = plan();
-                check(narrow.cards.size() == 2 && narrow.cards[0].workspace == shared_bytes(g, 0, KvType::I8, 1, true, false, false, kRows, false, -1, false, true) &&
+                check(narrow.cards.size() == 2 && narrow.cards[0].workspace == attach_bytes(nv, 0, KvType::I8, 1, true, kRows, false, 0, false, true) &&
                           narrow.cards[1].workspace == later_card_bytes(g, 1, true) &&
                           wide.cards[0].kv - narrow.cards[0].kv == (uint64_t) 48 * g.n_vocab * 4,
                       "one tight card retains the original cut with 16-row scratch and logits");
@@ -196,19 +195,64 @@ void check_mx8_sizing(const basalt::model::GpuCards& c) {
         }
         std::string err;
         check(text_table(p8, err) && p8.mx8, "the MXFP8 embedding selects the 8-bit text layout");
-        const uint64_t expected_layer = basalt::core::cuda_malloc_bytes(mx8_bytes(8704, 6656)) +
-                                        basalt::core::cuda_malloc_bytes(mx8_bytes(6656, 4096)) +
-                                        basalt::core::cuda_malloc_bytes(mx8_bytes(2 * 19968, 6656)) +
-                                        basalt::core::cuda_malloc_bytes(mx8_bytes(6656, 19968));
+        LayerSlab slab;
+        check(make_layer_slab(p8, 3, slab), "an MXFP8 layer packs four projections");
+        const auto aligned = [](uint64_t n) { return (n + 4095) & ~4095ull; };
+        const uint64_t o = aligned(mx8_bytes(8704, 6656));
+        const uint64_t gate = o + aligned(mx8_bytes(6656, 4096));
+        const uint64_t down = gate + aligned(mx8_bytes(2 * 19968, 6656));
+        const uint64_t bytes = down + aligned(mx8_bytes(6656, 19968));
+        check(slab.off_qgkv == 0 && slab.off_o == o && slab.off_gate == gate && slab.off_up == down &&
+                  slab.off_down == down && slab.slab_bytes == bytes, "stacked gate and up occupy one aligned slice");
+        const uint64_t expected_layer = basalt::core::cuda_malloc_bytes(bytes);
+        check(packed_layer_weight_bytes(p8)[3] == expected_layer, "the plan rounds the entire MXFP8 layer once");
         const basalt::model::SplitSpec s8 = split_spec_of(p8, 8192, KvType::I8, c, 0, 0, kSplitMargin);
         const uint64_t gcell = ((uint64_t) kv_cell_bytes(KvType::I8, 2, 128) + 15) & ~(uint64_t) 15;
         check(s8.layer[3] == expected_layer + 2 * gcell * 8192, "an 8-bit global layer: its four MXFP8 matrices and its cells");
-        const uint64_t pp_nv = PromptPath::bytes(p8.geo, false, false), pp_mx = PromptPath::bytes(p8.geo, false, false, 0, true);
-        check(pp_mx >= pp_nv + (uint64_t) kChunk * 19968 * 2, "PromptPath::bytes counts an 8-bit pack's fp16 SwiGLU rows");
+        const auto mx_prompt = [](const Geometry& g, bool split) {
+            return PromptPath::bytes(g, false, false, 0, true, 0, split);
+        };
+        check(mx_prompt(p8.geo, true) - mx_prompt(p8.geo, false) == (uint64_t) kChunk * 19968 * sizeof(uint16_t),
+              "the MXFP8 SwiGLU rows borrow attention storage on one card");
+        // The three attention buffers hold 4096 + 8704 + 4096 floats per row, or twice as many FP16 values.
+        Geometry edge = p8.geo;
+        edge.n_ff = 33792;
+        check(mx_prompt(edge, true) - mx_prompt(edge, false) == (uint64_t) edge.chunk * edge.n_ff * sizeof(uint16_t),
+              "MXFP8 SwiGLU reuses the attention pool on an exact fit");
+        edge.n_ff += 256;
+        check(mx_prompt(edge, true) == mx_prompt(edge, false),
+              "MXFP8 SwiGLU keeps separate storage one width step past the pool");
         Geometry g_wide_ff = p8.geo;
         g_wide_ff.n_ff *= 2;
+        check(mx_prompt(g_wide_ff, true) == mx_prompt(g_wide_ff, false),
+              "SwiGLU rows too large for the attention storage keep a separate buffer");
         check(split_pipe_bytes(p8.geo, 4, false, true) == split_pipe_bytes(g_wide_ff, 4, false, true),
               "MXFP8 head_mx_q sizes for E rather than n_ff");
+
+        // With a fixed cut each card needs exactly its reported use plus reserve.
+        basalt::model::MemoryAsk pair;
+        pair.req.gpus = c;
+        pair.req.gpus.diag_cut = 2;
+        pair.req.gpus.cards[1].device = 1;
+        pair.req.draft = false;
+        pair.req.sessions = 1;
+        pair.cards.resize(2);
+        for (auto& card : pair.cards) card.free = card.total = 16 * kGiB;
+        const auto pair_plan = [&] {
+            basalt::model::MemoryPlan p;
+            plan_split_memory(pair, p8, 8192, KvType::I8, p);
+            return p;
+        };
+        const auto roomy_pair = pair_plan();
+        check(roomy_pair.cards.size() == 2, "MXFP8 split fits on both cards");
+        for (size_t i = 0; i < roomy_pair.cards.size(); ++i) {
+            const auto& card = roomy_pair.cards[i];
+            pair.cards[i].free = card.used() + card.reserve;
+            check(card.runtime == 256 * kMiB + kSessionGraphs && pair_plan().why.empty(), "split runtime fits inside the reported total");
+            --pair.cards[i].free;
+            check(!pair_plan().why.empty(), "one byte below a split card's reported total is refused");
+            pair.cards[i].free = pair.cards[i].total;
+        }
 
         constexpr int64_t ctx = 8192;
         constexpr KvType kv = KvType::I8;
@@ -261,23 +305,46 @@ void check_mx8_sizing(const basalt::model::GpuCards& c) {
                    plan.cards[0].weights == expected.gpu_weights && plan.host.pinned == expected.host_embedding &&
                    plan.cards[0].kv_per_token == 2 * gcell;
         };
-        check(agrees(full, fit) && agrees(full - 1, tight), "--gpu-plan agrees with both MXFP8 embedding placements");
+        // plan_memory places against the post-placement free, so the pre-start free is kRuntimeBytes higher.
+        check(agrees(full + kRuntimeBytes, fit) && agrees(full - 1 + kRuntimeBytes, tight),
+              "--gpu-plan agrees with both MXFP8 embedding placements");
 
         ask.req.kv_host_vmm = ask.req.kv_host_vmm_auto = true;
         const uint64_t free = full;   // the window graphs still need room
         const auto automatic = plan_auto_placement(p8, ask.req, ctx, kv, free, true, te_bytes, 0);
-        const auto dev = kv_floor_shape(p8, kv, ctx, 1, false, kRows, 2 * kMiB);
+        const uint64_t gran = basalt::core::vmm::supported() ? basalt::core::vmm::granularity() : 0;
+        const auto dev = kv_floor_shape(p8, kv, ctx, 1, false, kRows, gran);
         const auto fits = [&](uint64_t weights) {
             return device_kv_fits(dev, 0, automatic.workspace, automatic.reserve, automatic.conv, free - weights);
         };
         check(automatic.map_embd_host && automatic.host_embedding == te_bytes && !fits(all_weights) && fits(automatic.gpu_weights),
               "auto moves the MXFP8 embedding before spilling global KV");
-        check(agrees(full - 1, tight), "--gpu-plan keeps all global KV on the card after mapping the MXFP8 embedding");
+        check(agrees(full - 1 + kRuntimeBytes, tight),
+              "--gpu-plan keeps all global KV on the card after mapping the MXFP8 embedding");
+        // The host layout reserves pins for its global KV before considering the embedding.
+        ask.req.kv_host_vmm_auto = false;
+        const bool host = basalt::core::vmm::host_granularity() > 0;
+        const uint64_t runtime = host ? kRuntimeKvHostBytes : kRuntimeBytes;
+        const uint64_t pins = te_bytes + (host ? 2 * gcell * ctx : 0);
+        const auto layout = place(ask.cards[0].total, pins);
+        const uint64_t limit = all_weights + layout.workspace + layout.reserve + layout.conv + runtime;
+        const auto host_agrees = [&](uint64_t free, uint64_t weights) {
+            ask.cards[0].free = free;
+            ask.host_pinnable = pins;
+            basalt::model::MemoryPlan plan;
+            plan_memory(ask, plan);
+            return plan.why.empty() && plan.cards.size() == 1 && plan.cards[0].runtime == runtime &&
+                   plan.cards[0].weights == weights;
+        };
+        check(host_agrees(limit, all_weights) && host_agrees(limit - 1, all_weights - embd_vram),
+              host ? "--gpu-plan accounts for host KV at both embedding boundaries"
+                   : "--gpu-plan falls back to the base runtime term without host VMM");
+        ask.req.kv_host_vmm_auto = true;
 
-        if (basalt::core::vmm::host_granularity() > 0) {
+        if (host) {
             // One byte short of the larger prompt chunk beside the embedding: the embedding leaves for it, and where the pin budget
             // keeps the embedding on the card, the smaller chunk still holds every global layer there.
-            ask.cards[0].free = all_weights - 1 + least_room([&](uint64_t f) {
+            ask.cards[0].free = all_weights - 1 + kRuntimeBytes + least_room([&](uint64_t f) {
                 return device_kv_fits(dev, 0, automatic.workspace, automatic.reserve, automatic.conv, f);
             });
             Pack small = p8;
@@ -303,5 +370,68 @@ void check_mx8_sizing(const basalt::model::GpuCards& c) {
               "multi-slot sessions keep 256 MiB of uncounted runtime slack");
         check(slack(1, true) == 256 * kMiB && slack(2, true) == 256 * kMiB,
               "multi-card splits keep 256 MiB of uncounted runtime slack");
+
+        // DFlash selector tables stay on device when VRAM fits (or when token_embd alone suffices), and move to mapped
+        // pinned host RAM when VRAM is still tight after attempting token_embd (not required to fit) and remaining
+        // host_pinnable covers both selectors.
+        Pack ps = p8;
+        ps.geo.draft.layers = 1;
+        ps.geo.draft.rank = 256;
+        ps.has_stq = ps.has_stq_drafter = true;
+        const uint64_t sel_bytes = 202048 * 256 * 2;
+        ps.tensors["dflash.selector.pred"] = TensorRef{"dflash.selector.pred", kTypeBF16, {256, 202048}, 0, sel_bytes};
+        ps.tensors["dflash.selector.succ"] = TensorRef{"dflash.selector.succ", kTypeBF16, {256, 202048}, 0, sel_bytes};
+        const std::string hidden = "dflash.selector.hidden.weight";
+        ps.tensors[hidden] = TensorRef{hidden, 192 + (48 - 24) / 2, {6656, 256}, 0, stq_pair_blob_bytes(256, 6656, 48), "stq", 48};
+        DraftSlab draft_slab;
+        check(make_draft_slab(ps, draft_slab) && draft_slab.offsets.size() == 1 && draft_slab.offsets.contains(hidden),
+              "the STQ hidden projection stays in the device slab, separate from both BF16 selector tables");
+        const uint64_t sel_vram = 2 * basalt::core::cuda_malloc_bytes(sel_bytes);
+        auto draft_req = ask.req;
+        draft_req.draft = true;
+        const uint64_t w_ps = packed_card_weight_bytes(ps, draft_req, ctx);
+        check(w_ps == all_weights + basalt::core::cuda_malloc_bytes(draft_slab.slab_bytes) + sel_vram,
+              "drafter placement starts with the STQ slab and both selector tables in VRAM");
+        const uint64_t need_ps = one_conv;
+        const auto sel_fit = decide_single_card_placement(ps, w_ps, 0, 0, need_ps, w_ps + need_ps, true, te_bytes + 2 * sel_bytes, true);
+        check(!sel_fit.map_embd_host && !sel_fit.map_draft_selectors_host && sel_fit.host_draft_selectors == 0 &&
+                  sel_fit.gpu_weights == w_ps,
+              "DFlash selectors stay on the card when VRAM fits");
+        const auto sel_embd_only = decide_single_card_placement(ps, w_ps, 0, 0, need_ps, w_ps + need_ps - 1, true, te_bytes + 2 * sel_bytes, true);
+        check(sel_embd_only.map_embd_host && !sel_embd_only.map_draft_selectors_host && sel_embd_only.gpu_weights == w_ps - embd_vram,
+              "DFlash selectors stay on the card when offloading token_embd already fits");
+        const auto sel_tight = decide_single_card_placement(ps, w_ps, 0, 0, need_ps, w_ps - embd_vram + need_ps - 1, true, te_bytes + 2 * sel_bytes, true);
+        check(sel_tight.map_embd_host && sel_tight.map_draft_selectors_host &&
+                  sel_tight.host_draft_selectors == 2 * sel_bytes &&
+                  sel_tight.gpu_weights == w_ps - embd_vram - sel_vram,
+              "DFlash selectors move to mapped pinned host RAM when still tight after token_embd");
+        const auto sel_pin_short = decide_single_card_placement(ps, w_ps, 0, 0, need_ps, w_ps - embd_vram + need_ps - 1, true, te_bytes + 2 * sel_bytes - 1, true);
+        check(sel_pin_short.map_embd_host && !sel_pin_short.map_draft_selectors_host &&
+                  sel_pin_short.host_draft_selectors == 0 &&
+                  sel_pin_short.gpu_weights == w_ps - embd_vram,
+              "DFlash selectors stay on the card when remaining pin budget is 1 byte short");
+        const auto sel_only_fit = decide_single_card_placement(ps, w_ps, 0, 0, need_ps, w_ps + need_ps - 1, true, 2 * sel_bytes, true);
+        check(!sel_only_fit.map_embd_host && sel_only_fit.map_draft_selectors_host &&
+                  sel_only_fit.host_embedding == 0 && sel_only_fit.host_draft_selectors == 2 * sel_bytes &&
+                  sel_only_fit.gpu_weights == w_ps - sel_vram,
+              "DFlash selectors move to mapped pinned host RAM when pin budget fits selectors but not token_embd");
+        // Reuse the same one-byte deficit for each policy. Full workspace planning queries CUDA occupancy.
+        const auto selector_placement = [&](bool host, bool automatic) {
+            draft_req.kv_host_vmm = host;
+            draft_req.kv_host_vmm_auto = automatic;
+            return decide_single_card_placement(ps, w_ps, 0, 0, need_ps, w_ps - embd_vram + need_ps - 1,
+                                                true, te_bytes + 2 * sel_bytes, allow_selector_offload(draft_req));
+        };
+        check(selector_placement(false, false).map_draft_selectors_host, "fixed KV can recover a start that is one byte short");
+        const auto auto_draft = selector_placement(true, true);
+        check(auto_draft.map_embd_host && !auto_draft.map_draft_selectors_host && !auto_draft.host_draft_selectors &&
+                  auto_draft.gpu_weights == w_ps - embd_vram,
+              "auto KV keeps selectors resident when only the planning margin is tight");
+        check(!selector_placement(false, true).map_draft_selectors_host, "auto KV keeps selectors resident on its device pass");
+        check(!selector_placement(true, false).map_draft_selectors_host, "host KV keeps selectors resident while sizing staging");
+        draft_req.draft = false;
+        const auto sel_no_draft = selector_placement(false, false);
+        check(!sel_no_draft.map_draft_selectors_host && sel_no_draft.host_draft_selectors == 0,
+              "DFlash selectors are not offloaded when draft is disabled");
     }
 }

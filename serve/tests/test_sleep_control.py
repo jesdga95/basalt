@@ -86,6 +86,119 @@ class SleepControl(unittest.TestCase):
         finally:
             self.router.leave(turn)
 
+    def test_sleep_waits_for_granted_and_queued_turns_and_refuses_new_work(self):
+        self.router.max_queue = 1
+        first = self.router.join(self.svc, generation=True)
+        second = self.router.join(self.svc, generation=True)
+        self.assertFalse(self.router.wait(second, 0))
+        result, waiting = [], threading.Event()
+        wait_for = self.router.cv.wait_for
+
+        def drain(predicate, timeout):
+            waiting.set()
+            return wait_for(predicate, timeout)
+
+        worker = threading.Thread(target=lambda: result.append(self.post("/sleep", b'{"wait_s": 4}')))
+        with mock.patch.object(self.router.cv, "wait_for", side_effect=drain):
+            worker.start()
+            try:
+                self.assertTrue(waiting.wait(2))
+                self.assertEqual(self.post("/load")[0], 503)
+                self.assertEqual(self.post("/wake")[0], 409)
+                self.assertEqual(self.post("/sleep", b'{"wait_s": 1}')[0], 409)
+                self.router.leave(first)
+                first = None
+                self.assertTrue(self.router.wait(second, 2))
+                self.assertEqual(self.engine.sleeps, 0)
+                self.assertEqual(self.post("/load")[0], 503)
+            finally:
+                if first is not None:
+                    self.router.leave(first)
+                self.router.leave(second)
+                worker.join(5)
+        self.assertEqual(result, [(200, {"status": "asleep"})])
+        self.assertEqual(self.engine.sleeps, 1)
+        self.assertEqual(self.post("/load")[0], 503)
+        self.assertEqual(self.post("/wake")[0], 200)
+
+    def test_sleep_timeout_reopens_admission_without_a_wake(self):
+        turn = self.router.join(self.svc)
+        try:
+            code, body = self.post("/sleep", b'{"wait_s": 0.01}')
+            self.assertEqual((code, body["status"]), (409, "busy"))
+            self.assertEqual(self.engine.sleeps, 0)
+            other = self.router.join(self.svc)
+            try:
+                self.assertTrue(self.router.wait(other, 0))
+            finally:
+                self.router.leave(other)
+        finally:
+            self.router.leave(turn)
+        self.assertEqual(self.post("/sleep", b'{"wait_s": 0}')[0], 200)
+
+    def test_wait_is_bounded_and_only_for_sleep_of_all_models(self):
+        for value in (True, None, -1, 3601, "2", [], {}, float("nan"), float("inf"), 10 ** 400):
+            with self.subTest(value=value):
+                self.assertEqual(self.post("/sleep", json.dumps({"wait_s": value}))[0], 400)
+        self.assertEqual(self.post("/sleep", b'{"wait_s": 1, "model": "A"}')[0], 400)
+        self.assertEqual(self.post("/wake", b'{"wait_s": 1}')[0], 400)
+        self.assertEqual(self.post("/sleep", b'{"wait_s": 3600}')[0], 200)
+
+    def test_shutdown_interrupts_a_waiting_sleep(self):
+        turn = self.router.join(self.svc)
+        result, waiting = [], threading.Event()
+        wait_for = self.router.cv.wait_for
+
+        def drain(predicate, timeout=None):
+            waiting.set()
+            return wait_for(predicate, timeout)
+
+        worker = threading.Thread(target=lambda: result.append(self.post("/sleep", b'{"wait_s": 4}')))
+        with mock.patch.object(self.router.cv, "wait_for", side_effect=drain):
+            worker.start()
+            try:
+                self.assertTrue(waiting.wait(2))
+                self.router.stop()
+                worker.join(2)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(result[0][0], 409)
+                self.assertEqual(self.engine.sleeps, 0)
+            finally:
+                self.router.leave(turn)
+                worker.join(5)
+
+    def test_sleep_waits_for_an_unload_started_during_the_drain(self):
+        other = Service(ControlledEngine(self.svc.tok), self.svc.tok, self.svc.template, model_name="B")
+        router = Router([self.svc, other], max_loaded=2)
+        router.active.update({self.svc: None, other: None})
+        turn = router.join(self.svc)
+        self.assertTrue(router.wait(turn, 0))
+        result, draining, checked = [], threading.Event(), threading.Event()
+        wait_for = router.cv.wait_for
+
+        def drain(predicate, timeout):
+            def check():
+                done = predicate()
+                (draining if router.running else checked).set()
+                return done
+            return wait_for(check, timeout)
+
+        def unload():
+            router.leave(turn)
+            self.assertTrue(checked.wait(2))   # sleep saw the last turn leave while B was still unloading
+
+        worker = threading.Thread(target=lambda: result.append(router.sleep_control(wait_s=4)))
+        with mock.patch.object(router.cv, "wait_for", side_effect=drain), \
+                mock.patch.object(other.engine, "unload", side_effect=unload):
+            worker.start()
+            try:
+                self.assertTrue(draining.wait(2))
+                self.assertEqual(router.unload(other), "unloaded")
+            finally:
+                worker.join(5)
+        self.assertEqual(result, ["asleep"])
+        self.assertEqual((self.engine.sleeps, other.engine.sleeps), (1, 0))
+
     def test_sleep_checks_service_queue_and_control_lock(self):
         self.svc.status["queued"] = 1
         self.assertEqual(self.post("/sleep")[0], 409)
@@ -140,6 +253,64 @@ class SleepControl(unittest.TestCase):
         self.assertEqual(self.engine.wakes, 0)
         with mock.patch("serve.service_load.vram.free_mib", return_value=40000):
             self.assertEqual(self.post("/wake")[0], 200)
+
+    def second_loaded_model(self):
+        other = Service(ControlledEngine(self.svc.tok), self.svc.tok, self.svc.template, model_name="B")
+        self.enterContext(mock.patch.object(other, "_sleep_fits", return_value=None))
+        other.gpu_index = 1
+        self.router.max_loaded = 2
+        self.router.services.append(other)
+        self.router.engines.append(other)
+        self.router.active[other] = None
+        return other
+
+    def test_sleep_after_partial_wake_checks_both_models(self):
+        other = self.second_loaded_model()
+        self.assertEqual(self.post("/sleep")[0], 200)
+        with other.fifo:
+            self.assertEqual(self.post("/wake")[0], 409)
+        self.assertFalse(self.engine.asleep)
+        self.assertTrue(other.engine.asleep)
+        self.assertEqual(self.post("/load")[0], 503)
+        self.assertEqual(self.post("/sleep"), (200, {"status": "asleep"}))
+        self.assertTrue(self.engine.asleep)
+        self.assertTrue(other.engine.asleep)
+        self.assertEqual(self.post("/wake")[0], 200)
+        self.assertFalse(self.engine.asleep)
+        self.assertFalse(other.engine.asleep)
+
+    def test_wake_retry_keeps_both_models_held_and_skips_an_idle_replica(self):
+        other = self.second_loaded_model()
+        idle = Service(ControlledEngine(self.svc.tok), self.svc.tok, self.svc.template, model_name=self.svc.model)
+        idle.engine.up, idle.gpu_index = False, 2
+        self.router.engines.append(idle)
+        self.router.pools[self.svc] = (self.svc, idle)
+        self.router.primary.update({self.svc: self.svc, idle: self.svc})
+        self.assertEqual(self.post("/sleep")[0], 200)
+        with mock.patch.object(other, "ensure_loaded", side_effect=GpuBusy("in use")):
+            self.assertEqual(self.post("/wake")[0], 503)
+        self.assertFalse(self.engine.asleep)
+        self.assertTrue(self.svc.external_sleep)
+        self.assertTrue(other.external_sleep)
+        self.assertFalse(idle.external_sleep)
+        self.assertEqual(self.post("/wake")[0], 200)
+        self.assertEqual((self.engine.wakes, other.engine.wakes), (1, 1))
+        self.assertEqual(idle.engine.starts, 0)
+        self.assertFalse(idle.loaded())
+        self.assertIsNone(self.router.external_sleep)
+
+    def test_busy_sleep_preserves_only_an_existing_hold(self):
+        other = self.second_loaded_model()
+        with other.fifo:
+            self.assertEqual(self.post("/sleep")[0], 409)
+        self.assertIsNone(self.router.external_sleep)
+        self.assertFalse(self.svc.external_sleep)
+        self.assertEqual(self.post("/sleep")[0], 200)
+        with other.fifo:
+            self.assertEqual(self.post("/sleep")[0], 409)
+        self.assertEqual(self.post("/load")[0], 503)
+        self.assertEqual(self.post("/wake")[0], 200)
+        self.assertIsNone(self.router.external_sleep)
 
     def test_failed_sleep_does_not_report_release(self):
         with mock.patch.object(self.engine, "sleep", side_effect=EngineDied("checkpoint failed")):

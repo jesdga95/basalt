@@ -25,6 +25,94 @@ def _truncate(value: str) -> tuple[str, bool]:
     return value[:CHARS], len(value) > CHARS
 
 
+def _clip_for_dump(obj, budget: list[int], seen: set[int]):
+    """Copy only the prefix needed for `budget[0]` JSON chars, capping oversized strings before encoding. The copy shares
+    no container with `obj`, which may be changed or dropped afterwards.
+
+    Every Unicode codepoint encodes to at least one JSON character with `ensure_ascii=False` (plus two quotes),
+    and each container opening/closing brace or non-container scalar emits at least one character. Subtracting
+    only those lower bounds keeps the encoded prefix identical to the full dump up to the truncation limit.
+    """
+    if budget[0] <= 0:
+        return None
+    kind = type(obj)
+    if kind is str:
+        need = len(obj) + 2
+        if need > budget[0]:
+            cut = obj[:budget[0]]
+            budget[0] = 0
+            return cut
+        budget[0] -= need
+        return obj
+    if kind is dict:
+        oid = id(obj)
+        if oid in seen:
+            raise ValueError("Circular reference detected")
+        seen.add(oid)
+        budget[0] -= 1
+        try:
+            out = {}
+            for k, v in obj.items():
+                if budget[0] <= 0:
+                    break
+                if type(k) is str:
+                    need = len(k) + 2
+                    if need > budget[0]:
+                        n = budget[0]
+                        nk = k[:n]
+                        while nk in out:
+                            n += 1
+                            nk = k[:n]
+                        out[nk] = None
+                        budget[0] = 0
+                        return out
+                    budget[0] -= need
+                    nk = k
+                else:
+                    budget[0] -= 1
+                    nk = k
+                out[nk] = _clip_for_dump(v, budget, seen)
+            budget[0] -= 1
+            return out
+        finally:
+            seen.remove(oid)
+    if kind is list or kind is tuple:
+        oid = id(obj)
+        if oid in seen:
+            raise ValueError("Circular reference detected")
+        seen.add(oid)
+        budget[0] -= 1
+        try:
+            out = []
+            for item in obj:
+                if budget[0] <= 0:
+                    break
+                out.append(_clip_for_dump(item, budget, seen))
+            budget[0] -= 1
+            return out
+        finally:
+            seen.remove(oid)
+    budget[0] -= 1
+    return obj
+
+
+def _dump_bounded(obj, limit: int | None = None, *, indent: int | None = 2) -> tuple[str, bool]:
+    """Serialize `obj` to JSON, stopping once `limit + 1` characters are collected."""
+    if limit is None:
+        limit = CHARS
+    cap = limit + 1
+    view = _clip_for_dump(obj, [cap], set())
+    chunks: list[str] = []
+    size = 0
+    for chunk in json.JSONEncoder(ensure_ascii=False, indent=indent).iterencode(view):
+        chunks.append(chunk)
+        size += len(chunk)
+        if size >= cap:
+            break
+    raw = "".join(chunks)
+    return raw[:limit], len(raw) > limit
+
+
 _SUMMARY_SKIP = frozenset(("input", "output", "reasoning", "response", "tools", "tool_calls"))
 
 
@@ -132,17 +220,18 @@ class Monitor:
 
     # ------------------------------------------------------------------ lifecycle
     def begin(self, path: str, req: dict):
+        # the caller waits here: the request's text is written once it is answered (finish), or for a reader before that
+        text = cut = view = None
         try:
-            raw = json.dumps(req, ensure_ascii=False, indent=2)
-        except (TypeError, ValueError):
-            raw = repr(req)
-        text, cut = _truncate(raw)
+            view = _clip_for_dump(req, [CHARS + 1], set())
+        except ValueError:
+            text, cut = _truncate(repr(req))
         fmt = req.get("response_format")
         record = {"id": uuid.uuid4().hex[:12], "path": path, "model": req.get("model") or self.svc.model,
                   "started_at": time.time(), "finished_at": None, "state": "queued",
                   "stream": bool(req.get("stream")),
                   "response_format": fmt.get("type") if isinstance(fmt, dict) else None,
-                  "input": text, "input_truncated": cut,
+                  "input": text, "input_truncated": cut, "_view": view,
                   "output": "", "output_truncated": False,
                   "reasoning": "", "reasoning_truncated": False,
                   "response": "", "response_truncated": False,
@@ -219,6 +308,7 @@ class Monitor:
         record = getattr(self.trace, "record", None)
         if record is None:
             return
+        self._write_input(record)
         with self.lock:
             record.pop("_pending_tool", None)
             self._flush(record, final=True)
@@ -350,16 +440,18 @@ class Monitor:
                 record["first_token_s"] = round(time.perf_counter() - record["_clock"], 3)
                 record["state"] = "generating"
 
-    def json(self, code: int, obj) -> None:
+    def json(self, code: int, obj, encoded: str | None = None) -> None:
         """The handler's JSON reply for the request in flight, if any: raw body, status, usage and errors."""
         record = getattr(self.trace, "record", None)
         if record is None:
             return
-        try:
-            raw = json.dumps(obj, ensure_ascii=False)
-        except (TypeError, ValueError):
-            raw = repr(obj)
-        body, cut = _truncate(raw)
+        if encoded is not None:
+            body, cut = _truncate(encoded)
+        else:
+            try:
+                body, cut = _dump_bounded(obj, indent=None)
+            except (TypeError, ValueError):
+                body, cut = _truncate(repr(obj))
         error = None
         if code >= 400 and isinstance(obj, dict):
             detail = obj.get("error")
@@ -409,7 +501,19 @@ class Monitor:
         return out
 
     @staticmethod
+    def _write_input(record: dict) -> None:
+        view = record["_view"]
+        if view is not None:
+            try:
+                text = _dump_bounded(view, indent=2)
+            except (TypeError, ValueError):
+                text = _truncate(repr(view))
+            record["input"], record["input_truncated"] = text
+            record["_view"] = None                      # last: another thread writes the same text or finds it there
+
+    @staticmethod
     def _detail(record: dict) -> dict:
+        Monitor._write_input(record)
         out = {key: value for key, value in record.items() if not key.startswith("_")}
         read = record.get("_pending_tool")
         if read and record["finished_at"] is None and not record["error"]:

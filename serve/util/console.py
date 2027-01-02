@@ -66,6 +66,21 @@ def color_on(stream=None) -> bool:
         return False
 
 
+def turn_on_ansi(stream) -> None:
+    """Turn on the ANSI mode of a Windows console, which prints escape codes as text until then."""
+    if os.name != "nt":
+        return
+    import ctypes
+    import msvcrt
+    try:
+        handle = ctypes.c_void_p(msvcrt.get_osfhandle(stream.fileno()))
+    except (AttributeError, OSError, ValueError):        # no file behind the stream
+        return
+    k32, mode = ctypes.WinDLL("kernel32"), ctypes.c_ulong()
+    if k32.GetConsoleMode(handle, ctypes.byref(mode)):
+        k32.SetConsoleMode(handle, mode.value | 4)       # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+
+
 def _wrap(text: str, role: str, colors: dict[str, str]) -> str:
     return colors[role] + text + RESET if text else ""
 

@@ -6,9 +6,11 @@
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_stream_shared.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/native_qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
@@ -64,9 +66,9 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     // the per-token GEMVs / norms / RoPEs / copies of this layer as one launch over the window's rows each
     // - row-wise identical arithmetic
     const bool qb = n > 1 && !st.kv_q4;
-    // the K norm + RoPE, the INT8 (or a resident FP16 batch window's) appends, the tail snapshot and the
+    // the K norm + RoPE, the INT8 (or FP16 batch window's) appends, the tail snapshot and the
     // indexer appends of the group's rows in one launch, the same bits
-    const bool fp16_batch = v_.batch_rec_ && !st.kv_int8 && !st.kv_k8v5 && st.kv_mode == 0;
+    const bool fp16_batch = v_.batch_rec_ && !st.kv_int8 && !st.kv_k8v5 && !st.kv_q4 && !st.kv_hybrid && st.kv_mode <= 1;
     const bool k8v5_batch = v_.batch_rec_ && st.kv_k8v5;
     const bool unrotated = (st.kv_int8 || fp16_batch) && !st.kv_rot && !st.kv_hybrid && !st.kv_q4;
     const bool fused_pre = (unrotated || k8v5_batch || solo_fp16(st)) && qsa_dec_fused_supported(s);
@@ -349,10 +351,24 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, cs);
         }
         stamp(l, 11);
-        // KV streaming: each streamed slot's selections resident in its own pool (device-side, in the graph)
+        // KV streaming: resolve active segments into either the shared cross-slot VRAM pool or per-slot pools
         {
             PdlScope pr(pdl, qsaf_wide);   // after the top-k, or (wide) after the join of the selection's branch
-            if (v_.batch_stream_) kv_stream_resolve_seg(seg_tab, v_.sel_, v_.step_, v_.cap_, s, cs);
+            if (v_.batch_stream_) {
+                if (v_.batch_shared_) {
+                    if (v_.batch_disk_ && st.kv_disk != nullptr) {
+                        const int local_qi = (int) (qi - v_.ss_->qsa_ord0);
+                        kv_stream_resolve_shared_disk_seg(v_.shared_maps_[(size_t) qi], seg_tab,
+                                                          st.kv_disk->dev_for_batch(local_qi), local_qi,
+                                                          v_.sel_, v_.step_, v_.cap_, s, cs);
+                    } else {
+                        kv_stream_resolve_shared_seg(v_.shared_maps_[(size_t) qi], seg_tab,
+                                                     v_.sel_, v_.step_, v_.cap_, s, cs);
+                    }
+                } else {
+                    kv_stream_resolve_seg(seg_tab, v_.sel_, v_.step_, v_.cap_, s, cs);
+                }
+            }
         }
         stamp(l, 12);
         if (st.kv_k8v5) {
@@ -388,7 +404,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     // staged chunks and the gate in the merge, the same bits. An NVFP4 cache has rotated keys: the
     // merge turns each head's output back by the same Hadamard before gating, so it takes these pools too.
     gated_merge = !st.kv_hybrid && qsa_dec_attn_supported(pools, s);
-    if (v_.fork_offsets(n) && !(gated_merge && st.kv_int8)) v_.fork_ready_[n] = false;
+    const bool fork_kv_ok = st.kv_int8 || (st.kv_q4 && st.kv_fp4 && st.kv_rot);
+    if (v_.fork_offsets(n) && !(gated_merge && fork_kv_ok)) v_.fork_ready_[n] = false;
     chunk_attn = gated_merge || (fused_q4 && qsa_dec_attn_supported(pools, s));
     attn_q8 = gated_merge;
     PdlScope pa(pdl);   // the chunks after the top-k, the merge after them

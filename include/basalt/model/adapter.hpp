@@ -214,6 +214,7 @@ struct PrefillCallbacks {
     std::function<void(int)> progress;   ///< called at the end of each chunk
     std::function<void(int)> live;       ///< an estimate from a driver thread inside a chunk
     std::function<bool()> stop;          ///< true ends the read at a chunk's end
+    int total_tokens = 0;                ///< what the whole prompt still has to read, this part included: sizes the workspaces
 };
 
 struct PrefillRequest : PrefillCallbacks {
@@ -223,7 +224,6 @@ struct PrefillRequest : PrefillCallbacks {
     /// Positions between these tokens and the read's stop, -1 unknown. A model may leave rows further back short of its last
     /// layers, which limits where the state can be saved and where the read can go on (ModelSession::can_resume).
     int64_t rows_after = -1;
-    int total_tokens = 0;                ///< what the whole prompt still has to read, this part included: sizes the workspaces
     bool more = false;                   ///< another part follows: the workspaces stay until end_prompt()
     PrefillYield* yield = nullptr;       ///< optional cooperative return, only when prefill_yieldable() is true
     int chunk_rows = 0;                  ///< the original chunk partition of a cooperatively resumed part
@@ -266,12 +266,18 @@ public:
     /// The fewest rows of such a chunk that read beside the windows; a shorter chunk is read on the serving thread between
     /// rounds (a model that reads it as decode windows on the windows' scratch).
     virtual int prefill_beside_rows() const { return 1; }
-    /// The position the next chunks read from (what the slot holds past it is replaced) and whether the request brings
-    /// pictures: told before the read is planned.
-    virtual void prefill_from(int64_t pos, bool pictures) { (void) pos; (void) pictures; }
+    /// The span [pos, end) of the next read and whether the request brings pictures. Positions past pos are replaced.
+    /// The model can choose its grid before the first chunk, including how many rows the last chunk would hold.
+    virtual void prefill_from(int64_t pos, int64_t end, bool pictures) { (void) pos; (void) end; (void) pictures; }
     /// Whether a chunk read beside the windows is paced by the step budget (model/beside.hpp). false: the rounds run as
     /// soon as they are ready and the chunk is never held, the card's stream priorities sharing it between them.
     virtual bool prefill_beside_paced() const { return true; }
+    /// Called on the serving thread before a chunk at `pos` reads beside the windows: a model that must finish its
+    /// previous decode window on shared window scratch before the worker starts runs that step here.
+    virtual Result beside_begin(int64_t pos) {
+        (void) pos;
+        return {};
+    }
     /// Called on the serving thread at every turn of a beside read's loop, between rounds: a model whose chunk posts work
     /// that must not run beside a window (state the windows also use) runs it here.
     virtual void beside_service() {}
@@ -287,6 +293,8 @@ public:
     /// The spacing of the checkpoints inside a long prompt part, at multiples of it; the read is cut there, so a model that
     /// streams its weights per chunk returns 0: none.
     virtual int64_t prompt_checkpoint_rows() const { return 0; }
+    /// Latest safe stop at or before a text turn when its checkpoint cannot be saved behind the read.
+    virtual int64_t text_turn_cut(int64_t pos) const { return pos; }
     /// An optional checkpoint before changed media that does not alter this model's native prompt partition. `from` is
     /// the exact read-span start after existing server stops; `before` is the first media row. None by default.
     virtual std::optional<int64_t> fixed_prompt_prefix_cut(int64_t from, int64_t before) const {
@@ -461,6 +469,8 @@ public:
     virtual int64_t prompt_fold_read_limit() const { return INT64_MAX; }
     /// With prompt folding on: true when a slot's forced prompt rows ask for no head (their picks are never used).
     virtual bool prompt_fold_headless() const { return false; }
+    /// With prompt folding on: whether positions [at, at + rows) may fold into decode windows without changing arithmetic.
+    virtual bool prompt_fold_at(int64_t at, int64_t rows) const { (void) at; (void) rows; return true; }
     /// Rows the first decode window of a request may hold when it reads a prompt's tail (the rows past a turn checkpoint).
     /// A session returning more than 1 reads `history` and draws by window row, also when only next_token is asked.
     virtual int first_window_rows() const { return 1; }
@@ -499,6 +509,10 @@ public:
     /// session that makes its drafts in turn may stop before the first draft `need` rules out (when set): no window
     /// would verify it, so only its time is at stake.
     virtual Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need);
+    /// Whether the drafts returned by the last draft_end() were drawn from a proposal distribution
+    /// (so verification may keep row 0 by the p/q check instead of drawing directly from the target).
+    /// std::nullopt means unknown; callers keep the conservative lookup guard when sampling.
+    virtual std::optional<bool> last_drafts_drawn() const { return std::nullopt; }
     /// Rows row0..row0+n of the last decoded window: picks[t]'s log probability and the row's `top` likeliest tokens,
     /// kernels::kLogprobStride floats a row to the host `out` (basalt/kernels/logprobs.hpp).
     virtual Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out);
@@ -568,6 +582,8 @@ public:
     virtual int64_t disk_min_tokens() const { return 8192; }
     /// Positions per pooled indexer row in the conversation disk store (1 when the model has no pooled rows).
     virtual int64_t disk_row_cells() const { return 1; }
+    /// Cells below `positions` whose bytes in cells_source() no later forward pass changes (all of them unless a layer rings).
+    virtual int64_t disk_immutable_cells(int64_t positions) const { return positions; }
     /// The routed experts of decode so far: `lookups` the main card or the CPU served, `hits` the main card's share of
     /// those, `offloaded` what a bus copy or another card served, `files` those of `lookups`
     /// read from the file, `peer` the part of `offloaded` a second card held (the rest crossed a bus).
@@ -636,6 +652,8 @@ public:
     /// An encoded picture: `n_rows` embedding rows of the model's width (the encoder's whole block), and its grid of
     /// merged tokens when the model places rows by it (else {0, 0}). Rows with no vision support leave the default.
     virtual Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, ImageGrid& grid);
+    /// The rows encode_image gives a w x h picture; 0: not known. A model that gives way between pictures (encode_turns) has it.
+    virtual int image_tokens(int w, int h) const { (void) w; (void) h; return 0; }
     /// Two independent pictures from one request. Implementations may encode them concurrently, but must leave `first`
     /// and `second` in request order. NotImplemented means neither picture was started and the caller may encode serially.
     virtual Result encode_image_pair(const uint8_t* first_data, size_t first_bytes, const uint8_t* second_data,
@@ -643,7 +661,7 @@ public:
     /// Whether shared serving should read the next image before completing this one, to offer both to encode_image_pair.
     virtual bool pairs_images() const { return false; }
     /// Several pictures of one request, in order: `done(i, image)` takes each one as encode_image gives it, before a later
-    /// one can fail (false: stop). Only called when batches_images() is true.
+    /// one can fail (false: stop, once those encoded together are given). Only called when batches_images() is true.
     virtual Result encode_images(const std::vector<std::vector<uint8_t>>& files,
                                  const std::function<bool(size_t, ImageEncoding&&)>& done) {
         (void) files; (void) done;
@@ -658,16 +676,26 @@ public:
     virtual bool reads_patches() const { return false; }
     /// For a model that reads video through its own processor instead (reads_video): the video file at `path` sampled
     /// at `fps` frames a second (0: the rate the model's processor names), at most `max_frames`, encoded a two-frame group at a time: `group(rows, n)` takes each
-    /// group's `n` rows (false: stop, with the writer's error); `groups`, `grid` and `times` (each group's time in
-    /// seconds, as the model's prompt writes it) describe what was given.
-    virtual Result encode_video(const std::string& path, double fps, int max_frames,
-                                const std::function<bool(const std::vector<float>& rows, int n)>& group, int& groups,
+    /// group's `n` rows and says how to go on; `groups`, `grid` and `times` (each group's time in seconds, as the model's
+    /// prompt writes it) describe the whole video. After Pause the next call of the same file goes on from group `from`, so the
+    /// model keeps the frames; after Stop (the writer's error) it does not. `group({}, 0)` asks while the file is read.
+    enum class VideoNext { Go, Pause, Stop };
+    virtual Result encode_video(const std::string& path, double fps, int max_frames, int from,
+                                const std::function<VideoNext(const std::vector<float>& rows, int n)>& group, int& groups,
                                 ImageGrid& grid, std::vector<double>& times);
     virtual bool reads_video() const { return false; }
     /// The sessions' positions to keep while encoding pictures, indexed by slot. The encoder may borrow spare KV
     /// backing; active sessions also keep room for their next window.
     struct ImageKvHold { int64_t positions = 0; bool active = false; };
     virtual void images_begin(const std::vector<ImageKvHold>& holds) { (void) holds; }
+    /// When other sessions' decode windows may run while a request's pictures are encoded. None: once all are encoded, and no
+    /// request passes the encode. BetweenImages: the encoder gives its room back (images_done) before each picture, or each
+    /// group of them (batches_images). InsideImage: the model calls set_encode_turn's `turn` during an encode.
+    enum class EncodeTurns { None, BetweenImages, InsideImage };
+    virtual EncodeTurns encode_turns() const { return EncodeTurns::None; }
+    /// For InsideImage: `turn` runs those windows. The model calls it with the encoder's own work done, and ends the encode when
+    /// it returns false. Empty: no more turns.
+    virtual void set_encode_turn(std::function<bool()> turn) { (void) turn; }
     /// A request's pictures are encoded: the encoder gives its memory back.
     virtual void images_done() {}
     /// Feeds `n_rows` embedding rows (from encode_image) at positions pos.. instead of token embeddings; `grid` as

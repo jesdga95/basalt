@@ -448,6 +448,17 @@ int main() {
                 sum &= close_to(product(f, places.list[(size_t) f.place], e), w);
             }
         check(sum, "their sum at every place, each by its scale");
+        ad::Adapter cancelled;
+        bool zero = ad::read(joined({files(g), files(pdir.string(), -1.0f)}), places, 1 << 20, cancelled, err) &&
+                    cancelled.at.size() == 6;
+        for (const ad::Factors& f : cancelled.at) {
+            const auto& place = places.list[(size_t) f.place];
+            for (int e = 0; e < std::max(place.experts, 1); ++e) {
+                const Mat delta = product(f, place, e);
+                zero &= !delta.empty() && close_to(delta, Mat(delta.size(), 0.0));
+            }
+        }
+        check(zero, "equal GGUF and PEFT updates with opposite scales cancel at every place");
         check(ad::read(files(g, 1.0f, 2, 2), places, 1 << 20, range, err) && range.at.size() == 1 && range.at[0].place == kDown, "layers 2-2 keeps layer 2");
 
         Mat d = random(1, H);
@@ -469,6 +480,10 @@ int main() {
         check(ad::read(joined({files(v, 0.5f, -1, -1, "add"), files(v, 1.0f, -1, -1, "project"), files(g)}), places, 1 << 20, add, err) && add.at.size() == 7, "vectors and a LoRA together");
         write(dir() / "hint.gguf", gguf({{"direction.2", {H}, d}}, {{"general.architecture", "controlvector"}, {"controlvector.mode_hint", "project"}}));
         check(ad::read(files((dir() / "hint.gguf").string()), places, 1 << 20, p, err) && p.at[0].rank == 1, "a vector that states its mode");
+        write(dir() / "toy.gguf", gguf({{"direction.2", {H}, d}}, {{"general.architecture", "controlvector"}, {"controlvector.model_hint", "toy"}}));
+        check(ad::read(files((dir() / "toy.gguf").string(), 1.0f, -1, -1, "add"), places, 1 << 20, p, err), "a vector that names this model");
+        write(dir() / "other.gguf", gguf({{"direction.2", {H}, d}}, {{"general.architecture", "controlvector"}, {"controlvector.model_hint", "other"}}));
+        refused("a vector that names another model", files((dir() / "other.gguf").string(), 1.0f, -1, -1, "add"), "made for another model (other)");
         write(dir() / "pad.gguf", gguf({{"direction.2", {H, 1, 1, 1}, d}}, {{"general.architecture", "controlvector"}}));
         ok = ad::read(files((dir() / "pad.gguf").string(), 0.5f, -1, -1, "add"), places, 1 << 20, add, err) && add.at.size() == 1 && add.at[0].bias.size() == H;
         for (size_t j = 0; ok && j < H; ++j) ok = add.at[0].bias[j] == (float) (0.5 * d[j]);
@@ -499,6 +514,31 @@ int main() {
         refused("directions that lean on each other", files((dir() / "skew.gguf").string(), 0.1f, -1, -1, "project"), "not at right angles");
         write(dir() / "cube.gguf", gguf({{"direction.2", {H, 2, 2}, random(4, H)}}, {{"general.architecture", "controlvector"}}));
         refused("a direction of three dims", files((dir() / "cube.gguf").string(), 0.1f, -1, -1, "project"), "3 dims, a direction has 1 or 2");
+
+        // coexisting narrow (H) and joint (4*H) residual places on the same layer
+        ad::Places joint_places = places;
+        const int kJointResidual = (int) joint_places.list.size();
+        joint_places.list.push_back({ad::Place::Kind::Residual, 2, 4 * H, 4 * H, 0, {}, {}});
+        Mat j0(4 * H, 0.0), j1(4 * H, 0.0);
+        j0[0] = 1.0;
+        j1[4 * H - 1] = 1.0;
+        Mat jboth = j0;
+        jboth.insert(jboth.end(), j1.begin(), j1.end());
+        const std::string jpath = (dir() / "joint.gguf").string();
+        write(jpath, gguf({{"direction.2", {4 * H, 2}, jboth}}, {{"general.architecture", "controlvector"}, {"controlvector.mode_hint", "project"}}));
+        ad::Adapter nar, jnt, both;
+        check(ad::read(files(v, 0.5f, -1, -1, "add"), joint_places, 1 << 20, nar, err) && nar.at.size() == 1 && nar.at[0].place == kResidual,
+              "coexisting residual places: narrow vector targets narrow place");
+        check(ad::read(files(jpath), joint_places, 1 << 20, jnt, err) && jnt.at.size() == 1 && jnt.at[0].place == kJointResidual && jnt.at[0].rank == 2,
+              "coexisting residual places: joint vector targets joint place");
+        check(ad::read(joined({files(v, 0.5f, -1, -1, "add"), files(jpath)}), joint_places, 1 << 20, both, err) && both.at.size() == 2 &&
+                  both.at[0].place == kResidual && both.at[1].place == kJointResidual,
+              "coexisting residual places: narrow and joint vectors coexist in one adapter");
+        const std::string badw = (dir() / "badw.gguf").string();
+        write(badw, gguf({{"direction.2", {2 * H}, Mat(2 * H, 1.0)}}, {{"general.architecture", "controlvector"}}));
+        check(!ad::read(files(badw, 1.0f, -1, -1, "add"), joint_places, 1 << 20, jnt, err) &&
+                  err.find("made for another model") != std::string::npos,
+              "coexisting residual places: mismatched width still refused");
     }
 
     // ---- 3. refusals

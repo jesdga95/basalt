@@ -1,5 +1,5 @@
 // src/models/museglimmer/drafter_load.cpp - the drafter's weights to the main card (drafter.hpp): its NVFP4 projections as
-// the release stores them (or opt-in STQ_PAIR1 projections packed into one slab), the convolutions' kernel projections and
+// the release stores them and any STQ_PAIR1 projections in one slab, the convolutions' kernel projections and
 // selector hidden projection BF16 or STQ_PAIR1, the selector codebooks BF16 as stored, and the norms' and base kernels'
 // BF16 values as fp32 (exact).
 #include "models/museglimmer/drafter.hpp"
@@ -61,6 +61,28 @@ const uint16_t* MuseGlimmerModel::bf16_as_stored(const std::string& name, int64_
     return static_cast<const uint16_t*>(p);
 }
 
+const uint16_t* MuseGlimmerModel::bf16_as_stored_pinned(const std::string& name, int64_t rows, int64_t cols, std::string& err) {
+    const TensorRef* t = pack_.find(name);
+    if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) rows * cols * 2 || t->shape.size() != 2 || (int64_t) t->shape[0] != cols ||
+        (int64_t) t->shape[1] != rows) {
+        err = name + (t ? " is not BF16 [" + std::to_string(rows) + "][" + std::to_string(cols) + "]" : " is missing");
+        return nullptr;
+    }
+    void* dp = nullptr;
+    void* hp = host_mapped_buf(t->bytes, dp);
+    if (!hp) return nullptr;
+    if (!platform::pread_all(fd_, hp, t->bytes, t->offset)) {
+        host_bufs_.pop_back();
+        cudaFreeHost(hp);
+        err = "cannot read " + name;
+        return nullptr;
+    }
+    host_selector_bytes_ += t->bytes;
+    basalt::log::info("basalt museglimmer", "%s: %.1f MiB mapped in pinned host RAM",
+                      name.c_str(), (double) t->bytes / (double) (1ull << 20));
+    return static_cast<const uint16_t*>(dp);
+}
+
 bool MuseGlimmerModel::stq_tensor_into_dev(const std::string& tensor_name, int64_t rows, int64_t K, core::LoadPlan& reads,
                                            int file, void* dev_dst, uint64_t dst_cap, StqMat& stq, std::string& err) {
     const TensorRef* t = pack_.find(tensor_name);
@@ -111,7 +133,7 @@ bool MuseGlimmerModel::bf16_or_stq(const std::string& name, int64_t rows, int64_
     return bf16 != nullptr;
 }
 
-bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string& err) {
+bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string& err, bool map_selectors_host) {
     const Geometry& g = pack_.geo;
     const DraftGeometry& d = g.draft;
     auto w = std::make_unique<DraftWeights>();
@@ -123,7 +145,7 @@ bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string
     if (has_slab) {
         slab_base = static_cast<uint8_t*>(device_buf(slab.slab_bytes));
         if (!slab_base) {
-            err = "out of device memory loading drafter STQ slab";
+            err = "out of device memory loading drafter slab";
             return false;
         }
     }
@@ -131,27 +153,31 @@ bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string
         const std::string tname = name + ".weight";
         const TensorRef* t = pack_.find(tname);
         int rate_n = 0;
-        if (t && stq_pair_type(t->type, rate_n)) {
-            w->has_stq = true;
-            if (has_slab) {
-                auto it = slab.offsets.find(tname);
-                if (it != slab.offsets.end() && it->second <= slab.slab_bytes)
-                    return stq_tensor_into_dev(tname, rows, K, reads, file, slab_base + it->second,
-                                               slab.slab_bytes - it->second, stq, err);
-            }
-            return proj_mat(name, rows, K, reads, file, nv, stq, err);
-        }
-        w->has_nvfp4 = true;
-        return mat(name, rows, K, reads, file, nv, err);
+        if (t && stq_pair_type(t->type, rate_n)) w->has_stq = true;
+        else w->has_nvfp4 = true;
+        const auto it = slab.offsets.find(tname);
+        if (has_slab && it != slab.offsets.end())
+            return proj_mat_into_dev(name, rows, K, reads, file, slab_base + it->second, slab.slab_bytes - it->second,
+                                     nv, stq, err);
+        return proj_mat(name, rows, K, reads, file, nv, stq, err);
     };
     const int64_t E = g.n_embd, qd = (int64_t) d.n_head * d.hd, kd = (int64_t) d.n_kv * d.hd, dyn = 4 * E / d.conv_group;
+    const auto load_selector = [&](const std::string& name, int64_t rows, int64_t cols) -> const uint16_t* {
+        if (map_selectors_host) {
+            std::string pin_err;
+            if (const uint16_t* p = bf16_as_stored_pinned(name, rows, cols, pin_err)) return p;
+            basalt::log::warn("basalt museglimmer", "could not map %s in pinned host RAM (%s); keeping it on device",
+                              name.c_str(), pin_err.empty() ? "cudaHostAlloc failed" : pin_err.c_str());
+        }
+        return bf16_as_stored(name, rows, cols, reads, file, err);
+    };
     for (int j = 0; j < kTaps; ++j)
         if (!load_proj("dflash.fc." + std::to_string(j), E, E, w->fc[j], w->stq_fc[j])) return false;
     if (!(w->hidden_norm = f32_of_bf16("dflash.hidden_norm.weight", E, err)) || !(w->norm = f32_of_bf16("dflash.norm.weight", E, err)) ||
         !bf16_or_stq("dflash.selector.hidden.weight", d.rank, E, reads, file, slab_base, has_slab ? &slab : nullptr,
                      w->sel_h, w->stq_sel_h, err) ||
-        !(w->pred = bf16_as_stored("dflash.selector.pred", g.n_vocab, d.rank, reads, file, err)) ||
-        !(w->succ = bf16_as_stored("dflash.selector.succ", g.n_vocab, d.rank, reads, file, err)))
+        !(w->pred = load_selector("dflash.selector.pred", g.n_vocab, d.rank)) ||
+        !(w->succ = load_selector("dflash.selector.succ", g.n_vocab, d.rank)))
         return false;
     if (w->stq_sel_h.blob) w->has_stq = true;
     w->layers.assign((size_t) d.layers, DraftLayer{});

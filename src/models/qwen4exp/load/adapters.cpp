@@ -4,7 +4,6 @@
 
 #include "../cli/kv_batch.hpp"
 #include "basalt/core/cuda_cc.hpp"
-#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/adapters.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
@@ -15,7 +14,7 @@ int read_adapters(const Options& o, bool split_same, bool tensor, bool multi_gpu
     if (o.adapters.empty()) return 0;
     // requests of several adapters run side by side in batch windows
     const char* off = tensor ? "--gpu-mode tensor does not take adapters"
-                      : !cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident) ? "this --kv has no batch windows (fp16 in VRAM, int8, k8v5 and nvfp4 have)"
+                      : !cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident) ? "this --kv has no batch windows (fp16, int8, k8v5 and nvfp4 have)"
                                                                             : cli::batch_slots_off_reason(o.serve, o.batch, split_same, multi_gpu, o.kv, (int) o.kv_resident);
     if (off != nullptr) {
         basalt::log::error("basalt generate", "--adapter: %s", off);
@@ -29,9 +28,8 @@ int read_adapters(const Options& o, bool split_same, bool tensor, bool multi_gpu
     if (bank.experts()) {
         const auto& lay = kernels::cpu::expert_layout();
         const char* why = o.peer_devices.size() > 1 ? "factors for routed experts run on at most two cards in peer mode" : nullptr;
-        for (const auto& f : lay.fmt)
-            if (!lay.native || kernels::cpu::exl3_supported(f.gu_type) || kernels::cpu::stq_pair_supported(f.gu_type))
-                why = "this file's experts are in a format that takes no factors for routed experts";
+        if (!lay.native)
+            why = "this file's experts are in a format that takes no factors for routed experts";
         for (const int d : o.peer_devices) {   // the kernels are this build's architecture's only
             int major = 0, minor = 0;
             if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||

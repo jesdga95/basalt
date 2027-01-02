@@ -3,6 +3,8 @@
 // conversation_checkpoint_bytes): each equals what the allocator it stands for lays out (host only, no pack file).
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/ram_load.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/models/qwen4exp/options.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
@@ -153,6 +155,90 @@ int main() {
     la.serve = true;
     la.slot0_is_solo = true;
     la.prompt_reads = true;
+    {
+        core::NativeHead::Form head;
+        head.i8 = true;
+        auto solo = la;
+        solo.head = &head;
+        solo.solo = true;
+        const auto saved = [&](int rows, int64_t cells) {
+            solo.max_cells = cells;
+            return core::Verifier::arena_bytes(g, &head, la.n_vocab, la.k, cells, rows) -
+                   generate::late_bytes(solo, rows, 0, false).windows;
+        };
+        // A3B: 34 chunks per head, each with a vector, maximum and sum, plus the row pad.
+        constexpr uint64_t scratch = (34 * 16 * (256 + 2) + 64) * sizeof(float);
+        for (int rows : {8, 12, 16, 24, 32})
+            check(saved(rows, 66661) == rows * scratch, "solo int8 logits cover scores and attention");
+        const uint64_t scores = (8 * (524288 / 4 + 2) * sizeof(float) + 255) & ~255ull;
+        check(saved(8, 524288) == 8 * la.n_vocab * sizeof(float) - scores,
+              "scores and attention stay disjoint when their sum exceeds the logits");
+        check(saved(8, 1048576) == 0, "scores alone can exceed the logits");
+        head.i8 = false;
+        head.vproxy_bytes = 1;
+        check(saved(8, 66661) == 0, "screened Q6_K keeps separate attention scratch");
+    }
+    {
+        kernels::cpu::NativeFmt f;
+        std::string err;
+        check(kernels::cpu::native_fmt(GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, g.n_embd, g.n_ff, f, err), "NVFP4 expert layout");
+        kernels::cpu::ExpertLayout layout;
+        layout.native = true;
+        layout.n_layers = g.n_layers;
+        layout.n_expert = g.n_expert;
+        layout.max_blob = f.bytes;
+        layout.fmt.assign((size_t) g.n_layers, f);
+        Options o;
+        o.serve = true;
+        o.batch = 1;
+        auto solo = la;
+        solo.solo = generate::solo_verify(o);
+        o.kv_resident = 4096;
+        check(!generate::solo_verify(o), "streamed windows keep host storage");
+        o.kv_resident = 0;
+        o.batch = 2;
+        check(!generate::solo_verify(o), "multiple slots keep host storage");
+        o.batch = 1;
+        o.gpus.mode = program::GpuMode::Peer;
+        check(!generate::solo_verify(o), "peer windows keep host storage");
+        const auto bytes = [&](int rows) {
+            return core::Verifier::arena_bytes(g, nullptr, la.n_vocab, la.k, la.max_cells, rows, true);
+        };
+        {
+            kernels::cpu::ExpertLayoutScope scope(layout);
+            for (int rows : {2, 8, 32, 33, 256}) {
+                const uint64_t saved = rows <= 32 ? ((48 * f.bytes + 255) & ~255ull) + rows * la.k * g.n_embd * 4 : 0;
+                check(generate::window_bytes(la, rows) == bytes(rows) + saved && bytes(rows) % 256 == 0 &&
+                          generate::late_bytes(solo, rows, 0, false).windows == bytes(rows),
+                      "only a complete device window drops staging and hit rows");
+            }
+            check(!generate::late_bytes(solo, 0, 0, false).windows, "no arena for zero rows");
+            o.gpus.mode = program::GpuMode::One;
+            o.expert_cache = -1;
+            check(generate::dflash_series(o, g, 8), "automatic single-slot DFlash can take a full series");
+            o.spec_given = true;
+            check(!generate::dflash_series(o, g, 8), "explicit width is respected");
+            o.spec_given = false;
+            o.expert_cache = 6000;
+            check(!generate::dflash_series(o, g, 8), "fixed cache keeps its original arena");
+            o.expert_cache = -1;
+            solo.window_slots = 1;
+            const auto narrow = generate::late_bytes(solo, 8, 0, false);
+            solo.series_bytes = generate::series_bytes(solo, 8);
+            const auto wide = generate::late_bytes(solo, generate::kDflashSeriesRows, 0, false);
+            check(wide.windows > narrow.windows && wide.held() == narrow.held() &&
+                      wide.solo_graphs >= models::qwen4exp::serve::kSoloGraphBytes + core::Verifier::kBatchGraphBytes,
+                  "series preserves the cache budget and leaves room for the new graph");
+            check(!generate::series_bytes(solo, 4), "other draft widths stay narrow");
+            check(core::Verifier::arena_bytes(g, nullptr, la.n_vocab, 9, la.max_cells, 29, true) ==
+                      core::Verifier::arena_bytes(g, nullptr, la.n_vocab, 9, la.max_cells, 29),
+                  "a window over the device plan entry limit keeps host storage");
+        }
+        layout.fmt.back().d_type = GGML_TYPE_Q5_K;
+        kernels::cpu::ExpertLayoutScope mixed(layout);
+        check(generate::window_bytes(la, 8) == bytes(8), "one non-NVFP4 layer keeps the host path");
+        check(!generate::dflash_series(o, g, 8), "mixed layouts keep ordinary windows");
+    }
     la.window_slots = 4;
     la.checkpoint_layers = g.n_layers;
     la.draft_bind = 3ull << 20;
@@ -411,30 +497,39 @@ int main() {
                   "solo elastic ringed MTP keeps its ring in fixed workspace with zero elastic draft bytes");
         }
 
-        // Split streamed FP16 floor order: batching is disabled before choosing kElasticKvBase vs kElasticKvBaseBatch,
-        // matching memory_plan and runtime sessions/layer_plan 1-to-1.
+        // Non-batchable split K/V floor order (K8V4): batching is disabled before choosing kElasticKvBase vs
+        // kElasticKvBaseBatch, matching memory_plan and runtime sessions/layer_plan 1-to-1. Streamed FP16 now has
+        // batch windows, so split streamed FP16 keeps batching and selects kElasticKvBaseBatch.
         {
             Options o;
             o.serve = true;
             o.batch = 2;
-            o.kv = "fp16";
-            o.kv_resident = 24576;
+            o.kv = "k8v4";
+            o.kv_resident = 0;
             Options planner_o = o;
             if (basalt::models::qwen4exp::cli::batch_slots_off_reason(planner_o.serve, planner_o.batch, false, true, planner_o.kv,
                                                                     (int) planner_o.kv_resident) != nullptr)
                 planner_o.batch = 0;
-            check(planner_o.batch == 0, "split streamed fp16 disables batching");
+            check(planner_o.batch == 0, "split k8v4 disables batching");
             const int64_t rt_32k = generate::elastic_kv_floor_cells(o, 32768, true, true);
             const int64_t pl_32k = generate::elastic_kv_floor_cells(planner_o, 32768, true, true);
             check(rt_32k == 0 && pl_32k == 0,
-                  "split streamed fp16 at 32768 selects eager floor (0) in both runtime and planner");
+                  "split k8v4 at 32768 selects eager floor (0) in both runtime and planner");
             const int64_t rt_64k = generate::elastic_kv_floor_cells(o, 65536, true, true);
             const int64_t pl_64k = generate::elastic_kv_floor_cells(planner_o, 65536, true, true);
             check(rt_64k == core::kElasticKvBase && pl_64k == core::kElasticKvBase,
-                  "split streamed fp16 at 65536 selects solo elastic floor (32768) in both runtime and planner");
-            check(generate::elastic_kv_floor_cells(o, 32768, false, true) == core::kElasticKvBaseBatch,
+                  "split k8v4 at 65536 selects solo elastic floor (32768) in both runtime and planner");
+            Options fp16_s = o;
+            fp16_s.kv = "fp16";
+            fp16_s.kv_resident = 24576;
+            check(basalt::models::qwen4exp::cli::batch_slots_off_reason(fp16_s.serve, fp16_s.batch, false, true, fp16_s.kv,
+                                                                        (int) fp16_s.kv_resident) == nullptr,
+                  "split streamed fp16 keeps batching");
+            check(generate::elastic_kv_floor_cells(fp16_s, 32768, true, true) == core::kElasticKvBaseBatch,
+                  "split streamed fp16 keeps batch elastic floor (4096)");
+            check(generate::elastic_kv_floor_cells(fp16_s, 32768, false, true) == core::kElasticKvBaseBatch,
                   "single-GPU streamed fp16 keeps batch elastic floor (4096)");
-            Options split_int8 = o;
+            Options split_int8 = fp16_s;
             split_int8.kv = "int8";
             check(generate::elastic_kv_floor_cells(split_int8, 32768, true, true) ==
                       core::kElasticKvBaseBatch,
