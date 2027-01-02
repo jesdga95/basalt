@@ -1,0 +1,41 @@
+{
+  "submitter": "raydiodroid",
+  "date": "2027-01-02",
+  "commit": "b69669b207",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 280,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 28.4,
+      "sm_mhz": 2872,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 63,
+  "cpu": "Intel Core Ultra 7 270K Plus, 24 cores",
+  "ram_gbps": 78.6,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "ple_io": "direct",
+  "prefill_16k_tps": 19395.2,
+  "prefill_64k_tps": 18977.0,
+  "decode_tps": 751.8,
+  "decode_conv_tps": 462.3,
+  "decode_struct_tps": 1087.1,
+  "decode_prose_tps": 326.6,
+  "accept_conv_pct": 61.2,
+  "accept_struct_pct": 99.3,
+  "accept_prose_pct": 48.4,
+  "draft_len_conv": 3.4,
+  "draft_len_struct": 10.2,
+  "draft_len_prose": 1.9,
+  "ssd_experts": 0,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "Swift-Qwen4-35B-A3B-Heretic NVFP4 + spliced BF16 PLE, dual Optane P4800X RAID0"
+}
