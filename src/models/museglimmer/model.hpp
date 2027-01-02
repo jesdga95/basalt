@@ -188,20 +188,31 @@ uint64_t packed_card_weight_bytes(const Pack& pack, const model::LoadRequest& re
 struct SingleCardPlacement {
     uint64_t gpu_weights = 0;       ///< packed weights placed on the card
     uint64_t host_embedding = 0;    ///< mapped pinned host bytes for token_embd (0 when on card)
+    uint64_t host_draft_selectors = 0; ///< mapped pinned host bytes for dflash.selector.{pred,succ} (0 when on card)
     uint64_t workspace = 0;         ///< shared_bytes(...)
     uint64_t reserve = 0;           ///< VRAM reserve + vision_room(...)
     uint64_t conv = 0;              ///< kSessionOwn + conv_bytes(...)
     bool map_embd_host = false;     ///< true when token_embd is placed in mapped pinned host RAM
+    bool map_draft_selectors_host = false; ///< true when dflash.selector.{pred,succ} are placed in mapped pinned host RAM
 
     /// Move only the table, charging its stored bytes to RAM and releasing its rounded device allocation.
     void try_map_embedding(const TensorRef& table, std::optional<uint64_t> host_pinnable);
+    /// Move both DFlash selector tables to mapped pinned host RAM when still tight after attempting token_embd.
+    void try_map_draft_selectors(const Pack& pack, std::optional<uint64_t> host_pinnable);
 };
+
+// Only fixed device KV lacks a later fallback. Auto can shrink the chunk and host KV can
+// reduce staging, so their initial estimate cannot justify slower mapped selector reads.
+inline bool allow_selector_offload(const model::LoadRequest& req) {
+    return req.draft && !req.kv_host_vmm && !req.kv_host_vmm_auto;
+}
 
 /// Pure single-card embedding placement decision from precomputed byte budgets (no CUDA calls; CPU-testable).
 /// `host_pinnable`: known page-locked host RAM budget in bytes, or nullopt when unknown.
 SingleCardPlacement decide_single_card_placement(const Pack& pack, uint64_t packed_weights, uint64_t workspace,
                                                  uint64_t reserve, uint64_t conv, uint64_t free_vram,
-                                                 bool vram_known, std::optional<uint64_t> host_pinnable);
+                                                 bool vram_known, std::optional<uint64_t> host_pinnable,
+                                                 bool draft = true);
 
 /// The other weights are in place. Would moving just token_embd to host recover a conversation that no longer fits?
 bool embedding_spill_fits(uint64_t table_bytes, uint64_t one_conv, uint64_t free_vram, bool has_scale);
@@ -312,6 +323,7 @@ public:
     const std::vector<uint64_t>& layer_bytes() const { return layer_bytes_; }
     uint64_t weight_bytes() const { return weight_bytes_; }             ///< the card's weight bytes (the load log's figure)
     uint64_t host_embedding_bytes() const { return host_embedding_bytes_; } ///< mapped pinned host bytes for token_embd (0 on card)
+    uint64_t host_selector_bytes() const { return host_selector_bytes_; }
     int verify_rows() const { return cut_.split() ? split_rows_ : museglimmer::verify_rows(pack_, flags_, false); }
     int window_rows() const { return std::max(verify_rows(), museglimmer::window_rows(sessions())); }
     /// [split] Where the layers run (split.hpp): one card unless gpu-mode split.
@@ -351,15 +363,17 @@ private:
                            uint64_t dst_cap, Mat& nv, StqMat& stq, std::string& err);
     float* small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err);
     // drafter_load.cpp
-    bool load_drafter(core::LoadPlan& reads, int file, std::string& err);
+    bool load_drafter(core::LoadPlan& reads, int file, std::string& err, bool map_selectors_host = false);
     float* f32_of_bf16(const std::string& name, int64_t n, std::string& err);
     const uint16_t* bf16_as_stored(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file, std::string& err);
+    const uint16_t* bf16_as_stored_pinned(const std::string& name, int64_t rows, int64_t cols, std::string& err);
     bool stq_tensor_into_dev(const std::string& tensor_name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,
                              void* dev_dst, uint64_t dst_cap, StqMat& stq, std::string& err);
     bool bf16_or_stq(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file,
                      uint8_t* slab_base, const DraftSlab* slab, const uint16_t*& bf16, StqMat& stq, std::string& err);
     void* device_buf(uint64_t bytes);
     void release_dev_from(size_t mark);
+    void* host_mapped_buf(uint64_t bytes, void*& dev_ptr);
     uint64_t pool_room(int card = 0) const;   ///< the device memory card `card`'s pool may take now
     // [split] split.cpp: the hooks (model/split_hooks.hpp), each card's fit at the context and its pool's budget
     model::SplitSpec split_spec(const model::GpuCards& c) const override;
@@ -379,6 +393,7 @@ private:
     std::vector<std::pair<int, void*>> dev_; ///< every device allocation and its device, freed with the model
     std::vector<void*> host_bufs_;           ///< mapped host allocations, freed with the model
     uint64_t host_embedding_bytes_ = 0;
+    uint64_t host_selector_bytes_ = 0;
     int load_dev_ = 0;                       ///< the device mat()/norm()/device_buf() allocate on (the layer's card)
     Mat embd_, head_;
     std::unique_ptr<DraftWeights> draft_;

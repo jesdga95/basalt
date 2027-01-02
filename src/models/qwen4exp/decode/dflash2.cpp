@@ -49,6 +49,7 @@ void Dflash2Drafter::destroy_batch_graphs() {
         if (g.exec != nullptr) cudaGraphExecDestroy(g.exec);
     graph_cache_.batches.clear();
     batch_warmed_ = false;
+    std::fill(last_ring_desc_.begin(), last_ring_desc_.end(), kernels::KvRingPtrs{});
     for (SoloGraph& g : solo_graphs_)
         if (g.exec != nullptr) cudaGraphExecDestroy(g.exec);
     solo_graphs_.clear();
@@ -65,6 +66,7 @@ Dflash2Drafter::~Dflash2Drafter() {
     if (h_ids_) cudaFreeHost(h_ids_);
     if (h_conf_) cudaFreeHost(h_conf_);
     if (h_draws_) cudaFreeHost(h_draws_);
+    if (h_ring_desc_) cudaFreeHost(h_ring_desc_);
     if (h_solo_) cudaFreeHost(h_solo_);
     if (lane1_taps_host_) cudaFreeHost(lane1_taps_host_);
     if (pred_host_) cudaFreeHost(pred_host_);
@@ -377,8 +379,8 @@ bool Dflash2Drafter::draft_batch(const int* sess, const int32_t* anchor, const i
     return true;
 }
 
-// Static-shaped body of draft_pass up through sel_h + head_topk: captured per active slot-set key `[out0, sess[0..count-1]]`
-// when use_pos_dev is true (reading each slot's position from the uploaded device pos3 buffer).
+// Static-shaped body of draft_pass up through sel_h + head_topk: captured per slot-agnostic key `(out0, block, count)`
+// when use_pos_dev is true (reading each slot's position from tok_ and ring base pointers from d_ring_desc_).
 bool Dflash2Drafter::emit_draft_pass(const int* sess, const int64_t* pos, int count, int out0, bool use_pos_dev,
                                      cudaStream_t s, std::string& err) {
     const int B = blk_, D1 = B - 1, RB = B * count;
@@ -387,6 +389,7 @@ bool Dflash2Drafter::emit_draft_pass(const int* sess, const int64_t* pos, int co
     int32_t* ht = h_meta_ + (size_t) 4 * B * out0;
     if (!draft_ok(cudaMemcpyAsync(tok_, ht, (size_t) RB * 4 * 4, cudaMemcpyHostToDevice, s), err)) return false;
     native_embed()->gather_dev(tok_, RB, x_, s);
+    const kernels::KvRingPtrs* pass_rings = use_pos_dev ? d_ring_desc_ + (size_t) out0 * (size_t) c_.layers : nullptr;
     const int32_t* pos3 = tok_ + RB;
     kernels::WindowSegs segs;
     segs.n = count;
@@ -412,37 +415,43 @@ bool Dflash2Drafter::emit_draft_pass(const int* sess, const int64_t* pos, int co
             float* y[3] = {q_, kb_, vb_};
             gemm(w, r, y, 3, N, act_, RB, lane_[0].ws, s);
         }
+        const kernels::KvRingPtrs* layer_rings = use_pos_dev ? pass_rings + (size_t) l * (size_t) count : nullptr;
         kernels::PrepSegs ps;   // the blocks' q/k preparation and ring writes in one launch
         ps.n = count;
+        ps.kv_dev = layer_rings;
         for (int i = 0; i <= count; ++i) ps.row0[i] = i * B;
         for (int i = 0; i < count; ++i) {
             const Ring& rg = rings_[(size_t) sess[i]][(size_t) l];
-            ps.kc[i] = rg.k;
-            ps.vc[i] = rg.v;
             if (use_pos_dev) {
                 ps.cell0[i] = pos3 + (size_t) (i * B) * 3;
                 ps.cell_host[i] = 0;
             } else {
+                ps.kc[i] = rg.k;
+                ps.vc[i] = rg.v;
                 ps.cell_host[i] = pos[i];
             }
             kernels::GqaWindowSeg& g = gs[i];
             g = kernels::GqaWindowSeg{};
-            g.k_cache = rg.k;
-            g.v_cache = rg.v;
+            if (!use_pos_dev) {
+                g.k_cache = rg.k;
+                g.v_cache = rg.v;
+            }
             g.pos0 = use_pos_dev ? 0 : pos[i];
             g.T = B;
             g.hi = use_pos_dev ? B : pos[i] + B;
             g.window = c_.window;
             g.cap = cap_;
             g.causal = c_.causal;
-            { std::lock_guard<std::mutex> guard(from_mu_);
-              g.min_pos = use_pos_dev ? 0 : std::min(from_[(size_t) sess[i]], pos[i]); }
+            if (!use_pos_dev) {
+                std::lock_guard<std::mutex> guard(from_mu_);
+                g.min_pos = std::min(from_[(size_t) sess[i]], pos[i]);
+            }
             g.pos_dev = use_pos_dev ? pos3 + (size_t) (i * B) * 3 : nullptr;
         }
         kernels::attn_qk_prepare_segs(q_, kb_, vb_, D.q_norm, D.k_norm, c_.eps, rope, pos3, c_.n_head, c_.n_kv, qo_, ps, s,
                                       c_.head_dim, false, cap_);
         kernels::gqa_window_attn_segs(qo_, c_.n_head, c_.n_kv, c_.head_dim, gs, count, att_scr_, att_cells_, nullptr, s, true,
-                                      static_cast<uint16_t*>(act_));
+                                      static_cast<uint16_t*>(act_), layer_rings);
         {
             const Mat* w[1] = {&D.o};
             const int64_t r[1] = {N};
@@ -545,7 +554,22 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
     }
     bool launched_graph = false;
     if (df_batch_graph_on_ && pos_ok && topk_scr_ != nullptr) {
-        auto* bg = graph_cache_.admit(out0, B, sess, count);
+        const size_t pass_off = (size_t) out0 * (size_t) c_.layers;
+        const size_t pass_n = (size_t) count * (size_t) c_.layers;
+        if (stage_ring_desc_if_dirty(
+                sess, count, out0, c_.layers,
+                [&](int s_id, int l) {
+                    const Ring& rg = rings_[(size_t) s_id][(size_t) l];
+                    return kernels::KvRingPtrs{rg.k, rg.v};
+                },
+                last_ring_desc_.data(), h_ring_desc_)) {
+            if (!draft_ok(cudaMemcpyAsync(d_ring_desc_ + pass_off, h_ring_desc_ + pass_off,
+                                          pass_n * sizeof(kernels::KvRingPtrs), cudaMemcpyHostToDevice, s),
+                          err))
+                return false;
+            commit_ring_desc(count, out0, c_.layers, h_ring_desc_, last_ring_desc_.data());
+        }
+        auto* bg = graph_cache_.admit(out0, B, count);
         if (bg != nullptr && bg->exec != nullptr) {
             if (cudaGraphLaunch(bg->exec, s) == cudaSuccess) {
                 launched_graph = true;
