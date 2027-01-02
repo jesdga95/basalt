@@ -1,5 +1,6 @@
 // src/program/serve/commands.cpp - scheduling and protocol command dispatch.
 #include "busy_scope.hpp"
+#include "command_parse.hpp"
 #include "err_line.hpp"
 #include "basalt/log_text.hpp"
 #include "park_due.hpp"
@@ -28,14 +29,10 @@ struct BusyClock {
 
 // if a rejected SGEN/BGEN line carried a GENT `@<seq>` token handle, drop it so gent_ids never leaks
 void drop_gent_ref(Runtime& rt, const char* tail) {
-    if (tail == nullptr) return;
-    const char* at = std::strrchr(tail, '@');
-    if (at == nullptr) return;
-    char* end = nullptr;
-    const unsigned long long seq = std::strtoull(at + 1, &end, 10);
-    if (end == at + 1) return;
+    uint64_t seq = 0;
+    if (!parse_gent_ref(tail, seq)) return;
     std::lock_guard<std::mutex> lk(rt.gent_mu);
-    rt.gent_ids.erase((uint64_t) seq);
+    rt.gent_ids.erase(seq);
 }
 
 }  // namespace
@@ -384,11 +381,7 @@ Flow Runtime::dispatch() {
         admit_max_new = mn;
         // Rewrite the owned command in place. The tail ends at the first NUL.
         const size_t body = size_t(e2 - line.c_str());
-        const size_t nul = line.find('\0', body);
-        if (nul != std::string::npos) line.resize(nul);
-        const size_t more = line.find(" more=1", body);
-        admit_hold = more != std::string::npos;
-        if (admit_hold) line.erase(more, 7);
+        admit_hold = take_bgen_more_option(line, body);
         line.replace(0, body, bimg ? "GENI 1" : "GEN 1");
     }
     if (line == "QUIT") return Flow::quit;

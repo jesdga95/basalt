@@ -68,6 +68,22 @@ int cgroup_reserve_cases() {
         check(v1 ? "v1 namespace root" : "v2 namespace root",
               host_available_memory(m, (dir / "meminfo").string(), (dir / "self").string(), root.string()) &&
                   ram_usable(m, gib(32)) == gib(58));
+#if defined(__linux__)
+        const auto sibling = v1 ? root / "memory-other" : dir / "v2-other";
+        fs::create_directory(sibling);
+        set_limit(sibling, 13);
+        std::ofstream(dir / "self") << (v1 ? "5:memory:/../memory-other" : "0::/../v2-other") << "\n";
+        HostMemory outside;
+        check(v1 ? "v1 outside namespace" : "v2 outside namespace",
+              host_available_memory(outside, (dir / "meminfo").string(), (dir / "self").string(), root.string()) &&
+                  ram_usable(outside, gib(32)) == gib(58));
+        // An overlong component makes stat fail with ENAMETOOLONG. The visible root still limits the process.
+        std::ofstream(dir / "self") << (v1 ? "5:memory:/" : "0::/") << std::string(4096, 'x') << "\n";
+        HostMemory fallback;
+        check(v1 ? "v1 lookup error" : "v2 lookup error",
+              host_available_memory(fallback, (dir / "meminfo").string(), (dir / "self").string(), root.string()) &&
+                  ram_usable(fallback, gib(32)) == gib(58));
+#endif
     }
     // The ZFS cache gives back its evictable buffers down to its minimum size, and MemAvailable leaves them out.
     {

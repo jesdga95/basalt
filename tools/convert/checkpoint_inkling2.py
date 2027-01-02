@@ -24,12 +24,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-import multiprocessing
 import pathlib
 import re
 import sys
 import tempfile
 import time
+from types import MappingProxyType
 
 import numpy as np
 
@@ -57,7 +57,7 @@ INKLING2_HF_SPLIT = (r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}
 #   forms: Q8 (Q8_0 from BF16), BF16 (as stored), F32 (BF16 widened, or F32 as stored)
 #   transforms: id; conv ([C, 1, K] -> [C, K], tap K-1 the current token); flip (a [K, C] table whose row 0 weighs the
 #   current token -> [C, K] in the conv order)
-LAYER = {
+_BASE_LAYER = {
     "attn.wq_du.weight": ("attn_q.weight", "Q8", "id"),
     "attn.wk_dv.weight": ("attn_k.weight", "Q8", "id"),
     "attn.wv_dv.weight": ("attn_v.weight", "Q8", "id"),
@@ -87,18 +87,24 @@ LAYER = {
 # the loop controllers of the core layers: stream attn (the query input), k, v and mlp
 for _src, _dst in (("attn", "q"), ("k", "k"), ("v", "v"), ("mlp", "ffn")):
     for _part in ("down", "gain", "forget"):
-        LAYER[f"controllers.{_src}.{_part}_weight"] = (f"loop_{_dst}_ctrl_{_part}.weight", "BF16", "id")
+        _BASE_LAYER[f"controllers.{_src}.{_part}_weight"] = (f"loop_{_dst}_ctrl_{_part}.weight", "BF16", "id")
+_BASE_LAYER = MappingProxyType(_BASE_LAYER)
+LAYER = dict(_BASE_LAYER)
+
+
+def _layer_rules(trunk_bf16: bool) -> dict[str, tuple[str, str, str]]:
+    return {
+        key: (dst, "BF16" if trunk_bf16 and form == "Q8" else form, how)
+        for key, (dst, form, how) in _BASE_LAYER.items()
+    }
 
 
 def set_trunk_bf16(on: bool) -> None:
     """--trunk bf16: store the fused attention projections BF16 instead of Q8_0, so the pack carries the trunk
     losslessly (rounding to Q8_0 instead loses the source's low bits). The engine rounds the Q8_0 copy it needs
     as the pack loads."""
-    if not on:
-        return
-    for key, (dst, form, how) in list(LAYER.items()):
-        if form == "Q8":
-            LAYER[key] = (dst, "BF16", how)
+    LAYER.clear()
+    LAYER.update(_layer_rules(bool(on)))
 GLOBAL = {
     "model.llm.embed.weight": ("token_embd.weight", "BF16", "vocab"),
     "model.llm.embed_norm.weight": ("token_embd_norm.weight", "F32", "id"),
@@ -316,10 +322,11 @@ def _expert_blobs(kind, src, h, ff, e0, n) -> bytes:
 class Plan:
     """The pack's `gguf` tensors in checkpoint order (the language model, then the drafter), each with how it is made."""
 
-    def __init__(self, ck: C.Checkpoint, skip_dspark: bool = False):
+    def __init__(self, ck: C.Checkpoint, skip_dspark: bool = False, trunk_bf16: bool | None = None):
         tc = ck.text
         self.ck = ck
         self.skip_dspark = skip_dspark
+        self._layer = dict(LAYER) if trunk_bf16 is None else _layer_rules(bool(trunk_bf16))
         if ck.config.get("model_type") != "inkling2_loop" or tc.get("model_type") != "inkling2_loop_text":
             raise S.ConvertError(f"config.json: model_type {ck.config.get('model_type')} / {tc.get('model_type')}, "
                                  "expected inkling2_loop / inkling2_loop_text")
@@ -356,7 +363,7 @@ class Plan:
                     raise S.ConvertError(f"{k} is {dt} {shape}, expected F32 {[2 * n_core, self.h]}")
                 continue
             if m:
-                rule = LAYER.get(m.group(2))
+                rule = self._layer.get(m.group(2))
                 if rule is None:
                     unknown.append(k)
                     continue
@@ -412,7 +419,7 @@ class Plan:
         for l in range(self.n_layers):
             full = l not in self.local
             core = self.core[0] <= l < self.core[1]
-            for key, rule in LAYER.items():
+            for key, rule in self._layer.items():
                 if key.startswith("controllers.") and not core:
                     continue
                 if key in ("attn_norm.weight", "attn.k_sconv.weight", "attn.v_sconv.weight") and full:
@@ -758,11 +765,10 @@ def build(a, Job, fingerprint, die) -> None:
         die(f"{out} exists (use --force to overwrite)")
     dflash2_dir = getattr(a, "dflash2", None)
     trunk_bf16 = bool(getattr(a, "trunk_bf16", False))
-    set_trunk_bf16(trunk_bf16)
     try:
         ck = C.Checkpoint(a.checkpoint, side={"mtp.safetensors": "mtp."})
         dflash2 = Dflash2(dflash2_dir, ck) if dflash2_dir else None
-        plan = Plan(ck, skip_dspark=dflash2 is not None)
+        plan = Plan(ck, skip_dspark=dflash2 is not None, trunk_bf16=trunk_bf16)
         experts = Experts(ck)
         name = a.name or "Inkling 2 Mini"
         kv = model_kv(ck, name, dflash2=dflash2)
@@ -772,7 +778,7 @@ def build(a, Job, fingerprint, die) -> None:
     job = Job(w)
     ok = False
     try:
-        with tempfile.TemporaryDirectory() as tmp, multiprocessing.Pool(a.workers) as pool:
+        with tempfile.TemporaryDirectory() as tmp, S.worker_pool(a.workers) as pool:
             tokenizer.extract_metadata(kv, pathlib.Path(tmp))
             print("writing sections:", flush=True)
             for p in sorted(q for q in (pathlib.Path(tmp) / "tokenizer").iterdir() if q.is_file()):

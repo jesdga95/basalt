@@ -192,6 +192,299 @@ class Parts(unittest.TestCase):
                 for name, data in secs.items():
                     self.assertEqual(m.read(name), data)
 
+    def test_interruption_before_part_header_is_written(self):
+        header = M.PartPlan.header
+
+        def crash(plan, k):
+            if k == 1:
+                raise OSError("interrupted")
+            return header(plan, k)
+
+        with mock.patch.object(M.PartPlan, "header", crash), self.assertRaisesRegex(OSError, "interrupted"):
+            M.split_in_place(str(self.one), LIMIT, chunk=MIB)
+        self.check_sections(str(self.one))
+        self.assertFalse((self.one.parent / "T-02.basalt").exists())
+        first = self.one.with_name("T-01.basalt")
+        first.write_bytes(b"unrelated")
+        with self.assertRaises(FileExistsError):
+            M.split_in_place(str(self.one), LIMIT, chunk=MIB)
+        self.assertEqual(first.read_bytes(), b"unrelated")
+        self.check_sections(str(self.one))
+        first.unlink()
+        files = M.split_in_place(str(self.one), LIMIT, chunk=MIB)
+        self.check_sections(files[0])
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux rename fallback")
+    def test_resume_after_link_before_unlink(self):
+        import ctypes
+        import errno
+        unlink = os.unlink
+        first = self.one.with_name("T-01.basalt")
+
+        def crash(path):
+            if Path(path) == self.one:
+                raise OSError("interrupted")
+            unlink(path)
+
+        with mock.patch.object(ctypes, "CDLL") as libc, mock.patch.object(os, "unlink", crash):
+            libc.return_value.renameat2.return_value = -1
+            with mock.patch.object(ctypes, "get_errno", return_value=errno.EINVAL):
+                with self.assertRaisesRegex(OSError, "interrupted"):
+                    M.split_in_place(str(self.one), LIMIT, chunk=MIB)
+        self.assertTrue(self.one.samefile(first))
+        self.check_sections(M.split_in_place(str(self.one), LIMIT)[0])
+        self.assertFalse(self.one.exists())
+        self.assertFalse(self.one.with_suffix(".split").exists())
+
+    def limit_header_write(self, interrupt=False):
+        def substitute(path, *args, **kwargs):
+            f = open(path, *args, **kwargs)
+            if Path(path) == self.one and f.mode == "rb+":
+                write = f.write
+
+                def limited(data):
+                    n = write(data[:40])
+                    if interrupt:
+                        raise OSError("power cut")
+                    return n
+
+                f.write = limited
+            return f
+
+        return mock.patch.object(M, "open", substitute, create=True)
+
+    def test_short_final_write(self):
+        with self.limit_header_write():
+            files = M.split_in_place(str(self.one), LIMIT, chunk=MIB)
+        self.check_sections(files[0])
+
+    def test_failed_first_header_readback_keeps_journal(self):
+        read = M._chunk_read_back
+
+        def mismatch(path, off, size, buf):
+            if Path(path) == self.one and off == 0:
+                return b""
+            return read(path, off, size, buf)
+
+        with mock.patch.object(M, "_chunk_read_back", mismatch):
+            for _ in range(2):
+                with self.assertRaisesRegex(OSError, "read back"):
+                    M.split_in_place(str(self.one), LIMIT, chunk=MIB)
+                self.assertTrue(self.one.exists())
+                self.assertTrue(self.one.with_suffix(".split").exists())
+        self.check_sections(M.split_in_place(str(self.one), LIMIT, chunk=MIB)[0])
+
+    def test_resume_retries_first_header_sync_before_readback(self):
+        sync = M._sync
+        original = M._read_head(str(self.one))
+
+        def fail_header_sync(f):
+            if Path(f.name) == self.one and M._read_head(f.name) != original:
+                raise OSError("header sync failed")
+            sync(f)
+
+        with mock.patch.object(M, "_sync", fail_header_sync):
+            with self.assertRaisesRegex(OSError, "header sync failed"):
+                M.split_in_place(str(self.one), LIMIT, chunk=MIB)
+            with mock.patch.object(M, "_check_first_header") as check:
+                with self.assertRaisesRegex(OSError, "header sync failed"):
+                    M.split_in_place(str(self.one), LIMIT, chunk=MIB)
+                check.assert_not_called()
+        self.assertTrue(self.one.exists())
+        self.assertTrue(self.one.with_suffix(".split").exists())
+        self.check_sections(M.split_in_place(str(self.one), LIMIT, chunk=MIB)[0])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX journal locking")
+    def test_journal_locked_until_removal(self):
+        import fcntl
+        remove = os.remove
+
+        def check_lock(path):
+            with open(path, "rb") as other, self.assertRaises(BlockingIOError):
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            remove(path)
+
+        with mock.patch.object(os, "remove", check_lock):
+            self.check_sections(M.split_in_place(str(self.one), LIMIT, chunk=MIB)[0])
+        self.assertFalse(self.one.with_suffix(".split").exists())
+
+    def test_resume_out_of_order_header_sectors(self):
+        old = M._read_head(str(self.one))
+        with mock.patch.object(M, "_finish_header", side_effect=OSError("cut")) as finish:
+            with self.assertRaisesRegex(OSError, "cut"):
+                M.split_in_place(str(self.one), LIMIT, chunk=MIB)
+        expected = finish.call_args.args[1]
+        self.assertNotEqual(old[512:], expected[512:])
+        with self.one.open("r+b") as f:
+            f.seek(512)
+            f.write(expected[512:])
+        self.check_sections(M.split_in_place(str(self.one), LIMIT, chunk=MIB)[0])
+
+    def test_resume_torn_first_header(self):
+        with self.limit_header_write(True), self.assertRaisesRegex(OSError, "power cut"):
+            M.split_in_place(str(self.one), LIMIT, chunk=MIB)
+        journal = self.one.with_suffix(".split")
+        self.assertTrue(journal.exists())
+        torn = self.one.read_bytes()
+        self.one.write_bytes(b"X" + torn[1:])
+        with self.assertRaisesRegex(ValueError, "another split"):
+            M.split_in_place(str(self.one), LIMIT, chunk=MIB)
+        self.assertEqual(self.one.read_bytes(), b"X" + torn[1:])
+        self.one.write_bytes(torn[:-1] + bytes([torn[-1] ^ 1]))
+        with self.assertRaisesRegex(ValueError, "damaged section"):
+            M.split_in_place(str(self.one), LIMIT, chunk=MIB)
+        self.assertEqual(M._read_head(str(self.one)), torn[:M.HEADER_BYTES])
+        self.assertTrue(journal.exists())
+        self.one.write_bytes(torn)
+        self.check_sections(M.split_in_place(str(self.one), LIMIT, chunk=MIB)[0])
+        self.assertFalse(journal.exists())
+
+    def test_competing_resume_and_unrelated_journal_temp(self):
+        tmp = self.one.with_suffix(".split.tmp")
+        tmp.write_bytes(b"unrelated")
+        real = M._chunk_read_back
+        attempted = False
+
+        def compete(*args):
+            nonlocal attempted
+            if not attempted:
+                attempted = True
+                with self.assertRaises(OSError):
+                    M.split_in_place(str(self.one), LIMIT, chunk=MIB)
+            return real(*args)
+
+        with mock.patch.object(M, "_chunk_read_back", compete):
+            files = M.split_in_place(str(self.one), LIMIT, chunk=MIB)
+        self.assertTrue(attempted)
+        self.assertEqual(tmp.read_bytes(), b"unrelated")
+        self.check_sections(files[0])
+
+    def test_interruption_before_first_part_rename(self):
+        first = self.one.with_name("T-01.basalt")
+        rename = M._rename_part
+
+        def collide(src, dst):
+            if Path(dst) == first:
+                first.write_bytes(b"unrelated")
+            rename(src, dst)
+
+        with mock.patch.object(M, "_rename_part", collide), self.assertRaises(FileExistsError):
+            M.split_in_place(str(self.one), LIMIT, chunk=MIB)
+        # Some mounts report zero inode numbers for unrelated files.
+        unknown = os.stat_result((0, 0, 1, 1, 0, 0, 0, 0, 0, 0))
+        lstat = os.lstat
+
+        def unknown_part_inode(path, *args, **kwargs):
+            if Path(path) in (self.one, first):
+                return unknown
+            return lstat(path, *args, **kwargs)
+
+        with mock.patch.object(os, "lstat", unknown_part_inode), self.assertRaises(FileExistsError):
+            M.split_in_place(str(self.one), LIMIT)
+        self.assertTrue(self.one.exists())
+        self.assertTrue(self.one.with_suffix(".split").exists())
+        with self.assertRaises(FileExistsError):
+            M.split_in_place(str(self.one), LIMIT)
+        self.assertEqual(first.read_bytes(), b"unrelated")
+        first.unlink()
+        self.check_sections(M.split_in_place(str(self.one), LIMIT)[0])
+
+    def test_missing_part_after_truncation(self):
+        sync = M._sync
+        size = self.one.stat().st_size
+
+        def crash(f):
+            sync(f)
+            if Path(f.name) == self.one and self.one.stat().st_size < size:
+                raise OSError("interrupted")
+
+        with mock.patch.object(M, "_sync", crash), self.assertRaisesRegex(OSError, "interrupted"):
+            M.split_in_place(str(self.one), LIMIT, chunk=MIB)
+        other = self.one.with_name("T-02.basalt")
+        saved = other.read_bytes()
+        shortened = self.one.read_bytes()
+        self.one.write_bytes(shortened[:M.HEADER_BYTES])
+        with self.assertRaisesRegex(ValueError, "shorter than part 1"):
+            M.split_in_place(str(self.one), LIMIT, chunk=MIB)
+        self.assertEqual(self.one.read_bytes(), shortened[:M.HEADER_BYTES])
+        self.assertEqual(other.read_bytes(), saved)
+        self.assertTrue(self.one.with_suffix(".split").exists())
+        self.one.write_bytes(shortened + bytes(size - len(shortened) + 1))
+        with self.assertRaisesRegex(ValueError, "source grew"):
+            M.split_in_place(str(self.one), LIMIT, chunk=MIB)
+        self.assertEqual(self.one.stat().st_size, size + 1)
+        self.one.write_bytes(shortened)
+        other.write_bytes(saved + b"unrelated")
+        with self.assertRaisesRegex(ValueError, "not what this split wrote"):
+            M.split_in_place(str(self.one), LIMIT, chunk=MIB)
+        self.assertEqual(other.read_bytes(), saved + b"unrelated")
+        other.write_bytes(saved[:-1])
+        with self.assertRaisesRegex(ValueError, "truncated after"):
+            M.split_in_place(str(self.one), LIMIT, chunk=MIB)
+        self.assertEqual(self.one.read_bytes(), shortened)
+        self.assertEqual(other.read_bytes(), saved[:-1])
+        self.assertTrue(self.one.with_suffix(".split").exists())
+        other.unlink()
+        with self.assertRaisesRegex(ValueError, "missing after"):
+            M.split_in_place(str(self.one), LIMIT)
+        self.assertFalse(other.exists())
+        other.write_bytes(saved)
+        self.check_sections(M.split_in_place(str(self.one), LIMIT, chunk=MIB)[0])
+
+    def test_interruption_after_first_part_rename(self):
+        remove = os.remove
+        journal = self.one.with_suffix(".split")
+
+        def crash(path):
+            if Path(path) == journal:
+                raise OSError("interrupted")
+            remove(path)
+
+        with mock.patch.object(M.os, "remove", crash), self.assertRaisesRegex(OSError, "interrupted"):
+            M.split_in_place(str(self.one), LIMIT, chunk=MIB)
+        self.assertFalse(self.one.exists())
+        self.assertTrue(journal.exists())
+        first = self.one.with_name("T-01.basalt")
+        head = first.read_bytes()
+        first.write_bytes(b"X" + head[1:])
+        with self.assertRaisesRegex(ValueError, "another split"):
+            M.split_in_place(str(self.one), LIMIT)
+        first.write_bytes(head)
+        with self.assertRaisesRegex(ValueError, "another split"):
+            M.split_in_place(str(self.one), LIMIT + 1)
+        other = self.one.with_name("T-02.basalt")
+        data = other.read_bytes()
+        other.write_bytes(data[:-1])
+        with self.assertRaisesRegex(ValueError, "not what this split wrote"):
+            M.split_in_place(str(self.one), LIMIT)
+        self.assertTrue(journal.exists())
+        other.write_bytes(data)
+        self.assertEqual(resplit.main([str(self.one), "--in-place", "--max-part-gb", str(LIMIT / 1e9)]), 0)
+        self.check_sections(str(self.one.with_name("T-01.basalt")))
+        self.assertFalse(journal.exists())
+
+    def test_interruption_while_syncing_part_header(self):
+        sync = M._sync
+
+        def crash(f):
+            if "T-02.basalt" in str(f.name):
+                raise OSError("interrupted")
+            sync(f)
+
+        with mock.patch.object(M, "_sync", crash), self.assertRaisesRegex(OSError, "interrupted"):
+            M.split_in_place(str(self.one), LIMIT, chunk=MIB)
+        self.assertFalse(self.one.with_name("T-02.basalt").exists())
+        self.assertFalse(list(self.one.parent.glob("*.tmp")))
+        self.check_sections(M.split_in_place(str(self.one), LIMIT, chunk=MIB)[0])
+
+    def test_publish_does_not_replace_an_unrelated_file(self):
+        existing = self.one.with_name("T-02.basalt")
+        existing.write_bytes(b"unrelated")
+        with self.assertRaises(FileExistsError):
+            M._publish_part(str(existing), b"new header")
+        self.assertEqual(existing.read_bytes(), b"unrelated")
+        self.assertFalse(list(self.one.parent.glob("*.tmp")))
+
     def test_in_place_small_chunks_and_resume_after_a_crash(self):
         copy = self.cut()
         mine = self.dir / "w" / "T.basalt"

@@ -276,7 +276,7 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
     if (exact_peer && (in_bytes != out_bytes || out_bytes != peer_slot_bytes_[(size_t) slot]))
         return false;
     const int32_t place = peer_ram_backed_ ? -1 : take_home_place(layer, e, out_bytes);
-    uint8_t* const to = place >= 0 ? place_ptr(layer, place) : nullptr;
+    uint8_t* const to = place >= 0 ? place_ptr(layer, place, out_e) : nullptr;
     if (!peer_ram_backed_ && place < 0) return false;   // nowhere for the peer's home to go: it stays
     // `slot` is global (peer_owner_'s); the card is told its own number for it
     const int rank = (int) (slot - (int64_t) layer * homes_.peer);
@@ -323,7 +323,7 @@ void ExpertTier::rebalance_peer(int layer, const int32_t* ids, int k) {
     if (slot < 0 || (vram_by_use() && best_looks > hot_looks)) return;
     const int32_t out_e = peer_owner_[(size_t) slot];
     const int32_t place = peer_ram_backed_ ? -1 : take_place(layer, slot_stride);
-    uint8_t* const to = place >= 0 ? place_ptr(layer, place) : nullptr;
+    uint8_t* const to = place >= 0 ? place_ptr(layer, place, out_e) : nullptr;
     const uint64_t out_bytes = peer_ram_backed_ ? 0 : slot_stride;
     const int rank = (int) (slot - (int64_t) layer * homes_.peer);
     const int32_t local = peer_local_of(layer, rank);
@@ -414,7 +414,7 @@ void ExpertTier::upgrade_peer_to_main(int layer, const int32_t*, int) {
     if (place < 0) return;
     const int rank = (int) (best_slot - lo);
     const int32_t local = peer_local_of(layer, rank);
-    PeerMove mv{layer, rep_e, best_e, local, place, place_ptr(layer, place), ram_ptr(layer, rep_e), in_bytes, out_bytes};
+    PeerMove mv{layer, rep_e, best_e, local, place, place_ptr(layer, place, best_e), ram_ptr(layer, rep_e), in_bytes, out_bytes};
     mv.card = peer_card_of(layer, rank);
     mv.upgrade_hint = true;
     peer_moves_.push_back(mv);

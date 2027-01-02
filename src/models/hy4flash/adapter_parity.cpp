@@ -621,6 +621,62 @@ struct Synthetic {
             s.bsegs_.clear();
         }
 
+        // A prompt chunk's stages take turns in one allocation (make_bufs on big_): the bits of buffers kept apart. The rows
+        // are more than a window layer's piece, so a piece's latent lands beside products the next pieces still read, and
+        // the second pass over big_ starts on what the first one left.
+        {
+            constexpr int kRows = kSwaStep + 44;
+            s.use(s.sc_->dec);
+            s.big_.release();
+            Bufs apart;
+            const bool open = s.make_bufs(s.big_, kRows, err) && s.make_bufs(apart, kRows, err);
+            expect(open, "prompt chunk buffers, shared and apart");
+            if (open) {
+                const Bufs& b = s.big_;
+                expect(b.olat == b.qabs && b.vout == b.q && b.pair_rows == b.q && b.erows == b.q && b.gate != b.q && b.ekv != b.erows,
+                       "the prompt's buffers share one scratch");
+                const Bufs& w = s.sc_->dec;
+                expect(apart.olat != apart.qabs && apart.vout != apart.q && apart.pair_rows != apart.q && w.olat != w.qabs && w.vout != w.q,
+                       "every other set keeps its buffers apart");
+                const int S = syn.m.geo().hc_mult;
+                const EngramInfo& en = syn.m.pack().engram;
+                const std::vector<float> xn = randn((size_t) kRows * E, 67), x0 = randn((size_t) kRows * S * E, 68);
+                const std::vector<int32_t> toks((size_t) kRows, 1);
+                std::vector<uint8_t> raw((size_t) kRows * en.n_cols() * en.row_values);
+                for (size_t k = 0; k < raw.size(); ++k) raw[k] = (uint8_t) (0x38 + (k * 7u + 3u) % 16u);
+                const auto run = [&](const Bufs& on) {   // the Engram's streams, then the attention's rows
+                    s.use(on);
+                    s.bsegs_.clear();
+                    s.adapter_ = -1;
+                    s.adapted_ = false;
+                    s.pf_.assign(1, {});
+                    s.pf_[0].issued = s.pf_[0].collected = true;
+                    s.pf_[0].valid.assign((size_t) kRows, 1.f);
+                    s.pf_[0].at.resize((size_t) kRows);
+                    std::iota(s.pf_[0].at.begin(), s.pf_[0].at.end(), 0);
+                    s.pf_[0].raw = raw;
+                    check_cu(core::device_copy(s.X_, x0.data(), x0.size() * 4, cudaMemcpyHostToDevice), "copy X shared");
+                    check_cu(core::device_copy(s.xn_, xn.data(), xn.size() * 4, cudaMemcpyHostToDevice), "copy xn shared");
+                    expect(s.engram(1, 0, kRows, toks.data(), err) && s.attention(0, 0, kRows, err, /*fuse_hc=*/false),
+                           "a prompt chunk's Engram and attention");
+                    check_cu(cudaStreamSynchronize(s.stream_), "sync shared");
+                    s.pf_.clear();
+                    std::vector<float> out(x0.size() + xn.size());
+                    check_cu(core::device_copy(out.data(), s.X_, x0.size() * 4, cudaMemcpyDeviceToHost), "read X shared");
+                    check_cu(core::device_copy(out.data() + x0.size(), s.attn_, xn.size() * 4, cudaMemcpyDeviceToHost), "read attn shared");
+                    return out;
+                };
+                const std::vector<float> want = run(apart), first = run(s.big_), again = run(s.big_);
+                const bool bits = std::memcmp(want.data(), first.data(), want.size() * 4) == 0 &&
+                                  std::memcmp(want.data(), again.data(), want.size() * 4) == 0;
+                std::printf("prompt chunk on shared buffers bitwise: %s\n", bits ? "EXACT" : "DIFF");
+                expect(bits, "a prompt chunk on shared buffers matches buffers kept apart");
+            }
+            s.use(s.sc_->dec);
+            s.big_.release();
+            apart.release();
+        }
+
         std::printf(fails ? "FAILED (%d)\n" : "PASS\n", fails);
         return fails ? 1 : 0;
     }
