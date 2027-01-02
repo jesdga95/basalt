@@ -153,6 +153,23 @@ class PieceMemo(unittest.TestCase):
             self.assertEqual(len(memo._resume(text, memo._special_re, [], [])[1]), n)
             self.assertEqual(memo.encode(text, parse_special=True), plain.encode(text, parse_special=True))
 
+    def test_empty_literal_is_not_a_resume_point(self):
+        data = synthetic(CORPUS * 2, extra=("",))
+        memo, plain = make(*data), make(*data)
+        plain.KEPT_MIN = 1 << 30
+        text = "z" * 2048
+        expected = plain.encode(text)
+        self.assertEqual(len(expected), 4097)
+        for _ in range(3):
+            self.assertEqual(memo.encode(text), expected)
+
+        # A real control token can still be reused alongside the empty literal.
+        chat = "<|im_start|>" + text
+        for suffix in ("", "more", "edited"):
+            self.assertEqual(memo.encode(chat + suffix, parse_special=True),
+                             plain.encode(chat + suffix, parse_special=True))
+        self.assertEqual(len(memo._resume(chat, memo._special_re, [], [])[1]), 1)
+
     def test_marks_are_bounded_and_still_used(self):
         mark, memo, plain = "<|im_end|>", make(*self.data), make(*self.data)
         memo.KEPT_MARKS, plain.KEPT_MIN = 128, 1 << 30
