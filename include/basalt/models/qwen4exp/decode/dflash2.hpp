@@ -77,29 +77,28 @@ struct Dflash2Config {
 // Host decisions for the draft graphs.
 struct Dflash2GraphCache {
     struct Batch {
-        std::vector<int> key;   // [out0, block, sess[0..count-1]]
+        int out0 = 0;
+        int block = 0;
+        int count = 0;
         cudaGraphExec_t exec = nullptr;
         bool tried = false;
     };
     static constexpr size_t kMaxBatch = 16;
     std::vector<Batch> batches;
 
-    Batch* find(int out0, int block, const int* sess, int count) {
+    Batch* find(int out0, int block, int count) {
         for (Batch& g : batches)
-            if (g.key.size() == (size_t) count + 2 && g.key[0] == out0 && g.key[1] == block &&
-                std::equal(sess, sess + count, g.key.begin() + 2))
-                return &g;
+            if (g.out0 == out0 && g.block == block && g.count == count) return &g;
         return nullptr;
     }
 
-    Batch* admit(int out0, int block, const int* sess, int count) {
-        if (Batch* g = find(out0, block, sess, count)) return g;
+    Batch* admit(int out0, int block, int count) {
+        if (Batch* g = find(out0, block, count)) return g;
         if (batches.size() >= kMaxBatch) return nullptr;
         Batch& g = batches.emplace_back();
-        g.key.reserve((size_t) count + 2);
-        g.key.push_back(out0);
-        g.key.push_back(block);
-        g.key.insert(g.key.end(), sess, sess + count);
+        g.out0 = out0;
+        g.block = block;
+        g.count = count;
         return &g;
     }
 
@@ -387,6 +386,8 @@ private:
     float* q_p_ = nullptr;
     kernels::CandidateDraw* d_draws_ = nullptr;   // [kBatchSlots] per-slot CandidateDraw on device
     kernels::CandidateDraw* h_draws_ = nullptr;   // pinned host staging for d_draws_
+    kernels::KvRingPtrs* d_ring_desc_ = nullptr;  // [kBatchSlots * layers] staged ring base pointers on device
+    kernels::KvRingPtrs* h_ring_desc_ = nullptr;  // pinned host staging for d_ring_desc_
     int64_t sel_rows_ = 0;
     float* conf_ = nullptr;
     int32_t *h_meta_ = nullptr, *h_ids_ = nullptr;   // pinned
@@ -398,7 +399,7 @@ private:
     int batch_count_ = 0;
     bool batch_synced_ = true, batch_failed_ = false, scratch_in_flight_ = false;
     cudaStream_t scratch_stream_ = nullptr;
-    // per-slot-set CUDA graph capture for draft_batch (--exp df_batch_graph=1, default on)
+    // slot-agnostic CUDA graph capture for draft_batch (--exp df_batch_graph=1, default on)
     bool df_batch_graph_on_ = true;
     bool batch_warmed_ = false;
     bool graph_position_ok(int sess, int64_t pos, int block);

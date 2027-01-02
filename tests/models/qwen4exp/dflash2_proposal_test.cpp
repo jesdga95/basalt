@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <initializer_list>
 
 using basalt::core::Dflash2Drafter;
 using basalt::core::bind_batch_drawn_row;
@@ -25,25 +26,33 @@ void graph_cache() {
     constexpr int block = 8;
     // A non-null stand-in for a captured graph, never passed to the runtime.
     const auto replay = reinterpret_cast<cudaGraphExec_t>(&cache);
-    for (int s = 1; s <= 16; ++s) {
-        check(cache.find(0, block, &s, 1) == nullptr && cache.batches.size() == (size_t) s - 1, "lookup does not reserve a key");
-        auto* g = cache.admit(0, block, &s, 1);
-        check(g != nullptr, "the first sixteen keys fit");
+    for (int count = 1; count <= (int) Cache::kMaxBatch; ++count) {
+        check(cache.find(0, block, count) == nullptr && cache.batches.size() == (size_t) count - 1,
+              "lookup does not reserve a key");
+        auto* g = cache.admit(0, block, count);
+        check(g != nullptr, "the first sixteen shape keys fit");
         if (!g) return;
         g->tried = true;
         g->exec = replay;
     }
-    const int miss = 17;
-    const int first = 1, last = 16;
-    check(!cache.admit(0, block, &miss, 1), "new key falls back at capacity");
-    check(cache.find(0, block, &last, 1) && cache.find(0, block, &first, 1), "existing keys still replay");
-    check(!cache.find(0, block - 1, &first, 1), "a different block width misses");
+    check(!cache.admit(0, block, (int) Cache::kMaxBatch + 1), "new shape key falls back at capacity");
+    check(cache.find(0, block, (int) Cache::kMaxBatch) && cache.find(0, block, 1), "existing shape keys still replay");
+    check(!cache.find(0, block - 1, 1), "a different block width misses");
+    check(!cache.find(1, block, 1), "a different output offset misses");
     cache = {};
-    const int pair[] = {17, 2}, reversed[] = {2, 17};
-    cache.admit(0, block, pair, 2);
-    check(!cache.find(0, block, reversed, 2) && !cache.find(1, block, pair, 2) && !cache.find(0, block, pair, 1),
-          "session order, output offset and count are part of the key");
-    check(cache.admit(0, block, &miss, 1) != nullptr, "the cleared cache admits the key");
+    const auto admit_slots = [&](int out0, int blk, std::initializer_list<int> slots_set) {
+        return cache.admit(out0, blk, (int) slots_set.size());
+    };
+    auto* g_a = admit_slots(0, block, {0, 1, 2});
+    auto* g_b = admit_slots(0, block, {3, 1, 0});
+    check(g_a != nullptr && g_a == g_b && cache.batches.size() == 1,
+          "distinct slot sets with the same (out0, block, count) share one graph entry");
+    check(cache.find(0, block, 3) == g_a, "matching (out0, block, count) hits the cached entry");
+    check(!cache.find(1, block, 3) && !cache.find(0, block - 1, 3) && !cache.find(0, block, 2),
+          "out0, block, and count each distinguish distinct graph shapes");
+    check(cache.admit(1, block, 3) != g_a && cache.admit(0, block - 1, 3) != g_a && cache.admit(0, block, 2) != g_a &&
+              cache.batches.size() == 4,
+          "distinct (out0, block, count) shapes allocate separate entries");
     check(!Cache::position_ok(2050, block, 2048, 3) && Cache::position_ok(2051, block, 2048, 3),
           "copied prefix needs a clamped window up to its floor");
     check(!Cache::position_ok(-1, block, 2048, 0) && Cache::position_ok(INT_MAX - block, block, 2048, 0) &&
