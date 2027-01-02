@@ -325,7 +325,7 @@ int main(int argc, char** argv) {
     }
     std::vector<GuCase> gu_cases;
     if (vnni) {
-        // Exercise both IQ3_XXS dispatch decisions even when a worker stays on one kind of core.
+        // Exercise both gather decisions even when a worker stays on one kind of core.
         // Gate >=1.05x on formats with a wide margin across gather and non-gather AVX-VNNI modes; check >=0.95x
         // on formats whose non-gather mode sits near parity with ggml's AVX2 dot.
         gu_cases = {
@@ -335,6 +335,9 @@ int main(int argc, char** argv) {
             {17, 17, "IQ2_XS_gu_vnni", 0, 2, 0.95},
             {22, 22, "IQ2_S_gu_vnni", 0, 2, 0.95},
             {18, 18, "IQ3_XXS_gu_vnni", 0, 2, 0.95},
+            {16, 16, "IQ2_XXS_gu_no_gather", 0, 0, 0.0},
+            {22, 22, "IQ2_S_gu_no_gather", 0, 0, 0.0},
+            {22, 18, "IQ2_S_IQ3_XXS_mixed_no_gather", 0, 0, 0.0},
             {18, 18, "IQ3_XXS_gu_no_gather", 0, 0, 0.0},
             {21, 21, "IQ3_S_gu_vnni", 0, 2, 1.05},
             {23, 23, "IQ4_XS_gu_vnni", 0, 2, 0.95},

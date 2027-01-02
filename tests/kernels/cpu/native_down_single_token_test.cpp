@@ -49,10 +49,13 @@ void counted_iq_exact_256_rows(int type, const uint8_t* w, size_t row_bytes, int
 
 }  // namespace
 
+static int gather_override = -1;
+#define iq256_gathers_vnni() (gather_override < 0 ? iq256_gathers_vnni() : gather_override != 0)
 #define ggml_get_type_traits_cpu counted_traits
 #define iq1_256_rows counted_iq1_256_rows
 #define iq_exact_256_rows counted_iq_exact_256_rows
 #include "kernels/cpu/native_expert.cpp"
+#undef iq256_gathers_vnni
 #undef ggml_get_type_traits_cpu
 #undef iq1_256_rows
 #undef iq_exact_256_rows
@@ -167,7 +170,9 @@ int run_case(const Case& c, bool check_ratio) {
     float* op[1] = {out.data()};
     const void* hq[1] = {acts[0].data()};
     g_dots = g_iq1_rows = g_iq256_rows = 0;
+    gather_override = c.want_iq256 != 0;
     native_down_rows(f, blob.data(), hq, 1, op, 0, kRows);
+    gather_override = -1;
     const int64_t want_dots = (int64_t) (1 - c.want_iq1 - c.want_iq256) * kRows;
     const int64_t want_iq1 = (int64_t) c.want_iq1 * kRows;
     const int64_t want_iq256 = (int64_t) c.want_iq256 * kRows;
@@ -267,6 +272,8 @@ int main(int argc, char** argv) {
             {16, 17, "IQ2_XS_vnni", 0, 1, 0.95},
             {16, 22, "IQ2_S_vnni", 0, 1, 0.95},
             {16, 18, "IQ3_XXS_vnni", 0, 1, 0.95},
+            {16, 22, "IQ2_S_no_gather", 0, 0, 0.95},
+            {16, 18, "IQ3_XXS_no_gather", 0, 0, 0.95},
             {16, 21, "IQ3_S_vnni", 0, 1, 1.05},
             {16, 23, "IQ4_XS_vnni", 0, 1, 0.95},
         };
