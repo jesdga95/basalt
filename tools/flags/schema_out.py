@@ -22,6 +22,8 @@ OWN_FORMS = {
     "gpu": {"anyOf": [SCALAR, {"type": "array", "items": {"type": "number"}}]},
     "gpu-share": {"anyOf": [SCALAR, {"type": "array", "items": {"type": "number"}}]},
     "kv-pool": {"anyOf": [{"const": True}, {"type": ["string", "integer"]}]},
+    "no-think-sampling": {"anyOf": [{"type": "string"},
+                                    {"type": "object", "additionalProperties": {"type": "number"}}]},
 }
 
 # one file of an `adapter` (serve/adapters.py read)

@@ -389,7 +389,8 @@ class BackgroundChecks(unittest.TestCase):
 
     def a(self, **kw):
         base = dict(gpu=None, gpu_mode=None, gpu_share=None, mock_engine=False, model="/m/x.basalt", engine_bin="/e/basalt",
-                    config="c.json", vision="off", alias="X", skipped=[], grammar=True, debug=False)
+                    config="c.json", vision="off", alias="X", skipped=[], grammar=True, debug=False,
+                    no_think_sampling=None)
         return mock.Mock(**{**base, **kw})
 
     def test_a_failed_engine_plan_is_a_model_error_not_an_exit(self):
@@ -446,7 +447,7 @@ class EngineLogTail(unittest.TestCase):
             "engine_bin": "engine", "config": "c.json", "vision": "off", "alias": "X", "skipped": [], "grammar": False,
             "debug": False, "chat_template_file": None, "lazy": False, "more_samplers": "off",
             "gbnf_grammar": "off", "sampling_launch": {}, "media_cache": False, "vision_cache_mib": 0,
-            "fit_max_tokens": False, "video_max_tokens": None, "idle_unload": 0, "idle_sleep": 0,
+            "no_think_sampling": None, "fit_max_tokens": False, "video_max_tokens": None, "idle_unload": 0, "idle_sleep": 0,
             "min_free_vram_mib": 0, "reasoning_budget_tokens": 0, "reasoning_wrap_up": "",
             "answer_room": False, "reasoning_effort": None, "terse": False, "thinking_loop_tokens": 0,
             "thinking_cycle_tokens": 0, "thinking_max_codeblocks": 0, "force_call_on_reopen": False,

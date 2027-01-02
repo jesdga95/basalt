@@ -94,7 +94,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
         budget_asked = budget           # the request's own budget, before the answer room
         budget_req = sampling
         budget_ready = False
-        sampling = self.with_defaults(sampling)
+        sampling = self.with_defaults(sampling, thinking=bool(thinking))
         stream_tool_args = (self._stream_tool_args_enabled(sampling) and stream_tools
                             and bool((sampling or {}).get("stream")))
         # A request that runs its thinking at its own temperature needs the tag that ends it: the engine reads the

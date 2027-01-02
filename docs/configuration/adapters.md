@@ -86,7 +86,7 @@ Markers are routing hints only. They grant no tools or permissions and do not st
 - `base`: the alias of the model entry it runs on. That entry has a `model`; it cannot be an adapter entry itself.
 - `adapter`: what it runs with. Required.
 - Its own sampling defaults and thinking settings: `temperature`, `top-p`, `top-k`, `min-p`, the penalties, `seed`,
-  `reasoning-effort`, `reasoning-budget-tokens`, `reasoning-wrap-up`, `thinking-loop-tokens`, `thinking-max-codeblocks`, `answer-room`,
+  `no-think-sampling`, `reasoning-effort`, `reasoning-budget-tokens`, `reasoning-wrap-up`, `thinking-loop-tokens`, `thinking-max-codeblocks`, `answer-room`,
   `max-output-tokens` and `fit-max-tokens`. It takes the top-level `engine`'s values for these, not the base entry's.
 
 Every other setting (`kv`, `gpu`, `max-running`, `vision`, ...) belongs to the engine. Set it in the base entry; in an adapter

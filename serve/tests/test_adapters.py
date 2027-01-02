@@ -324,6 +324,13 @@ class Requests(unittest.TestCase):
         self.assertEqual((status, reply["model"]), (200, "Qwen4 pi"))
         self.assertEqual(self.engine.requests[-1][1][ADAPTER_KEY], "Qwen4%20pi")
 
+    def test_thinking_off_takes_the_entrys_own_no_think_sampling(self):
+        self.svc.no_think_sampling = {"temperature": 0.7}
+        view = AdaptedService(self.svc, "Qwen4 pi", "pi", {"sampling_defaults": {"temperature": 0.2}, "no_think_sampling": {"top_p": 0.8}})
+        self.assertEqual(self.svc.with_defaults(None, thinking=False), {"temperature": 0.7})
+        self.assertEqual(view.with_defaults(None, thinking=False), {"temperature": 0.2, "top_p": 0.8, ADAPTER_KEY: "pi"})
+        self.assertEqual(view.with_defaults(None), {"temperature": 0.2, ADAPTER_KEY: "pi"})
+
     def test_raw_completions_take_the_name_too(self):
         self.assertEqual(self.ask("POST", "/v1/completions", {"model": "Qwen4 pi", "prompt": "hi", "max_tokens": 4})[0], 200)
         self.assertEqual(self.engine.requests[-1][1][ADAPTER_KEY], "Qwen4%20pi")
