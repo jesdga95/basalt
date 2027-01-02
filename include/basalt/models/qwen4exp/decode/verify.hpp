@@ -24,6 +24,7 @@
 #include <functional>
 #include <cstdio>
 
+#include "basalt/core/elastic_array.hpp"
 #include "basalt/core/expert_source.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
@@ -43,6 +44,7 @@
 
 #include <atomic>
 #include <map>
+#include <memory>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -133,6 +135,10 @@ public:
     void enable_series() { allow_series_ = true; }
     /// A single DFlash slot provisions one exact shape, and only on a complete device tail.
     void enable_dflash_series() { if (dm_rows_ == max_t_ && max_t_ > solo_max_t()) series_rows_ = max_t_; }
+    void enable_elastic_series(int rows) { elastic_series_ = rows; }
+    bool back_series(uint64_t reserve, std::string& err);
+    bool release_series(std::string& err);
+    const uint16_t* series_taps() const { return elastic_series_ && max_t_ == series_rows_ ? df_taps_ : nullptr; }
     int series_rows() const { return series_rows_; }
     /// Startup widths 1 through solo_max_t size the split vocabulary head. The series graph is separate.
     int solo_max_t() const { return max_t_ < solo_max_t_ ? max_t_ : solo_max_t_; }

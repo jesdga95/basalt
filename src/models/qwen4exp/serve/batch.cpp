@@ -91,7 +91,7 @@ bool Engine::round_begin(int running, std::string& e) {
     Host::mark(Host::kApplyPending);
     bool any_loan_out = false;
     for (const PfPart& p : pf_parts) any_loan_out = any_loan_out || !p.lent.empty();
-    if (batch_adapt && !any_loan_out) {
+    if (batch_adapt && !any_loan_out && !series_borrowed_) {
         const Clock::time_point ta = Clock::now();
         bool ok = true, acted = false;
         ++ba_win;

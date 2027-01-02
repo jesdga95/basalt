@@ -163,7 +163,7 @@ bool Verifier::capture_commit_bucket(int b, std::string& err) {
             if (ok) native_qsa_indexer_commit_layers(qa, s, rope_scaling(), cm_);
             if (ok && ss.ple.ready() && ple_stage()) copy_indexed(ss.ple.hist, hist_snap_, HS, commit_ + 1, HS, cm_);
             if (ok) gdn_commit_layers_dyn(ga, commit_ctl_, cm_, ar_on() ? kCommitBlocksResident : kCommitBlocks,
-                                          b == 0 ? 8 : (b == 1 ? basalt::kernels::kSegMaxT : basalt::kernels::kVerifySegMaxT));
+                                          b == 0 ? 8 : (b == 1 ? kSegMaxT : max_t_));
         }
         if (prof_on_) gpu_stamp(prof_, (int) (g.n_layers * kProfPer + 4), cm_);
     } catch (const std::exception& e) {
@@ -189,7 +189,7 @@ bool Verifier::capture_commit_bucket(int b, std::string& err) {
 // (the kept rows are not known before the window runs; capture the lower buckets too, else a rejected draft launches
 // a null or stale graph).
 bool Verifier::capture_commit(int T, std::string& err) {
-    for (int b = 0, last = commit_bucket(T); b <= last; ++b)
+    for (int b = commit_bucket(1), last = commit_bucket(T); b <= last; ++b)
         if (!capture_commit_bucket(b, err)) return false;
     return true;
 }

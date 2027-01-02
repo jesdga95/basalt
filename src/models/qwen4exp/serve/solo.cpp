@@ -322,7 +322,7 @@ Result Engine::solo_kept(int keep) {
         !dflash2.commit(0, solo_b_ >= 0 ? solo_b_ : 0, solo_repair_, 1, solo_pos_ + solo_repair_, ver.stream(), e))
         return {Status::Error, e};
     if (df_on && !solo_early_ && !dflash2.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e,
-                                                 multi_gpu ? df_tap_dev[0] : nullptr))
+                                                 multi_gpu ? df_tap_dev[0] : ver.series_taps()))
         return {Status::Error, e};
     if (dm_on && !solo_early_ && !dmtp.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e)) return {Status::Error, e};
     if (!ver.commit_defer(keep, e)) return {Status::Error, e};

@@ -265,6 +265,10 @@ private:
     int batch_seg_max_ = basalt::kernels::kSegMaxT;   // the widest segment a batch window commits (its slot window, at most kSegMaxT)
     bool allow_series_ = false;
     int series_rows_ = 0;
+    int elastic_series_ = 0;
+    std::unique_ptr<ElasticArray> series_arena_;
+    uint16_t* other_taps_ = nullptr;
+    bool series_layout(bool wide, std::string& err);
     int solo_max_t_ = basalt::kernels::kVerifySegMaxT;   // the widest solo window (the session's spec, at most kVerifySegMaxT)
     int last_t_ = 0;
     int last_cap_ = 0;   // captured row count of the last batch window (may round up from last_t_)
@@ -291,7 +295,12 @@ private:
     // the commit by its form (every GDN layer, or the first with the later ones lazy) and its row bucket: the commit's
     // kept rows are claimed one at a time, and a bucket's graph holds only that many rows of k/v/g/b per thread
     static constexpr int kCommitBuckets = 3;
-    static int commit_bucket(int n) { return n <= 8 ? 0 : (n <= basalt::kernels::kSegMaxT ? 1 : 2); }
+    static constexpr int kSeriesBucket = kCommitBuckets - 1;
+    int commit_bucket(int n) const {
+        // Even a short acceptance must use the graph with the wide stash and strides.
+        if (elastic_series_ && max_t_ == series_rows_) return kSeriesBucket;
+        return n <= 8 ? 0 : (n <= basalt::kernels::kSegMaxT ? 1 : 2);
+    }
     cudaGraphExec_t commit_exec_[2][kCommitBuckets] = {};
     int last_keep_ = 0;   ///< the last commit's kept rows: the bound of an epoch's commit and its lazy layers
     struct SoloGraphs {

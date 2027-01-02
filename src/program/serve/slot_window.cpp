@@ -106,7 +106,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         int series = rows > most ? series_window(*sl.sfx, (size_t) sl.produced, rows, sl.sbuf.data(),
                                                  greedy ? sl.dr : nullptr, greedy ? sl.n_dr : 0, fields) : 0;
         // Only the full borrowed shape is worth capturing. A partial match leaves the ordinary lookup policy intact.
-        if (rows > series_rows && series + 1 != rows) series = 0;
+        if (rows > series_rows && (series + 1 != rows || !s.prepare_series(fields))) series = 0;
         if (series > 0) {
             w.T = series + 1;
             w.from_sfx = true;

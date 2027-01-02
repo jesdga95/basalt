@@ -19,6 +19,11 @@ struct Options : CommonOptions {
     /// windows (kernels::verify_window_rows) when that leaves every expert resident, else the most rows that do; 0
     /// before the decision.
     int window_rows = 0;
+    int elastic_series_rows = 0;   ///< Explicit DFlash series width before lookup adds its bonus.
+    int requested_series_rows() const {
+        if (!spec_given || (mtp_max_t && mtp_max_t != spec)) return 0;
+        return spec == 16 || spec == 24 || spec == 32 ? spec : 0;
+    }
     /// The VRAM the start's batch-window graphs may take (Engine::warm_batch_graphs), decided with window_rows from what
     /// is left once every expert and the slots' context are placed; 0: none captured at the start.
     int64_t window_graph_bytes = 0;

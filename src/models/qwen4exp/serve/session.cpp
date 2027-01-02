@@ -73,6 +73,7 @@ void Session::reset() {
 // whole draft windows fill two windows or more run as that many full windows a round (a window reads every expert once,
 // so a draft row it holds costs little; one window would cut each slot to a few rows).
 int Session::round_rows(int slots) const {
+    if (e_.o.elastic_series_rows) return batch_rows();
     if (e_.ver.zero_doorbell()) {
         // Budget for lookup proposals up to the per-segment limit. The planner packs only the
         // rows actually proposed, so a neural-only round still uses the drafter's block width.
@@ -102,6 +103,8 @@ std::pair<int, int> Session::routed_experts() const {
 // most kVerifyHostMaxT rows when no tail is built (every window is host-planned)
 int Session::batch_rows() const {
     if (e_.solo() || e_.turns) return 0;
+    // Only the bound solo path can take the series. The segmented batch arena stays narrow.
+    if (e_.o.elastic_series_rows && e_.solo_bound_ && e_.ver.series_rows()) return e_.ver.series_rows();
     return window_pack_rows(e_.ver.zero_doorbell(), e_.ver.dm_rows(), e_.ver.max_t());
 }
 // a window holds up to the verifier's rows in either mode: experts leaving VRAM between a window's packing and its run turn

@@ -425,6 +425,8 @@ public:
     struct SeriesHistory { int64_t windows, solo_windows, offered, accepted; };
     /// A lone slot may borrow otherwise idle rows for a complete series proposal. Zero keeps the usual lookup limit.
     virtual int solo_series_rows(const SeriesHistory&) const { return 0; }
+    /// Decline a full borrowed proposal before selecting its window if backing or capture fails.
+    virtual bool prepare_series(bool /*plain*/) { return true; }
     /// A solo slot may take drafts from the request that drew its first token in this session.
     virtual bool draft_on_admission() const { return false; }
     /// Whether a fully verified greedy series of this width can save the next neural draft pass.

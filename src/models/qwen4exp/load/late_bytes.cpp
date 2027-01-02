@@ -18,6 +18,18 @@ namespace {
 constexpr int64_t kGraphBytesPerCount = 22ll << 20;
 }  // namespace
 
+void size_dflash_window(Options& o, const core::ModelGeometry& g, int block, uint64_t experts, uint64_t vram) {
+    if (!o.elastic_series_rows) return;
+    if (o.expert_cache > 0 || !solo_verify(o) || o.vram_elastic || o.suffix_draft <= 0 || o.reproducible || g.dense_stq ||
+        block != kernels::kGlueMaxT || !core::Verifier::device_window(g, g.n_expert_used, o.elastic_series_rows)) {
+        o.elastic_series_rows = 0;
+        return;
+    }
+    // Taps load before the cache is sized. Narrow them only when the experts alone exceed the card.
+    // Otherwise let auto_window_rows keep the widest static window that leaves every expert resident.
+    if (vram && experts > vram) o.spec = o.mtp_max_t = block;
+}
+
 bool dflash_series(const Options& o, const core::ModelGeometry& g, int spec) {
     return solo_verify(o) && o.expert_cache <= 0 && !o.spec_given && spec == kernels::kGlueMaxT &&
            o.suffix_draft > 0 && !o.reproducible && core::Verifier::device_window(g, g.n_expert_used, kDflashSeriesRows);
