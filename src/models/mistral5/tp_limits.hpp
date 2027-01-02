@@ -3,6 +3,7 @@
 
 #include "basalt/core/exact_slots.hpp"
 #include "basalt/core/ram_load.hpp"
+#include "basalt/core/tier_policy.hpp"
 
 namespace basalt::models::mistral5 {
 
@@ -101,6 +102,12 @@ inline double tp_ema_dma_ms(double prev_ms, double elapsed_ms, size_t items) {
     if (items == 0 || elapsed_ms <= 0.0) return prev_ms;
     const double per = elapsed_ms / (double) items;
     return prev_ms > 0.0 ? 0.75 * prev_ms + 0.25 * per : per;
+}
+
+// Only wait for a blocked card to avoid evicting a hotter resident on the available one.
+inline bool tp_wait_for_victim(bool empty, uint16_t looks, uint64_t stamp,
+                               bool blocked_empty, uint16_t blocked_looks, uint64_t blocked_stamp) {
+    return !empty && (blocked_empty || core::policy::yields_before(blocked_looks, blocked_stamp, looks, stamp));
 }
 
 // Selects the destination card for a promotion when both cards have a valid victim.

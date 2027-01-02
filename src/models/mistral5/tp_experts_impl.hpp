@@ -475,7 +475,7 @@ struct TpExpertStore::Impl {
             // Wait for the blocked card when it holds a strictly colder victim instead of evicting a hotter resident
             // on the other card or wiping uses[idx_e] on a margin rejection against that hotter victim.
             const int o = 1 - r;
-            if (got_v[o] && (em[o] || (!em[r] && core::policy::yields_before(vl[o], vt[o], vl[r], vt[r]))))
+            if (got_v[o] && tp_wait_for_victim(em[r], vl[r], vt[r], em[o], vl[o], vt[o]))
                 return false;
         }
         if (!em[r] && (int) looks[idx_e] < (int) vl[r] + kAdmitMargin) {

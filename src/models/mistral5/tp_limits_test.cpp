@@ -86,6 +86,13 @@ int main() {
         tp_reserve_stage_slots(exact_av, 28, 512, false, true, 90, plan_av, st);
         CHECK(st[0] == kAsyncStageSlots && st[1] == kAsyncStageSlots);
     }
+    // With one full copy ring, use a free destination immediately. Wait only to protect a hotter slot.
+    CHECK(!tp_wait_for_victim(true, 0, 0, true, 0, 0));
+    CHECK(!tp_wait_for_victim(true, 0, 0, false, 0, 0));
+    CHECK(tp_wait_for_victim(false, 0, 0, true, 0, 0));
+    CHECK(tp_wait_for_victim(false, 1, 20, false, 1, 10));
+    CHECK(!tp_wait_for_victim(false, 1, 10, false, 1, 20));
+    CHECK(!tp_wait_for_victim(false, 1, 10, false, 1, 10));
     // Promotion EMA and LRU-preserving bandwidth-aware rank tie-breaking.
     {
         const double m0 = tp_ema_dma_ms(0.0, 4.0, 4);
