@@ -475,6 +475,8 @@ class Router(RouterQueue, RouterStatus):
             self._sleep_control = True
             self._unloading = svcs[-1]
         replicas = [r for svc in svcs for r in self.replicas_for(svc)]
+        previous = [(r, r.external_sleep) for r in replicas] if len(replicas) > 1 else []
+        complete = False
         try:
             result = "not loaded"
             if wake:
@@ -486,17 +488,13 @@ class Router(RouterQueue, RouterStatus):
                         break
             else:
                 results = []
-                try:
-                    for replica in replicas:
-                        results.append(replica.sleep(external=True))
-                        if results[-1] not in ("asleep", "not loaded"):
-                            break
-                    result = results[-1] if results[-1] not in ("asleep", "not loaded") else (
-                        "asleep" if "asleep" in results else "not loaded")
-                finally:
-                    if len(replicas) > 1 and result != "asleep":
-                        for replica in replicas:     # a part held is no hold: the others wake on their next request
-                            replica.external_sleep = False
+                for replica in replicas:
+                    results.append(replica.sleep(external=True))
+                    if results[-1] not in ("asleep", "not loaded"):
+                        break
+                result = results[-1] if results[-1] not in ("asleep", "not loaded") else (
+                    "asleep" if "asleep" in results else "not loaded")
+            complete = result in ("awake", "asleep")
             with self.cv:
                 if result == "awake":
                     for svc in svcs:
@@ -508,6 +506,11 @@ class Router(RouterQueue, RouterStatus):
             return result
         finally:
             with self.cv:
+                # A failed group operation keeps the previous hold. A later sleep must also check
+                # any engines already restored before a wake failed.
+                if not complete:
+                    for replica, held in previous:
+                        replica.external_sleep = held
                 self.slept = [svc for svc in svcs if any(r.external_sleep for r in self.replicas_for(svc))]
                 self._sleep_control = False
                 self._unloading = None
