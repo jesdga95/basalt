@@ -432,6 +432,102 @@ bool check_row_invariance(cudaStream_t st) {
     return passed == checks;
 }
 
+bool check_x_f16_parity(cudaStream_t st) {
+    const int N = 2048, FF = 512;
+    const int ty = type_for(48, 16);
+    std::mt19937 rng(2027u);
+    std::normal_distribution<float> nd(0.0f, 0.8f);
+    const int T = 96;
+    std::vector<float> h_x((size_t) T * N), h_x_rt((size_t) T * N);
+    std::vector<uint16_t> h_x16((size_t) T * N);
+    for (size_t i = 0; i < h_x.size(); ++i) {
+        h_x[i] = nd(rng);
+        h_x16[i] = f32_to_fp16(h_x[i]);
+        h_x_rt[i] = fp16_to_f32(h_x16[i]);
+    }
+    std::vector<uint8_t> h_blob;
+    make_blob(ty, ty, ty, N, FF, h_blob, 7777u);
+
+    uint8_t* d_blob = nullptr;
+    float *d_x_rt = nullptr, *d_dm_f32 = nullptr, *d_dm_f16 = nullptr;
+    uint16_t* d_x16 = nullptr;
+    int32_t* d_src = nullptr;
+    void* d_sc = nullptr;
+    const int cap = 96;
+    CK(cudaMalloc(&d_blob, h_blob.size()));
+    CK(cudaMalloc(&d_x_rt, h_x_rt.size() * sizeof(float)));
+    CK(cudaMalloc(&d_x16, h_x16.size() * sizeof(uint16_t)));
+    CK(cudaMalloc(&d_dm_f32, (size_t) cap * N * sizeof(float)));
+    CK(cudaMalloc(&d_dm_f16, (size_t) cap * N * sizeof(float)));
+    CK(cudaMalloc(&d_src, (size_t) cap * sizeof(int32_t)));
+    CK(cudaMalloc(&d_sc, basalt::prefill::stq::scratch_bytes(cap, 4, N, FF)));
+    CK(cudaMemcpy(d_blob, h_blob.data(), h_blob.size(), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_x_rt, h_x_rt.data(), h_x_rt.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_x16, h_x16.data(), h_x16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+
+    const auto ex = basalt::prefill::stq::make_expert(ty, ty, ty, N, FF, d_blob);
+    bool ok = true;
+    int bitwise_pass = 0, total_cases = 0;
+    for (int ne : {1, 8, 16, 35, 65}) {
+        std::vector<int32_t> h_src((size_t) ne);
+        for (int i = 0; i < ne; ++i) h_src[(size_t) i] = (i * 7 + 3) % T;
+        CK(cudaMemcpy(d_src, h_src.data(), (size_t) ne * sizeof(int32_t), cudaMemcpyHostToDevice));
+        basalt::prefill::stq::Batch b;
+        b.n = 1;
+        b.ex[0] = ex;
+        b.row0[0] = 0;
+        b.n_rows[0] = ne;
+        basalt::prefill::stq::RunArgs a;
+        a.n_embd = N;
+        a.n_ff = FF;
+        a.cap_rows = cap;
+        a.max_group = 4;
+        a.src_ids = d_src;
+        a.scratch = d_sc;
+        a.swiglu_limit = 10.0f;
+
+        a.x = d_x_rt;
+        a.x_f16 = nullptr;
+        a.dm = d_dm_f32;
+        basalt::prefill::stq::run(b, a, st);
+
+        a.x = nullptr;
+        a.x_f16 = d_x16;
+        a.dm = d_dm_f16;
+        basalt::prefill::stq::run(b, a, st);
+        CK(cudaStreamSynchronize(st));
+
+        std::vector<float> got_rt((size_t) ne * N), got_16((size_t) ne * N);
+        CK(cudaMemcpy(got_rt.data(), d_dm_f32, got_rt.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(got_16.data(), d_dm_f16, got_16.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        ++total_cases;
+        if (std::memcmp(got_rt.data(), got_16.data(), got_rt.size() * sizeof(float)) == 0) ++bitwise_pass;
+        else {
+            std::fprintf(stderr, "x_f16 bitwise mismatch at ne=%d\n", ne);
+            ok = false;
+        }
+        if (ne == 35) {
+            std::vector<double> ref_y, ref_h;
+            cpu_ref_f64(ty, ty, ty, N, FF, h_blob.data(), h_x.data(), h_src.data(), ne, 10.0f, 0.0f, 0.0f, ref_y,
+                        ref_h);
+            const Err ey = calc_err(got_16.data(), ref_y.data(), ref_y.size());
+            std::printf("  x_f16 vs f64 (2048x512 ne=35): rms=%.2e max=%.2e %s\n", ey.rms_rel, ey.max_abs,
+                        ey.rms_rel < 2e-3 ? "PASS" : "FAIL");
+            if (!(ey.rms_rel < 2e-3)) ok = false;
+        }
+    }
+    std::printf("  x_f16 0-ULP bitwise parity vs fp16-rounded x (WS8/16/32/64): %d / %d %s\n", bitwise_pass,
+                total_cases, bitwise_pass == total_cases ? "PASS" : "FAIL");
+    cudaFree(d_blob);
+    cudaFree(d_x_rt);
+    cudaFree(d_x16);
+    cudaFree(d_dm_f32);
+    cudaFree(d_dm_f16);
+    cudaFree(d_src);
+    cudaFree(d_sc);
+    return ok && bitwise_pass == total_cases;
+}
+
 }  // namespace
 
 int main() {
@@ -461,6 +557,7 @@ int main() {
     ok &= check_parity_case("SiTU-GLU ERNIE (beta=4,25)", type_for(44, 16), type_for(44, 16), type_for(44, 16), 1024,
                             512, 23, 0.f, true, st, 4.0f, 25.0f);
     ok &= check_row_invariance(st);
+    ok &= check_x_f16_parity(st);
 
     cudaStreamDestroy(st);
     return ok ? 0 : 1;

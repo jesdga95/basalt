@@ -174,21 +174,26 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
     };
     int64_t peer_pos = 0;
     const bool use_reduce = (sp != nullptr && can_reduce && unique_tok && peer_list.empty());
+    bool peer_f16_ok = false;
     if (sp && (!ram_list.empty() || !peer_list.empty())) {
-        // Pull tiny fused experts (ne <= kStqFusedRows) out of peer_list to unlock half-size FP16 x_copy
-        // only when the peer uses FP16-x cuBLAS (legacy EXL3 or tight-VRAM fp16_x_only) and savings outweigh copies.
-        bool peer_f16_ok = false;
-        if (x_f16_ != nullptr && (need_exl3_dq_ || sp->fp16_x_only())) {
+        // Peer-side STQ-PAIR1 experts natively consume FP16 activations at all row counts; for legacy EXL3 or
+        // non-Blackwell peers, pull tiny fused experts (ne <= kStqFusedRows) out of peer_list to unlock half-size
+        // FP16 x_copy when savings outweigh the extra peer blob copies.
+        const auto peer_pair1 = [&](const kernels::NativeExpertLayout& L) {
+            return sp->supports_pair1() && kernels::cpu::stq_pair_supported(L.gu_type) &&
+                   kernels::cpu::stq_pair_supported(L.d_type);
+        };
+        if (x_f16_ != nullptr) {
             uint64_t fused_peer_bytes = 0;
             for (const ActiveExp& ae : peer_list)
-                if (ae.ne <= kStqFusedRows) fused_peer_bytes += ae.ebytes;
+                if (!peer_pair1(ae.L) && ae.ne <= kStqFusedRows) fused_peer_bytes += ae.ebytes;
             const uint64_t x_f16_bytes = (uint64_t) T * (uint64_t) n * sizeof(uint16_t);
             if (fused_peer_bytes == 0) {
                 peer_f16_ok = true;
             } else if (sp->fp16_x_only() || fused_peer_bytes * 2 < x_f16_bytes) {
                 size_t w = 0;
                 for (size_t i = 0; i < peer_list.size(); ++i) {
-                    if (peer_list[i].ne <= kStqFusedRows) {
+                    if (!peer_pair1(peer_list[i].L) && peer_list[i].ne <= kStqFusedRows) {
                         main_bytes += (double) peer_list[i].ebytes;
                         other.push_back(peer_list[i]);
                     } else {
@@ -203,7 +208,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             std::vector<ActiveExp> ram_elig;
             ram_elig.reserve(ram_list.size());
             for (const ActiveExp& ae : ram_list) {
-                if (peer_f16_ok && ae.ne <= kStqFusedRows) {
+                if (peer_f16_ok && !peer_pair1(ae.L) && ae.ne <= kStqFusedRows) {
                     if (ae.from_ram) main_bytes += (double) ae.ebytes;
                     other.push_back(ae);
                 } else {
@@ -353,7 +358,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
     const float limit = g_.clamp_exp[(size_t) il];
     auto* const x_f16 = (uint16_t*) xq1_;
     auto* const h_f16 = (uint16_t*) xq2_;
-    const bool peer_needs_f16 = (sp != nullptr && !peer_list.empty() && (need_exl3_dq_ || sp->fp16_x_only()));
+    const bool peer_needs_f16 = (sp != nullptr && !peer_list.empty() && peer_f16_ok);
     if (x_f16_ && !x_pre_staged && ((need_exl3_dq_ && !other.empty()) || peer_needs_f16))
         cast_f32_to_f16(x, x_f16_, (int64_t) T * (int64_t) n, st);
 

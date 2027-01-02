@@ -67,7 +67,10 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
     cudaStream_t st2;
     check(cudaStreamCreate(&st2), "peer test stream");
     const std::vector<float> x2 = dstest::randn((size_t) T2 * H, 99);
-    Dev<float> dx2(x2), ref_out((size_t) total_rows * H), peer_out((size_t) total_rows * H);
+    Dev<float> dx2(x2), ref_out((size_t) total_rows * H), ref_f16_out((size_t) total_rows * H),
+        peer_out((size_t) total_rows * H);
+    Dev<uint16_t> dx2_f16((size_t) T2 * H);
+    cast_f32_to_f16(dx2.p, dx2_f16.p, (int64_t) T2 * H, st2);
     std::vector<int32_t> tok_all, ident((size_t) total_rows);
     for (int64_t i = 0; i < total_rows; ++i) ident[(size_t) i] = (int32_t) i;
     for (const PE& pe : pes) tok_all.insert(tok_all.end(), pe.tok.begin(), pe.tok.end());
@@ -102,10 +105,15 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
         sa.cap_rows = max_large;
         sa.max_group = 1;
         sa.x = dx2.p;
+        sa.x_f16 = nullptr;
         sa.src_ids = dtok_all.p;
         sa.dm = ref_out.p;
         sa.scratch = stq_scr2;
         sa.swiglu_limit = kLimit2;
+        basalt::prefill::stq::run(sb, sa, st2);
+        sa.x = nullptr;
+        sa.x_f16 = dx2_f16.p;
+        sa.dm = ref_f16_out.p;
         basalt::prefill::stq::run(sb, sa, st2);
         if (rows > 24) {
             kg::exl3_dequant_gu_f16(pe.L, blob0, dq_gu2.p, st2);
@@ -177,8 +185,19 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
                     m = std::max(m, dstest::abs_diff(got[i], ref[i]));
         return m;
     };
-    Dev<uint16_t> dx2_f16((size_t) T2 * H);
-    cast_f32_to_f16(dx2.p, dx2_f16.p, (int64_t) T2 * H, st2);
+    {
+        const std::vector<float> ref32 = ref_out.down(), ref16 = ref_f16_out.down();
+        double se = 0.0, sr = 0.0, max_abs = 0.0;
+        for (size_t j = 0; j < ref32.size(); ++j) {
+            const double d = dstest::abs_diff(ref16[j], ref32[j]);
+            max_abs = std::max(max_abs, d);
+            se += d * d;
+            sr += (double) ref32[j] * (double) ref32[j];
+        }
+        const double rms_rel = std::sqrt(se / std::fmax(sr, 1e-300));
+        std::printf("stq pair1 fp16-x vs fp32-x: max abs %.2e rms rel %.2e\n", max_abs, rms_rel);
+        v.expect(rms_rel < 5e-3, "fused PAIR1 FP16-x matches FP32-x reference");
+    }
     std::string perr;
     const bool opened = sp.open(dims, perr);
     if (!opened) std::printf("StqPeerPrefill open failed: %s\n", perr.c_str());
@@ -206,19 +225,22 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
                      "peer outputs finite");
         }
         // Pre-converted FP16 activation path: cast_f32_to_f16 + StqPeerPrefill::run(..., x_f16)
-        // (1) Mixed fused+large falls back cleanly to FP32 x_main and matches reference.
+        // (1) On Blackwell peers (supports_pair1), all PAIR1 experts consume FP16 x natively at every row count
+        //     (matching single-card ref_f16_out bitwise); non-Blackwell peers fall back cleanly to FP32 x_main.
+        const bool p1_f16 = sp.supports_pair1();
         {
             if (!sp.run(dx2.p, T2, kLimit2, pex_meta, peer_out.p, st2, perr, dx2_f16.p) || !sp.join(st2, perr)) {
-                v.expect(false, "StqPeerPrefill mixed fallback with x_f16");
+                v.expect(false, "StqPeerPrefill mixed with x_f16");
             } else {
                 check(cudaStreamSynchronize(st2), "peer mixed x_f16 sync");
-                const std::vector<float> got = peer_out.down(), ref = ref_out.down();
+                const std::vector<float> got = peer_out.down(), ref = p1_f16 ? ref_f16_out.down() : ref_out.down();
                 const double small = rows_diff(got, ref, false), large = rows_diff(got, ref, true);
-                std::printf("stq peer prefill mixed+x_f16 fallback: max abs small %.2e large %.2e\n", small, large);
-                v.expect(small < 1e-4 && large < dstest::peer_tol(ref), "mixed+x_f16 fallback matches reference");
+                std::printf("stq peer prefill mixed+x_f16 (%s): max abs small %.2e large %.2e\n",
+                            p1_f16 ? "native pair1" : "fp32 fallback", small, large);
+                v.expect(small < 1e-4 && large < dstest::peer_tol(ref), "mixed+x_f16 matches reference");
             }
         }
-        // (2) All-large subset takes the half-size FP16 P2P transfer + gather_f16 path and matches bitwise.
+        // (2) All-large subset takes the half-size FP16 transfer path and matches single-card reference.
         {
             std::vector<StqPeerPrefill::Expert> large_only;
             for (const auto& xe : pex_meta)
@@ -230,7 +252,7 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
             } else {
                 check(cudaStreamSynchronize(st2), "peer large x_f16 sync");
                 const std::vector<float> got_l = peer_large.down();
-                const std::vector<float> ref_l = ref_out.down();
+                const std::vector<float> ref_l = p1_f16 ? ref_f16_out.down() : legacy_out.down();
                 const double max_abs = rows_diff(got_l, ref_l, true);
                 std::printf("stq peer prefill all-large FP16 x: max abs %.2e\n", max_abs);
                 v.expect(max_abs < dstest::peer_tol(ref_l), "all-large FP16 x matches single-card reference");
@@ -273,7 +295,7 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
                 xe.n = pex[idx].rows;
                 red_ex.push_back(xe);
             }
-            const std::vector<float> ref_rows = ref_out.down();
+            const std::vector<float> ref_rows = p1_f16 ? ref_f16_out.down() : ref_out.down();
             std::vector<float> ref_acc((size_t) T2 * H, 0.0f);
             for (int idx : red_idx) {
                 const PE& pe = pes[(size_t) idx];
@@ -298,7 +320,7 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
                 std::printf("stq peer prefill reduce+on_main pass %d: max abs %.2e max rel %.2e\n", pass, er.max_abs, er.max_rel);
                 v.expect(er.max_abs < dstest::peer_tol(ref_acc), "peer reduced accumulator matches reference");
             }
-            // Combine peer_acc with weighted_sum_tokens (slot 0 from main ref_out, slot 1 masked -1 for peer)
+            // Combine peer_acc with weighted_sum_tokens (slot 0 from main ref, slot 1 masked -1 for peer)
             std::vector<int32_t> h_map((size_t) T2 * 2, -1);
             std::vector<float> h_ws((size_t) T2 * 2, 0.0f);
             std::vector<float> ref_comb = ref_acc;
@@ -312,7 +334,8 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
             }
             Dev<int32_t> d_map(h_map);
             Dev<float> d_ws(h_ws), d_comb((size_t) T2 * H);
-            weighted_sum_tokens(ref_out.p, d_map.p, d_ws.p, T2, 2, H, d_comb.p, st2, d_peer_acc.p);
+            weighted_sum_tokens(p1_f16 ? ref_f16_out.p : ref_out.p, d_map.p, d_ws.p, T2, 2, H, d_comb.p, st2,
+                                d_peer_acc.p);
             check(cudaStreamSynchronize(st2), "wsum peer_acc sync");
             const dstest::Err er_c = dstest::compare(d_comb.down(), ref_comb);
             std::printf("weighted_sum_tokens+peer_acc: max abs %.2e max rel %.2e\n", er_c.max_abs, er_c.max_rel);
@@ -367,10 +390,16 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
                     v.expect(false, "fp16_x_only run");
                 } else {
                     check(cudaStreamSynchronize(st2), "peer fp16_x_only sync");
-                    const std::vector<float> got_f = f16_out.down(), ref_f = legacy_out.down();
+                    const bool p1_tight = sp2.supports_pair1();
+                    const std::vector<float> got_f = f16_out.down(),
+                                             ref_f = p1_tight ? ref_f16_out.down() : legacy_out.down();
+                    const double small_max = rows_diff(got_f, ref_f, false);
                     const double large_max = rows_diff(got_f, ref_f, true);
-                    std::printf("stq peer prefill fp16_x_only (tight VRAM): large max abs %.2e\n", large_max);
-                    v.expect(large_max < dstest::peer_tol(ref_f), "fp16_x_only large experts match single-card legacy reference");
+                    std::printf("stq peer prefill fp16_x_only (tight VRAM, %s): small max abs %.2e large max abs %.2e\n",
+                                p1_tight ? "native pair1" : "legacy", small_max, large_max);
+                    if (p1_tight)
+                        v.expect(small_max < 1e-4, "fp16_x_only small PAIR1 experts match single-card FP16-x reference");
+                    v.expect(large_max < dstest::peer_tol(ref_f), "fp16_x_only large experts match single-card reference");
                     v.expect(std::all_of(got_f.begin(), got_f.end(), [](float f) { return std::isfinite(f); }),
                              "fp16_x_only outputs finite");
                 }

@@ -69,6 +69,7 @@ struct StqPeerPrefill::Impl {
     bool fp16_x_only_ = false;
     int64_t chunk_rows_ = 0;
     int64_t stq_cap_rows_ = 0;
+    int stq_max_group_ = 0;
     int main_device = 0, peer_device = 0;
 
     cudaStream_t copy_st_ = nullptr, dq_st_ = nullptr, comp_st_ = nullptr, out_st_ = nullptr;
@@ -257,15 +258,20 @@ struct StqPeerPrefill::Impl {
         }
         if (ok) {
             stq_cap_rows_ = 0;
+            stq_max_group_ = 0;
             int peer_major = 0;
             const bool peer_blackwell =
                 cudaDeviceGetAttribute(&peer_major, cudaDevAttrComputeCapabilityMajor, peer_device) == cudaSuccess &&
                 peer_major >= 12;
-            if (peer_blackwell && !fp16_x_only_ && (n % 128 == 0) && (ff % 128 == 0)) {
+            if (peer_blackwell && (n % 128 == 0) && (ff % 128 == 0)) {
                 const size_t d_gu_bytes = (size_t) cr * 2 * (size_t) ff * 4;
-                for (int64_t cand : {int64_t{512}, int64_t{256}, int64_t{128}, int64_t{64}}) {
-                    if (cand <= cr && basalt::prefill::stq::scratch_bytes(cand, 1, n, ff) <= d_gu_bytes) {
+                static constexpr std::pair<int64_t, int> kPeerCands[] = {
+                    {512, 8}, {512, 4}, {512, 1}, {256, 4}, {256, 1}, {128, 1}, {64, 1},
+                };
+                for (const auto& [cand, mg] : kPeerCands) {
+                    if (cand <= cr && basalt::prefill::stq::scratch_bytes(cand, mg, n, ff) <= d_gu_bytes) {
                         stq_cap_rows_ = cand;
+                        stq_max_group_ = mg;
                         break;
                     }
                 }
@@ -359,6 +365,7 @@ struct StqPeerPrefill::Impl {
         stop_ = in_flight_ = false;
         fp16_x_only_ = false;
         stq_cap_rows_ = 0;
+        stq_max_group_ = 0;
         tok_used_[0] = tok_used_[1] = fused_used_[0] = fused_used_[1] = false;
         worker_err_.clear();
     }
@@ -405,6 +412,56 @@ struct StqPeerPrefill::Impl {
         return true;
     }
 
+    // Batches a contiguous run [b0, b1) of peer-resident STQ-PAIR1 experts into one fused FP16 block-MMA launch
+    // + single contiguous return copy (or peer-side reduction) using d_gu_ as zero-extra-VRAM scratch.
+    bool queue_pair1_batch(const Job& job, size_t b0, size_t b1, int64_t tok_off, int64_t batch_rows) {
+        const int n = d.n_embd, ff = d.n_ff;
+        const int ob = job.reduce_out ? 0 : (int) (out_seq_++ & 1);
+        if (!job.reduce_out && !ck(cudaStreamWaitEvent(comp_st_, out_free_ev_[ob], 0), "wait out_free")) return false;
+        basalt::prefill::stq::Batch b;
+        b.n = (int) (b1 - b0);
+        int32_t row_cur = 0;
+        for (size_t k = b0; k < b1; ++k) {
+            const StqPeerPrefill::Expert& e = job.experts[k];
+            b.ex[k - b0] = basalt::prefill::stq::make_expert(e.L.gu_type, e.L.gu_type, e.L.d_type, n, ff, e.blob);
+            b.row0[k - b0] = row_cur;
+            b.n_rows[k - b0] = e.n;
+            row_cur += e.n;
+        }
+        basalt::prefill::stq::RunArgs args;
+        args.n_embd = n;
+        args.n_ff = ff;
+        args.cap_rows = stq_cap_rows_;
+        args.max_group = stq_max_group_;
+        args.x = job.use_f16_x ? nullptr : d_x_;
+        args.x_f16 = job.use_f16_x ? (const uint16_t*) d_x_ : nullptr;
+        args.src_ids = d_tok_ + tok_off;
+        args.dm = d_out_[ob];
+        args.scratch = d_gu_;
+        args.swiglu_limit = job.clamp_limit;
+        basalt::prefill::stq::run(b, args, comp_st_);
+        if (job.reduce_out) {
+            // Accumulate one expert at a time so distinct experts sharing a token id never race on d_acc_.
+            int64_t off = 0;
+            for (size_t k = b0; k < b1; ++k) {
+                const int kn = job.experts[k].n;
+                basalt::kernels::accum_weighted_rows(d_acc_, d_out_[0] + (size_t) off * (size_t) n,
+                                                     d_tok_ + tok_off + off, d_w_, d_pair_ + tok_off + off, kn, n,
+                                                     comp_st_);
+                off += kn;
+            }
+            return true;
+        }
+        if (!ck(cudaEventRecord(out_ready_ev_[ob], comp_st_), "record out_ready")) return false;
+        if (!ck(cudaStreamWaitEvent(out_st_, out_ready_ev_[ob], 0), "out wait ready")) return false;
+        if (!ck(cudaMemcpyPeerAsync(job.dst_main + (size_t) job.experts[b0].out_off * (size_t) n, main_device,
+                                    d_out_[ob], peer_device, (size_t) batch_rows * (size_t) n * sizeof(float), out_st_),
+                "copy rows to main"))
+            return false;
+        if (!ck(cudaEventRecord(out_free_ev_[ob], out_st_), "record out_free")) return false;
+        return true;
+    }
+
     // One STQ-PAIR1 expert (any row count): fused on-the-fly inner-basis FP16 block-MMA using d_gu_ as zero-extra-VRAM
     // scratch, skipping FP16 weight dequantization and cuBLAS completely.
     bool queue_pair1(const StqPeerPrefill::Expert& e, const Job& job, int64_t tok_off) {
@@ -420,8 +477,9 @@ struct StqPeerPrefill::Impl {
         args.n_embd = n;
         args.n_ff = ff;
         args.cap_rows = stq_cap_rows_;
-        args.max_group = 1;
-        args.x = d_x_;
+        args.max_group = stq_max_group_;
+        args.x = job.use_f16_x ? nullptr : d_x_;
+        args.x_f16 = job.use_f16_x ? (const uint16_t*) d_x_ : nullptr;
         args.scratch = d_gu_;
         args.swiglu_limit = job.clamp_limit;
         for (int64_t r0 = 0; r0 < e.n; r0 += stq_cap_rows_) {
@@ -602,16 +660,40 @@ struct StqPeerPrefill::Impl {
             failc("cublasSetStream");
             return;
         }
+        const auto is_pair1 = [&](const StqPeerPrefill::Expert& ex) {
+            return stq_cap_rows_ > 0 && basalt::kernels::cpu::stq_pair_supported(ex.L.gu_type) &&
+                   basalt::kernels::cpu::stq_pair_supported(ex.L.d_type);
+        };
         int64_t tok_off = 0;
-        for (const StqPeerPrefill::Expert& e : job.experts) {
-            const bool use_pair1 = !job.use_f16_x && !fp16_x_only_ && stq_cap_rows_ > 0 &&
-                                   basalt::kernels::cpu::stq_pair_supported(e.L.gu_type) &&
-                                   basalt::kernels::cpu::stq_pair_supported(e.L.d_type);
+        for (size_t idx = 0; idx < job.experts.size();) {
+            const StqPeerPrefill::Expert& e = job.experts[idx];
+            if (is_pair1(e)) {
+                if (e.on_peer && stq_max_group_ > 1 && e.n <= stq_cap_rows_) {
+                    size_t b1 = idx;
+                    int64_t batch_rows = 0;
+                    const int64_t base_out = e.out_off;
+                    while (b1 < job.experts.size() && (int) (b1 - idx) < stq_max_group_) {
+                        const StqPeerPrefill::Expert& nxt = job.experts[b1];
+                        if (!nxt.on_peer || !is_pair1(nxt) || batch_rows + nxt.n > stq_cap_rows_) break;
+                        if (!job.reduce_out && nxt.out_off != base_out + batch_rows) break;
+                        batch_rows += nxt.n;
+                        ++b1;
+                    }
+                    if (!queue_pair1_batch(job, idx, b1, tok_off, batch_rows)) return;
+                    tok_off += batch_rows;
+                    idx = b1;
+                    continue;
+                }
+                if (!queue_pair1(e, job, tok_off)) return;
+                tok_off += e.n;
+                ++idx;
+                continue;
+            }
             const bool use_fused = !job.use_f16_x && !fp16_x_only_ && e.n <= kFusedRows;
-            const bool ok = use_pair1 ? queue_pair1(e, job, tok_off)
-                                      : (use_fused ? queue_fused(e, job, tok_off) : queue_large(e, job, tok_off));
+            const bool ok = use_fused ? queue_fused(e, job, tok_off) : queue_large(e, job, tok_off);
             if (!ok) return;
             tok_off += e.n;
+            ++idx;
         }
         // the activations are free once the products have run; the peer's row copy completes the layer
         if (!ck(cudaEventRecord(x_free_ev_, comp_st_), "record x_free")) return;
@@ -649,6 +731,8 @@ int StqPeerPrefill::max_tokens() const { return (m_ && m_->open_) ? m_->d.max_to
 bool StqPeerPrefill::has_reduce() const { return m_ && m_->open_ && m_->d_acc_ != nullptr; }
 
 bool StqPeerPrefill::fp16_x_only() const { return m_ && m_->open_ && m_->fp16_x_only_; }
+
+bool StqPeerPrefill::supports_pair1() const { return m_ && m_->open_ && m_->stq_cap_rows_ > 0; }
 
 bool StqPeerPrefill::open(const Dims& d, std::string& err) { return m_->open(d, err); }
 
@@ -746,7 +830,7 @@ bool StqPeerPrefill::run(const float* x_main, int n_tokens, float clamp_limit, c
         const bool p1 = m->stq_cap_rows_ > 0 &&
                         basalt::kernels::cpu::stq_pair_supported(e.L.gu_type) &&
                         basalt::kernels::cpu::stq_pair_supported(e.L.d_type);
-        if (e.n <= kFusedRows || p1) {
+        if (!p1 && e.n <= kFusedRows) {
             any_fused = true;
             break;
         }

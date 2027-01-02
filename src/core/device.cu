@@ -126,10 +126,11 @@ double device_mem_bytes(int ordinal) {
 }
 
 // --- rate calibration: FP16 tensor-core expert products on the card itself ---
-// One warp owns a 16x8 output tile (mma.m16n8k16); a 128-thread block (4
-// warps: 2 over M x 2 over N) owns a 32x16 tile. The same kernel runs on
-// every card, so the measured rows/sec ratio between cards is a property of
-// the cards, not of the bench.
+// Each 128-thread block (4 warps: 2 over M x 2 over N) computes a 64x64 output
+// tile with K-stride 32; each warp owns a 32x32 sub-tile (2x4 mma.m16n8k16
+// fragments = 16 Tensor Core MMAs per K=32 step), achieving realistic sustained
+// Tensor Core throughput so calibrated rows/sec stay on the same absolute scale
+// as PCIe link bytes/sec in multi-GPU prefill planners.
 //
 // The mma.m16n8k16 fragment layout for lane l (groupID g = l/4, threadID in
 // group t = l%4) is:
@@ -138,93 +139,148 @@ double device_mem_bytes(int ordinal) {
 //   B (16x8 col-major):  b0 = B[2t..2t+1][g], b1 = B[2t+8..2t+9][g]
 //   C (16x8):            d0 = C[g][2t], d1 = C[g][2t+1], d2 = C[g+8][2t],
 //                        d3 = C[g+8][2t+1]
-// Every warp reads its own row group (wr*16 + ...) and column group (wc*8 +
-// ...), and each lane its own g/t offsets. Partial CTAs (M not a multiple of
-// 32, N not a multiple of 16, K not a multiple of 16) are zero-padded in
-// shared and bounds-checked on store, so M=16 and M=2048 both compute the
-// exact product.
-__global__ void calib_gemm_kernel(const __half* __restrict__ A, const __half* __restrict__ B,
-                                  float* __restrict__ C, int M, int N, int K) {
-    // A is [32 rows][16 k] stored as half2 along k; B is [16 k][16 n] stored
-    // as half2 along n (row-major like the global matrix; the col-major B
-    // fragment is assembled from the two k rows of its lane at read time).
-    // Both row strides are padded to 12 half2 (24 halves, 12 banks) so the
-    // 8 groupID rows x 4 threadID columns a warp reads land on distinct banks.
-    __shared__ __half2 As[32][12];
-    __shared__ __half2 Bs[16][12];
-    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    const int wr = warp / 2, wc = warp % 2;
-    const int g = lane / 4, t = lane % 4;
-    const int row0 = blockIdx.y * 32 + wr * 16;
-    const int col0 = blockIdx.x * 16 + wc * 8;
-    float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
-    for (int k0 = 0; k0 < K; k0 += 16) {
-        const bool k_full = k0 + 16 <= K;
-        const bool a_vec = k_full && (K % 2 == 0);
-        const bool b_vec = k_full && (N % 2 == 0);
-        for (int i = 0; i < 2; ++i) {
-            const int idx = threadIdx.x + i * 128, r = idx >> 3, c2 = idx & 7;
-            const int gr = (int) blockIdx.y * 32 + r;
-            __half2 v = __float2half2_rn(0.f);
-            if (a_vec) {
-                if (gr < M) v = *reinterpret_cast<const __half2*>(A + (size_t) gr * K + k0 + 2 * c2);
-            } else if (gr < M) {
-                const int kc = k0 + 2 * c2;
-                const __half lo = kc < K ? A[(size_t) gr * K + kc] : __float2half(0.f);
-                const __half hi = kc + 1 < K ? A[(size_t) gr * K + kc + 1] : __float2half(0.f);
-                v = __halves2half2(lo, hi);
+// Partial CTAs (M not a multiple of 64, N not a multiple of 64, K not a
+// multiple of 32) are zero-padded in shared memory and bounds-checked on store,
+// so M=1..2048 and edge tiles all compute the exact product.
+__global__ void __launch_bounds__(128) calib_gemm_kernel(const __half* __restrict__ A, const __half* __restrict__ B,
+                                                         float* __restrict__ C, int M, int N, int K) {
+    // As: [64 rows][16 half2 = 32 k], padded to 20 half2 (5 uint4, 16-byte aligned, bank-conflict-free).
+    // Bs: [32 k][32 half2 = 64 n], padded to 36 half2 (9 uint4, 16-byte aligned, bank-conflict-free).
+    __shared__ __align__(16) __half2 As[64][20];
+    __shared__ __align__(16) __half2 Bs[32][36];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int wr = warp >> 1, wc = warp & 1;
+    const int g = lane >> 2, t = lane & 3;
+    const int blk_m = (int) blockIdx.y * 64;
+    const int blk_n = (int) blockIdx.x * 64;
+    const bool a_aligned = (K % 8 == 0) && ((reinterpret_cast<uintptr_t>(A) & 15u) == 0);
+    const bool b_aligned = (N % 8 == 0) && (blk_n + 64 <= N) && ((reinterpret_cast<uintptr_t>(B) & 15u) == 0);
+
+    float d[2][4][4];
+#pragma unroll
+    for (int m = 0; m < 2; ++m)
+#pragma unroll
+        for (int n = 0; n < 4; ++n)
+            d[m][n][0] = d[m][n][1] = d[m][n][2] = d[m][n][3] = 0.f;
+
+    for (int k0 = 0; k0 < K; k0 += 32) {
+        const bool k_full = (k0 + 32 <= K);
+        if (k_full && a_aligned) {
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const int idx = (int) threadIdx.x + i * 128;
+                const int r = idx >> 2, c8 = idx & 3;
+                const int gr = blk_m + r;
+                const uint4 v = gr < M
+                                    ? *reinterpret_cast<const uint4*>(A + (size_t) gr * K + k0 + 8 * c8)
+                                    : make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4*>(&As[r][4 * c8]) = v;
             }
-            As[r][c2] = v;
+        } else {
+            for (int i = 0; i < 8; ++i) {
+                const int idx = (int) threadIdx.x + i * 128;
+                const int r = idx >> 4, c2 = idx & 15;
+                const int gr = blk_m + r;
+                __half2 v = __float2half2_rn(0.f);
+                if (gr < M) {
+                    const int kc = k0 + 2 * c2;
+                    const __half lo = kc < K ? A[(size_t) gr * K + kc] : __float2half(0.f);
+                    const __half hi = kc + 1 < K ? A[(size_t) gr * K + kc + 1] : __float2half(0.f);
+                    v = __halves2half2(lo, hi);
+                }
+                As[r][c2] = v;
+            }
         }
-        {
-            const int k = threadIdx.x >> 3, c2 = threadIdx.x & 7;
-            const int gn = (int) blockIdx.x * 16 + 2 * c2;
-            __half2 v = __float2half2_rn(0.f);
-            if (b_vec) {
-                if (gn + 1 < N) v = *reinterpret_cast<const __half2*>(B + (size_t) (k0 + k) * N + gn);
-            } else {
-                const bool kin = k0 + k < K;
-                v = __halves2half2(kin && gn < N ? B[(size_t) (k0 + k) * N + gn] : __float2half(0.f),
-                                   kin && gn + 1 < N ? B[(size_t) (k0 + k) * N + gn + 1] : __float2half(0.f));
+        if (k_full && b_aligned) {
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const int idx = (int) threadIdx.x + i * 128;
+                const int k = idx >> 3, c8 = idx & 7;
+                *reinterpret_cast<uint4*>(&Bs[k][4 * c8]) =
+                    *reinterpret_cast<const uint4*>(B + (size_t) (k0 + k) * N + blk_n + 8 * c8);
             }
-            Bs[k][c2] = v;
+        } else {
+            for (int i = 0; i < 8; ++i) {
+                const int idx = (int) threadIdx.x + i * 128;
+                const int k = idx >> 5, c2 = idx & 31;
+                const int gn = blk_n + 2 * c2;
+                const bool kin = (k0 + k < K);
+                const __half lo = (kin && gn < N) ? B[(size_t) (k0 + k) * N + gn] : __float2half(0.f);
+                const __half hi = (kin && gn + 1 < N) ? B[(size_t) (k0 + k) * N + gn + 1] : __float2half(0.f);
+                Bs[k][c2] = __halves2half2(lo, hi);
+            }
         }
         __syncthreads();
-        const __half2 a0 = As[wr * 16 + g][t];
-        const __half2 a1 = As[wr * 16 + g + 8][t];
-        const __half2 a2 = As[wr * 16 + g][t + 4];
-        const __half2 a3 = As[wr * 16 + g + 8][t + 4];
-        // b0 = (B[2t][n], B[2t+1][n]), b1 = (B[2t+8][n], B[2t+9][n]).
-        const int nloc = wc * 8 + g, nh = nloc >> 1, odd = nloc & 1;
-        const __half2 c0 = Bs[2 * t][nh], c1 = Bs[2 * t + 1][nh];
-        const __half2 c2v = Bs[2 * t + 8][nh], c3v = Bs[2 * t + 9][nh];
-        const __half2 b0 = __halves2half2(odd ? __high2half(c0) : __low2half(c0),
-                                          odd ? __high2half(c1) : __low2half(c1));
-        const __half2 b1 = __halves2half2(odd ? __high2half(c2v) : __low2half(c2v),
-                                          odd ? __high2half(c3v) : __low2half(c3v));
-        asm volatile(
-            "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-            : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-            : "r"(*(const unsigned*)&a0), "r"(*(const unsigned*)&a1),
-              "r"(*(const unsigned*)&a2), "r"(*(const unsigned*)&a3),
-              "r"(*(const unsigned*)&b0), "r"(*(const unsigned*)&b1));
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            const int k_off = ks * 16;
+            const int k2_off = ks * 8;
+            unsigned a_frag[2][4];
+#pragma unroll
+            for (int m = 0; m < 2; ++m) {
+                const int rb = wr * 32 + m * 16;
+                const __half2 a0 = As[rb + g][k2_off + t];
+                const __half2 a1 = As[rb + g + 8][k2_off + t];
+                const __half2 a2 = As[rb + g][k2_off + t + 4];
+                const __half2 a3 = As[rb + g + 8][k2_off + t + 4];
+                a_frag[m][0] = *reinterpret_cast<const unsigned*>(&a0);
+                a_frag[m][1] = *reinterpret_cast<const unsigned*>(&a1);
+                a_frag[m][2] = *reinterpret_cast<const unsigned*>(&a2);
+                a_frag[m][3] = *reinterpret_cast<const unsigned*>(&a3);
+            }
+            unsigned b_frag[4][2];
+#pragma unroll
+            for (int n = 0; n < 4; ++n) {
+                const int nloc = wc * 32 + n * 8 + g;
+                const int nh = nloc >> 1, odd = nloc & 1;
+                const __half2 c0 = Bs[k_off + 2 * t][nh];
+                const __half2 c1 = Bs[k_off + 2 * t + 1][nh];
+                const __half2 c2 = Bs[k_off + 2 * t + 8][nh];
+                const __half2 c3 = Bs[k_off + 2 * t + 9][nh];
+                const __half2 b0 = __halves2half2(odd ? __high2half(c0) : __low2half(c0),
+                                                  odd ? __high2half(c1) : __low2half(c1));
+                const __half2 b1 = __halves2half2(odd ? __high2half(c2) : __low2half(c2),
+                                                  odd ? __high2half(c3) : __low2half(c3));
+                b_frag[n][0] = *reinterpret_cast<const unsigned*>(&b0);
+                b_frag[n][1] = *reinterpret_cast<const unsigned*>(&b1);
+            }
+#pragma unroll
+            for (int m = 0; m < 2; ++m) {
+#pragma unroll
+                for (int n = 0; n < 4; ++n) {
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                        : "+f"(d[m][n][0]), "+f"(d[m][n][1]), "+f"(d[m][n][2]), "+f"(d[m][n][3])
+                        : "r"(a_frag[m][0]), "r"(a_frag[m][1]), "r"(a_frag[m][2]), "r"(a_frag[m][3]),
+                          "r"(b_frag[n][0]), "r"(b_frag[n][1]));
+                }
+            }
+        }
         __syncthreads();
     }
-    const int rlo = row0 + g, rhi = row0 + g + 8, clo = col0 + 2 * t;
-    if (rlo < M) {
-        if (clo < N) C[(size_t) rlo * N + clo] = d0;
-        if (clo + 1 < N) C[(size_t) rlo * N + clo + 1] = d1;
-    }
-    if (rhi < M) {
-        if (clo < N) C[(size_t) rhi * N + clo] = d2;
-        if (clo + 1 < N) C[(size_t) rhi * N + clo + 1] = d3;
+#pragma unroll
+    for (int m = 0; m < 2; ++m) {
+        const int rlo = blk_m + wr * 32 + m * 16 + g;
+        const int rhi = rlo + 8;
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+            const int clo = blk_n + wc * 32 + n * 8 + 2 * t;
+            if (rlo < M) {
+                if (clo < N) C[(size_t) rlo * N + clo] = d[m][n][0];
+                if (clo + 1 < N) C[(size_t) rlo * N + clo + 1] = d[m][n][1];
+            }
+            if (rhi < M) {
+                if (clo < N) C[(size_t) rhi * N + clo] = d[m][n][2];
+                if (clo + 1 < N) C[(size_t) rhi * N + clo + 1] = d[m][n][3];
+            }
+        }
     }
 }
 
 namespace {
 void calib_gemm_launch(const __half* A, const __half* B, float* C, int M, int N, int K) {
-    dim3 grid((unsigned) ((N + 15) / 16), (unsigned) ((M + 31) / 32));
+    dim3 grid((unsigned) ((N + 63) / 64), (unsigned) ((M + 63) / 64));
     calib_gemm_kernel<<<grid, 128>>>(A, B, C, M, N, K);
 }
 }  // namespace

@@ -28,7 +28,10 @@ int main() {
         {16, 16, 16, "M=16, N=16, K=16 (single tile, half the block idle)"},
         {17, 24, 40, "M=17, N=24, K=40 (partial M, N and K tiles)"},
         {1, 8, 16, "M=1, N=8 (smallest tile)"},
-        {33, 40, 80, "M=33, N=40, K=80 (one row past the CTA)"},
+        {33, 40, 80, "M=33, N=40, K=80 (partial 64x64 CTA)"},
+        {64, 64, 32, "M=64, N=64, K=32 (exact 64x64x32 fast-path tile)"},
+        {65, 72, 48, "M=65, N=72, K=48 (one row past 64x64 CTA, partial K=32 tail)"},
+        {33, 65, 33, "M=33, N=65, K=33 (odd M, N, K past 64x64x32 boundary)"},
     };
     int fails = 0;
     int original = -1, current = -1;
