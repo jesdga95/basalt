@@ -1,9 +1,9 @@
-// src/models/qwen4exp/kernel_stack.hpp - CUDA stack bytes per thread by compute capability.
+// src/program/cli/kernel_stack.hpp - CUDA stack bytes per thread by compute capability.
 #pragma once
 
 #include <cstddef>
 
-namespace basalt::models::qwen4exp {
+namespace basalt::program::cli {
 
 struct KernelStackLimit { int cc; unsigned bytes; };
 
@@ -18,6 +18,10 @@ constexpr size_t kernel_stack_for(int cc, const KernelStackLimit (&limits)[N]) {
     return largest;
 }
 
+#ifdef BASALT_HAS_KERNEL_STACK
 size_t measured_kernel_stack_bytes(int cc);
+#else
+inline size_t measured_kernel_stack_bytes(int) { return 0; }
+#endif
 
-}  // namespace basalt::models::qwen4exp
+}  // namespace basalt::program::cli

@@ -1,8 +1,8 @@
-// tests/models/qwen4exp/load/kernel_stack_test.cpp - stack selection for a main card and its peers.
-#include "models/qwen4exp/kernel_stack.hpp"
+// tests/program/kernel_stack_test.cpp - stack selection for a main card and its peers.
+#include "program/cli/kernel_stack.hpp"
 
-using basalt::models::qwen4exp::KernelStackLimit;
-using basalt::models::qwen4exp::kernel_stack_for;
+using basalt::program::cli::KernelStackLimit;
+using basalt::program::cli::kernel_stack_for;
 
 int main() {
     constexpr KernelStackLimit limits[] = {{80, 1488}, {89, 1504}, {120, 592}};

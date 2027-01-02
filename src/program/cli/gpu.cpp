@@ -1,4 +1,5 @@
 #include "gpu.hpp"
+#include "kernel_stack.hpp"
 
 #include "basalt/core/card_link.hpp"
 #include "basalt/kernels/wait_abort.hpp"
@@ -153,7 +154,7 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
         if (tried > 0) basalt::log::info("basalt", "peer access: %d of %d ordered pairs enabled", pairs, tried);
     }
     // Pre-allocate the 64-byte mapped wait-abort word on each chosen card before model loading claims VRAM/pinned RAM.
-    // An opted-in model sets its stack limit before the load measures VRAM.
+    // Set each card's stack limit before the load measures VRAM.
     int prev = 0;
     const bool have_prev = cudaGetDevice(&prev) == cudaSuccess;
     if (!have_prev) (void) cudaGetLastError();
@@ -164,7 +165,7 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
         }
         (void) basalt::kernels::wait_abort_try_init();
         const int cc = c.info.cc_major * 10 + c.info.cc_minor;
-        const size_t stack_bytes = adapter != nullptr ? adapter->kernel_stack_limit_bytes(cc) : 0;
+        const size_t stack_bytes = measured_kernel_stack_bytes(cc);
         if (!stack_bytes) continue;
         if (const cudaError_t e = cudaDeviceSetLimit(cudaLimitStackSize, stack_bytes); e != cudaSuccess) {
             basalt::log::warn("basalt", "gpu %d: stack limit %zu bytes refused: %s", c.device, stack_bytes,

@@ -65,6 +65,6 @@ foreach(cc IN LISTS capabilities)
   message(STATUS "sm_${cc} largest kernel stack is ${maximum} bytes (limit ${limit})")
 endforeach()
 if(DEFINED OUTPUT)
-  file(WRITE "${OUTPUT}" "#pragma once\nnamespace basalt::models::qwen4exp {\n"
+  file(WRITE "${OUTPUT}" "#pragma once\nnamespace basalt::program::cli {\n"
     "inline constexpr KernelStackLimit kKernelStackLimits[] = {\n${entries}};\n}\n")
 endif()

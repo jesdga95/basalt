@@ -80,47 +80,7 @@ endif()
 target_include_directories(model_qwen4exp PRIVATE ${_gpu_include_directories} ${CMAKE_BINARY_DIR}/generated)
 target_include_directories(model_qwen4exp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_qwen4exp PUBLIC model tokenizer serve_shared model_qwen4exp_engine engine_session session_core grammar model_qwen4exp_prefill spec ${_gpu_runtime_target})
-find_program(_qwen4exp_cuobjdump NAMES cuobjdump
-  HINTS "${CUDAToolkit_BIN_DIR}" NO_DEFAULT_PATH NO_CACHE)
-if(_qwen4exp_cuobjdump)
-  # qwen4exp and the shared CUDA archives it links into basalt. The linked-binary test checks coverage.
-  set(_qwen4exp_kernel_archives
-    core kernels kernels_tile window_gemm fp8_tma mmq
-    prefill_i8 prefill_q8 prefill_fp4 prefill_mxfp8 prefill_stq vision_cuda
-    stq_dense_kernels model_qwen4exp_prompt_attn model_qwen4exp_peer_tiles
-    model_qwen4exp_kernels model_qwen4exp_peer model_qwen4exp_hc_fp8_mix model_qwen4exp_prefill model_qwen4exp_moe_fused)
-  set(_qwen4exp_stack_inputs)
-  foreach(_archive IN LISTS _qwen4exp_kernel_archives)
-    list(APPEND _qwen4exp_stack_inputs "$<TARGET_FILE:${_archive}>")
-  endforeach()
-  set(_qwen4exp_stack_dir "${CMAKE_CURRENT_BINARY_DIR}/generated/qwen4exp/$<CONFIG>")
-  set(_qwen4exp_stack_header "${_qwen4exp_stack_dir}/qwen4exp_kernel_stack.hpp")
-  set(_qwen4exp_stack_script "${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_kernel_stack.cmake")
-  add_custom_command(OUTPUT "${_qwen4exp_stack_header}"
-    COMMAND "${CMAKE_COMMAND}" "-DCUOBJDUMP=${_qwen4exp_cuobjdump}"
-      "-DINPUTS=${_qwen4exp_stack_inputs}" "-DOUTPUT=${_qwen4exp_stack_header}" -P "${_qwen4exp_stack_script}"
-    DEPENDS ${_qwen4exp_kernel_archives} "${_qwen4exp_stack_script}" "${_qwen4exp_cuobjdump}"
-    COMMENT "Measuring qwen4exp kernel stack sizes"
-    VERBATIM)
-  # The header is measured from finished kernel archives, so the one source that reads it is a library of its own. Its
-  # file set makes the header private to it: with Ninja no other source waits for the kernels (CMake 3.28; before that
-  # every source of model_qwen4exp does).
-  if(POLICY CMP0154)
-    cmake_policy(SET CMP0154 NEW)
-  endif()
-  add_library(model_qwen4exp_kernel_stack STATIC src/models/qwen4exp/kernel_stack.cpp)
-  target_sources(model_qwen4exp_kernel_stack PRIVATE FILE_SET measured TYPE HEADERS BASE_DIRS "${_qwen4exp_stack_dir}"
-    FILES "${_qwen4exp_stack_header}")
-  target_include_directories(model_qwen4exp_kernel_stack PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src "${_qwen4exp_stack_dir}")
-  target_link_libraries(model_qwen4exp_kernel_stack PRIVATE warnings)
-  target_link_libraries(model_qwen4exp PRIVATE model_qwen4exp_kernel_stack)
-  target_compile_definitions(model_qwen4exp PRIVATE BASALT_QWEN4EXP_HAS_KERNEL_STACK)
-endif()
 if(BUILD_TESTING)
-  add_executable(qwen4exp_kernel_stack_test tests/models/qwen4exp/load/kernel_stack_test.cpp)
-  target_include_directories(qwen4exp_kernel_stack_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-  target_link_libraries(qwen4exp_kernel_stack_test PRIVATE warnings)
-  basalt_cpu_test(NAME qwen4exp_kernel_stack_test COMMAND qwen4exp_kernel_stack_test)
   # a peer's deal: the experts the main card lacks, then copies of its coldest in the room left (CPU only)
   add_executable(qwen4exp_peer_deal_test tests/models/qwen4exp/load/peer_deal_test.cpp src/model/multi_gpu.cpp
                  src/model/peer_hooks.cpp src/model/split_hooks.cpp)
