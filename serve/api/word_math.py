@@ -2,12 +2,16 @@
 them stay as the file has them (π, ∑, ≤)."""
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 
 M = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
 _ACCENTS = {"\u0300": "grave", "\u0301": "acute", "\u0302": "hat", "\u0303": "tilde", "\u0304": "bar", "\u0305": "overline",
             "\u0306": "breve", "\u0307": "dot", "\u0308": "ddot", "\u030c": "check", "\u20d6": "overleftarrow", "\u20d7": "vec"}
 _GONE = tuple("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}" + way for way in ("del", "moveFrom"))
+_ALPHABETS = {"double-struck": "mathbb", "script": "mathcal", "fraktur": "mathfrak",
+              "sans-serif": "mathsf", "monospace": "mathtt"}
+_STRIKES = ("strikeH", "strikeV", "strikeBLTR", "strikeTLBR")
 _OFF = ("0", "false", "off")
 _BRACES = {"{": "\\{", "}": "\\}"}                                 # bare ones only group
 
@@ -27,15 +31,16 @@ def _stack(rows: list[str]) -> str:
 
 
 def written(node, read: Callable) -> str | None:
-    """A part of an equation that is more than a row of signs, None for any other node. `read` gives the text below a node."""
-    if not node.tag.startswith(M):
-        return None
+    """A part of an equation that is more than a row of signs, None for any other. `read` gives the text below a node."""
     kind = node.tag.removeprefix(M)
 
+    def on(name: str) -> bool:
+        switch = node.find(f"{M}{kind}Pr/{M}{name}")
+        return switch is not None and switch.get(f"{M}val", "1") not in _OFF
+
     def part(name: str) -> str:
-        found, hide = node.find(M + name), node.find(f"{M}{kind}Pr/{M}{name}Hide")
-        hidden = hide is not None and hide.get(f"{M}val", "1") not in _OFF
-        return read(found) if found is not None and not hidden else ""
+        found = node.find(M + name)
+        return read(found) if found is not None and not on(f"{name}Hide") else ""
 
     def sign(default: str, name: str = "chr") -> str:
         return _setting(node, name, default)[:1]           # one sign: a long separator would repeat between all parts
@@ -47,6 +52,18 @@ def written(node, read: Callable) -> str | None:
     if control is not None and any(change.tag in _GONE for change in control.iter()):
         return None                                        # a tracked change took this form away: only what is left is read
     match kind:
+        case "r":                                                  # a letter's look can be its meaning: a vector, the real numbers
+            alphabet = _ALPHABETS.get(_setting(node, "scr", ""))
+            bold = _setting(node, "sty", "i") in ("b", "bi")
+            if not (alphabet or bold) or node.find(f".//{M}r") is not None:
+                return None                                        # a run is joined once: never for no look, nor around another
+            text = read(node)
+            signs = text.strip("\n")                               # a break beside them stays out of the braces
+            if not re.search(r"[^\W_]", signs):                    # no letter and no digit, as the indicator 1 or the zero vector
+                return text
+            before, _, after = text.partition(signs)
+            signs = f"\\mathbf{{{signs}}}" if bold else signs
+            return before + (f"\\{alphabet}{{{signs}}}" if alphabet else signs) + after
         case "oMathPara":                                          # each of its equations has a line of its own
             return "\n".join(filter(None, (read([child]).strip("\n") for child in node)))
         case "f":
@@ -76,6 +93,8 @@ def written(node, read: Callable) -> str | None:
         case "acc":
             over = sign("\u0302")
             return f"\\{_ACCENTS[over]}{{{part('e')}}}" if over in _ACCENTS else f"\\overset{{{over}}}{{{part('e')}}}"
+        case "borderBox" if any(map(on, _STRIKES)):
+            return f"\\cancel{{{part('e')}}}"
         case "bar":
             return ("\\overline" if _setting(node, "pos", "bot") == "top" else "\\underline") + f"{{{part('e')}}}"
         case "groupChr":

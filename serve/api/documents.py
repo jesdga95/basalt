@@ -728,13 +728,15 @@ def _docx(root, notes: dict, counted: bool = True) -> str:
         number = f" {marks[mark.tag]}" if counted and not typed and kind != "comment" else ""
         return f" [{kind}{f' by {author}' if author else number}: {text}]" if text else ""
 
+    texts = (f"{_W}t", f"{_M}t")                                            # built once: words() runs for every element
+
     def read(node) -> str:
         words(node, out := [])
         return "".join(out)
 
     def words(node, out: list[str]) -> None:
         for child in node:
-            if child.tag in (f"{_W}t", f"{_M}t"):
+            if child.tag in texts:
                 out.append(child.text or "")
             elif child.tag in (f"{_W}tab", f"{_W}ptab"):
                 out.append("\t")
@@ -750,7 +752,7 @@ def _docx(root, notes: dict, counted: bool = True) -> str:
                 words(child, out)
                 out.append("\n")
             elif child.tag not in unread:
-                text = equation(child, read)
+                text = equation(child, read) if child.tag.startswith(_M) else None
                 words(child, out) if text is None else out.append(text)
 
     def lines(node, in_cell: bool = False) -> list[str]:
@@ -764,6 +766,9 @@ def _docx(root, notes: dict, counted: bool = True) -> str:
             elif child.tag == f"{_W}tbl":
                 rows = [[" ".join(lines(cell, True)).strip() for cell in inside(row, f"{_W}tc")] for row in inside(child, f"{_W}tr")]
                 found += ["; ".join(" ".join(row) for row in rows)] if in_cell else [" | ".join(row) for row in rows]
+            elif child.tag in (f"{_M}oMathPara", f"{_M}oMath"):      # an equation between the paragraphs
+                if text := read([child]):                # a deleted one leaves no line
+                    found.append(text)
             elif child.tag in around:
                 found += lines(child, in_cell)
         return found

@@ -78,6 +78,36 @@ class WordEquations(unittest.TestCase):
             with self.subTest(settings):
                 self.assertEqual(self.read(f"<w:p><m:oMath>{form(name, settings, **parts, e='x')}</m:oMath></w:p>"), shown)
 
+    def test_a_look_that_has_a_meaning_is_kept(self):
+        def styled(text: str, look: str) -> str:
+            return f"<m:r><m:rPr>{look}</m:rPr><m:t>{text}</m:t></m:r>"
+
+        bold, double = '<m:sty m:val="b"/>', '<m:scr m:val="double-struck"/>'
+        for shown, equation in {
+            "x∈\\mathbb{R}": r("x∈") + styled("R", double + '<m:sty m:val="p"/>'),
+            "\\mathcal{L}": styled("L", '<m:scr m:val="script"/>'),
+            "\\mathfrak{g}": styled("g", '<m:scr m:val="fraktur"/>'),
+            "\\mathbf{v}+\\mathbf{w}": styled("v", bold) + styled("+", bold) + styled("w", '<m:sty m:val="bi"/>'),
+            "\\mathbb{\\mathbf{R}}": styled("R", double + bold),
+            "\\cancel{x}y": form("borderBox", "<m:strikeBLTR/>", e="x") + form("borderBox", '<m:strikeH m:val="0"/>', e="y"),
+        }.items():
+            with self.subTest(shown):
+                self.assertEqual(self.read(f"<w:p><m:oMath>{equation}</m:oMath></w:p>"), shown)
+
+    def test_a_look_takes_digits_and_wraps_once_on_one_line(self):
+        def bold(inner: str) -> str:
+            return f'<m:r><m:rPr><m:sty m:val="b"/></m:rPr>{inner}</m:r>'
+
+        for shown, equation in {
+            "\\mathbb{1}": '<m:r><m:rPr><m:scr m:val="double-struck"/></m:rPr><m:t>1</m:t></m:r>',
+            "\\mathbf{0}": bold("<m:t>0</m:t>"),
+            "\\mathsf{T}": '<m:r><m:rPr><m:scr m:val="sans-serif"/></m:rPr><m:t>T</m:t></m:r>',
+            "\\mathbf{a}\nb": bold("<m:t>a</m:t><w:br/>") + r("b"),
+            "\\mathbf{x}": bold(bold("<m:t>x</m:t>")),
+        }.items():
+            with self.subTest(shown):
+                self.assertEqual(self.read(f"<w:p><m:oMath>{equation}</m:oMath></w:p>"), shown)
+
     def test_a_tracked_change_in_an_equation_counts_as_accepted(self):
         change = f"<w:del>{r('2')}</w:del><w:ins>{r('3')}</w:ins>"
         self.assertEqual(self.read(f"<w:p><m:oMath>{form('sSup', e='x', sup=change)}</m:oMath></w:p>"), "x^{3}")
@@ -97,6 +127,10 @@ class WordEquations(unittest.TestCase):
     def test_equations_below_each_other_have_their_own_lines(self):
         lines = f"<m:oMath>{r('a=1')}<m:r><w:br/></m:r></m:oMath><m:oMath>{r('b=2')}</m:oMath><m:oMath>{r('c=3')}</m:oMath>"
         self.assertEqual(self.read(f"<w:p><m:oMathPara>{lines}</m:oMathPara></w:p>"), "a=1\nb=2\nc=3")
+        between = f"<w:p>{words('first')}</w:p><m:oMathPara>{lines}</m:oMathPara><w:p>{words('last')}</w:p>"
+        self.assertEqual(self.read(between), "first\na=1\nb=2\nc=3\nlast")
+        deleted = f"<m:oMathPara><m:oMath><w:del>{r('a')}</w:del></m:oMath></m:oMathPara>"
+        self.assertEqual(self.read(f"<w:p>{words('first')}</w:p>{deleted}<w:p>{words('last')}</w:p>"), "first\nlast")
 
     def test_the_number_of_an_exercise_comes_before_its_equation(self):
         numbered = '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>'
