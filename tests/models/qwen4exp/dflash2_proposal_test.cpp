@@ -86,6 +86,82 @@ void graph_cache() {
           "failed query zeroes free bytes and preserves CUDA status");
 }
 
+void ring_desc_staging() {
+    using basalt::kernels::KvRingPtrs;
+    using Cache = basalt::core::Dflash2GraphCache;
+    constexpr int layers = 5;
+    constexpr int block = 8;
+    uint16_t dummy_k[slots][layers] = {};
+    uint16_t dummy_v[slots][layers] = {};
+    const auto ring_of = [&](int s_id, int l) -> KvRingPtrs {
+        return {&dummy_k[s_id][l], &dummy_v[s_id][l]};
+    };
+    std::vector<KvRingPtrs> last((size_t) slots * layers, KvRingPtrs{});
+    std::vector<KvRingPtrs> stage((size_t) slots * layers, KvRingPtrs{});
+    Cache cache;
+    const auto replay = reinterpret_cast<cudaGraphExec_t>(&cache);
+    int uploads = 0;
+    int captures = 0;
+    const auto run_pass = [&](const int* sess, int count, int out0, bool upload_ok = true) -> bool {
+        const bool dirty = Dflash2Drafter::stage_ring_desc_if_dirty(sess, count, out0, layers, ring_of, last.data(), stage.data());
+        if (dirty) {
+            if (!upload_ok) return true;
+            ++uploads;
+            Dflash2Drafter::commit_ring_desc(count, out0, layers, stage.data(), last.data());
+        }
+        auto* bg = cache.admit(out0, block, count);
+        if (bg != nullptr && bg->exec == nullptr) {
+            bg->tried = true;
+            bg->exec = replay;
+            ++captures;
+        }
+        return dirty;
+    };
+
+    const int steady4[] = {0, 1, 2, 3};
+    // Failed upload must not commit last_ring_desc_.
+    check(run_pass(steady4, 4, 0, false), "first pass is dirty");
+    check(uploads == 0 && captures == 0, "failed upload skips commit and capture");
+    check(run_pass(steady4, 4, 0, true), "retry after failed upload is still dirty");
+    check(uploads == 1 && captures == 1, "first successful pass uploads once and captures once");
+    for (int l = 0; l < layers; ++l)
+        for (int i = 0; i < 4; ++i) {
+            const KvRingPtrs& got = stage[(size_t) l * 4 + (size_t) i];
+            const KvRingPtrs want = ring_of(steady4[i], l);
+            check(got.k == want.k && got.v == want.v, "layer-major descriptor layout matches slot rings");
+        }
+    // Steady-slot replays must skip redundant H2D descriptor uploads completely.
+    for (int step = 0; step < 5; ++step)
+        check(!run_pass(steady4, 4, 0), "steady slots skip redundant descriptor upload");
+    check(uploads == 1 && captures == 1, "steady-slot replays incur zero extra uploads and zero recaptures");
+
+    // Staggered slot-ID rotation at fixed count triggers descriptor upload but reuses the single captured graph.
+    const int rot_a[] = {4, 1, 2, 3};
+    const int rot_b[] = {4, 5, 2, 3};
+    const int rot_c[] = {5, 4, 3, 2};
+    check(run_pass(rot_a, 4, 0), "slot rotation triggers descriptor upload");
+    check(!run_pass(rot_a, 4, 0), "steady replay after rotation skips upload");
+    check(run_pass(rot_b, 4, 0), "second slot rotation triggers descriptor upload");
+    check(run_pass(rot_c, 4, 0), "slot permutation triggers descriptor upload");
+    check(!run_pass(rot_c, 4, 0), "steady replay after permutation skips upload");
+    check(uploads == 4 && captures == 1 && cache.batches.size() == 1,
+          "slot rotation at fixed count uploads only on change and never recaptures");
+
+    // Multi-pass disjointness: pass 1 at out0=4 does not clobber pass 0 at out0=0.
+    const int pass1[] = {6, 7};
+    check(run_pass(pass1, 2, 4), "second pass uploads into its own out0*layers slice");
+    check(!run_pass(pass1, 2, 4), "second pass steady replay skips upload");
+    check(!run_pass(rot_c, 4, 0), "pass 0 remains clean after pass 1 upload");
+    check(uploads == 5 && captures == 2 && cache.batches.size() == 2,
+          "distinct out0 passes maintain independent dirty state and graph entries");
+
+    // Changing count at the same out0 changes layer-major stride and forces re-upload.
+    const int shrink2[] = {5, 4};
+    check(run_pass(shrink2, 2, 0), "shrinking count at out0=0 marks descriptors dirty");
+    check(run_pass(rot_c, 4, 0), "growing count back at out0=0 marks descriptors dirty");
+    check(uploads == 7 && captures == 3, "count change uploads and captures distinct count graph");
+}
+
 void plans() {
     const auto taps = Dflash2Drafter::prompt_taps();
     constexpr int ld = 5 * 2048;
@@ -176,6 +252,7 @@ int main() {
     const int group[] = {0, 1, 2}, ready[] = {1, 2};
     plans();
     graph_cache();
+    ring_desc_staging();
     interleaved(even, 2, odd, 2);
     interleaved(group, 3, ready, 2);
     rows();

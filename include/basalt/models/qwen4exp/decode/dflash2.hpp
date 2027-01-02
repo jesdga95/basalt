@@ -266,6 +266,38 @@ public:
                 status == cudaSuccess ? free_bytes : 0, min_mb};
     }
 
+    /// Checks whether pass `[out0, out0 + count)`'s ring descriptors differ from `last`; if dirty, stages
+    /// layer-major `[layers][count]` descriptors at `stage + out0 * layers` and returns true. Caller commits
+    /// `stage` into `last` via `commit_ring_desc` only after the H2D copy succeeds.
+    template <class RingLookup>
+    static bool stage_ring_desc_if_dirty(const int* sess, int count, int out0, int layers, RingLookup&& ring_of,
+                                         const kernels::KvRingPtrs* last, kernels::KvRingPtrs* stage) {
+        const size_t off = (size_t) out0 * (size_t) layers;
+        const kernels::KvRingPtrs* prev = last + off;
+        bool dirty = false;
+        for (int l = 0; l < layers && !dirty; ++l) {
+            for (int i = 0; i < count; ++i) {
+                const kernels::KvRingPtrs cur = ring_of(sess[i], l);
+                const kernels::KvRingPtrs& old = prev[(size_t) l * (size_t) count + (size_t) i];
+                if (cur.k != old.k || cur.v != old.v) {
+                    dirty = true;
+                    break;
+                }
+            }
+        }
+        if (!dirty) return false;
+        kernels::KvRingPtrs* dst = stage + off;
+        for (int l = 0; l < layers; ++l)
+            for (int i = 0; i < count; ++i) dst[(size_t) l * (size_t) count + (size_t) i] = ring_of(sess[i], l);
+        return true;
+    }
+
+    static void commit_ring_desc(int count, int out0, int layers, const kernels::KvRingPtrs* stage,
+                                 kernels::KvRingPtrs* last) {
+        const size_t off = (size_t) out0 * (size_t) layers;
+        std::copy_n(stage + off, (size_t) count * (size_t) layers, last + off);
+    }
+
     double ms_draft = 0;
     int64_t rounds = 0;
 
@@ -388,6 +420,7 @@ private:
     kernels::CandidateDraw* h_draws_ = nullptr;   // pinned host staging for d_draws_
     kernels::KvRingPtrs* d_ring_desc_ = nullptr;  // [kBatchSlots * layers] staged ring base pointers on device
     kernels::KvRingPtrs* h_ring_desc_ = nullptr;  // pinned host staging for d_ring_desc_
+    std::vector<kernels::KvRingPtrs> last_ring_desc_;  // [kBatchSlots * layers] last descriptors uploaded to d_ring_desc_
     int64_t sel_rows_ = 0;
     float* conf_ = nullptr;
     int32_t *h_meta_ = nullptr, *h_ids_ = nullptr;   // pinned

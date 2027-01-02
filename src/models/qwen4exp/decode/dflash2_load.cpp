@@ -510,6 +510,7 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     d_solo_draw_ = (kernels::CandidateDraw*) dev(sizeof(kernels::CandidateDraw), ok);
     const size_t ring_desc_bytes = (size_t) kBatchSlots * (size_t) c_.layers * sizeof(kernels::KvRingPtrs);
     d_ring_desc_ = (kernels::KvRingPtrs*) dev(ring_desc_bytes, ok);
+    last_ring_desc_.assign((size_t) kBatchSlots * (size_t) c_.layers, kernels::KvRingPtrs{});
     if (ok && (cudaHostAlloc((void**) &h_solo_, sizeof(SoloIo), cudaHostAllocMapped) != cudaSuccess ||
                cudaHostGetDevicePointer((void**) &m_solo_, h_solo_, 0) != cudaSuccess))
         ok = false;

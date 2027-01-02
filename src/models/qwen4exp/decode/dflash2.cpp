@@ -49,6 +49,7 @@ void Dflash2Drafter::destroy_batch_graphs() {
         if (g.exec != nullptr) cudaGraphExecDestroy(g.exec);
     graph_cache_.batches.clear();
     batch_warmed_ = false;
+    std::fill(last_ring_desc_.begin(), last_ring_desc_.end(), kernels::KvRingPtrs{});
     for (SoloGraph& g : solo_graphs_)
         if (g.exec != nullptr) cudaGraphExecDestroy(g.exec);
     solo_graphs_.clear();
@@ -387,14 +388,8 @@ bool Dflash2Drafter::emit_draft_pass(const int* sess, const int64_t* pos, int co
     const int groups = (int) (N / c_.conv_group);
     int32_t* ht = h_meta_ + (size_t) 4 * B * out0;
     if (!draft_ok(cudaMemcpyAsync(tok_, ht, (size_t) RB * 4 * 4, cudaMemcpyHostToDevice, s), err)) return false;
-    if (use_pos_dev) {
-        const kernels::KvRingPtrs* hr = h_ring_desc_ + (size_t) out0 * (size_t) c_.layers;
-        if (!draft_ok(cudaMemcpyAsync(d_ring_desc_, hr, (size_t) count * (size_t) c_.layers * sizeof(kernels::KvRingPtrs),
-                                      cudaMemcpyHostToDevice, s),
-                      err))
-            return false;
-    }
     native_embed()->gather_dev(tok_, RB, x_, s);
+    const kernels::KvRingPtrs* pass_rings = use_pos_dev ? d_ring_desc_ + (size_t) out0 * (size_t) c_.layers : nullptr;
     const int32_t* pos3 = tok_ + RB;
     kernels::WindowSegs segs;
     segs.n = count;
@@ -420,7 +415,7 @@ bool Dflash2Drafter::emit_draft_pass(const int* sess, const int64_t* pos, int co
             float* y[3] = {q_, kb_, vb_};
             gemm(w, r, y, 3, N, act_, RB, lane_[0].ws, s);
         }
-        const kernels::KvRingPtrs* layer_rings = use_pos_dev ? d_ring_desc_ + (size_t) l * (size_t) count : nullptr;
+        const kernels::KvRingPtrs* layer_rings = use_pos_dev ? pass_rings + (size_t) l * (size_t) count : nullptr;
         kernels::PrepSegs ps;   // the blocks' q/k preparation and ring writes in one launch
         ps.n = count;
         ps.kv_dev = layer_rings;
@@ -559,12 +554,21 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
     }
     bool launched_graph = false;
     if (df_batch_graph_on_ && pos_ok && topk_scr_ != nullptr) {
-        kernels::KvRingPtrs* hr = h_ring_desc_ + (size_t) out0 * (size_t) c_.layers;
-        for (int l = 0; l < c_.layers; ++l)
-            for (int i = 0; i < count; ++i) {
-                const Ring& rg = rings_[(size_t) sess[i]][(size_t) l];
-                hr[(size_t) l * (size_t) count + (size_t) i] = {rg.k, rg.v};
-            }
+        const size_t pass_off = (size_t) out0 * (size_t) c_.layers;
+        const size_t pass_n = (size_t) count * (size_t) c_.layers;
+        if (stage_ring_desc_if_dirty(
+                sess, count, out0, c_.layers,
+                [&](int s_id, int l) {
+                    const Ring& rg = rings_[(size_t) s_id][(size_t) l];
+                    return kernels::KvRingPtrs{rg.k, rg.v};
+                },
+                last_ring_desc_.data(), h_ring_desc_)) {
+            if (!draft_ok(cudaMemcpyAsync(d_ring_desc_ + pass_off, h_ring_desc_ + pass_off,
+                                          pass_n * sizeof(kernels::KvRingPtrs), cudaMemcpyHostToDevice, s),
+                          err))
+                return false;
+            commit_ring_desc(count, out0, c_.layers, h_ring_desc_, last_ring_desc_.data());
+        }
         auto* bg = graph_cache_.admit(out0, B, count);
         if (bg != nullptr && bg->exec != nullptr) {
             if (cudaGraphLaunch(bg->exec, s) == cudaSuccess) {
