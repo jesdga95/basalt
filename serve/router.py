@@ -37,13 +37,14 @@ from serve.adapted import base_of
 from serve.live import LiveRequests
 from serve.parking import ModelCache
 from serve.pool_load import load_replicas_parallel, parallel_loads_admitted
-from serve.prometheus import Peaks, note_peaks
+from serve.prometheus import Peaks, note_sample
 from serve.router_status import RouterStatus
 from serve.service_core import Outcome
 from serve.session_dates import SessionDates
 from serve.service_sleep import available_ram_mib
 from serve.startup import READY, REGISTER_WAIT_S, STARTING
 from serve.util.console import tagged
+from serve.util.energy import EnergyMeter
 
 from serve.router_queue import (FAILED, GRANTED, LEFT, POOL_PREFIX_LIMIT, WAITING,
                                 RouterQueue, Turn)
@@ -120,6 +121,7 @@ class Router(RouterQueue, RouterStatus):
         self.queue: collections.deque[Turn] = collections.deque()
         self.running = 0                                # granted requests that have not left
         self.swap = None                                # the swap under way: {"svc", "from", "victims", "phase", "since"}
+        self.energy = EnergyMeter(self)                 # each sample's GPU joules, split across the running requests
         self._unloading = None                          # active service being unloaded; holds its new turns and swaps
         self._sleep_control = False                     # reject arrivals during an external ownership transition
         self.paused = False                             # POST /pause: new requests are refused until POST /wake
@@ -157,10 +159,8 @@ class Router(RouterQueue, RouterStatus):
             return list(self.active)
 
     def cards(self, svc) -> frozenset:
-        """The cards a model uses: every replica's engine cards and its numbered vision sidecar's."""
-        return frozenset(i for r in self.replicas_for(svc)
-                         for i in [*(getattr(r, "gpu_indices", None) or [int(getattr(r, "gpu_index", 0) or 0)]),
-                                   *([r.vision_card] if getattr(r, "vision_card", None) is not None else [])])
+        """The cards a model uses: the union of what every one of its replicas draws from."""
+        return frozenset(i for r in self.replicas_for(svc) for i in r.card_indices())
 
     def _victims(self, svc) -> list:
         """The loaded models that end before `svc` loads: every one on a card it needs, then while the count is full
@@ -781,7 +781,7 @@ class Router(RouterQueue, RouterStatus):
         if current is None or current.stopped():
             from serve.util.telemetry import Telemetry
             sampler = Telemetry(extra=self.telemetry_extra, active_cards=self.telemetry_cards,
-                                tick=lambda: note_peaks(self))
+                                tick=lambda: note_sample(self))
             for svc in [*self.engines, self.shared]:
                 svc.telemetry = sampler
 
@@ -791,7 +791,6 @@ class Router(RouterQueue, RouterStatus):
                        if not svc.loading and svc.loaded() and not getattr(svc.engine, "asleep", False)
                        and not getattr(svc.engine, "unloaded", False)
                        for i in (getattr(svc, "gpu_indices", None) or [0])})
-
     def telemetry_extra(self) -> dict:
         """The speeds the hardware history records: the shown model's, summed with every other loaded model's."""
         shown = self.shown()
