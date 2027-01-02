@@ -335,6 +335,16 @@ void unit_tests() {
             state ^= state << 5;
             big.append((int32_t) (100000 + (state % 600000)));
         }
+        // Replacing a large history can reuse its tables. The old entries must still be gone.
+        std::vector<int32_t> replacement(60000);
+        for (int i = 0; i < 60000; ++i) replacement[i] = 1 + i % 257;
+        big.sync(replacement.data(), replacement.size());
+        SuffixDrafter reference;
+        reference.sync(replacement.data(), replacement.size());
+        int32_t reused[16] = {}, rebuilt[16] = {};
+        const int count = big.propose(16, reused);
+        check(count > 0 && count == reference.propose(16, rebuilt) && std::equal(reused, reused + count, rebuilt),
+              "a long replacement proposes the same tokens with reused and fresh tables");
         big.reset();
         check(big.size() == 0 && big.last_match() == 0, "a reset after a large history leaves size and match at zero");
         SuffixDrafter fresh;

@@ -27,10 +27,15 @@ SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_token
 }
 
 void SuffixDrafter::reset() {
+    clear_history(0);
+}
+
+void SuffixDrafter::clear_history(size_t next_tokens) {
     hist_.clear();
     older_.clear();
     // A history that outgrew these tables releases them on reset instead of holding them for a smaller one.
-    if (mask_ + 1 > 4 * kFirstCap) {
+    // Keep the index for another long prompt so append need not repeatedly grow and rehash it.
+    if (next_tokens <= kFirstCap && mask_ + 1 > 4 * kFirstCap) {
         std::vector<Slot>(kFirstCap).swap(table_);
         std::vector<Slot>(kFirstCap).swap(long_);
         std::vector<uint32_t>().swap(dirty_);
@@ -69,7 +74,7 @@ bool SuffixDrafter::is_prefix_of(const int32_t* tokens, size_t n) const {
 }
 
 void SuffixDrafter::sync_prefix(const int32_t* tokens, size_t n, bool extend) {
-    if (!extend) reset();
+    if (!extend) clear_history(n);
     last_match_ = 0;
     // A synchronized history is a fresh index: the cursor names a position in the history it was found in.
     cursor_ = {};
