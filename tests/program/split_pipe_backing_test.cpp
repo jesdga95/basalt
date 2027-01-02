@@ -1,11 +1,14 @@
-// tests/program/split_pipe_backing_test.cpp - a slot whose split-pipeline window is drained inside a round is backed
-// from the KV pool again before its next window (CPU only: a fake two-stage session on a one-page-per-position pool).
+// tests/program/split_pipe_backing_test.cpp - split-pipeline KV backing, drain-before-card1-mutation, and overlap
+// invariants (CPU only: a fake two-stage session on a pooled KV model with explicit card-1 busy race detection).
 #include "session_runtime.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace basalt::program::serve;
@@ -21,15 +24,34 @@ int g_fail = 0;
 struct Pool {
     std::vector<int64_t> held;   // per slot: positions backed
     int64_t cap = 1 << 20;
+    int64_t granule = 4;         // KV backing granule size (positions)
     int unbacked = 0;            // windows that reached past what the server had backed
+    std::atomic<bool> card1_busy{false};
+    std::atomic<int> card1_races{0};
+    std::atomic<int> stage1_delay_us{0};
+    std::atomic<int> overlap_rounds{0};
+    uint64_t room_wanted = 0;
+    int room_takes = 0;
+    int expert_maps = 0;
+    int trims = 0;
+    int growth_backs = 0;
+
+    void note_card1_op() {
+        if (card1_busy.load(std::memory_order_acquire)) ++card1_races;
+    }
+
     bool take(int b, int64_t positions) {
+        if (positions <= held[(size_t) b]) return true;
+        note_card1_op();
+        ++growth_backs;
+        const int64_t rounded = ((positions + granule - 1) / granule) * granule;
         int64_t others = 0;
         for (size_t i = 0; i < held.size(); ++i)
             if ((int) i != b) others += held[i];
-        if (positions > held[(size_t) b]) {
-            if (others + positions > cap) return false;
-            held[(size_t) b] = positions;
-        }
+        int64_t target = rounded;
+        if (others + target > cap) target = positions;
+        if (others + target > cap) return false;
+        held[(size_t) b] = target;
         return true;
     }
     int64_t total() const {
@@ -67,6 +89,7 @@ struct SplitSession final : basalt::model::ModelSession {
     }
     basalt::model::Result decode_batch_stage0(basalt::model::ModelSession* const* ss, const basalt::model::DecodeRequest* rq,
                                               int n) override {
+        if (pool->card1_busy.load(std::memory_order_acquire)) ++pool->overlap_rounds;
         for (int i = 0; i < n; ++i) {
             const basalt::model::Result res = static_cast<SplitSession*>(ss[i])->reserve(rq[i].pos + rq[i].n_tokens);
             if (!res.ok()) return res;
@@ -75,7 +98,11 @@ struct SplitSession final : basalt::model::ModelSession {
     }
     basalt::model::Result decode_batch_stage1(basalt::model::ModelSession* const* ss, const basalt::model::DecodeRequest* rq,
                                               int n) override {
+        pool->card1_busy.store(true, std::memory_order_release);
+        const int delay_us = pool->stage1_delay_us.load(std::memory_order_relaxed);
+        if (delay_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(delay_us));
         for (int i = 0; i < n; ++i) static_cast<SplitSession*>(ss[i])->run(rq[i]);
+        pool->card1_busy.store(false, std::memory_order_release);
         return {};
     }
     basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest& r) override {
@@ -88,8 +115,26 @@ struct SplitSession final : basalt::model::ModelSession {
         if (!pool->take(slot, positions)) return {basalt::model::Status::Refused, "KV pool full"};
         return {};
     }
+    bool kv_backed(int64_t positions) const override {
+        return positions <= pool->held[(size_t) slot];
+    }
     void kv_trim(int64_t positions) override {
+        pool->note_card1_op();
+        ++pool->trims;
         if (positions == 0) pool->held[(size_t) slot] = 0;
+    }
+    uint64_t kv_room_wanted(int64_t) override { return pool->room_wanted; }
+    void kv_room_take() override {
+        pool->note_card1_op();
+        ++pool->room_takes;
+    }
+    bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
+        pool->note_card1_op();
+        ++pool->expert_maps;
+        total = 4;
+        homes.assign(4, 0);
+        routed.assign(4, 0);
+        return true;
     }
     size_t running_bytes() const override { return sizeof position; }
     basalt::model::Result running_state(int64_t, bool save, basalt::core::RunningState& out) override {
@@ -103,10 +148,14 @@ struct SplitSession final : basalt::model::ModelSession {
         return {};
     }
     basalt::model::Result save_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t) override {
+        pool->note_card1_op();
         kv.clear();
         return {};
     }
-    basalt::model::Result restore_cells(const std::vector<basalt::core::ConversationKv>&, int64_t) override { return {}; }
+    basalt::model::Result restore_cells(const std::vector<basalt::core::ConversationKv>&, int64_t) override {
+        pool->note_card1_op();
+        return {};
+    }
 };
 
 struct FakeModel final : basalt::model::LoadedModel {
@@ -127,16 +176,17 @@ struct Harness {
     Pool pool;
     std::unique_ptr<SessionRuntime> rt;
 
-    explicit Harness(int slots) {
+    explicit Harness(int slots, int prompt_cache = 6, int64_t granule = 4) {
         opts.batch = slots;
         opts.max_context = 4096;
-        opts.prompt_cache = 6;
+        opts.prompt_cache = prompt_cache;
         opts.grammar = false;
         opts.suffix_draft = 0;
         opts.conversation_cache_mib = 0;
         opts.conversation_cache_prefault_mib = 0;
         opts.eos_ids.clear();
         opts.turn_token = -1;
+        pool.granule = granule;
         pool.held.assign((size_t) slots, 0);
         started.model = std::make_unique<FakeModel>();
         for (int b = 0; b < slots; ++b) started.sessions.push_back(std::make_unique<SplitSession>(&pool, b));
@@ -149,13 +199,13 @@ struct Harness {
         rt->policy.emplace(1);
         rt->bpolicy.emplace(1);
     }
-    void admit(int b, int n_prompt) {
+    void admit(int b, int n_prompt, int max_new = 64) {
         std::vector<int32_t> prompt((size_t) n_prompt);
         for (int i = 0; i < n_prompt; ++i) prompt[(size_t) i] = (b * 31 + i) % 200 + 1;
         const uint64_t h = rt->hold_prompt({prompt, false});
         {
             std::lock_guard<std::mutex> lk(rt->in_mu);
-            rt->in_lines.push_back("BGEN " + std::to_string(b) + " 64 #" + std::to_string(h));
+            rt->in_lines.push_back("BGEN " + std::to_string(b) + " " + std::to_string(max_new) + " #" + std::to_string(h));
         }
         CHECK(rt->dispatch() == Flow::next);
         CHECK(rt->bs[(size_t) b].active);
@@ -164,7 +214,7 @@ struct Harness {
 
 // Runs rounds until slot `flying`'s window is in flight and slot 1 has used up what was backed for it.
 void until_in_flight(Harness& h, int flying) {
-    for (int i = 0; i < 12; ++i) {
+    for (int i = 0; i < 32; ++i) {
         CHECK(h.rt->next_batch_window());
         if (h.rt->pipeline_slot_inflight(flying) && h.pool.held[1] == h.rt->bs[1].p) return;
     }
@@ -180,8 +230,9 @@ void test_drain_in_round() {
     CHECK(h.pool.unbacked == 0);
     h.pool.cap = h.pool.total();   // no free page from here
     const int64_t p0 = h.rt->bs[0].p;
-    for (int i = 0; i < 4; ++i) CHECK(h.rt->next_batch_window());
+    for (int i = 0; i < 6; ++i) CHECK(h.rt->next_batch_window());
     CHECK(h.pool.unbacked == 0);
+    CHECK(h.pool.card1_races.load() == 0);
     CHECK(h.rt->bs[0].p > p0 + 1);   // the older slot goes on, on the younger one's room
     CHECK(h.rt->bs[1].swapped);
     h.rt->stop_split_pipeline();
@@ -199,14 +250,87 @@ void test_drain_before_preemption() {
     CHECK(h.pool.unbacked == 0);
     CHECK(h.rt->bs[0].gap_armed);
     h.pool.cap = h.pool.total();
-    CHECK(h.rt->next_batch_window());   // slot 1 is refused: slot 2 lands and slot 0 is preempted
+    CHECK(h.rt->next_batch_window());   // slot 1 needs KV growth -> slot 2 drains first, then slot 0 is preempted
     CHECK(h.rt->bs[0].swapped);
     CHECK(!h.rt->bs[0].gap_armed);   // its wait is not judged as a decode gap
     CHECK(!h.rt->pipeline_slot_inflight(2));
     const int64_t p2 = h.rt->bs[2].p;
-    for (int i = 0; i < 3; ++i) CHECK(h.rt->next_batch_window());
+    for (int i = 0; i < 4; ++i) CHECK(h.rt->next_batch_window());
     CHECK(h.pool.unbacked == 0);
+    CHECK(h.pool.card1_races.load() == 0);
     CHECK(h.rt->bs[2].p > p2);   // the landed slot goes on after the pass that only landed it
+    h.rt->stop_split_pipeline();
+}
+
+// Regression for #5805: crossing KV granule boundaries on one slot must drain an in-flight card-1 stage 1 before
+// kv_back() grows the pool / shrinks the card-1 expert tier, while keeping steady-state overlap inside granules.
+void test_kv_growth_drains_card1_without_killing_overlap() {
+    Harness h(2, /*prompt_cache=*/6, /*granule=*/4);
+    h.pool.stage1_delay_us.store(1500);
+    h.admit(0, 8);
+    h.admit(1, 8);
+    const int backs0 = h.pool.growth_backs;
+    for (int i = 0; i < 24; ++i) CHECK(h.rt->next_batch_window());
+    CHECK(h.pool.growth_backs > backs0 + 2);          // crossed multiple KV granule boundaries
+    CHECK(h.pool.overlap_rounds.load() > 0);          // steady-state 2-card overlap stayed active within granules
+    CHECK(h.pool.card1_races.load() == 0);            // zero concurrent kv_back growth while stage 1 ran on card 1
+    CHECK(h.pool.unbacked == 0);
+    h.rt->stop_split_pipeline();
+}
+
+// Regression for #5805: ripe idle conversation yield (pool_park + kv_room_take) and periodic stats_tick (expert_map)
+// must never race an in-flight card-1 stage 1; when experts want no room, idle slots must not break overlap either.
+void test_idle_yield_room_take_and_stats_tick_no_card1_race() {
+    Harness h(3, /*prompt_cache=*/6, /*granule=*/32);
+    h.pool.stage1_delay_us.store(1500);
+    // Slot 2 completes a short turn and remains cached/idle in VRAM.
+    h.admit(2, 8, /*max_new=*/1);
+    CHECK(h.rt->dispatch() == Flow::next);
+    CHECK(!h.rt->bs[2].active && h.rt->bs[2].cached);
+    h.admit(0, 8);
+    h.admit(1, 8);
+    // Enable console stats right before the split-pipeline loop (last_ is epoch 0, so the very first tick fires
+    // inside hand_off_next while card 1 is idle, never racing stage 1 from commands.cpp).
+    h.rt->stats.on = true;
+    const int maps0 = h.pool.expert_maps;
+    // Make idle slot 2 ripe past kParkAfterBusy, with kv_room_wanted == 0: overlap continues and stats_tick runs safely.
+    h.rt->decode_busy_s = h.rt->bs[2].idle_decode_busy + Runtime::kParkAfterBusy + 5.0;
+    h.pool.room_wanted = 0;
+    for (int i = 0; i < 6; ++i) CHECK(h.rt->dispatch() == Flow::next);
+    CHECK(h.rt->bs[2].cached);                        // stayed cached while experts wanted no room
+    CHECK(h.pool.overlap_rounds.load() > 0);          // steady-state overlap preserved despite ripe idle slot
+    CHECK(h.pool.expert_maps > maps0);                // stats_tick ran in the idle hand-off window during pipeline
+    CHECK(h.pool.card1_races.load() == 0);
+    // Now experts want room: pool_yield must drain card 1 before pool_park (kv_trim) and kv_room_take (reclaim/grow).
+    h.pool.room_wanted = 1ull << 20;
+    for (int i = 0; i < 4; ++i) CHECK(h.rt->dispatch() == Flow::next);
+    CHECK(!h.rt->bs[2].cached);                       // idle conversation left VRAM
+    CHECK(h.pool.trims > 0);
+    CHECK(h.pool.room_takes > 0);
+    CHECK(h.pool.card1_races.load() == 0);
+    h.rt->stop_split_pipeline();
+}
+
+// Regression for #5805: slot completion (end_slot -> drop_slot -> kv_trim(0)) and cancellation during split pipeline
+// must never touch card 1 while another microbatch's stage 1 is in flight.
+void test_slot_completion_and_cancel_no_card1_race() {
+    Harness h(3, /*prompt_cache=*/0, /*granule=*/32);
+    h.pool.stage1_delay_us.store(1500);
+    h.admit(0, 8, /*max_new=*/2);
+    h.admit(1, 8, /*max_new=*/16);
+    h.admit(2, 8, /*max_new=*/16);
+    // Run until slot 0 completes via length (end_slot -> drop_slot -> kv_trim(0) with prompt_cache == 0).
+    for (int i = 0; i < 10 && h.rt->bs[0].active; ++i) CHECK(h.rt->next_batch_window());
+    CHECK(!h.rt->bs[0].active);
+    // Ensure a microbatch is in flight on card 1, then cancel the other active slot.
+    for (int i = 0; i < 6 && !h.rt->pipeline_inflight(); ++i) CHECK(h.rt->next_batch_window());
+    CHECK(h.rt->pipeline_inflight());
+    const int to_cancel = h.rt->pipeline_slot_inflight(1) ? 2 : 1;
+    h.rt->bs[(size_t) to_cancel].stop = true;
+    for (int i = 0; i < 6 && h.rt->bs[(size_t) to_cancel].active; ++i) CHECK(h.rt->next_batch_window());
+    CHECK(!h.rt->bs[(size_t) to_cancel].active);
+    CHECK(h.pool.trims >= 2);
+    CHECK(h.pool.card1_races.load() == 0);
     h.rt->stop_split_pipeline();
 }
 
@@ -215,6 +339,9 @@ void test_drain_before_preemption() {
 int main() {
     test_drain_in_round();
     test_drain_before_preemption();
+    test_kv_growth_drains_card1_without_killing_overlap();
+    test_idle_yield_room_take_and_stats_tick_no_card1_race();
+    test_slot_completion_and_cancel_no_card1_race();
     std::printf(g_fail ? "split_pipe_backing_test: %d failed\n" : "split_pipe_backing_test: ok\n", g_fail);
     return g_fail != 0;
 }

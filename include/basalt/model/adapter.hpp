@@ -613,6 +613,10 @@ public:
     /// grows reaches the whole context while the pool has room. Backs the cells of `positions` positions: Refused, with
     /// nothing changed, when the pool is short. A session whose caches are its own, sized at start, has them already.
     virtual Result kv_back(int64_t positions);
+    /// True when `kv_back(positions)` is already satisfied without mutating KV pools, expert tiers, or device mappings
+    /// (safe while another microbatch runs stage 1 of a split pipeline on card 1). Models that do not override return
+    /// false so the server conservatively drains any in-flight split pipeline before backing.
+    virtual bool kv_backed(int64_t positions) const { (void) positions; return false; }
     /// Gives the pool back the cells past `positions` (0: the conversation left the card).
     virtual void kv_trim(int64_t positions) { (void) positions; }
     /// The pool's figures for the log, empty without a pool: its bytes, what is free and what this session backs.

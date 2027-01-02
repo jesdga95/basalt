@@ -547,6 +547,27 @@ basalt::model::Result SessionRuntime::pool_admit(int b, int64_t positions, int64
 /// also leave VRAM losslessly ahead of the read. Each leaves to RAM or the disk tier: one neither keeps stays
 /// (pool_park's yield), noted for its idle spell (park_refused). True when one left: the experts then take the room
 /// the back leaves. `failed`: a window beside a write failed (pool_park), and no other conversation leaves.
+bool SessionRuntime::pool_yield_will_park(int b, int64_t positions, bool solo, int64_t prompt_tokens, bool decode_window) {
+    const auto raw = pool_idle(b, solo);
+    if (raw.empty()) return false;
+    const double now = busy_now();
+    const double yield_now = decode_window ? decode_busy_s : now;
+    std::vector<IdleYieldCandidate> candidates;
+    candidates.reserve(raw.size());
+    for (const auto& it : raw) {
+        if (park_keep >= 0 && std::max(it.second, 0) == park_keep) continue;
+        const double idle_at = decode_window
+            ? (it.second >= 0 ? bs[(size_t) it.second].idle_decode_busy : solo_idle_decode_busy)
+            : it.first;
+        candidates.push_back({it.second, idle_at, idle_kv_bytes(it.second), idle_expired(it.second),
+                              park_refused(it.second), park_drop_due(it.second, now)});
+    }
+    const IdleYieldPlan plan = plan_idle_yield(candidates, yield_now, kParkAfterBusy);
+    if (plan.ripe.empty() && plan.drop.empty() && (prompt_tokens <= 0 || plan.preempt.empty())) return false;
+    if (!plan.ripe.empty() || !plan.drop.empty()) return sessions_[(size_t) b]->kv_room_wanted(positions) > 0;
+    return true;
+}
+
 bool SessionRuntime::pool_yield(int b, int64_t positions, bool solo, bool& failed, int64_t prompt_tokens,
                                 bool decode_window) {
     // An idle conversation keeps its KV until the work beside it has run kParkAfterBusy seconds (state.hpp), unless

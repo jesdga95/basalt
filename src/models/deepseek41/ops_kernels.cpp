@@ -627,6 +627,16 @@ uint64_t KernelOps::kv_growth(int64_t positions) const {
     return n;
 }
 
+bool KernelOps::kv_backed(int64_t positions) const {
+    if (positions <= backed_positions_) return true;
+    if (positions > ctx_) return false;
+    if (fixed_.backed() < 1 || !fixed_.usable() || fixed_.growth(1) > 0) return false;
+    for (int il = 0; il < g_.n_layers; ++il)
+        if (!pk_[(size_t) il].empty() && (!pk_[(size_t) il].usable() || pk_[(size_t) il].growth(rows_of(il, positions)) > 0))
+            return false;
+    return true;
+}
+
 bool KernelOps::stage_positions(int64_t pos0, int T, void* stream) {
     for (int il = 0; il < g_.n_layers; ++il) {
         const int ratio = g_.compress_ratio[(size_t) il];

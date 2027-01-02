@@ -189,6 +189,7 @@ public:
     void own_solo_graphs();
     // session_state.cpp
     model::Result kv_back(int64_t positions) override;
+    bool kv_backed(int64_t positions) const override;
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
     int kv_fits_after(int64_t positions, const ModelSession& freed) override;

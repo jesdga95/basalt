@@ -215,6 +215,7 @@ public:
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
                                      const model::PrefillCallbacks&) override;
     model::Result kv_back(int64_t positions) override;
+    bool kv_backed(int64_t positions) const override;
     // session_state.cpp
     void kv_trim(int64_t positions) override;
     bool can_resume(int64_t pos, int64_t stop) const override {

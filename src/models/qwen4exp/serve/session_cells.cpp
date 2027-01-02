@@ -18,6 +18,8 @@ using basalt::model::Status;
 
 Result Session::kv_back(int64_t positions) { return e_.slot_kv_back(b_, positions, true); }
 
+bool Session::kv_backed(int64_t positions) const { return e_.slot_kv_backed(b_, positions); }
+
 void Session::kv_trim(int64_t positions) {
     if (positions == 0) {
         clear_drawn();

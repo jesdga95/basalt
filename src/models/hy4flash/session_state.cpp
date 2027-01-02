@@ -15,6 +15,18 @@ model::Result Session::kv_back(int64_t positions) {
     return {};
 }
 
+bool Session::kv_backed(int64_t positions) const {
+    if (positions > m_.context()) return false;
+    if (positions > 0 && !active_state_) return false;
+    if (positions <= backed_) return true;
+    if (backed_ == 0 && m_.dfly()) return false;
+    const int cards = split_ ? 2 : 1;
+    for (int c = 0; c < cards; ++c)
+        if (!pk_[(size_t) c].usable() || pk_[(size_t) c].growth(positions) > 0 || pk_[(size_t) c].host_growth(positions) > 0)
+            return false;
+    return true;
+}
+
 void Session::kv_trim(int64_t positions) {
     const core::OnDevice on(m_.device());
     if (positions >= backed_) return;

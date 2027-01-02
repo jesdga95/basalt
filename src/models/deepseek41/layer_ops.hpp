@@ -108,6 +108,8 @@ public:
     virtual uint64_t kv_pool_held() const { return kv_backing(); }
     /// The pool bytes ensure_positions(positions) would add beyond what is backed now.
     virtual uint64_t kv_growth(int64_t positions) const { (void) positions; return 0; }
+    /// True when ensure_positions(positions) is already satisfied without allocating KV pages or shrinking the expert tier.
+    virtual bool kv_backed(int64_t positions) const { (void) positions; return false; }
     /// The compressed caches below `positions`, to and from the host; ensure_positions backs them first.
     virtual size_t cache_bytes(int64_t positions) const { (void) positions; return 0; }
     /// Copy the completed compressed rows of another slot on the same card.

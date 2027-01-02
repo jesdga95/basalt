@@ -293,6 +293,24 @@ Result Engine::slot_kv_back(int b, int64_t positions, bool allow_reloan) {
     return slot_kv_back_floor(b, positions, 0, allow_reloan);
 }
 
+bool Engine::slot_kv_backed(int b, int64_t positions) {
+    if (trims_due()) return false;
+    if (df_on && !dflash2.has_rings(b)) return false;
+    const int n_sides = (int) stages.size() + 1;
+    int64_t agreed = -1;
+    for (int k = 0; k < n_sides; ++k) {
+        const basalt::core::SessionState& u = stage_state((size_t) k, b);
+        if (!basalt::core::session_kv_usable(u)) return false;
+        if (kv_floor <= 0) continue;
+        const int64_t need = std::min<int64_t>(positions >= 0 ? cells_needed(u, positions) : 0, u.max_cells);
+        const int64_t held = basalt::core::session_kv_cells(u);
+        if (need > held) return false;
+        if (agreed < 0) agreed = held;
+        else if (held != agreed) return false;
+    }
+    return true;
+}
+
 Result Engine::slot_kv_back_floor(int b, int64_t positions, int64_t min_backed_cells, bool allow_reloan) {
     // the slot backs cells again: a trim still held back for it would take them; the others' free room first
     if ((size_t) b < trim_due_.size()) trim_due_[(size_t) b] = -1;

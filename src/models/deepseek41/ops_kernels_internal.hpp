@@ -262,6 +262,7 @@ public:
     uint64_t kv_backing() const override;
     uint64_t kv_pool_held() const override;
     uint64_t kv_growth(int64_t positions) const override;
+    bool kv_backed(int64_t positions) const override;
     bool stage_positions(int64_t pos0, int T, void* stream);
     bool attention(int il, int64_t pos, int32_t token, const float* x, float* out, void* stream,
                    std::string& err) override;
