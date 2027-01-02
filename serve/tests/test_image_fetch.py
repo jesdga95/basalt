@@ -727,6 +727,17 @@ class LocalReads(unittest.TestCase):
 
 
 class DataUrls(unittest.TestCase):
+    def test_compact_and_wrapped_payloads_at_the_limit(self):
+        raw = PNG * 64
+        compact = base64.b64encode(raw).decode()
+        with mock.patch.object(image_source, "IMAGE_MAX_BYTES", len(raw)):
+            for space in ("", " ", "\t", "\r", "\n", "\f", "\v"):
+                with self.subTest(space=space):
+                    payload = compact[:19] + space + compact[19:]
+                    self.assertEqual(load_image("data:;base64," + payload), raw)
+            with self.assertRaisesRegex(ValueError, "not valid base64"):
+                load_image("data:;base64," + compact[:19] + "\u00a0" + compact[20:])
+
     def test_accepted_from_any_policy(self):
         b64 = base64.b64encode(PNG).decode()
         wrapped = "\r\n".join(b64[i:i + 4] for i in range(0, len(b64), 4))

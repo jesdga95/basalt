@@ -57,6 +57,43 @@ def test_adapter_mixed_batch_verdict(monkeypatch, tmp_path, mode, status):
     engine.stop.assert_called_once_with()
 
 
+def adapter_run(monkeypatch, tmp_path, replies, top, spec="file"):
+    monkeypatch.setattr(sys, "argv", ["check", "engine", "--model", "pack", "--adapter", f"fine={spec}", "--slots", "2",
+                                     "--tokens", "10", "--fixtures", str(tmp_path), "--log", str(tmp_path / "log")])
+    monkeypatch.setattr(adapter, "fixture_ids", lambda directory, name: "1,2")
+    monkeypatch.setattr(adapter, "Engine", Mock())
+    monkeypatch.setattr(adapter, "run_slots", lambda engine, requests, tokens: (replies(requests), {}))
+    monkeypatch.setattr(adapter, "likeliest", lambda engine, name, ids, tokens: [(1, top(name, tokens))] * tokens)
+    return adapter.main()
+
+
+def test_adapter_meets_itself_in_one_batch(monkeypatch, tmp_path):
+    def replies(requests):   # a fault that only two adapted requests side by side show
+        both = sum(text.startswith("adapter=") for _, text in requests) > 1
+        return {i: [5 if both and i else 3] for i, _ in requests}
+
+    assert adapter_run(monkeypatch, tmp_path, replies, lambda name, tokens: {1: 1.0}) == 1
+
+
+@pytest.mark.parametrize("plain, adapted, status", [(0, .019, 0), (0, .021, 1), (.01, .049, 0), (.01, .051, 1)])
+def test_adapter_prompt_figure_against_the_plain_one(monkeypatch, tmp_path, plain, adapted, status):
+    def top(name, tokens):   # the prompt path (one token) against the decode windows
+        gap = (adapted if name else plain) if tokens == 1 else 0
+        return {1: 1 - gap, 2: gap}
+
+    assert adapter_run(monkeypatch, tmp_path, lambda requests: {i: [3] for i, _ in requests}, top) == status
+
+
+def test_adapter_decode_only_prompt_figure_does_not_count(monkeypatch, tmp_path):
+    def top(name, tokens):
+        return {2: 1.0} if name and tokens == 1 else {1: 1.0}
+
+    def replies(requests):
+        return {i: [3] for i, _ in requests}
+
+    assert adapter_run(monkeypatch, tmp_path, replies, top, "file,decode-only=1") == 0
+
+
 def test_accepted_logit_rows_keep_position_and_order(tmp_path):
     path = tmp_path / "log"
     path.write_text("info\nLH 0 13 aa\nLH 1 14\nLH 1 4 00ab\nLH 1 5 f extra\n")

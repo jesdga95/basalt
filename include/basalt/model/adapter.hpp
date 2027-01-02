@@ -277,6 +277,12 @@ public:
     /// Whether a chunk read beside the windows is paced by the step budget (model/beside.hpp). false: the rounds run as
     /// soon as they are ready and the chunk is never held, the card's stream priorities sharing it between them.
     virtual bool prefill_beside_paced() const { return true; }
+    /// Called on the serving thread before a chunk at `pos` reads beside the windows: a model that must finish its
+    /// previous decode window on shared window scratch before the worker starts runs that step here.
+    virtual Result beside_begin(int64_t pos) {
+        (void) pos;
+        return {};
+    }
     /// Called on the serving thread at every turn of a beside read's loop, between rounds: a model whose chunk posts work
     /// that must not run beside a window (state the windows also use) runs it here.
     virtual void beside_service() {}
@@ -506,6 +512,10 @@ public:
     /// session that makes its drafts in turn may stop before the first draft `need` rules out (when set): no window
     /// would verify it, so only its time is at stake.
     virtual Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need);
+    /// Whether the drafts returned by the last draft_end() were drawn from a proposal distribution
+    /// (so verification may keep row 0 by the p/q check instead of drawing directly from the target).
+    /// std::nullopt means unknown; callers keep the conservative lookup guard when sampling.
+    virtual std::optional<bool> last_drafts_drawn() const { return std::nullopt; }
     /// Rows row0..row0+n of the last decoded window: picks[t]'s log probability and the row's `top` likeliest tokens,
     /// kernels::kLogprobStride floats a row to the host `out` (basalt/kernels/logprobs.hpp).
     virtual Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out);
@@ -575,6 +585,8 @@ public:
     virtual int64_t disk_min_tokens() const { return 8192; }
     /// Positions per pooled indexer row in the conversation disk store (1 when the model has no pooled rows).
     virtual int64_t disk_row_cells() const { return 1; }
+    /// Cells below `positions` whose bytes in cells_source() no later forward pass changes (all of them unless a layer rings).
+    virtual int64_t disk_immutable_cells(int64_t positions) const { return positions; }
     /// The routed experts of decode so far: `lookups` the main card or the CPU served, `hits` the main card's share of
     /// those, `offloaded` what a bus copy or another card served, `files` those of `lookups`
     /// read from the file, `peer` the part of `offloaded` a second card held (the rest crossed a bus).
@@ -643,6 +655,8 @@ public:
     /// An encoded picture: `n_rows` embedding rows of the model's width (the encoder's whole block), and its grid of
     /// merged tokens when the model places rows by it (else {0, 0}). Rows with no vision support leave the default.
     virtual Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, ImageGrid& grid);
+    /// The rows encode_image gives a w x h picture; 0: not known. A model that gives way between pictures (encode_turns) has it.
+    virtual int image_tokens(int w, int h) const { (void) w; (void) h; return 0; }
     /// Two independent pictures from one request. Implementations may encode them concurrently, but must leave `first`
     /// and `second` in request order. NotImplemented means neither picture was started and the caller may encode serially.
     virtual Result encode_image_pair(const uint8_t* first_data, size_t first_bytes, const uint8_t* second_data,

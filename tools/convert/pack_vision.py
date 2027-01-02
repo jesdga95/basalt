@@ -36,8 +36,8 @@ def _f16_to(raw: bytes, dst: str) -> bytes:
     f32 = np.frombuffer(raw, dtype="<f2").astype(np.float32)
     if dst == "F32":
         return np.ascontiguousarray(f32, dtype="<f4").tobytes()
-    bits = f32.view(np.uint32)   # round to nearest, ties to even, on the 16 discarded mantissa bits
-    return ((bits + 0x7FFF + ((bits >> 16) & 1)) >> 16).astype("<u2").tobytes()
+    from quant_codecs import _round_bf16
+    return _round_bf16(f32).tobytes()
 
 
 def projector_needs_fix(path) -> bool:

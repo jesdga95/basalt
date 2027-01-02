@@ -64,6 +64,12 @@ inline bool conversation_queue_takes(uint64_t queued, uint64_t bytes, uint64_t c
 
 class ConversationStore {
 public:
+    static constexpr int64_t kBlockCells = 4096;   ///< K/V cells per shared block file
+    /// Verified shared block keys of a loaded or written conversation.
+    struct DiskBlocks {
+        std::vector<uint64_t> keys;
+        int64_t stored_tokens = 0;
+    };
     /// Cells behind one pooled row of a K/V layer's index (before open).
     void set_row_cells(int64_t cells) { row_cells_ = cells > 0 ? cells : 1; }
     struct Match {
@@ -99,6 +105,7 @@ public:
     bool open(const std::string& dir, uint64_t identity, uint64_t budget, std::string& error,
               bool value_eviction = false);
     bool enabled() const { return open_; }
+    uint64_t identity() const { return identity_; }
     uint64_t budget() const { return budget_; }
 
     /// The longest stored prefix of `prompt` (live tokens or a checkpoint, with the same pictures and
@@ -132,7 +139,7 @@ public:
     /// With `kv`, the K/V is not copied: `out.kv` holds the layers' shapes with empty buffers and `*kv` reads their
     /// bytes later (the store outlives it; one load or K/V read runs at a time).
     bool load(const Match& m, SavedConversation& out, std::string& error,
-              std::unique_ptr<ConversationKvRead>* kv = nullptr);
+              std::unique_ptr<ConversationKvRead>* kv = nullptr, DiskBlocks* blocks_out = nullptr);
     /// Bytes the loads have read from files so far, counted as they land: whether a load on another thread moves.
     uint64_t landed() const { return landed_.load(std::memory_order_relaxed); }
 
@@ -151,7 +158,8 @@ public:
     /// begun, and one whose files do not fit it is not put in place, so it evicts nothing), or evicted by the budget
     /// at once.  `progress` is called while it waits for the writer thread, about once a second, and for every piece
     /// it copies from `src`.
-    bool write(const ConversationSource& src, std::string& error, const std::function<void()>& progress = {});
+    bool write(const ConversationSource& src, std::string& error, const std::function<void()>& progress = {},
+               DiskBlocks* blocks_out = nullptr);
     /// Whether a write() runs on the calling thread (its `progress` is running): a write() from there is refused at
     /// once, and a flush() from there would wait for that write's own end.
     bool writing_here() const;
@@ -243,7 +251,7 @@ private:
     void drop_locked(size_t index, bool keep_file = false);
     void drop_read(const std::string& name, uint64_t entry_id, const std::string& part, std::string& error);
     bool load_checked(const Match& m, SavedConversation& out, std::string& error,
-                      std::unique_ptr<ConversationKvRead>* kv_read);
+                      std::unique_ptr<ConversationKvRead>* kv_read, DiskBlocks* blocks_out);
     void unlink_unread_locked();             ///< removes the dropped files no read holds open any more
     void release_locked(const std::vector<std::string>& refs);
     void gc_locked(int64_t min_age);         ///< removes unused block and state files at least `min_age` s old

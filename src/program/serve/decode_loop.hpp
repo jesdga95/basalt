@@ -175,6 +175,10 @@ Flow Request::decode_loop(B& b) {
                     return b.resample_row(row, p, allow_mask, n_words, bias, t, runtime_.err);
                 },
                 [&](int row, std::vector<float>& lg) { return b.copy_logits(row, lg.data()); });
+            if (wgs == WindowGuardStatus::no_scores) {
+                emit_err("%s", kNoScores);
+                return Flow::error;
+            }
             if (wgs != WindowGuardStatus::ok) {
                 const char* fallback_err = wgs == WindowGuardStatus::script_failed ? "the script filter draw failed"
                                                                                    : "the masked draw failed";

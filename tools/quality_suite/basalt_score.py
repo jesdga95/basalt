@@ -122,5 +122,6 @@ for n, c in enumerate(convs):
 eng.stdin.write("QUIT\n"); eng.stdin.flush()
 try: eng.wait(timeout=60)
 except subprocess.TimeoutExpired: eng.kill()
+log.close()
 open(os.path.join(a.out, "convs.txt"), "w").write(" ".join(map(str, used)))
 print("SCORE_RUN_DONE", len(used), "conversations", f"{time.time()-t0:.0f}s")
