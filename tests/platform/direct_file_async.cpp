@@ -230,6 +230,52 @@ static void test_mapped_elsewhere() {
     check(view->data()[file_bytes - 1] == 'z', "the view changed under the reads");
 }
 
+/// Reads of many pages beside a touched view, with every open: one whole, one short at an end of the file inside a page.
+/// Only Windows asks for such reads, and only around the cache.
+static void test_long_reads_beside_a_view() {
+    using namespace basalt::platform;
+    const uint32_t page = DirectFile::alignment();
+    constexpr uint32_t span = 4u << 20;
+    const uint64_t file_bytes = (uint64_t) span + 3 * page + 1234;
+    Fixture fx(2 * span / page, 0);
+    std::string bytes((size_t) file_bytes, 0);
+    for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = (char) (i * 31 + i / page);
+    {
+        std::ofstream output(fx.name, std::ios::binary | std::ios::trunc);
+        output.write(bytes.data(), (std::streamsize) bytes.size());
+        check((bool) output, "cannot write the test contents");
+    }
+    std::string why;
+    std::optional<MappedFile> view = MappedFile::open_ro(fx.name, &why);
+    check(view.has_value() && view->size() == file_bytes, "cannot map the test file");
+    check(std::memcmp(view->data(), bytes.data(), bytes.size()) == 0, "the view differs from the file");
+    for (const FileCache cache : {FileCache::Bypass, FileCache::BypassOnLinux, FileCache::Use}) {
+        DirectFile f;
+        std::string error;
+        call_ok(f.open(fx.name, error, 2, cache), error, "open for long reads");
+#if defined(_WIN32)
+        check(f.prefers_large_reads() == f.bypasses_cache(), "an unbuffered open must prefer large reads");
+        if (cache != FileCache::Bypass) check(!f.prefers_large_reads(), "a buffered open prefers large reads");
+#else
+        check(!f.prefers_large_reads(), "large reads preferred where small ones run side by side");
+#endif
+        std::memset(fx.memory, 0, 2 * (size_t) span);
+        for (unsigned i = 0; i < 2; ++i)
+            call_ok(f.submit((uint64_t) i * span, fx.at((size_t) i * (span / page)), span, i, error), error, "submit a long read");
+        bool seen[2]{};
+        for (unsigned got = 0; got < 2; ++got) {
+            Completion c;
+            check(f.wait(&c, 1, 5000) == 1 && c.ok, "a long read failed");
+            check(c.tag < 2 && !seen[c.tag], "a long read repeated or wrong");
+            seen[c.tag] = true;
+            check(c.bytes == (c.tag == 0 ? span : (uint32_t) (file_bytes - span)), "a long read has the wrong length");
+        }
+        check(std::memcmp(fx.memory, bytes.data(), bytes.size()) == 0, "a long read's data mismatch");
+        f.close();
+        check(!f.prefers_large_reads(), "a closed file prefers large reads");
+    }
+}
+
 #if defined(_WIN32)
 // ----------------------------------------------------------------------------------- Windows stress tests
 
@@ -835,5 +881,103 @@ static void test_failed_read_names_error() {
           "failed read's error text");
     f.close();
 }
+
+#if defined(__linux__)
+/// Synthetic sysfs tree covering physical NVMe, partitioned disks, unencrypted md raid0/raid1/linear (whole and
+/// partitioned, including partition slaves), and rejections (parity raid5, dm-crypt, md over dm, virtual, empty, loop).
+static void test_sysfs_direct_physical_block() {
+    namespace fs = std::filesystem;
+    const fs::path root = fs::path(temp_path() + ".sysfs");
+    struct Cleanup { fs::path p; ~Cleanup() { std::error_code ec; fs::remove_all(p, ec); } } cleanup{root};
+    const auto write_text = [](const fs::path& p, const char* s) {
+        fs::create_directories(p.parent_path());
+        std::ofstream f(p);
+        f << s;
+        check((bool) f, "write fake sysfs file");
+    };
+    const fs::path blk = root / "block";
+    fs::create_directories(blk);
+    const auto link_dev = [&](const char* dev_id, const char* rel_target) {
+        fs::create_directories((blk / rel_target).lexically_normal());
+        fs::create_symlink(rel_target, blk / dev_id);
+    };
+
+    // Physical NVMe drives and a partition on nvme0n1
+    link_dev("259:0", "../devices/pci0000:00/nvme0n1");
+    write_text(root / "devices/pci0000:00/nvme0n1/dev", "259:0\n");
+    link_dev("259:1", "../devices/pci0000:00/nvme1n1");
+    write_text(root / "devices/pci0000:00/nvme1n1/dev", "259:1\n");
+    link_dev("259:2", "../devices/pci0000:00/nvme0n1/nvme0n1p1");
+    write_text(root / "devices/pci0000:00/nvme0n1/nvme0n1p1/partition", "1\n");
+
+    // Unencrypted md raid0 over 2 physical NVMe drives + partition md0p1
+    link_dev("9:0", "../devices/virtual/block/md0");
+    write_text(root / "devices/virtual/block/md0/dev", "9:0\n");
+    write_text(root / "devices/virtual/block/md0/md/level", "raid0\n");
+    write_text(root / "devices/virtual/block/md0/slaves/nvme0n1/dev", "259:0\n");
+    write_text(root / "devices/virtual/block/md0/slaves/nvme1n1/dev", "259:1\n");
+    link_dev("259:10", "../devices/virtual/block/md0/md0p1");
+    write_text(root / "devices/virtual/block/md0/md0p1/partition", "1\n");
+
+    // Unencrypted md raid1 over a disk partition (nvme0n1p1) and linear over physical drive
+    link_dev("9:1", "../devices/virtual/block/md1");
+    write_text(root / "devices/virtual/block/md1/md/level", "raid1\n");
+    write_text(root / "devices/virtual/block/md1/slaves/nvme0n1p1/dev", "259:2\n");
+    link_dev("9:2", "../devices/virtual/block/md2");
+    write_text(root / "devices/virtual/block/md2/md/level", "linear\n");
+    write_text(root / "devices/virtual/block/md2/slaves/nvme0n1/dev", "259:0\n");
+
+    // Rejections: parity raid5, dm-crypt, md raid0 over dm, virtual loop, empty md slaves, self-loop md
+    link_dev("9:5", "../devices/virtual/block/md5");
+    write_text(root / "devices/virtual/block/md5/md/level", "raid5\n");
+    write_text(root / "devices/virtual/block/md5/slaves/nvme0n1/dev", "259:0\n");
+
+    link_dev("253:0", "../devices/virtual/block/dm-0");
+    fs::create_directories(root / "devices/virtual/block/dm-0/dm");
+
+    link_dev("9:6", "../devices/virtual/block/md6");
+    write_text(root / "devices/virtual/block/md6/md/level", "raid0\n");
+    write_text(root / "devices/virtual/block/md6/slaves/dm-0/dev", "253:0\n");
+
+    link_dev("7:0", "../devices/virtual/block/loop0");
+
+    link_dev("9:7", "../devices/virtual/block/md7");
+    write_text(root / "devices/virtual/block/md7/md/level", "raid0\n");
+    fs::create_directories(root / "devices/virtual/block/md7/slaves");
+
+    link_dev("9:8", "../devices/virtual/block/md8");
+    write_text(root / "devices/virtual/block/md8/md/level", "raid0\n");
+    write_text(root / "devices/virtual/block/md8/slaves/md8/dev", "9:8\n");
+
+    const std::string sroot = blk.string();
+    using basalt::platform::detail::is_direct_physical_block_in;
+    check(is_direct_physical_block_in(259, 0, sroot.c_str()), "physical nvme must qualify");
+    check(is_direct_physical_block_in(259, 2, sroot.c_str()), "physical nvme partition must qualify");
+    check(is_direct_physical_block_in(9, 0, sroot.c_str()), "unencrypted md raid0 over physical nvme must qualify");
+    check(is_direct_physical_block_in(259, 10, sroot.c_str()), "partition on unencrypted md raid0 must qualify");
+    check(is_direct_physical_block_in(9, 1, sroot.c_str()), "unencrypted md raid1 over partition slave must qualify");
+    check(is_direct_physical_block_in(9, 2, sroot.c_str()), "unencrypted md linear over physical nvme must qualify");
+    check(!is_direct_physical_block_in(9, 5, sroot.c_str()), "parity md raid5 must be rejected");
+    check(!is_direct_physical_block_in(253, 0, sroot.c_str()), "dm device must be rejected");
+    check(!is_direct_physical_block_in(9, 6, sroot.c_str()), "md over dm slave must be rejected");
+    check(!is_direct_physical_block_in(7, 0, sroot.c_str()), "virtual loop device must be rejected");
+    check(!is_direct_physical_block_in(9, 7, sroot.c_str()), "md with empty slaves must be rejected");
+    check(!is_direct_physical_block_in(9, 8, sroot.c_str()), "cyclic md slave graph must be rejected");
+    check(!is_direct_physical_block_in(999, 999, sroot.c_str()), "missing sysfs entry must be rejected");
+    constexpr auto direct = ReadScheduling::InlineOnPhysical;
+    check(is_direct_physical_block_in(259, 0, sroot.c_str(), direct), "inline policy must keep physical NVMe");
+    check(is_direct_physical_block_in(259, 2, sroot.c_str(), direct), "inline policy must keep physical partitions");
+    check(!is_direct_physical_block_in(9, 0, sroot.c_str(), direct), "inline policy must keep shards on md");
+    check(!is_direct_physical_block_in(259, 10, sroot.c_str(), direct), "inline policy must keep shards on md partitions");
+
+    // Every member must resolve, even when other drives in the array qualify.
+    const fs::path member = root / "devices/virtual/block/md0/slaves/extra";
+    fs::create_directories(member);
+    check(!is_direct_physical_block_in(9, 0, sroot.c_str()), "md with an incomplete slave entry must be rejected");
+    write_text(member / "dev", "253:0\n");
+    check(!is_direct_physical_block_in(9, 0, sroot.c_str()), "md with mixed physical and dm slaves must be rejected");
+    std::cout << "direct_file_async: passed Linux sysfs direct-physical block classification (19 cases)\n";
+}
+#endif
 
 #include "direct_file_async_main.inc"

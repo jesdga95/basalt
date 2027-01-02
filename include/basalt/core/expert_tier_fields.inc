@@ -26,6 +26,8 @@ private:
     int copies_in(const OpenProbe& p, uint64_t room) const;
     int main_homes_in(const OpenProbe& p, uint64_t room) const;
     uint64_t cold_ram_bytes(int homed) const;
+    /// One RAM place of every layer, each for that layer's largest expert and `slack` (core::policy::kPlaceSlack or 0).
+    uint64_t ram_each(const OpenProbe& p, uint64_t slack) const { return p.one_each_ram + (uint64_t) n_layers_ * slack; }
     int peer_compact_count(OpenProbe& p, const std::vector<int>& rank_offset) const;
     bool probe_open(const Reserve& reserve, float* h_rows, uint64_t planned_vram_on_dev, OpenProbe& p, std::string& err);
     bool finish_open(OpenProbe& p, core::policy::Homes homes, int ram_slots, int ram_cap, uint64_t avail,
@@ -125,13 +127,14 @@ private:
     uint64_t blob_bytes_at(int layer, int e) const;
     uint64_t blob_rel_off_at(int layer, int e) const;
     uint64_t blob_off_at(int layer, int e) const;
-    /// RAM place `place` of `layer`, and the place of pinned expert `e`.
-    uint8_t* place_ptr(int layer, int place) const;
-    uint8_t* ram_ptr(int layer, int e) const { return place_ptr(layer, ram_idx_[(size_t) layer * n_expert_ + e]); }
+    /// Where expert `e` (-1: none) starts in RAM place `place` of `layer`, and where pinned expert `e` is.
+    uint8_t* place_ptr(int layer, int place, int e) const;
+    uint8_t* ram_ptr(int layer, int e) const { return place_ptr(layer, ram_idx_[(size_t) layer * n_expert_ + e], e); }
     /// Exact places swap like sizes. File-backed size classes accept any blob that fits.
     bool has_place_off(int layer) const { return !place_off_.empty() && !place_off_[(size_t) layer].empty(); }
     bool exact_places(int layer) const { return homes_.file == 0 && has_place_off(layer); }
     bool tiered_ram(int layer) const { return homes_.file > 0 && has_place_off(layer); }
+    /// The largest expert the place takes: its bytes less the slack.
     uint64_t place_cap(int layer, int place) const;
     void init_ram_classes();
     /// The RAM tier's bytes under size classes: of placement `h` with `base_counts` copies a layer, or of `ram_slots`
@@ -255,6 +258,11 @@ private:
     void count_live();
     /// Moves the most recently used experts of each layer into its first keep[layer] base slots and clears the rest.
     void keep_hottest(const std::vector<int64_t>& keep, const uint8_t* save_end, int staged_layers);
+    void move_base_slot(int layer, int32_t src, int32_t dst);
+    int32_t fit_base_slot(int layer, int64_t kept, uint64_t bytes, const uint8_t* hot);
+    std::vector<std::vector<int32_t>> homes_out_;   ///< per layer, displaced base homes with no RAM copy
+    bool reclaim_slots(std::string& err, bool restore_lent, bool* no_room, bool defer_peer);
+    bool take_back_homes(std::string& err);
     core::ExpertCache ext_;                 ///< extra slots; a direct prompt may keep a mapped prefix
     int64_t ext_per_layer_ = 0;             ///< logical slots per layer in `ext_` (their mean, with weighted ext_)
     // During a prompt: pair -> retained physical slot. During decode: logical extension slot -> physical slot.
@@ -291,6 +299,7 @@ private:
     std::vector<int32_t> owner_;            ///< [slot] expert it holds or is receiving, or -1
     std::vector<uint8_t> busy_;             ///< [slot] a promotion is copying into it
     struct BulkPending { int layer = 0, expert = 0; int32_t slot = -1; };
+    bool refill_homes(const std::vector<BulkPending>& homes, std::string& err);
     std::vector<BulkPending> bulk_pending_; ///< whole-expert bulk copies queued on copy_stream_ by restore/seed_copies
     struct D2dPending { int layer = 0, expert = 0; int32_t src_slot = -1, dst_slot = -1; };
     std::vector<D2dPending> d2d_pending_;   ///< D2D slot relocations queued on copy_stream_ for multi-class bin-packing
@@ -372,7 +381,7 @@ private:
     std::atomic<bool> ram_backing_stop_{false};
     std::vector<core::RamPin> ram_pins_;    ///< [layer] what each span's pin got
     std::vector<uint8_t*> ram_;             ///< [layer] its pinned RAM places
-    /// [layer] RAM place offsets and end, empty for uniform places of blob_bytes.
+    /// [layer] RAM place offsets and end, each place's slack included; empty for uniform places of blob_bytes and the slack.
     std::vector<std::vector<uint64_t>> place_off_;
     std::vector<std::vector<uint64_t>> ram_class_caps_;   ///< [layer] its size classes' capacities, ascending; empty: one size
     bool home_swaps_ = false;               ///< a v8 tier with nothing in the file has the RAM for a free place of each swap size
@@ -388,6 +397,8 @@ private:
     uint64_t token_ = 0;
     platform::MappedFile file_;             ///< the experts section
     core::FileReads reads_;                       ///< open when the file holds experts and the RAM tier caches them
+    core::FileReads home_reads_;   ///< lazy pack reader for prompt loans, independent of decode spill
+    platform::FileCache prompt_cache_ = platform::FileCache::BypassOnLinux;   ///< see prompt_cache()
     std::vector<core::FileReads::Blob> blobs_;    ///< the reads of the last lookup or visit
     FileReads::ReadState read_states_[kMaxK] = {};
     int read_index_[kMaxK] = {};                 ///< its entry -> blob in the current batch (duplicate picks share a blob)

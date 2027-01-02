@@ -141,6 +141,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v, bool kv_only) {
     const bool staged = st.kv_mode == 1;
     const bool disk_kv = staged && st.kv_disk != nullptr;
     const bool need_warm_seed = staged && !st.kv_hybrid && c0 + T == run.n && st.map.ctl != nullptr &&
+                                st.shared_map.ctl == nullptr &&
                                 st.map.n_slots >= basalt::kernels::kKvStreamMinSlots && m.sel_scores != nullptr;
     const bool need_select = !kv_only || need_warm_seed;
     using basalt::models::qwen4exp::Proj;
@@ -331,6 +332,11 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v, bool kv_only) {
                         src.v_q += row_off * s.head_dim;
                         src.k_scale += row_off * (s.head_dim / basalt::kernels::KV_Q8_GROUP);
                         src.v_scale += row_off * (s.head_dim / basalt::kernels::KV_Q8_GROUP);
+                    } else if (st.kv_q4) {
+                        // NVFP4 (packed groups with inline scales)
+                        const uint64_t q4_row = basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim);
+                        src.k_q4 += row_off * q4_row;
+                        src.v_q4 += row_off * q4_row;
                     } else {
                         src.k_pool += row_off * s.head_dim;
                         src.v_pool += row_off * s.head_dim;
@@ -358,6 +364,11 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v, bool kv_only) {
                     src.v_q += row_off * s.head_dim;
                     src.k_scale += row_off * (s.head_dim / basalt::kernels::KV_Q8_GROUP);
                     src.v_scale += row_off * (s.head_dim / basalt::kernels::KV_Q8_GROUP);
+                } else if (st.kv_q4) {
+                    // NVFP4 (packed groups with inline scales)
+                    const uint64_t q4_row = basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim);
+                    src.k_q4 += row_off * q4_row;
+                    src.v_q4 += row_off * q4_row;
                 } else {
                     // unquantized FP16 KV: the staging pools are raw fp16, no scales
                     src.k_pool += row_off * s.head_dim;
@@ -646,7 +657,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v, bool kv_only) {
         adapt(v.layer(), {{Proj::O, m.bo, N}}, m.attn_h);
     }
     // Warm-seed the streamed layer's resident VRAM pool from the current stage pool on the prompt's final chunk so decode
-    // starts with hot blocks already resident instead of hitting a cold-start NVMe/PCIe miss wave.
+    // starts with hot blocks already resident instead of hitting a cold-start NVMe/PCIe miss wave (private pools only).
     if (need_warm_seed) {
         const int64_t total_blocks = (p0 + T + s.page_size - 1) / s.page_size;
         const bool stage_full = !sparse_history && !disk_selected;

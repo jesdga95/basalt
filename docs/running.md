@@ -353,8 +353,8 @@ After explicit sleep, inference, automatic model swaps and `/load` return `503` 
 continues to wake on the next request. An external GPU owner must wait for sleep's `200` before taking the cards and
 release the cards before waking. `/wake` restores the model, its expert cache and its sidecar before replying
 `200 {"status": "awake"}`. It can reload if the process ended; a failed wake retains the external ownership hold.
-With several configured models the hold covers the router, and wake returns to the model that was explicitly slept. With
-[several models loaded](configuration/models.md#several-models-loaded-at-once), `/sleep` and `/wake` cover every loaded model.
+The hold covers the router. `/wake` restores the [models explicitly put to sleep](configuration/models.md#several-models-loaded-at-once).
+After a partial wake, `/sleep` checks every loaded model again before confirming release.
 
 ### One model: `POST /sleep` and `POST /wake` with `{"model": NAME}`
 
@@ -461,11 +461,13 @@ Basalt refuses settings that would leave the machine without memory, and never s
 - The automatic RAM copy leaves the adaptive swaps' free places room beside the experts, so they need no setting of
   their own. An explicit `--resident-budget-gib` within the places' own size of the RAM room gives back the coldest
   experts for them: an evicted expert with nowhere to go is not evicted at all, and the tier moves nothing.
+- With `--peer-exclusive`, the peer gets its experts before the RAM copy is built. For portable host registration,
+  the peer leaves room for page tables covering the copy, including page padding, prompt loans and swap places.
+  This estimate can be high because it counts the experts the peer will take before their placement is known.
 - On Windows and WSL2, a page-locked RAM copy plans against what the machine will pin, not only the free RAM: the automatic
   copy (no `--resident-budget-gib`) also caps its whole arena (the experts, the adaptive swaps' free places and the prompt
   path's lend region) at 45% of the machine's total RAM. When the cap holds the whole expert set and the places, the
-  lend region stays in what the cap leaves, on a single card only (with `--gpu-mode peer` or another card's experts the
-  complement and the places are pinned alone under the cap, no lend region); otherwise the hottest experts are kept up to the cap, the rest are read
+  lend region stays in what the cap leaves (for both single-card and peer starts); otherwise the hottest experts are kept up to the cap, the rest are read
   from the mapped files and there is no lend region. The start log names the bound (`page-locked complement bounded
   to ... GiB`). An explicit `--resident-budget-gib` is not lowered by that roof; it is still bounded by the free RAM
   above the reserve.

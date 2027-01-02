@@ -25,6 +25,14 @@ inline bool count_use(uint16_t& uses, int threshold = kPromoteUses) {
     return true;
 }
 
+/// Whether a spilling tier with `admit_uses == 0` uses the legacy `kPromoteUses` CPU-use gate: kept for
+/// single-card/peer spilling tiers and plain-LRU tiers; layer-split stages with use-based eviction and an admission
+/// margin (`split_stage && victim_half_life > 0 && admit_margin > 0`) promote on repeat misses gated by `admit_margin`.
+inline bool spill_uses_promote_gate(bool spilling, int admit_uses, int victim_half_life, int admit_margin,
+                                    bool split_stage) {
+    return spilling && admit_uses == 0 && !(split_stage && victim_half_life > 0 && admit_margin > 0);
+}
+
 /// Whether the tokens from `token` to `token + n` cross a multiple of `period` (0: never).
 inline bool crosses(uint64_t token, uint64_t n, uint64_t period) {
     return period > 0 && token / period != (token + n) / period;
@@ -103,6 +111,24 @@ inline int look_half_life(int victim_half_life, const Homes& homes, bool frozen)
 /// What RAM cannot take stays in the file, so a shortfall of N places puts N experts there.
 Homes plan_homes(int n_expert, int main_slots, int peer_slots, int ram_slots, int ram_cap);
 
+/// The room past the largest expert in a RAM place that file reads fill. With it an expert can lie in its page as it does
+/// in the file, so unbuffered reads land its whole pages in place. A tier with nothing in the file has none.
+constexpr uint64_t kPlaceSlack = platform::DirectFile::alignment();
+
+inline uint64_t place_slack(const Homes& h) { return h.file > 0 ? kPlaceSlack : 0; }
+
+/// How far into its place the expert at `file_off` starts, for a place `place_off` into a page-aligned span: less than
+/// kPlaceSlack, and it makes the expert's address and its file offset agree modulo a page.
+constexpr uint64_t place_shift(uint64_t file_off, uint64_t place_off) { return (file_off - place_off) % kPlaceSlack; }
+
+/// The experts of each layer that RAM holds. `count(slack)` is how many fit in places with that much slack each. A tier
+/// that takes all `off_cards` experts reads nothing from the file, so it is counted without slack.
+template <class CountFn>
+inline int ram_slots_with_slack(int off_cards, CountFn&& count) {
+    const int bare = count((uint64_t) 0);
+    return bare < off_cards ? count(kPlaceSlack) : bare;
+}
+
 /// Host RAM room a tier covering `n_layers` of the model's `total_layers` MoE layers counts toward `plan_homes`'s
 /// `ram_cap` (the whole machine's expert RAM room shared proportionally by layer count). When this tier owns every
 /// layer (`total_layers <= n_layers`, including `total_layers == 0`), returns `whole_room` unchanged.
@@ -112,12 +138,14 @@ inline uint64_t split_ram_share(uint64_t whole_room, int n_layers, int total_lay
     return (whole_room / t) * n + (whole_room % t) * n / t;
 }
 
-/// How the tier refills experts from the file. Beside a given budget they go through the file cache when `room`, the RAM
-/// left for it, holds all the `spilled` bytes: a cache that keeps evicting them is slower than reading around it. An
-/// automatic tier of several cards may use all the RAM above the reserve, so its refills keep the cache out of that.
+/// How the tier refills experts from the file. A cache that keeps evicting them is slower than reading around it, so they
+/// go around it unless `room`, the RAM left for the cache, holds all the `spilled` bytes. Then they go through it beside a
+/// given budget. An automatic tier of several cards may use all the RAM above the reserve, so its refills keep the cache
+/// out of that.
 inline platform::FileCache refill_cache(bool ram_given, bool several_cards, uint64_t spilled, uint64_t room) {
-    if (ram_given && spilled <= room) return platform::FileCache::Use;
-    return several_cards && !ram_given ? platform::FileCache::Bypass : platform::FileCache::BypassOnLinux;
+    if (spilled > room) return platform::FileCache::Bypass;
+    if (ram_given) return platform::FileCache::Use;
+    return several_cards ? platform::FileCache::Bypass : platform::FileCache::BypassOnLinux;
 }
 
 /// Demand of one split stage when dividing a shared host RAM pool across stages: `demand_bytes` is the bytes the stage

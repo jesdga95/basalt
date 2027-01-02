@@ -221,6 +221,11 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
             }
             continue;
         }
+        // Use the mapped blob until reclaim returns this home. A RAM place would duplicate the returned home.
+        if (!homes_out_.empty()) {
+            const auto& out = homes_out_[(size_t) layer];
+            if (std::find(out.begin(), out.end(), e) != out.end()) continue;
+        }
         int32_t slot;
         if (tiered_ram(layer)) {
             slot = class_place(e);
@@ -240,7 +245,7 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
         const auto read = (int) blobs_.size();
         read_index_[i] = read;
         read_experts_[read] = e;
-        blobs_.push_back({blob_off_at(layer, e), blob_bytes_at(layer, e), place_ptr(layer, slot), &read_states_[read]});
+        blobs_.push_back({blob_off_at(layer, e), blob_bytes_at(layer, e), place_ptr(layer, slot, e), &read_states_[read]});
         reading[i] = true;
     }
     if (blobs_.empty()) return true;

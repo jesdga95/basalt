@@ -13,6 +13,7 @@
 #include "basalt/platform/compiler.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/gdn_window.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "basalt/models/qwen4exp/kernels/native_ple_postops.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
@@ -65,6 +66,10 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
         }
     }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU; restart the engine"; return false; }
+    if (ss_ != nullptr && ss_->kv_disk != nullptr && ss_->kv_disk->has_error()) {
+        err = "verify: kv_disk failed (" + ss_->kv_disk->last_error() + "); the window is discarded; restart the engine";
+        return false;
+    }
     if (basalt::kernels::wait_abort_code() != 0) { err = "verify: a device wait timed out in an earlier window; restart the engine"; return false; }
     if (fold_ != nullptr && !fold_stage(slots, lens, S, err)) return false;   // the outstanding window dies first
     const ModelGeometry& g = *g_;
@@ -73,6 +78,18 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
             err = "verify: slot " + std::to_string(slots[s]) + " runs past its context";
             return false;
         }
+    if (ss_ != nullptr && ss_->kv_disk != nullptr) {
+        const int64_t ps = shapes_of(g).page_size;
+        for (int sg = 0; sg < S; ++sg) {
+            bool rewound = false;
+            SessionState& sx = *slots_[(size_t) slots[sg]];
+            if (!ss_->kv_disk->prepare_slot_decode_pos(sx.kv_disk_slot, pos0[sg], ps, rewound, err)) return false;
+            if (rewound) {
+                for (int64_t j = 0; j < sx.qsa_alloc; ++j)
+                    qsa_state_evict(sx.qsa_states[sx.qsa_ord0 + j], cs_);
+            }
+        }
+    }
     const auto adapter_of = [&](int slot) { return g.adapters != nullptr ? slot_ad_[(size_t) slot] : -1; };
     adapted_ = adapter_of(slots[0]) >= 0;
     for (int s = 1; s < S; ++s)
@@ -137,6 +154,7 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
         h_segf_[sg] = h_segb_[r0];   // the segment's first row (n_keep: commit_slots_begin sets it)
         last_seg_slot_[sg] = slots[sg];
         last_seg_len_[sg] = n;
+        last_seg_pos0_[sg] = pos0[sg];
         r0 += n;
     }
     for (int t = R; t < Rb; ++t) {   // masked padding rows: valid token/pos for dense/MoE, slot -1 so GDN/QSA/PLE skip them
@@ -233,7 +251,13 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
         }
         ar_handoff();
         tp_peer_->ar_handoff();
-        if (!sample_rows(R, err, false)) return false;
+        if (!sample_rows(R, err, false)) {
+            // both ranks' windows are launched and running: drain them before reporting the failure, as the
+            // ple_defer failure above does, so the next window does not launch beside a finished-but-unwaited one
+            (void) cudaStreamSynchronize(cs_);
+            { const OnDevice on1(tp_peer_->device_); (void) cudaStreamSynchronize(tp_peer_->cs_); }
+            return false;
+        }
         if (taps_hook_) {
             const std::function<void()> f = std::move(taps_hook_);
             taps_hook_ = nullptr;
@@ -367,12 +391,14 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
     // the sampling is queued behind the window's graph before the host waits for it: the picks' launches overlap the graph's
     // tail instead of following its wait (the stream orders them; a window that fails is discarded whole, its picks with it)
     const bool tail_sample = le_ >= g.n_layers;
-    if (tail_sample && !sample_rows(R, err, false)) return false;
+    std::string head_err;   // even a failed head must wait for the window and its peers before the fold ends
+    const bool head_ok = !tail_sample || sample_rows(R, head_err, false);
     progress_at("verify batch: waiting for the GPU to finish the window", R);
     const cudaError_t se = cudaStreamSynchronize(cs_);
     ms_stage_run += ms_since(run0);
     const bool dm_ok = !dm || dm_end(err);
     if (!window_intact(err) || !dm_ok) return false;
+    if (!head_ok) { err = head_err; return false; }
     if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
     if (!basalt::core::cuda_drain_error("the batch window's end")) {
         err = "verify batch: an error latched at the window's end";
@@ -462,6 +488,15 @@ bool Verifier::commit_slots_end(std::string& err) {
         if (se != cudaSuccess) { err = std::string("verify: batch commit: ") + cudaGetErrorString(se); return false; }
     }
     if (tp_peer_ != nullptr && !tp_peer_->commit_slots_end(err)) return false;
+    if (ss_ != nullptr && ss_->kv_disk != nullptr && next_ == nullptr) {
+        const int64_t ps = shapes_of(*g_).page_size;
+        for (int sg = 0; sg < last_nseg_; ++sg) {
+            const int keep = commit_next_keep_.empty() ? last_seg_len_[sg] : commit_next_keep_[(size_t) sg];
+            const int64_t complete_blocks = (last_seg_pos0_[sg] + keep) / ps;
+            const SessionState& sx = *slots_[(size_t) last_seg_slot_[sg]];
+            if (!ss_->kv_disk->flush_slot_layers(sx.kv_disk_slot, complete_blocks, err, 64)) return false;
+        }
+    }
     ms_commit += ms_since(commit_t0_);
     return next_ == nullptr || next_->commit_slots(commit_next_keep_.empty() ? nullptr : commit_next_keep_.data(), err);
 }
@@ -476,9 +511,7 @@ int Verifier::batch_head_keep(int S) const {
         const SamplerParams& sp = slot_sp_[(size_t) last_rows_[t]];
         if (sp.logit_bias != nullptr) return 0;
         if (sp.n_drawn > 0) return 0;
-        if (bh_d_ != nullptr && sp.penalty_last_n > 0 &&
-            (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f))
-            return 0;
+        if (bh_d_ != nullptr && penalized(sp)) return 0;
         const bool greedy = sp.greedy || sp.temperature <= 0.0f;
         if (greedy) {
             any_greedy = true;
