@@ -27,6 +27,7 @@ public:
     void end_prompt() override;
     void admissions_follow(bool more) override { e_.keep_own_ = more; }
     int prefill_window_rows() const override;
+    bool prefill_short_turns() const override { return split_mtp_; }
     // alone, a read goes in parts of whole chunks, so that it can give way to a shorter request (BYIELD) between two
     int prefill_alone_rows() const override;
     // a short part's chunks run the experts below the streamed chunk's size, on another path with other bits
@@ -208,6 +209,7 @@ private:
         return sp;
     }
     int alone_rows_ = kAloneRows;  ///< the grid for this span while no other slot is running
+    bool split_mtp_ = false;         ///< Give the other slots a window halfway through the usual chunk.
     int64_t read_from_ = INT64_MAX;   ///< prefill_from (a picture before it keeps the read between the windows)
     bool read_pictures_ = false;      ///< prefill_from: the request brings pictures, which keep it there too
     /// Engine::read_beside_ok for this slot's read; else `why`.

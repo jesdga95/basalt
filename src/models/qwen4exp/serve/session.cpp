@@ -722,20 +722,23 @@ void Session::prefill_from(int64_t pos, int64_t end, bool pictures) {
     read_pictures_ = pictures;
     const int64_t minimum = prompt_chunk_floor(basalt::prefill::Prefill::expert_chunk_floor(), e_.o.short_read);
     alone_rows_ = alone_part_rows(e_.read_cap(), integrated_, pos, end, pictures, minimum);
+    split_mtp_ = integrated_ && e_.o.batch > 1 && e_.mtp_on && pos == 0 && !pictures && !e_.multi_gpu &&
+                 !e_.turns && !e_.tp.active && e_.read_cap() >= kBetweenRows &&
+                 split_mtp_chunks(end, kBetweenRows, minimum) && experts_all_resident();
 }
 
 // While other slots decode, a prompt reads in chunks on the serving thread and their windows run between the chunks (as
 // deepseek41's past its grid), each chunk's loan going back before them (read_pause). The prompt path lends the expert
-// cache's tail and the CPU pool the windows use, so a chunk never reads beside them on another thread. A read of two
-// chunks or less stays one part (prefill_between_min_rows): its stall is about a split read's longest anyway (measured:
-// 1.3 s against ~1.8 s for 16K). With a layer split or a K/V format whose windows run solo (turns), read_pause returns
+// cache's tail and the CPU pool the windows use. A fully resident MTP read on an integrated GPU can return the
+// card more often without streaming experts again. Short reads stay whole to avoid extra turns between chunks.
+// With a layer split or a K/V format whose windows run solo (turns), read_pause returns
 // every stage's loan and commit_settle/solo_leave settle the windows between chunks.
 // With one non-exclusive peer card whose start left the prompt split off, chunks of kBetweenRowsPeer read on CUDA0 (as
 // every read there does) and the windows run between them. With the split on, a read stays one part across the cards:
 // chunks on CUDA0 alone would read the queued prompts of a burst about three times slower than the split does.
 int Session::prefill_window_rows() const {
     if (e_.o.batch <= 1) return 0;
-    if (!e_.peer.valid()) return kBetweenRows;
+    if (!e_.peer.valid()) return split_mtp_ ? kBetweenRows / 2 : kBetweenRows;
     return e_.xpeers.empty() && !e_.o.peer_exclusive && !e_.split_ready ? kBetweenRowsPeer : 0;
 }
 
@@ -802,6 +805,7 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
 
 void Session::end_prompt() {
     alone_rows_ = kAloneRows;
+    split_mtp_ = false;
     read_from_ = INT64_MAX;
     read_pictures_ = false;
     prior_rounds_ = e_.ba_rounds;

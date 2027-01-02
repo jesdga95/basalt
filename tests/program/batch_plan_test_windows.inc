@@ -76,6 +76,16 @@ void prompt_windows() {
           "a slot that stopped during the first window takes no more");
     check(!prompt_decode_windows(start, ready, [] { return false; }), "a failed batch window ends the read");
 
+    start = TestClock::now();
+    TestClock::time += ms(12);
+    windows = 0;
+    check(prompt_decode_windows(start, ready, next, true) && windows == 2, "a shorter turn gets a third of the chunk time");
+    check(prompt_decode_windows(TestClock::now(), ready, next, true) && windows == 3,
+          "even a short turn gives a ready slot a window");
+    check(prompt_decode_windows(start, [] { return false; }, next, true) && windows == 3,
+          "a short turn still checks readiness");
+    check(!prompt_decode_windows(start, ready, [] { return false; }, true), "a short turn still propagates a failure");
+
     using basalt::program::serve::plan_prompt_grid;
     using basalt::program::serve::PromptGridSlice;
     constexpr int kInf = 1 << 30;
