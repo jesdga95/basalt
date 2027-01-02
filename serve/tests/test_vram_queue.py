@@ -224,6 +224,46 @@ class VramQueue(Slots):
         self.assertLess(self.runs_at_apply, len(self.engine.requests))
         self.assertEqual(self.seen, [2048])
 
+    def test_cancelled_sleep_override_does_not_resize_on_wake(self):
+        self.engine.asleep, self.engine.restore_s = True, 0.0
+        self.engine.wake = lambda **kw: setattr(self.engine, "asleep", False)
+        self.svc.vram(1024)
+        self.svc.vram(None)
+        with self.svc.fifo:
+            self.assertTrue(self.svc._wake())
+        self.assertEqual(self.seen, [])
+
+    def test_failed_reset_reports_startup_reserve_and_retries(self):
+        self.svc.vram(3000)
+        self.engine.asleep, self.engine.restore_s = True, 0.0
+        self.engine.wake = lambda **kw: setattr(self.engine, "asleep", False)
+        for reserve in (None, 4000, None):
+            self.svc.vram(reserve)
+        with self.svc.fifo:
+            with mock.patch.object(self.engine, "vram", side_effect=ValueError("busy")), mock.patch("builtins.print") as log:
+                self.assertTrue(self.svc._wake())
+                self.assertIn("startup VRAM reserve", str(log.call_args))
+            self.engine.asleep = True
+            self.assertTrue(self.svc._wake())
+        self.assertEqual(self.seen, [3000, None])
+
+    def test_reset_while_asleep_restores_startup_reserve_once(self):
+        self.assertEqual(self.vram({"reserve_mib": 3000})[0], 200)
+        self.engine.asleep, self.engine.restore_s = True, 0.0
+
+        def wake(vram_check):
+            self.engine.asleep = False
+
+        self.engine.wake = wake
+        self.assertEqual(self.vram({"reserve_mib": None})[1]["status"], "asleep")
+        self.assertEqual(self.seen, [3000])
+        with self.svc.fifo:
+            self.assertTrue(self.svc._wake())
+            self.assertEqual(self.seen, [3000, None])
+            self.engine.asleep = True
+            self.assertTrue(self.svc._wake())
+        self.assertEqual(self.seen, [3000, None])
+
     def test_asleep_waits_for_the_wake(self):
         self.engine.asleep, self.engine.restore_s = True, 0.0
 
