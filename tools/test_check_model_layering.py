@@ -25,6 +25,10 @@ class TestCheckModelLayering(unittest.TestCase):
                 "set(BASALT_BUILTIN_MODELS alpha beta betamoe)\n", encoding="utf-8"
             )
             self.assertEqual(cml.load_models(tmp), ("alpha", "beta", "betamoe"))
+            (tmp / "cmake" / "models.cmake").write_text(
+                "set(BASALT_BUILTIN_MODELS alpha beta # comment with )\n    betamoe)\n", encoding="utf-8"
+            )
+            self.assertEqual(cml.load_models(tmp), ("alpha", "beta", "betamoe"))
             (tmp / "cmake" / "models.cmake").write_text("# empty\n", encoding="utf-8")
             with self.assertRaises(ValueError):
                 cml.load_models(tmp)
@@ -54,7 +58,7 @@ class TestCheckModelLayering(unittest.TestCase):
             self.skipTest("bash not available")
         with tempfile.TemporaryDirectory() as d:
             tmp = Path(d)
-            for rel in ("cmake/models.cmake", "tools/check_model_layering.sh"):
+            for rel in ("cmake/models.cmake", "tools/check_model_layering.py", "tools/check_model_layering.sh"):
                 dst = tmp / rel
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(ROOT / rel, dst)
@@ -64,15 +68,21 @@ class TestCheckModelLayering(unittest.TestCase):
             )
             (tmp / "include" / "basalt" / "models" / "qwen4exp").mkdir(parents=True)
             (tmp / "src" / "models" / "gemma4").mkdir(parents=True)
-            (tmp / "tools" / "check_model_layering.py").write_text("import sys; sys.exit(0)\n", encoding="utf-8")
-            # Stub python3 on PATH so this unit test isolates checks 4 and 5 in the shell script.
+            (tmp / "serve").mkdir(parents=True)
+            # Route python3 to the running interpreter so checks 4 and 6 run the real script on every platform.
             bin_dir = tmp / "bin"
             bin_dir.mkdir()
-            (bin_dir / "python3").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            py_path = Path(sys.executable).as_posix()
+            (bin_dir / "python3").write_text(f'#!/usr/bin/env bash\nexec "{py_path}" "$@"\n', encoding="utf-8")
             (bin_dir / "python3").chmod(0o755)
             env = dict(os.environ)
             env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
 
+            wrapped = (
+                "set(BASALT_BUILTIN_MODELS qwen4exp deepseek41 qwen35 qwen35moe hy4flash "
+                "inkling2 ernie55 gemma4 glm5next mistral5 # last model\n    museglimmer)\n"
+            )
+            (tmp / "cmake" / "models.cmake").write_text(wrapped, encoding="utf-8")
             res = subprocess.run([bash, "tools/check_model_layering.sh"], cwd=tmp, env=env,
                                  capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, res.stderr)

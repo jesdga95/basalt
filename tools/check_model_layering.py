@@ -18,8 +18,8 @@ status = 0
 
 def load_models(root=ROOT):
     """Read BASALT_BUILTIN_MODELS from cmake/models.cmake."""
-    cmake = (root / "cmake" / "models.cmake").read_text(encoding="utf-8")
-    m = re.search(r"^set\(BASALT_BUILTIN_MODELS\s+([^)]*)\)", cmake, re.M)
+    cmake = re.sub(r"#[^\n]*", "", (root / "cmake" / "models.cmake").read_text(encoding="utf-8"))
+    m = re.search(r"^\s*set\(\s*BASALT_BUILTIN_MODELS\s+([^)]*)\)", cmake, re.M)
     if not m or not m.group(1).split():
         raise ValueError("could not parse BASALT_BUILTIN_MODELS from cmake/models.cmake")
     return tuple(m.group(1).split())
@@ -177,4 +177,7 @@ def main():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--print-models"]:
+        print("|".join(MODELS))
+        sys.exit(0)
     sys.exit(main())

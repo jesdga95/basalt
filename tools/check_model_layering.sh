@@ -44,11 +44,7 @@ if [[ -n "${hits}" ]]; then
 fi
 
 # 4. CMake: shared libraries do not link a model library
-models=$(awk '/^set\(BASALT_BUILTIN_MODELS[ \t]/ {
-  sub(/\r$/, ""); sub(/^set\(BASALT_BUILTIN_MODELS[ \t]+/, ""); sub(/\).*$/, "")
-  for (i = 1; i <= NF; i++) printf "%s%s", (i > 1 ? "|" : ""), $i
-  print ""; exit
-}' cmake/models.cmake)
+models=$(python3 tools/check_model_layering.py --print-models)
 if [[ -z "${models}" ]]; then
   echo "model layering: could not read BASALT_BUILTIN_MODELS from cmake/models.cmake" >&2
   exit 1
