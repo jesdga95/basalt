@@ -322,9 +322,30 @@ void test_disk_shared(int fmt, const char* label) {
                    "multi-slot disk+ring resolved block bitwise identical");
     }
 
-    bool rewound = false;
-    expect(disk.prepare_slot_decode_pos(1, 50 * s.page_size + 2, s.page_size, rewound, err) && rewound, "rewind slot 1");
-    expect(disk.flushed_blocks(1 * kQsaLayers + test_layer) == 50, "slot 1 rewound to 50");
+    // Slot 1 has nothing flushed on layer 0. Only its second layer needs a read on rewind.
+    // The target ring cell has already wrapped, so a stale cell cannot pass the byte check.
+    constexpr int64_t tail = 50;
+    auto matches_ring = [&](int owner, int64_t block) {
+        const auto& r = rings[(size_t) owner];
+        const auto& ref = truth[(size_t) owner];
+        const size_t slot = (size_t) (block % kRingBlocks), src = (size_t) block;
+        const size_t bytes = r.block_plane_bytes(s), scales = r.block_scale_elems(s);
+        return std::memcmp(r.h_k_bytes() + slot * bytes, ref.h_k_bytes() + src * bytes, bytes) == 0 &&
+               std::memcmp(r.h_v_bytes() + slot * bytes, ref.h_v_bytes() + src * bytes, bytes) == 0 &&
+               (!scales || (std::memcmp(r.h_ks + slot * scales, ref.h_ks + src * scales, scales * sizeof(uint16_t)) == 0 &&
+                            std::memcmp(r.h_vs + slot * scales, ref.h_vs + src * scales, scales * sizeof(uint16_t)) == 0));
+    };
+    bool rewound = true;
+    const auto reads = disk.counters().disk_reads;
+    expect(disk.prepare_slot_decode_pos(1, flushed[1] * s.page_size, s.page_size, rewound, err) && !rewound,
+           "slot 1 at its exact boundary needs no rewind");
+    expect(disk.counters().disk_reads == reads && matches_ring(1, tail + kRingBlocks),
+           "forward window leaves the wrapped ring cell alone");
+    expect(disk.prepare_slot_decode_pos(1, tail * s.page_size + 2, s.page_size, rewound, err) && rewound, "rewind slot 1");
+    expect(disk.flushed_blocks(kQsaLayers) == 0 && disk.flushed_blocks(kQsaLayers + test_layer) == tail,
+           "only slot 1 layer 1 rewound");
+    expect(disk.counters().disk_reads == reads + 1 && matches_ring(1, tail), "restored one exact partial page");
+    expect(matches_ring(0, tail + 2 * kRingBlocks), "slot 0 kept its own page at the same ring index");
     expect(disk.flushed_blocks(0 * kQsaLayers + test_layer) == 192 && disk.flushed_blocks(3 * kQsaLayers + test_layer) == 160,
            "rewind slot 1 leaves slots 0 and 3 intact");
     disk.reset_slot(2);
