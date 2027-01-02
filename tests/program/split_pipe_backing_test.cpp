@@ -29,8 +29,11 @@ struct Pool {
     std::atomic<bool> card1_busy{false};
     std::atomic<int> card1_races{0};
     std::atomic<int> stage1_delay_us{0};
+    const SessionRuntime* runtime = nullptr;
     std::atomic<int> overlap_rounds{0};
     uint64_t room_wanted = 0;
+    bool change_demand = false;
+    int demand_probes = 0;
     int room_takes = 0;
     int expert_maps = 0;
     int trims = 0;
@@ -89,7 +92,8 @@ struct SplitSession final : basalt::model::ModelSession {
     }
     basalt::model::Result decode_batch_stage0(basalt::model::ModelSession* const* ss, const basalt::model::DecodeRequest* rq,
                                               int n) override {
-        if (pool->card1_busy.load(std::memory_order_acquire)) ++pool->overlap_rounds;
+        // Check launch-before-wait ordering even when the worker has not been scheduled yet.
+        if (pool->runtime->pipeline_inflight()) ++pool->overlap_rounds;
         for (int i = 0; i < n; ++i) {
             const basalt::model::Result res = static_cast<SplitSession*>(ss[i])->reserve(rq[i].pos + rq[i].n_tokens);
             if (!res.ok()) return res;
@@ -123,7 +127,10 @@ struct SplitSession final : basalt::model::ModelSession {
         ++pool->trims;
         if (positions == 0) pool->held[(size_t) slot] = 0;
     }
-    uint64_t kv_room_wanted(int64_t) override { return pool->room_wanted; }
+    uint64_t kv_room_wanted(int64_t) override {
+        if (pool->change_demand && pool->demand_probes++ == 0) return 0;
+        return pool->room_wanted;
+    }
     void kv_room_take() override {
         pool->note_card1_op();
         ++pool->room_takes;
@@ -191,6 +198,7 @@ struct Harness {
         started.model = std::make_unique<FakeModel>();
         for (int b = 0; b < slots; ++b) started.sessions.push_back(std::make_unique<SplitSession>(&pool, b));
         rt = std::make_unique<SessionRuntime>(opts, model_file, err, started);
+        pool.runtime = rt.get();
         rt->bs.resize((size_t) slots);
         rt->slot_sampling.resize((size_t) slots);
         rt->conversations.emplace(0, 0);
@@ -302,7 +310,14 @@ void test_idle_yield_room_take_and_stats_tick_no_card1_race() {
     CHECK(h.pool.expert_maps > maps0);                // stats_tick ran in the idle hand-off window during pipeline
     CHECK(h.pool.card1_races.load() == 0);
     // Now experts want room: pool_yield must drain card 1 before pool_park (kv_trim) and kv_room_take (reclaim/grow).
+    // Free memory can change after the no-demand probe. Do not recheck and park under a live stage 1.
+    h.pool.change_demand = true;
     h.pool.room_wanted = 1ull << 20;
+    CHECK(h.rt->pipeline_inflight());
+    CHECK(h.rt->dispatch() == Flow::next);
+    CHECK(h.pool.demand_probes == 1);
+    CHECK(h.rt->bs[2].cached);
+    h.pool.change_demand = false;
     for (int i = 0; i < 4; ++i) CHECK(h.rt->dispatch() == Flow::next);
     CHECK(!h.rt->bs[2].cached);                       // idle conversation left VRAM
     CHECK(h.pool.trims > 0);

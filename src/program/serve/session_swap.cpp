@@ -220,7 +220,14 @@ bool SessionRuntime::next_batch_window() {
              pool_yield_will_park(b, want, true, 0, /*decode_window=*/true))) {
             if (!drain_for_card1()) return false;
         }
-        basalt::model::Result r = pool_back(b, want, true, false, 0, /*decode_window=*/true);
+        // The idle deadline or free bytes can change after the probe. While stage 1 is live, only
+        // advance the already-backed window. Defer parking and any pressure recovery until a drain.
+        basalt::model::Result r;
+        if (pipeline_inflight()) {
+            r = sessions_[(size_t) b]->kv_back(want);
+            if (r.status == basalt::model::Status::Refused && !drain_for_card1()) return false;
+        }
+        if (!pipeline_inflight()) r = pool_back(b, want, true, false, 0, /*decode_window=*/true);
         // swap preemption: the newest running slot (younger than this one) gives its pages back, until this one fits
         for (auto it = order.rbegin(); r.status == basalt::model::Status::Refused && !r.host_pressure && it != order.rend() && *it != b; ++it) {
             const BSlot& y = bs[(size_t) *it];
