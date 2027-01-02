@@ -361,10 +361,6 @@ bool q8_planes(const Places& at) {
 
 }  // namespace
 
-Dflash::~Dflash() {
-    for (void* p : bufs_) cudaFree(p);
-}
-
 bool Dflash::parse(const Json& meta, const Geometry& g, uint64_t section_bytes, DflashGeometry& out, std::string& err) {
     DflashWeights w;
     Places at;

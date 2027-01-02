@@ -20,7 +20,7 @@ add_library(model_mistral5 STATIC src/models/mistral5/adapter.cpp src/models/mis
   src/models/mistral5/session_tp2_settle.cpp src/models/mistral5/session_tp2_draft.cpp
   src/models/mistral5/session_forward.cpp src/models/mistral5/session_mtp.cpp src/models/mistral5/session_batch.cpp src/models/mistral5/session_state.cpp
   src/models/mistral5/session_prompt.cpp src/models/mistral5/session_image_group.cpp src/models/mistral5/memory_plan.cpp
-  src/models/mistral5/dflash_load.cpp
+  src/models/mistral5/dflash.cpp src/models/mistral5/dflash_load.cpp
   src/models/mistral5/vision.cpp)
 target_include_directories(model_mistral5 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
   PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
@@ -132,6 +132,11 @@ if(BUILD_TESTING)
   add_executable(mistral5_draft_batch_collect_test src/models/mistral5/draft_batch_collect_test.cpp)
   target_include_directories(mistral5_draft_batch_collect_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   basalt_cpu_test(NAME mistral5_draft_batch_collect_test COMMAND mistral5_draft_batch_collect_test)
+  add_executable(mistral5_dflash_test src/models/mistral5/dflash_test.cpp)   # the block drafter's runtime on made-up weights
+  target_include_directories(mistral5_dflash_test PRIVATE ${_gpu_include_directories})
+  target_link_libraries(mistral5_dflash_test PRIVATE model_mistral5 ${_gpu_runtime_target})
+  basalt_gpu_test(NAME mistral5_dflash_test COMMAND mistral5_dflash_test)
+  set_tests_properties(mistral5_dflash_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   add_executable(mistral5_experts_learn_test src/models/mistral5/experts_learn_test.cpp)
   target_include_directories(mistral5_experts_learn_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(mistral5_experts_learn_test PRIVATE warnings)
