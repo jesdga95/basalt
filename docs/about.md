@@ -2,7 +2,7 @@
 
 Basalt is a local inference engine for large language models. It runs mixture-of-experts and dense models on NVIDIA
 Blackwell GPUs (sm_120) on Linux and Windows x64, and on the integrated Blackwell of the DGX Spark and the RTX Spark (Arm64,
-sm_121). What does not fit in VRAM, the experts of a mixture-of-experts model, lives in system RAM, and more GPUs can help
+sm_121), or of a Jetson AGX Thor (Arm64, sm_110). What does not fit in VRAM, the experts of a mixture-of-experts model, lives in system RAM, and more GPUs can help
 as peers or a layer split. The server speaks the OpenAI and Anthropic APIs and comes with a [web console](console.md): live numbers, a
 request monitor, a benchmark, and a chat with Salty, the assistant that reads the running server and these docs.
 
