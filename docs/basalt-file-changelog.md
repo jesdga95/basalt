@@ -74,6 +74,11 @@ download or any re-quantizing.
 - **Added `meta.dflash2.mean_layers`, optional, no version change:** in place of `target_layers` when a qwen4exp pack's DFlash 2
   drafter reads the mean of those layers' hyper-connection streams. An engine from before it refuses the drafter;
   `--drafter mtp` runs there.
+- **Added `dflash2` to mistral5 packs, optional, no version change:** a Mistral 5 pack's DFlash 2 block drafter, the
+  section and `meta.dflash2` in the form a qwen4exp pack's have
+  ([model file](model-file/mistral5.md#dflash-2-drafter)). Its `target_layers` are readouts: a sublayer names the normed
+  input its mixer reads, the number of sublayers the final readout. The engine ignores sections it does not name, so an
+  engine from before it drafts such a pack with the MTP block, and a pack without it runs as before.
 - **Trimmed `meta`:** no `sampling` (the server reads the GGUF metadata's `general.sampling.*` keys), no `profile` or
   `hc8` records and no converter revision, provenance that changed whenever a section was replaced.
 

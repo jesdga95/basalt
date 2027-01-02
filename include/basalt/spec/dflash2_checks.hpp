@@ -1,13 +1,38 @@
-// include/basalt/models/qwen4exp/decode/dflash2_checks.hpp - what the DFlash 2 loader accepts from a pack before it forms a
-// pointer into the section or rounds a projection (host only).
+// include/basalt/spec/dflash2_checks.hpp - what a DFlash 2 loader accepts from a pack's meta.dflash2 before it forms a
+// pointer into the section or rounds a projection (host only), shared by the models that load one.
 #pragma once
 
 #include "basalt/core/model_file.hpp"
 
+#include <climits>
 #include <cstdint>
 #include <initializer_list>
+#include <string>
 
 namespace basalt::core {
+
+/// The integer setting `k` of the record `m` when it is one in int's range (a value outside it is refused, not
+/// truncated); else 0 with `ok` false.
+inline int dflash2_int(const Json& m, const char* k, bool& ok) {
+    const Json* v = m.get(k);
+    const bool whole = v != nullptr && v->type == Json::Type::Int && v->u <= (uint64_t) INT_MAX;
+    if (!whole) { ok = false; return 0; }
+    return v->neg ? -(int) v->u : (int) v->u;
+}
+
+/// The type a tensor entry of meta.dflash2.tensors is stored as (BF16 when the record names none).
+inline std::string dflash2_stored_type(const Json* t) {
+    const Json* ty = t ? t->get("type") : nullptr;
+    return ty != nullptr && ty->is_string() ? ty->s : "BF16";
+}
+
+/// The bytes `elems` values take stored as `type`: BF16, Q8_0 (34 bytes per 32 values) or NVFP4_PLANES (36 per 64); 0 for
+/// a type no pack stores a drafter's tensor in.
+inline uint64_t dflash2_stored_bytes(const std::string& type, uint64_t elems) {
+    if (type == "BF16") return elems * 2;
+    if (type == "Q8_0") return elems / 32 * 34;
+    return type == "NVFP4_PLANES" ? elems / 64 * 36 : 0;
+}
 
 /// A tensor entry of meta.dflash2.tensors holding `bytes`: its offset when offset and bytes are non-negative integers,
 /// bytes matches, the offset is even and the span ends inside the section (no wrap).

@@ -14,6 +14,7 @@
 #include "bench_mma_peak.hpp"
 #include "conv_prompt_parity.hpp"
 #include "decode_bench.hpp"
+#include "dflash_ops_parity.hpp"
 #include "gate_norm_parity.hpp"
 #include "kernel_test.hpp"
 #include "latent_parity.hpp"
@@ -678,6 +679,7 @@ int main(int argc, char** argv) {
         test_topk_split();
         test_vision();
         test_head_screen();
+        expect(test_dflash_ops(do_bench), "dflash_ops: rows, gathered rows and candidates against host loops");
         if (do_bench) {
             run_batch_exact_bench();
             decode_bench_detail::run_decode_grouped_bench();

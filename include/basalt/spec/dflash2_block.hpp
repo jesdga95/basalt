@@ -54,6 +54,7 @@ struct Shape {
     int window = 0;            ///< the attention's window
     float eps = 1e-6f;
     kernels::RopeSpec rope;    ///< plain positions over the whole head
+    bool causal = false;       ///< a block's row reads the block's rows up to its own only
     int groups() const { return conv_group > 0 ? H / conv_group : 0; }
 };
 
@@ -161,6 +162,7 @@ void block_layers(Ops& ops, int n_layers, const Shape& sh, const Scratch<X>& b, 
             gs[k].cap = g.cap;
             gs[k].min_pos = std::clamp<int64_t>(g.min_pos, 0, g.pos);   // context below min_pos is gone
             gs[k].pos_dev = g.pos_dev;
+            gs[k].causal = sh.causal;
         }
         // every block's attention in one launch (a drafter's rows: the launch shape may differ from a lone block's)
         if constexpr (fused) {

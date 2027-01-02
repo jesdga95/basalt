@@ -1,7 +1,7 @@
 // tests/models/qwen4exp/dflash2_checks_test.cpp - what the DFlash 2 loader accepts from a pack: a tensor's span (wrapping,
 // negative, odd or outside the section is refused), the projection shapes it can round, the drafter shapes inside the
 // planner's limits and those its section can hold (host only, no pack file).
-#include "basalt/models/qwen4exp/decode/dflash2_checks.hpp"
+#include "basalt/spec/dflash2_checks.hpp"
 
 #include <cstdio>
 #include <string>
@@ -75,6 +75,18 @@ int main() {
           "ff or the selector's rank past the row limit");
     check(!dflash2_shapes_bounded(2048, 16, 2, 128, 6144, 16, (1 << 13) + 1, 256, 2048), "taps whose fc K passes the K limit");
     check(!dflash2_shapes_bounded(2048, 16, 2, 128, 6144, 16, 5, 0, 2048), "a zero rank");
+
+    // the record's own values: whole settings in int's range, a tensor's stored type and the bytes its values take
+    bool ok1 = true, ok2 = true;
+    const Json set = entry("{\"a\": -7, \"b\": 2147483648, \"c\": 1.0, \"q\": {\"type\": \"Q8_0\"}, \"n\": {}}");
+    check(dflash2_int(set, "a", ok1) == -7 && ok1 && dflash2_int(set, "b", ok2) == 0 && !ok2, "a setting past int's range is refused");
+    ok1 = ok2 = true;
+    check(dflash2_int(set, "c", ok1) == 0 && !ok1 && dflash2_int(set, "none", ok2) == 0 && !ok2, "a fractional or missing setting is refused");
+    check(dflash2_stored_type(set.get("q")) == "Q8_0" && dflash2_stored_type(set.get("n")) == "BF16" && dflash2_stored_type(nullptr) == "BF16",
+          "a tensor's stored type, BF16 when its record names none");
+    check(dflash2_stored_bytes("BF16", 6400) == 12800 && dflash2_stored_bytes("Q8_0", 6400) == 6800 &&
+              dflash2_stored_bytes("NVFP4_PLANES", 6400) == 3600 && dflash2_stored_bytes("F32", 6400) == 0,
+          "the bytes of 6400 values in each stored type, none for another");
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

@@ -597,6 +597,7 @@ model::Result Session::running_restored(int64_t pos, const uint8_t* head) {
     win_pos_ = pos;
     win_rows_ = 0;
     mtp_next_ = m_.mtp() && pos > 0 ? pos - 1 : 0;
+    dflash_state_.reset(pos);   // its rings may hold another conversation's rows, and no state keeps them
     head_rows_ = 0;
     head_full_ = true;
     stale_ = false;

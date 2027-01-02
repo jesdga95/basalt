@@ -4,8 +4,8 @@ The pack (`Mistral-5-Nano-Preview-MXFP4.basalt`) is built from Mistral's consoli
 ([mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview), revision
 `9cd610c3f4de49ebdaed5ca745acee74757713d6`, Mistral 5 Ecosystem Open-Weight License): `consolidated-*.safetensors`,
 `params.json` and `tekken.json`. The MTP drafter's block is in the release. [checkpoint_mistral5.py](../../tools/convert/checkpoint_mistral5.py)
-is what `convert.py --checkpoint` runs on a directory that holds `params.json` and `tekken.json`; `--drafter` and `--head`
-do not apply.
+is what `convert.py --checkpoint` runs on a directory that holds `params.json` and `tekken.json`; `--head` does not apply,
+and `--drafter` only with `--into` ([DFlash 2 drafter](#dflash-2-drafter)).
 
 The built pack is on Hugging Face:
 
@@ -59,9 +59,41 @@ The model has 72 blocks (32 DeltaProduct mixers, 8 sparse attention, 28 MoE and 
   merges; the 1,000 control tokens first).
 - `meta`: the model's settings from `params.json` (`gguf_kv`), the tensor table, the sources (file names, sizes and a
   fingerprint of each shard), the hashes of `params.json` and `tekken.json`, and the license.
+- `dflash2`, only in a pack a [DFlash 2 drafter](#dflash-2-drafter) was added to: the drafter's tensors, each at a
+  256-byte boundary, with their table and the drafter's settings in `meta.dflash2`.
 
 There is no `vision/mmproj` section: the image encoder's tensors (`v.*`) are in `gguf`, and the engine stages them from there.
 How each tensor rounds and what it costs in quality: [precision](../precision/mistral5.md).
+
+## DFlash 2 drafter
+
+A DFlash 2 block drafter for the model
+([tlwu/NemoChonk-Nano-95B-A7B-DFlash2](https://huggingface.co/tlwu/NemoChonk-Nano-95B-A7B-DFlash2), 1.04 GiB of BF16, under
+the model's license) joins a pack that exists as its `dflash2` section, 0.51 GiB:
+
+```sh
+hf download tlwu/NemoChonk-Nano-95B-A7B-DFlash2 --local-dir Mistral-5-Nano-DFlash2
+python3 tools/convert/convert.py --drafter Mistral-5-Nano-DFlash2 \
+  --into Mistral-5-Nano-Preview-MXFP4.basalt --undo-dir UNDO
+```
+
+The section and a new `meta` go past the file's end and the header is replaced in one write: no other section moves or
+changes. `UNDO` (a new directory) keeps the old header and meta, and
+`convert.py --roll-back --into Mistral-5-Nano-Preview-MXFP4.basalt --undo-dir UNDO` puts the file back bit for bit.
+`--verify` reads a pack as converted, so it goes before the drafter or after `--roll-back`.
+A drafting start refuses a `dflash2` record the engine does not run, with no fall back to the MTP block: `--spec 1` starts
+without a drafter, and `--roll-back` takes the section out.
+
+- **Tensors:** the 81 of the drafter's file. The fc, the five layers' attention projections (q, k, v, o) and MLP projections
+  (gate, up, down) are NVFP4_PLANES, rounded once from BF16, the matrix's FP32 scale in its record. The norms, the
+  convolutions' kernels and kernel projections and the candidate selector (its projection and two codebooks) are BF16 as
+  stored. The drafter only shapes drafts, so its rounding changes speed, never output.
+- **`meta.dflash2`:** each tensor's type, shape, offset from the start of the section and bytes, and the settings: a block
+  of 16 rows, mask token 999, five layers of 16 heads over 2 key and value heads of 128, a sliding window of 2,048, causal
+  inside the block, two-tap convolutions in groups of 16, a selector of rank 256 over 32 candidates.
+- **`target_layers`** (5, 21, 39, 57, 72) are readouts, the drafter's `tap_mode`: for a sublayer, the normed input its mixer
+  reads; for the number of sublayers (72), the final readout the head reads. The converter refuses a drafter of another
+  tap mode, and a target that is neither a mixer (`M` or `*` in `mistral5.layer_pattern`) nor the final readout.
 
 ## Verify
 

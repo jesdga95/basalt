@@ -26,10 +26,11 @@ int SessionRuntime::init_before_input() {
     const double off_card = session().off_card_expert_share();
     const int lookup = session().max_lookup_window();
     const bool timed = session().timed_windows() && !o.reproducible;
-    const bool wide_solo = o.gpus.cards.size() == 1 && sessions_.size() == 1 && session().max_window() == 4 &&
-                           lookup >= basalt::spec::DraftPolicy::kMaxT &&
-                           session().measured_rounds() && session().copy_drafts();
-    lookup_prompt_rows = wide_solo && !o.reproducible;
+    const bool wide_lookup = o.gpus.cards.size() == 1 && sessions_.size() == 1 &&
+                             lookup >= basalt::spec::DraftPolicy::kMaxT && lookup > session().max_window() &&
+                             session().measured_rounds() && session().copy_drafts();
+    const bool wide_solo = wide_lookup && session().max_window() == 4;
+    lookup_prompt_rows = wide_lookup && !o.reproducible;
     lookup_full_series = session().full_series_only();
     policy.emplace(lookup, 0.03, timed, off_card, wide_solo);
     bpolicy.emplace(lookup, 0.03, timed, off_card, wide_solo);

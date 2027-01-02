@@ -34,6 +34,13 @@ python3 tools/convert/convert.py \
   the vision tower: BF16 as stored. Norms, convolutions, residual logits and router biases: F32.
 - The tokenizer (Tekken) and the model's settings come from `tekken.json` and `params.json`.
 
+A DFlash 2 block drafter ([tlwu/NemoChonk-Nano-95B-A7B-DFlash2](https://huggingface.co/tlwu/NemoChonk-Nano-95B-A7B-DFlash2))
+joins the pack as its `dflash2` section, 0.51 GiB ([model file](../model-file/mistral5.md#dflash-2-drafter)):
+
+```sh
+python3 tools/convert/convert.py --drafter Mistral-5-Nano-DFlash2 --into models/Mistral-5-Nano-Preview-MXFP4.basalt --undo-dir UNDO
+```
+
 ## Architecture
 
 The `mistral5` architecture (code in `src/models/mistral5`):
@@ -55,7 +62,10 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   Other requests, batch windows, log probabilities and grammar redraws read the whole head. The start skips the copy where
   the experts, or a given `--expert-cache`, would not fit beside it.
 - **Drafter:** the release's MTP block: the anchor's embedding beside the model's last state, one attention and expert
-  layer of its own, the same head; it chains up to three drafts.
+  layer of its own, the same head; it chains up to three drafts. A pack with a `dflash2` section drafts with that DFlash 2
+  block drafter instead on one card or beside a peer: a block of 16 rows (the anchor and 15 drafts) scored by the draft head,
+  the MTP block and its expert layer not loaded. Several slots' blocks run side by side, each slot with rings of its own
+  (10 MiB). Tensor mode keeps the MTP block.
 - **Vision:** Pixtral: 30 layers of 2,048 wide on 14 x 14 patches with 2D rotary positions; each 2 x 2 block of patches
   merged to one row and projected to the model's width. A picture's rows stand in for its `[IMG]` tokens, one row of
   `[IMG_BREAK]` closing each line and `[IMG_END]` closing the picture. Pictures keep their aspect ratio, up to 1,540
@@ -98,7 +108,7 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the
   int8 tensor cores against their MXFP4 bytes in place; the DeltaProduct state is kept as the rows go. Shorter reads run
   as decode windows.
-- **Decode:** windows of up to 16 rows by default; one configured slot drafting three tokens verifies up to 32 rows
+- **Decode:** windows of up to 16 rows by default; one configured slot drafting three tokens or more verifies up to 32 rows
   in one-card, tensor, and peer modes. The projections read their weights once a window, the experts run grouped by
   expert, the attention splits each row's chosen keys in chunks and merges them, so a row's result does not depend on the
   rows beside it: drafting gives plain decoding's tokens. Where the fused greedy pick cannot run (a device
@@ -314,7 +324,10 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
   `--reproducible` is set, a repeating row can also follow the numeric tokens in the last 2,048 prompt tokens when
   the previous three identify a unique next numeric token, and three completed rows can identify a table's input
   columns in the last 4,096 prompt tokens (the mapping must be unique and agree with the start of any unfinished
-  row). The model verifies every token and keeps only the matching prefix. Sampling and grammars keep the ordinary window.
+  row). The DFlash 2 drafter's session on one card follows the prompt the same way. The model verifies every token and
+  keeps only the matching prefix. Sampling and grammars keep the ordinary window.
+  Where the pack's DFlash 2 drafter runs the default is 16, its whole block, and `--gpu-plan` and the start's
+  `block drafter` line count its memory.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
 - `--diag-tensor-link host|p2p`: with `--gpu-mode tensor`, the link the two cards' sums use (default: P2P when both cards
   have peer access, else host memory).

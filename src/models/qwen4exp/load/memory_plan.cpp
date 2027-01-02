@@ -32,7 +32,7 @@
 #include "elastic_plan.hpp"
 #include "late_bytes.hpp"
 #include "dense_i8.hpp"
-#include "basalt/models/qwen4exp/decode/dflash2_checks.hpp"
+#include "basalt/spec/dflash2_checks.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "basalt/kernels/native_mmvq.hpp"

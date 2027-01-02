@@ -15,7 +15,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/log.hpp"
-#include "basalt/models/qwen4exp/decode/dflash2_checks.hpp"
+#include "basalt/spec/dflash2_checks.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/platform/clock.hpp"

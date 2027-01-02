@@ -8,6 +8,7 @@
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/mx_vhead.hpp"
 #include "basalt/platform/memory.hpp"
+#include "tiny_pack.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -18,6 +19,13 @@ constexpr int layers = 28, experts = 512;
 constexpr uint64_t blob = 3342336;   // two MXFP4 matrices of 768 x 4096
 constexpr uint64_t unit = layers * blob;
 uint64_t available = 50 * GiB, container = ~uint64_t{0};
+
+// A pack with an MTP block and the block drafter's section, and what that drafter takes.
+const std::string drafter_pack = std::string(BASALT_TEST_TMPDIR) + "/mistral5_plan_dflash2.basalt";
+constexpr int vocab = 131072;
+constexpr uint64_t MiB = 1ull << 20, drafter_weights = 1100 * MiB, draft_rows = 64 * MiB, drafter_work = 300 * MiB;
+bool drafter_ok = true;
+int work_head_rows = 0, work_window_rows = 0, work_slots = 0;
 }  // namespace
 
 namespace basalt::platform {
@@ -56,7 +64,32 @@ int verify_window_rows(const model::LoadRequest& req, int) {
 uint64_t tp_slot_bytes(const Geometry&, bool, int) { return 0; }
 uint64_t batch_bytes(const Geometry&, int, int, int64_t, bool, bool, bool) { return 0; }
 
-bool open_pack(const std::string& path, Pack& p, std::string&) {
+bool Dflash::parse(const core::Json&, const Geometry&, uint64_t section_bytes, DflashGeometry& d, std::string& err) {
+    if (section_bytes == 0) std::abort();
+    d.block = 16;
+    if (!drafter_ok) err = "dflash2: a record this engine does not run";
+    return drafter_ok;
+}
+uint64_t Dflash::weight_bytes(const Pack&) { return drafter_weights; }
+uint64_t Dflash::work_bytes(const DflashGeometry&, const Geometry&, int head_rows, int window_rows, int slots) {
+    work_head_rows = head_rows, work_window_rows = window_rows, work_slots = slots;
+    return drafter_work;
+}
+uint64_t draft_rows_bytes(const Geometry&, size_t) { return draft_rows; }
+
+bool open_drafter_pack(Pack& p, std::string& err) {
+    p.geo.mtp_layers = 1;
+    p.geo.mtp_depth = 3;
+    p.geo.n_vocab = vocab;
+    p.experts.push_back(p.experts.back());
+    for (const char* name : {"enorm", "hnorm", "norm", "attn_norm", "ffn_norm", "eh_proj", "attn_qkv", "attn_out", "idx_q", "idx_kw",
+                             "idx_q_norm", "idx_q_norm_b", "idx_k_norm", "idx_k_norm_b", "moe_norm", "moe_router_bias",
+                             "moe_lat_norm", "moe_router", "moe_lat_down", "moe_lat_up", "shexp_up", "shexp_down"})
+        p.tensors[std::string("mtp.") + name].bytes = MiB;
+    return p.file.open(drafter_pack, err);
+}
+
+bool open_pack(const std::string& path, Pack& p, std::string& err) {
     if (path == "vision") {
         p.geo.vision = true;
         p.geo.v_width = 1024;
@@ -72,12 +105,13 @@ bool open_pack(const std::string& path, Pack& p, std::string&) {
     p.experts.assign(layers, ExpertLayer{39, 39, 0, blob});
     for (const char* name : {"output", "output_norm", "readout"}) p.tensors[name].bytes = 4096;
     p.tensors["token_embd"].bytes = GiB;   // page-locked beside the tier
-    return true;
+    return path != drafter_pack || open_drafter_pack(p, err);
 }
 
 Sizing size_start(const Geometry&, KvFmt, bool, int, int64_t context, const model::LoadRequest& req,
                   const std::vector<ExpertLayer>&, uint64_t) {
     Sizing z;
+    z.slots = std::max(1, req.sessions);
     if (req.kv_host_vmm) {
         z.kv_per_token = 1152;
         z.kv_host_bytes = 4224ull * (uint64_t) context;
@@ -99,6 +133,81 @@ uint64_t ImageEncoder::staged_bytes(const Geometry&) { return 0; }
 uint64_t draft_head_bytes(const Geometry&, size_t) { return 0; }
 std::string read_draft_ids(int, std::vector<int32_t>&, std::string&, std::string&) { return {}; }
 }  // namespace basalt::models::mistral5
+
+namespace {
+// The block drafter's start against the same pack's starts that keep the MTP block or run no drafter.
+int check_drafter() {
+    using basalt::program::GpuMode;
+    if (!write_tiny_pack(drafter_pack, "dflash2")) {
+        std::fprintf(stderr, "cannot write %s\n", drafter_pack.c_str());
+        return 1;
+    }
+    int failures = 0;
+    const auto check = [&](bool ok, const char* what) {
+        if (!ok) std::fprintf(stderr, "block drafter: %s\n", what), ++failures;
+    };
+    available = 60 * GiB;
+    const auto plan = [&](int spec, int sessions = 1, GpuMode mode = GpuMode::One, uint64_t free = 14 * GiB) {
+        basalt::model::MemoryAsk ask;
+        ask.req.paths = {drafter_pack};
+        ask.req.vram_reserve_given = true;
+        ask.req.vram_reserve_mib = 512;
+        ask.req.spec = spec;
+        ask.req.sessions = sessions;
+        ask.req.gpus.mode = mode;
+        ask.cards = {{0, 0, free, 16 * GiB}};
+        ask.req.gpus.cards = {{0, {}, 0, "main", free}};
+        if (mode != GpuMode::One) {
+            ask.req.gpus.cards.push_back({1, {}, 1, "second", 14 * GiB});
+            ask.req.peer_reserve_mib = 512;
+            ask.cards.push_back({1, 1, 14 * GiB, 16 * GiB});
+        }
+        ask.context = 32768;
+        ask.kv = "fp8";
+        ask.host_available = available;
+        basalt::model::MemoryPlan p;
+        basalt::models::mistral5::plan_memory(ask, p);
+        return p;
+    };
+    const int64_t target = (int64_t) layers * experts, with_mtp = target + experts;
+    const auto off = plan(0), block = plan(16);
+    check(off.reason.empty() && off.why.empty() && block.reason.empty() && block.why.empty(), "a start that fits is refused");
+    if (off.cards.empty() || block.cards.empty()) return failures + 1;
+    const uint64_t plain = off.cards[0].weights;
+    check(off.experts_total == target && off.cards[0].workspace == 0, "--spec 0 counts a drafter");
+    check(block.experts_total == target, "the MTP block's experts stay");
+    check(block.cards[0].weights == plain + drafter_weights + draft_rows, "its weights");
+    check(block.cards[0].workspace == drafter_work, "its scratch and rings");
+    check(block.cards[0].experts < off.cards[0].experts, "the expert copies do not make room for it");
+    check(work_head_rows == vocab && work_window_rows == basalt::models::mistral5::kRows, "the rows its scratch is sized for");
+
+    // the tier keeps the scratch and rings free: a card a byte short of them is refused for the context's room
+    const uint64_t least = block.cards[0].weights + 512 * MiB + drafter_work;
+    const char* room = "available after weights";
+    check(plan(16, 1, GpuMode::One, least - 1).why.find(room) != std::string::npos, "a card short of its scratch is taken");
+    check(plan(16, 1, GpuMode::One, least).why.find(room) == std::string::npos, "a card with its scratch's room is refused for it");
+
+    // several slots run it as one does, their rings beside the scratch
+    for (const auto& p : {plan(16, 2), plan(16, 2, GpuMode::Peer)}) {
+        check(p.reason.empty() && p.experts_total == target, "a start of several slots keeps the MTP block's experts");
+        check(!p.cards.empty() && p.cards[0].weights == block.cards[0].weights, "a start of several slots leaves the block drafter out");
+        check(work_slots == 2, "the slots its rings are counted for");
+    }
+    check(plan(4, 1, GpuMode::Tensor).experts_total == with_mtp, "a tensor pair leaves the MTP block's experts out");
+    // beside a peer the block drafter runs as on one card
+    const auto peer = plan(16, 1, GpuMode::Peer);
+    check(peer.reason.empty() && peer.experts_total == target, "a peer start keeps the MTP block's experts");
+    check(!peer.cards.empty() && peer.cards[0].weights == block.cards[0].weights && peer.cards[0].workspace == drafter_work,
+          "a peer start leaves the block drafter out");
+
+    drafter_ok = false;
+    check(plan(16).reason == "mistral5: dflash2: a record this engine does not run", "a refused record's message");
+    check(plan(0).reason.empty() && plan(4, 1, GpuMode::Tensor).reason.empty(), "a start without the block drafter reads its record");
+    drafter_ok = true;
+    std::remove(drafter_pack.c_str());
+    return failures;
+}
+}  // namespace
 
 int main() {
     basalt::model::MemoryAsk ask;
@@ -328,5 +437,6 @@ int main() {
             ++failures;
         }
     }
+    failures += check_drafter();
     return failures ? 1 : 0;
 }

@@ -375,9 +375,17 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         }
         g.adapter_rank = std::max(1, adapters.rank);
     }
-    // the MTP block's experts are the pack's last layer: without the drafter nothing reads them (plan())
-    const bool mtp = g.mtp_layers > 0 && req.spec >= 2;
-    const int drafts = mtp ? std::min({req.spec - 1, g.mtp_depth, kMaxDrafts}) : 0;
+    // the block drafter, where the start runs it, drafts in the MTP block's place, whose experts (the pack's last layer)
+    // nothing reads then or without a drafter (plan())
+    const core::FileRange section = read.pack.file.range("dflash2");
+    const bool dflash = dflash_runs(req, !section.empty());
+    DflashGeometry dg;
+    if (std::string err; dflash && !Dflash::parse(read.pack.file.meta(), g, section.size(), dg, err)) {
+        p.reason = "mistral5: " + err;
+        return;
+    }
+    const bool mtp = g.mtp_layers > 0 && req.spec >= 2 && !dflash;
+    const int drafts = dflash ? std::min(req.spec, dg.block) - 1 : mtp ? std::min({req.spec - 1, g.mtp_depth, kMaxDrafts}) : 0;
     std::vector<ExpertLayer> experts = read.pack.experts;
     if (!mtp) experts.resize((size_t) g.n_moe);
     const KvFmt kv = ask.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp8;
@@ -406,14 +414,16 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.reason = "mistral5: " + missing + " is missing";
         return;
     }
-    uint64_t w_bytes = core::cuda_malloc_bytes(dense_b);
-    if (mtp) {
+    uint64_t w_bytes = core::cuda_malloc_bytes(dense_b) + (dflash ? Dflash::weight_bytes(read.pack) : 0);
+    int64_t head_rows = g.n_vocab;   // the draft head's
+    if (mtp || dflash) {
         std::vector<int32_t> ids;
         std::string path, note;
         if (const std::string e = read_draft_ids(g.n_vocab, ids, path, note); !e.empty()) {
             p.why = "mistral5: " + e;
         } else {
-            w_bytes += draft_head_bytes(g, ids.size());
+            w_bytes += mtp ? draft_head_bytes(g, ids.size()) : draft_rows_bytes(g, ids.size());
+            head_rows = draft_head_rows(g, ids.size());
         }
     }
     if (const TensorRef* t = read.pack.find("token_embd")) p.host.pinned += t->bytes;
@@ -431,7 +441,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.weights = w_bytes + adapters.dense;
 
     const uint64_t free_b = c.free > c.weights + kContextBytes ? c.free - c.weights - kContextBytes : 0;
-    const Sizing sz = size_start(g, kv, mtp, drafts, want, req, experts, free_b);
+    Sizing sz = size_start(g, kv, mtp, drafts, want, req, experts, free_b);
+    // the block drafter's scratch and a session's rings, which the tier keeps free as plan() does
+    const uint64_t dflash_work = dflash ? Dflash::work_bytes(dg, g, (int) head_rows, std::max(sz.batch_rows, sz.verify_rows), sz.slots) : 0;
+    sz.need += dflash_work;
     c.weights += vhead_bytes(g, experts, sz, req.expert_cache, free_b, c.reserve);
     const uint64_t available = c.free > c.weights ? c.free - c.weights : 0;
     if (!p.why.empty()) {
@@ -503,7 +516,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
     // the start's own bytes beside the tier, counted after it (the tier's reserve keeps them free)
     model::CardMemory& m = p.cards.front();
-    m.workspace = scratch_bytes(g, sz.batch_rows, sz.verify_rows, want, mtp);
+    m.workspace = scratch_bytes(g, sz.batch_rows, sz.verify_rows, want, mtp) + dflash_work;
     const bool peer = req.gpus.mode == program::GpuMode::Peer && p.cards.size() > 1;
     if (p.why.empty()) {
         m.runtime = kRuntimeBytes - (peer ? kPeerMainLess : 0);
