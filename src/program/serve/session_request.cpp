@@ -272,7 +272,7 @@ Flow SessionRequest::load_disk(const basalt::core::ConversationStore::Match& m, 
         // the future's end waits for the worker, so it never outlives what it reads and writes
         const uint64_t start = runtime_.disk.landed();   // before the worker: bytes it lands at once are counted too
         std::future<bool> read = std::async(std::launch::async, [&] {
-            return runtime_.disk.load(m, out, error, in_files ? &incoming_kv : nullptr);
+            return runtime_.disk.load(m, out, error, in_files ? &incoming_kv : nullptr, &incoming_disk_blocks);
         });
         uint64_t seen = start;
         do {
@@ -307,7 +307,9 @@ bool SessionRequest::release_room() {
     if (rt_.session().trim_kv(n + 4096) > 0) rt_.kv_ceiling_note();
     // a pooled session's cells past this request's prompt and first window go back to the pool, and the experts
     // take the room they leave
-    rt_.session().kv_trim(std::min<int64_t>(n + max_window(), runtime_.o.max_context));
+    const int64_t keep = std::min<int64_t>(n + max_window(), runtime_.o.max_context);
+    rt_.limit_disk_prefix(rt_.active_slot(), keep);
+    rt_.session().kv_trim(keep);
     rt_.session().kv_room_take();
     return true;
 }
@@ -419,6 +421,11 @@ Flow SessionRequest::restore_image() {
     if (r.ok()) r = rt_.restore_running_from(incoming->live.state_a, positions);
     if (r.ok()) r = rt_.session().set_history(incoming->live.ids.data(), positions);
     rt_.conversations->limit_reuse(0, &rt_.session());   // a restore replaced this session's former positional state
+    rt_.limit_disk_prefix(rt_.active_slot(), 0);
+    if (r.ok() && !incoming_disk_blocks.keys.empty())
+        rt_.set_disk_prefix(rt_.active_slot(), runtime_.disk.identity(), incoming->adapter, incoming->geometry,
+                            incoming->layer_lo, incoming->layer_hi, incoming->live.ids, incoming->live.imgs,
+                            incoming_disk_blocks, rt_.session().disk_immutable_cells(positions));
     if (!r.ok()) {
         if (wait)
             basalt::log::info("basalt serve", "KV pool: slot %d's request of %lld tokens waits for room to mount its %lld parked tokens (%s)",

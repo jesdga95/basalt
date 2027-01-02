@@ -132,6 +132,7 @@ public:
     basalt::model::Result restore_cells_read(const std::vector<basalt::core::ConversationKv>& shapes,
                                              basalt::core::ConversationKvRead& kv, int64_t positions) override;
     int64_t disk_row_cells() const override { return basalt::kernels::qsa_real_shapes().idx_block; }
+    int64_t disk_immutable_cells(int64_t positions) const override;
     basalt::model::Result set_history(const int32_t* tokens, int64_t n) override;
 
     // pictures

@@ -118,9 +118,17 @@ bool SessionRuntime::write_from_session(const std::vector<int32_t>& ids, const s
             e = r.message;
             return false;
         }
-        if (failed != nullptr && writes_beside(src)) return write_beside(src, e, *failed);
+        src.known_blocks = known_disk_blocks(active_, disk.identity(), adapter, src.geometry, src.layer_lo, src.layer_hi,
+                                             ids, imgs, positions);
+        basalt::core::ConversationStore::DiskBlocks written;
+        bool ok = false;
+        if (failed != nullptr && writes_beside(src)) ok = write_beside(src, e, *failed, &written);
         // no window runs in this write, so nothing trims the checkpoints `src` points at: checks_read is write_beside's
-        return disk.write(src, e, [] { basalt::core::progress_beat(); });
+        else ok = disk.write(src, e, [] { basalt::core::progress_beat(); }, &written);
+        if (ok && !written.keys.empty())
+            set_disk_prefix(active_, disk.identity(), adapter, src.geometry, src.layer_lo, src.layer_hi,
+                            ids, imgs, written, session().disk_immutable_cells(positions));
+        return ok;
     } catch (const std::bad_alloc&) {
         e = "allocation failed";
         return false;
@@ -140,12 +148,84 @@ bool SessionRuntime::writes_beside(const basalt::core::ConversationSource& src) 
     return true;
 }
 
+void SessionRuntime::limit_disk_prefix(int slot, int64_t first_dirty) {
+    if (slot < 0 || (size_t) slot >= disk_prefix_.size()) return;
+    DiskPrefixTrack& t = disk_prefix_[(size_t) slot];
+    if (t.blocks.empty()) { t.unchanged_tokens = 0; return; }
+    t.unchanged_tokens = std::min(t.unchanged_tokens, first_dirty);
+    constexpr int64_t kBlock = basalt::core::ConversationStore::kBlockCells;
+    const size_t keep = t.unchanged_tokens > 0 ? std::min<size_t>(t.blocks.size(), (size_t) (t.unchanged_tokens / kBlock)) : 0;
+    if (keep == 0) {
+        t = {};
+    } else if (keep < t.blocks.size()) {
+        t.blocks.resize(keep);
+        const int64_t keep_ids = (int64_t) keep * kBlock;
+        t.ids.resize((size_t) keep_ids);
+        // known_disk_blocks compares only images below the retained prefix. Trimming must not allocate.
+    }
+}
+
+void SessionRuntime::clear_disk_prefixes() {
+    for (DiskPrefixTrack& t : disk_prefix_) t = {};
+}
+
+void SessionRuntime::set_disk_prefix(int slot, uint64_t store_id, uint64_t adapter, const std::array<int64_t, 18>& geometry,
+                                     int64_t layer_lo, int64_t layer_hi, const std::vector<int32_t>& ids,
+                                     const std::vector<ImgKey>& imgs, const basalt::core::ConversationStore::DiskBlocks& db,
+                                     int64_t immutable_tokens) {
+    if (slot < 0 || (size_t) slot >= disk_prefix_.size()) return;
+    constexpr int64_t kBlock = basalt::core::ConversationStore::kBlockCells;
+    const int64_t safe = std::min<int64_t>({immutable_tokens, (int64_t) ids.size(), db.stored_tokens});
+    const size_t n_blocks = safe > 0 ? std::min<size_t>(db.keys.size(), (size_t) (safe / kBlock)) : 0;
+    DiskPrefixTrack& t = disk_prefix_[(size_t) slot];
+    if (n_blocks == 0) { t = {}; return; }
+    try {
+        const int64_t n_ids = (int64_t) n_blocks * kBlock;
+        DiskPrefixTrack fresh;
+        fresh.store_id = store_id;
+        fresh.adapter = adapter;
+        fresh.geometry = geometry;
+        fresh.layer_lo = layer_lo;
+        fresh.layer_hi = layer_hi;
+        fresh.ids.assign(ids.begin(), ids.begin() + (std::ptrdiff_t) n_ids);
+        fresh.imgs = imgs_below(imgs, n_ids);
+        fresh.blocks.assign(db.keys.begin(), db.keys.begin() + (std::ptrdiff_t) n_blocks);
+        fresh.unchanged_tokens = safe;
+        t = std::move(fresh);
+    } catch (const std::bad_alloc&) {
+        t = {};
+    }
+}
+
+std::vector<uint64_t> SessionRuntime::known_disk_blocks(int slot, uint64_t store_id, uint64_t adapter,
+                                                        const std::array<int64_t, 18>& geometry, int64_t layer_lo,
+                                                        int64_t layer_hi, const std::vector<int32_t>& ids,
+                                                        const std::vector<ImgKey>& imgs, int64_t positions) {
+    if (slot < 0 || (size_t) slot >= disk_prefix_.size()) return {};
+    const DiskPrefixTrack& t = disk_prefix_[(size_t) slot];
+    if (t.blocks.empty() || t.store_id != store_id || t.adapter != adapter || t.geometry != geometry ||
+        t.layer_lo != layer_lo || t.layer_hi != layer_hi)
+        return {};
+    constexpr int64_t kBlock = basalt::core::ConversationStore::kBlockCells;
+    const int64_t safe = std::min<int64_t>({t.unchanged_tokens, session().disk_immutable_cells(positions),
+                                            positions, (int64_t) ids.size()});
+    const size_t n_blocks = safe > 0 ? std::min<size_t>(t.blocks.size(), (size_t) (safe / kBlock)) : 0;
+    if (n_blocks == 0) return {};
+    const int64_t prefix_len = (int64_t) n_blocks * kBlock;
+    if (t.ids.size() < (size_t) prefix_len ||
+        !basalt::core::conversation_ids_equal(t.ids.data(), (size_t) prefix_len, ids.data()) ||
+        imgs_below(imgs, prefix_len) != imgs_below(t.imgs, prefix_len))
+        return {};
+    return std::vector<uint64_t>(t.blocks.begin(), t.blocks.begin() + (std::ptrdiff_t) n_blocks);
+}
+
 /// disk.write of `src` with the batch slots' windows between its pieces, as between a prompt's chunks
 /// (prompt_decode_windows, after each kBesideWriteGap of writing), and while it waits for the writer thread as often
 /// as the store calls back: a write of gigabytes holds them back a piece at a time instead of for its whole length.
 /// The windows run the other sessions and leave this one's buffers alone; no idle conversation leaves VRAM in them
 /// (pool_idle), whose park would wait for this write.  `failed`: a window failed, which ends the write.
-bool SessionRuntime::write_beside(basalt::core::ConversationSource& src, std::string& e, bool& failed) {
+bool SessionRuntime::write_beside(basalt::core::ConversationSource& src, std::string& e, bool& failed,
+                                  basalt::core::ConversationStore::DiskBlocks* blocks_out) {
     failed = false;
     auto seg = Clock::now();
     int64_t windows = 0;
@@ -178,7 +258,7 @@ bool SessionRuntime::write_beside(basalt::core::ConversationSource& src, std::st
         for (auto& b : k.parts) stop(b);
     checks_read = true;   // `src` points at the checkpoints: a turn end a window saves waits with its trim
     const uint64_t bytes = src.bytes();
-    const bool ok = disk.write(src, e, tick);
+    const bool ok = disk.write(src, e, tick, blocks_out);
     checks_read = false;
     trim_check_pool();   // `src` is not read past this
     if (windows > 0)

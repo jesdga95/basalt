@@ -117,10 +117,13 @@ protected:
     void put_incoming_back();
     /// The incoming image's K/V while a disk read has left it in its files (see disk_kv_in_files).
     std::unique_ptr<basalt::core::ConversationKvRead> incoming_kv{};
+    /// Verified block keys returned by disk.load() for `incoming`.
+    basalt::core::ConversationStore::DiskBlocks incoming_disk_blocks{};
     /// The incoming image goes, with what holds its K/V.
     void drop_incoming() {
         incoming.reset();
         incoming_kv.reset();
+        incoming_disk_blocks = {};
     }
     int64_t in_tokens{};
     bool in_live{};

@@ -164,7 +164,7 @@ int64_t Request::find_picture_gone() const {
 
 Flow Request::load_disk(const basalt::core::ConversationStore::Match& m, uint64_t, bool in_files,
                         basalt::core::SavedConversation& out, std::string& error, bool& ok) {
-    ok = runtime_.disk.load(m, out, error, in_files ? &incoming_kv : nullptr);
+    ok = runtime_.disk.load(m, out, error, in_files ? &incoming_kv : nullptr, &incoming_disk_blocks);
     return Flow::proceed;
 }
 
@@ -447,6 +447,7 @@ Flow Request::restore() {
                                   : basalt::core::conversation_refusal(why).c_str());
         } else if (!loaded) {
             incoming_kv.reset();
+            incoming_disk_blocks = {};
             basalt::log::warn("basalt serve", "conversation cache: reading from disk failed (%s); the file is "
                               "dropped", de.c_str());
         } else {
@@ -543,6 +544,7 @@ Flow Request::restore() {
             if (!was_admitted) {
                 auto& dest = runtime_.slot_session(slot_b);
                 if (runtime_.conversations) runtime_.conversations->limit_reuse(0, &dest);
+                runtime_.limit_disk_prefix(slot_b, 0);
                 dest.kv_trim(0);
                 runtime_.park_keep = -1;
                 admit_reused_ = slot_tokens;
@@ -646,6 +648,7 @@ Flow Request::restore() {
             if (slot_source >= 0) {
                 if (runtime_.conversations)
                     runtime_.conversations->limit_reuse(0, &runtime_.slot_session(std::max(slot_b, 0)));
+                runtime_.limit_disk_prefix(std::max(slot_b, 0), 0);
                 runtime_.slot_session(std::max(slot_b, 0)).kv_trim(0);
                 runtime_.live.clear();
                 runtime_.live_imgs.clear();
@@ -737,6 +740,7 @@ Flow Request::restore() {
         }
     }
     if (resume == 0) {
+        runtime_.limit_disk_prefix(std::max(own_slot, 0), 0);
         if (!session_reset()) return Flow::error;
         runtime_.checks.clear();
     }
@@ -748,6 +752,7 @@ Flow Request::restore() {
     turn_anchor = !from_live || resume == 0 || (slot_source >= 0 && slot_ck != nullptr);
     read_from = resume;
     runtime_.conversations->limit_reuse(read_from, &runtime_.slot_session(std::max(slot_b, 0)));
+    runtime_.limit_disk_prefix(std::max(slot_b, 0), read_from);
     runtime_.pp_total = n;
     runtime_.pp_from = read_from;
     runtime_.pp_reached = read_from;

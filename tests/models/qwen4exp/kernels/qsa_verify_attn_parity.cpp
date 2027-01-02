@@ -222,6 +222,8 @@ int main(int argc, char** argv) {
                 k::qsa_dec_attn(q, pools[0], ids, steps, cap, s, scr, attn[1], R, cs, qfull, gat[1], xq[1], nullptr, fp4);
             }
         };
+        // Solo attention can inherit arbitrary logits from the preceding window.
+        if (!w.seg) ck(cudaMemsetAsync(scr, 0xff, sf * R * sizeof(float), cs), "poison attention scratch");
         window();
         ck(cudaStreamSynchronize(cs), "window");
         const size_t n = (size_t) R * NH * HD;

@@ -301,6 +301,7 @@ bool SessionRuntime::park_idle_slot(int b) {
     if (b == 0 && slot0_solo()) clear_solo_book();
 
     if (conversations) conversations->limit_reuse(0, &session());
+    limit_disk_prefix(idx, 0);
     const int64_t freed = session().trim_kv(0);
     char where[96];
     if (!has_conv) std::snprintf(where, sizeof where, "uncached");
