@@ -35,5 +35,5 @@
   "draft_len_struct": 6.9,
   "draft_len_prose": 1.7,
   "engine_args": "--gpu 0 --max-context 66661 --kv int8",
-  "notes": "Qwen3.8-FN-NVFP4-DQ8 pack (DQ8-quantized experts), RTX 5090 Laptop 24 GB, Linux, one card, engine 0.11.0. Long-context chat runs on this box average 115-135 t/s at 262k context."
+  "notes": "Qwen3.8-FN-NVFP4-DQ8 pack (DQ8-quantized experts), RTX 5090 Laptop 24 GB, Linux, one card, engine 0.11.0."
 }
