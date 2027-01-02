@@ -123,6 +123,15 @@ private:
     Impl* impl_ = nullptr;
 };
 
+#if defined(__linux__)
+namespace detail {
+/// Direct physical devices and their partitions qualify under either policy. Only Automatic also admits small
+/// bursts on md raid0/raid1/linear arrays whose members are all direct physical devices.
+bool is_direct_physical_block_in(unsigned major, unsigned minor, const char* sysfs_root,
+                                 ReadScheduling scheduling = ReadScheduling::Automatic);
+}  // namespace detail
+#endif
+
 /// Monotonic time in microseconds, for latency accounting.
 double now_us();
 
