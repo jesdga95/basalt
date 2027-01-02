@@ -138,11 +138,14 @@ void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n
 }
 
 // The 16-column MMA types: launch_mmvq's if-constexpr set (MMVQ_FMTS minus 46, MXFP8's own path).
+// Q5_0 (6), Q5_1 (7), Q6_0 (40) and Q2_0 (42) are deliberately excluded: no published GGUF of a
+// supported architecture uses them (HF search, Dec 2026), so the aligned entry has no pack to
+// validate against. They still run via the generic mmvq_multi_kernel fallback below.
 static constexpr bool kMmaType(int t) {
     switch (t) {
         case 16: case 17: case 18: case 19: case 20: case 21: case 22: case 23:  // IQ2_XXS, IQ2_XS, IQ3_XXS, IQ4_NL, Q3_K, IQ3_S, IQ2_S, IQ4_XS
-        case 29: case 42: case 10: case 11: case 12: case 13: case 14:             // IQ4_NL, Q4_1, Q5_1, Q4_K, Q5_K, Q6_K
-        case 7: case 6: case 8: case 39: case 40:                                 // Q5_0, Q4_0, Q8_0, Q6_0, Q8_K
+        case 29: case 10: case 11: case 12: case 13: case 14:                     // IQ4_NL, Q4_1, Q5_1, Q4_K, Q5_K, Q6_K
+        case 8: case 39:                                                          // Q8_0, MXFP4
             return true;
         default: return false;
     }
