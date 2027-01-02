@@ -238,12 +238,17 @@ int main(int argc, char** argv) {
             check(e.request("", 8, {1, 2, 3}, d) && d.hits == 27 && d.lookups == 30,
                   "BDONE gives the slot's expert counts", d.err);
             check(d.reused == 2 && d.read_n == 1, "a continuing slot keeps the prompt counts from DONE");
+            check(d.complete_window_log(2) && !d.complete_window_log(1) && !d.complete_window_log(3),
+                  "BDONE counts the admission window once and rejects partial or duplicated logs");
             check(e.request("", 8, {1, 2, 3}, d) && d.hits == 0 && d.lookups == 0,
                   "a short BDONE carries no expert counts", d.err);
             check(d.reused == 0 && d.read_n == 3, "a fresh prompt resets reuse");
             check(e.request("", 1, {1, 2, 3}, d) && d.hits == 4 && d.lookups == 5,
                   "CRLF admission end keeps DONE's expert counts", d.err);
             check(d.reused == 2 && d.read_n == 1, "a slot ending at admission keeps the prompt counts from DONE");
+            check(d.complete_window_log(1) && !d.complete_window_log(0) && !d.complete_window_log(2),
+                  "a slot ending at admission uses the window count from DONE");
+            check(basalt::program::Done{}.complete_window_log(2), "older engines allow nonempty draft logs");
         }
         e.stop();
         std::filesystem::remove(log);
