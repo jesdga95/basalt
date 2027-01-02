@@ -15,6 +15,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "models/hy4flash/stq_accum.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/prefill/moe_stq.hpp"
 #include "basalt/models/hy4flash/kernels.hpp"
@@ -220,13 +221,13 @@ struct StqPeerPrefill::Impl {
                 for (int64_t i = 0; i < cr; ++i) ident[(size_t) i] = (int32_t) i;
                 ok = cudaMemcpy(d_ident_, ident.data(), (size_t) cr * 4, cudaMemcpyHostToDevice) == cudaSuccess;
             }
-            if (ok && reduce_on_peer_) {
-                ok = dv(d_acc_, (size_t) d.max_tokens * (size_t) n * 4) &&
-                     dv(d_rw_, (size_t) d.max_tokens * (size_t) d.n_used * 4) &&
-                     dv(d_pair_, (size_t) d.max_rows * 4) &&
-                     pv(h_pair_[0], (size_t) d.max_rows * 4) &&
-                     pv(h_pair_[1], (size_t) d.max_rows * 4);
-            }
+        }
+        if (ok && reduce_on_peer_) {
+            ok = dv(d_acc_, (size_t) d.max_tokens * (size_t) n * 4) &&
+                 dv(d_rw_, (size_t) d.max_tokens * (size_t) d.n_used * 4) &&
+                 dv(d_pair_, (size_t) d.max_rows * 4) &&
+                 pv(h_pair_[0], (size_t) d.max_rows * 4) &&
+                 pv(h_pair_[1], (size_t) d.max_rows * 4);
         }
         if (ok && !has_p2p_) {
             ok = pv(h_x_bounce_, (size_t) d.max_tokens * (size_t) n * 4) &&

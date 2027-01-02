@@ -56,6 +56,8 @@ inline uint64_t footprint(const StqPeerPrefill::Dims& d, int64_t chunk_rows) {
     b += (uint64_t) d.max_rows * 4;                                                   // d_tok_
     b += 2 * (uint64_t) d.max_blob_bytes;                                             // d_blob_[2]
     b += 2 * (uint64_t) cr * (uint64_t) n * 4;                                        // d_out_[2]
+    if (d.reduce_on_peer)
+        b += (uint64_t) d.max_tokens * ((uint64_t) n + (uint64_t) d.n_used) * 4 + (uint64_t) d.max_rows * 4;
     if (d.pair1_only && (n % 128) == 0 && (ff % 128) == 0) {
         const int64_t cap = std::min<int64_t>(cr, 1024);
         b += (uint64_t) d.max_tokens * (uint64_t) n * 2;                              // d_x_f16_
@@ -71,8 +73,6 @@ inline uint64_t footprint(const StqPeerPrefill::Dims& d, int64_t chunk_rows) {
     b += (uint64_t) basalt::kernels::exl3_expert_scratch_bytes(kFusedRows, n, ff);    // d_fused_scr_
     b += kFusedPlanBytes;                                                             // d_fused_plan_
     b += kV8PlanBytes;                                                                // d_v8_plan_
-    if (d.reduce_on_peer)
-        b += (uint64_t) d.max_tokens * ((uint64_t) n + (uint64_t) d.n_used) * 4 + (uint64_t) d.max_rows * 4;
     return b;
 }
 

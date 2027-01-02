@@ -1,5 +1,6 @@
 // src/models/hy4flash/session_moe_stq.cpp - Session STQ/EXL3 prompt MoE: Phase 1 grouped v8, Phase 2 staged fused/dequant, and parallel StqPeerPrefill.
 #include "basalt/kernels/elementwise.hpp"
+#include "models/hy4flash/stq_accum.hpp"
 #include "models/hy4flash/session_internal.hpp"
 
 #include <algorithm>
@@ -336,7 +337,8 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
     static_assert(kStageExperts <= kV8Groups, "staged batches fit the grouped plan");
     const size_t vec_bytes = kernels::cpu::exl3_vec_bytes(L, F);
     const size_t v8_host_cap = (size_t) stq_v8_host_words(NE);
-    const int64_t v8_max_rows = std::min<int64_t>(stq_v8_max_rows_, kLaunchRows);
+    // The grouped scratch can hold more rows than the direct output and its identity map.
+    const int64_t v8_max_rows = std::min<int64_t>(stq_v8_max_rows_, direct ? kStqChunkRows : kLaunchRows);
     size_t plan_off = 0;
     auto stage_ok = [&](cudaError_t status) {
         if (status == cudaSuccess) return true;
@@ -450,8 +452,7 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
             pair1_args.src_ids = BT.tok;
             pair1_args.dm = direct ? stq_out_ : pair_rows_ + (size_t) batch_pos0 * (size_t) L;
             basalt::prefill::stq::run(b, pair1_args, st);
-            if (direct)
-                kernels::accum_weighted_rows(lat_out_, stq_out_, BT.tok, rw_, bt_pair, b_rows, L, st);
+            if (direct) accum_pair1_batch(b, pair1_args, lat_out_, rw_, bt_pair, st);
             b.n = 0;
             b_rows = 0;
             return true;
@@ -572,9 +573,7 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
                     pair1_args.src_ids = BT.tok + local_off;
                     pair1_args.dm = direct ? stq_out_ : pair_rows_ + (size_t) epos * (size_t) L;
                     basalt::prefill::stq::run(b, pair1_args, st);
-                    if (direct)
-                        kernels::accum_weighted_rows(lat_out_, stq_out_, BT.tok + local_off, rw_,
-                                                    bt_pair + local_off, brows, L, st);
+                    if (direct) accum_pair1_batch(b, pair1_args, lat_out_, rw_, bt_pair + local_off, st);
                     if (!stage_ok(cudaEventRecord(B.done, st))) return false;
                     i = b1;
                     continue;
@@ -619,8 +618,7 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
                     pair1_args.src_ids = chunk_tok;
                     pair1_args.dm = direct ? stq_out_ : pair_rows_ + (size_t) (epos + r0) * (size_t) L;
                     basalt::prefill::stq::run(b, pair1_args, st);
-                    if (direct)
-                        kernels::accum_weighted_rows(lat_out_, stq_out_, chunk_tok, rw_, chunk_pair, nc, L, st);
+                    if (direct) accum_pair1_batch(b, pair1_args, lat_out_, rw_, chunk_pair, st);
                 }
                 if (staged && !stage_ok(cudaEventRecord(staged->done, st))) return false;
                 continue;

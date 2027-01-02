@@ -4,14 +4,14 @@
 // so each is held to the error bound of a K-term FP32 sum, on plain rows and on rows that nearly cancel.
 #include "kernels_parity_common.hpp"
 
-#include "basalt/kernels/elementwise.hpp"
+#include "../stq_accum.hpp"
 #include "basalt/models/hy4flash/kernels.hpp"
 
 #include <numeric>
 #include <string>
 
 using namespace basalt::models::hy4flash;
-namespace bk = basalt::kernels;
+namespace stq = basalt::prefill::stq;
 
 namespace hy4flash_kernels_parity_detail {
 namespace {
@@ -69,19 +69,34 @@ SumCase make_case(std::mt19937& gen, bool sorted, bool cancel) {
 // The experts of `order` one after another, as the prompt's batches launch them. No token repeats inside one expert.
 void accumulate(const SumCase& c, const std::vector<int32_t>& order, const float* d_w, float* acc) {
     cudaMemset(acc, 0, (size_t) kTokens * kWidth * sizeof(float));
-    for (const int32_t e : order) {
+    // With 16 slots spread over eight batches, each token must recur in at least one batch.
+    constexpr size_t group = 8;
+    static_assert(kSlots > (kExperts + group - 1) / group);
+    for (size_t first = 0; first < order.size(); first += group) {
+        stq::Batch b;
         std::vector<int32_t> tok, pair;
         std::vector<float> rows;
-        for (int p = 0; p < kTokens * kSlots; ++p) {
-            if (c.expert[(size_t) p] != e) continue;
-            tok.push_back(p / kSlots);
-            pair.push_back(p);
-            rows.insert(rows.end(), c.rows.begin() + (ptrdiff_t) p * kWidth, c.rows.begin() + (ptrdiff_t) (p + 1) * kWidth);
+        for (size_t j = first; j < std::min(first + group, order.size()); ++j) {
+            const int32_t start = (int32_t) tok.size();
+            for (int p = 0; p < kTokens * kSlots; ++p) {
+                if (c.expert[(size_t) p] != order[j]) continue;
+                tok.push_back(p / kSlots);
+                pair.push_back(p);
+                const auto row = c.rows.begin() + (ptrdiff_t) p * kWidth;
+                rows.insert(rows.end(), row, row + kWidth);
+            }
+            if ((int32_t) tok.size() == start) continue;
+            b.row0[b.n] = start;
+            b.n_rows[b.n++] = (int32_t) tok.size() - start;
         }
         if (tok.empty()) continue;
         float* const d_rows = dev(rows);
         int32_t *const d_tok = dev(tok), *const d_pair = dev(pair);
-        bk::accum_weighted_rows(acc, d_rows, d_tok, d_w, d_pair, (int64_t) tok.size(), kWidth, nullptr);
+        stq::RunArgs args;
+        args.dm = d_rows;
+        args.src_ids = d_tok;
+        args.n_embd = kWidth;
+        accum_pair1_batch(b, args, acc, d_w, d_pair, nullptr);
         cudaDeviceSynchronize();
         cudaFree(d_rows); cudaFree(d_tok); cudaFree(d_pair);
     }
