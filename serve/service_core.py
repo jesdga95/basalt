@@ -5,6 +5,7 @@ import collections
 import threading
 import time
 
+from serve.api.mongrelkv import MongrelKvConfig, MongrelKvPageStore
 from serve.engine.mock import Engine
 from serve.frontend import ChatTemplate
 from serve.prompt import CTX_SLACK
@@ -344,6 +345,8 @@ class ServiceCore:
         self.stopping = threading.Event()               # set at shutdown: nothing starts the engine again
         self.embeddings = threading.local()           # this request's image embeddings file
         self.api_key = ""                              # when set, /v1/* requires it
+        self.mongrel_kv = MongrelKvConfig()            # disabled by default; fail-closed unless configured
+        self.mongrel_kv_pages = MongrelKvPageStore()   # tenant-isolated resident pages for /v1/mongrelkv/pages
         self.image_sources = ImageSources()             # --image-url-host and --image-dir; remote, as is any default
         self.image_ids = ImageIds()
         self.images_lock = threading.Lock()

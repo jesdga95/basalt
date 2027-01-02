@@ -268,21 +268,22 @@ void ConversationCache::limit_reuse(int64_t first_dirty, const void* owner) {
 }
 
 void ConversationCache::lend(SavedConversation& image, const void* owner) {
-    if (image.kv.empty() || !image.stage_images.empty()) return;
+    if (image.kv.empty() || !image.stage_images.empty() || image.swa_sparse) return;
     if (image.loan == 0) image.loan = ++last_loan_;
     loans_[owner] = {image.loan, (int64_t) image.live.ids.size()};
 }
 
 bool ConversationCache::reclaim_loan(const void* owner, const std::vector<int32_t>& ids,
                                      const std::vector<ConversationImageKey>& images,
-                                     const std::vector<ConversationCheckpoint>& checkpoints, uint64_t adapter) {
+                                     const std::vector<ConversationCheckpoint>& checkpoints, uint64_t adapter,
+                                     const std::string& cache_salt) {
     const auto found = loans_.find(owner);
     if (found == loans_.end()) return false;
     const Loan loan = found->second;
     loans_.erase(found);
     const auto at = std::find_if(entries_.begin(), entries_.end(), [&](const auto& e) { return e.loan == loan.image; });
     // Admission can still refuse the outgoing park. Take only an image drop_superseded would discard anyway.
-    if (at == entries_.end() || !supersedes(*at, ids, images, checkpoints, adapter)) return false;
+    if (at == entries_.end() || !supersedes(*at, ids, images, checkpoints, adapter, cache_salt)) return false;
     SavedConversation image = take((size_t) (at - entries_.begin()));
     auto kv = std::move(image.kv);
     image.kv.clear();
@@ -332,22 +333,24 @@ bool ConversationCache::can_fit(size_t incoming, size_t held) const {
 }
 
 std::optional<size_t> ConversationCache::covers_park(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
-                                                    const std::vector<ConversationCheckpoint>& checkpoints, uint64_t adapter) const {
+                                                    const std::vector<ConversationCheckpoint>& checkpoints, uint64_t adapter,
+                                                    const std::string& cache_salt) const {
     if (ids.empty()) return std::nullopt;
     for (size_t i = entries_.size(); i-- > 0;) {
         const auto& e = entries_[i];
-        if (!e.from_slot && covers(e, ids, images, checkpoints, adapter)) return i;
+        if (!e.from_slot && covers(e, ids, images, checkpoints, adapter, cache_salt)) return i;
     }
     return std::nullopt;
 }
 
 size_t ConversationCache::refresh_park(size_t index, const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
-                                       const std::vector<ConversationCheckpoint>& checkpoints, uint64_t adapter) {
+                                       const std::vector<ConversationCheckpoint>& checkpoints, uint64_t adapter,
+                                       const std::string& cache_salt) {
     const auto at = entries_.begin() + (std::ptrdiff_t) index;
     std::rotate(at, at + 1, entries_.end());
     auto& newest = entries_.back();
     newest.parked_at = newest.last_hit = conversation_monotonic_ns();
-    return drop_superseded(ids, images, checkpoints, adapter, /*recycle_limit=*/0, /*keep_newest=*/true);
+    return drop_superseded(ids, images, checkpoints, adapter, /*recycle_limit=*/0, /*keep_newest=*/true, cache_salt);
 }
 
 bool ConversationCache::shares_start_only(const Match& m) const {
@@ -369,8 +372,9 @@ SavedConversation ConversationCache::take(size_t index) {
 }
 
 bool ConversationCache::put_back(SavedConversation&& image, size_t keep, size_t recycle_limit) {
+    if (image.swa_sparse) return false;
     for (const auto& newer : entries_)
-        if (covers(newer, image.live.ids, image.live.imgs, image.checkpoints, image.adapter)) { ++superseded_; return true; }
+        if (covers(newer, image.live.ids, image.live.imgs, image.checkpoints, image.adapter, image.cache_salt)) { ++superseded_; return true; }
     if (!image.from_slot) return insert_budgeted(std::move(image), 0);
     const size_t n = image.bytes();
     const bool ok = keep != 0 && can_fit_slot(n);
@@ -430,27 +434,29 @@ size_t ConversationCache::kept_bytes() const {
 }
 
 ConversationCache::LockFigures ConversationCache::put_slot(SavedConversation&& image, size_t keep, size_t recycle_limit) {
+    if (image.swa_sparse) return {};
     const size_t limit = keep == 0 ? 0 : (enabled() ? std::max(keep, slots_) : keep);
     if (limit != 0 && !can_fit_slot(image.bytes())) {
         image.from_slot = true;
-        if (spill_) spilled_.push_back(std::move(image));
+        if (spill_ && image.cache_salt.empty()) spilled_.push_back(std::move(image));
         return {};
     }
-    drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.adapter, recycle_limit);
+    drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.adapter, recycle_limit, false, image.cache_salt);
     return insert_slot(std::move(image), keep, recycle_limit);
 }
 
 ConversationCache::LockFigures ConversationCache::insert_slot(SavedConversation&& image, size_t keep, size_t recycle_limit) {
+    if (image.swa_sparse) return {};
     const size_t limit = keep == 0 ? 0 : (enabled() ? std::max(keep, slots_) : keep);
     const size_t n = image.bytes();
     image.from_slot = true;
     if (limit != 0 && !can_fit_slot(n)) {
-        if (spill_) spilled_.push_back(std::move(image));
+        if (spill_ && image.cache_salt.empty()) spilled_.push_back(std::move(image));
         return {};
     }
     if (limit == 0) {   // the slot tier is not kept: the idle slots' own conversations leave, the incoming one with them
         while (slot_count_ > 0 && evict_oldest(true, ConversationDrop::Count, recycle_limit)) {}
-        if (spill_) spilled_.push_back(std::move(image));
+        if (spill_ && image.cache_salt.empty()) spilled_.push_back(std::move(image));
         return {};
     }
     // Count limit evicts idle slots; global budget drops retained K/V first, then budgeted before slots.
@@ -472,10 +478,10 @@ ConversationCache::LockFigures ConversationCache::insert_slot(SavedConversation&
 
 size_t ConversationCache::drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
                                           const std::vector<ConversationCheckpoint>& checkpoints, uint64_t adapter,
-                                          size_t recycle_limit, bool keep_newest) {
+                                          size_t recycle_limit, bool keep_newest, const std::string& cache_salt) {
     size_t dropped = 0;
     for (size_t i = 0; i + size_t(keep_newest) < entries_.size();) {
-        if (supersedes(entries_[i], ids, images, checkpoints, adapter)) {
+        if (supersedes(entries_[i], ids, images, checkpoints, adapter, cache_salt)) {
             SavedConversation gone = std::move(entries_[i]);
             entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
             forget(gone);
@@ -492,8 +498,14 @@ size_t ConversationCache::drop_superseded(const std::vector<int32_t>& ids, const
 size_t ConversationCache::clear() {
     const size_t freed = bytes();
     for (const auto& e : entries_) lock_image(e, false);   // a spilled one lives on in spilled_, unlocked
-    if (spill_) for (auto& e : entries_) spilled_.push_back(std::move(e));
-    else freed_ += bytes_;
+    if (spill_) {
+        for (auto& e : entries_) {
+            if (e.cache_salt.empty() && !e.swa_sparse) spilled_.push_back(std::move(e));
+            else freed_ += e.bytes();
+        }
+    } else {
+        freed_ += bytes_;
+    }
     entries_.clear();
     freed_ += segment_pool_.bytes();
     segment_pool_.clear(false);
@@ -506,13 +518,15 @@ size_t ConversationCache::clear() {
 }
 
 bool ConversationCache::put(SavedConversation&& image, size_t held) {
+    if (image.swa_sparse) return false;
     const size_t n = image.bytes();
     if (!enabled() || held > budget_ || n > budget_ - held) return false;   // make_room's refusal, first
-    drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.adapter);
+    drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.adapter, 0, false, image.cache_salt);
     return insert_budgeted(std::move(image), held);
 }
 
 bool ConversationCache::insert_budgeted(SavedConversation&& image, size_t held) {
+    if (image.swa_sparse) return false;
     const size_t n = image.bytes();
     if (!make_room(n, held)) return false;
     image.from_slot = false;
@@ -525,8 +539,9 @@ bool ConversationCache::insert_budgeted(SavedConversation&& image, size_t held) 
 
 bool ConversationCache::covers(const SavedConversation& image, const std::vector<int32_t>& ids,
                                const std::vector<ConversationImageKey>& images,
-                               const std::vector<ConversationCheckpoint>& checkpoints, uint64_t adapter) {
-    if (image.adapter != adapter || image.live.ids.size() < ids.size()) return false;
+                               const std::vector<ConversationCheckpoint>& checkpoints, uint64_t adapter,
+                               const std::string& cache_salt) {
+    if (image.adapter != adapter || image.cache_salt != cache_salt || image.swa_sparse || image.live.ids.size() < ids.size()) return false;
     const auto live_key = [&](const ConversationCheckpoint& c) { return c.ids == ids && c.imgs == images; };
     if (!live_key(image.live) && !std::any_of(image.checkpoints.begin(), image.checkpoints.end(), live_key)) return false;
     return std::all_of(checkpoints.begin(), checkpoints.end(), [&](const ConversationCheckpoint& wanted) {
@@ -538,8 +553,9 @@ bool ConversationCache::covers(const SavedConversation& image, const std::vector
 
 bool ConversationCache::supersedes(const SavedConversation& older, const std::vector<int32_t>& ids,
                                    const std::vector<ConversationImageKey>& images,
-                                   const std::vector<ConversationCheckpoint>& checkpoints, uint64_t adapter) {
-    if (older.adapter != adapter) return false;
+                                   const std::vector<ConversationCheckpoint>& checkpoints, uint64_t adapter,
+                                   const std::string& cache_salt) {
+    if (older.adapter != adapter || older.cache_salt != cache_salt || older.swa_sparse) return false;
     const ConversationCheckpoint* deepest = nullptr;
     for (const auto& c : older.checkpoints)
         if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
@@ -619,7 +635,7 @@ bool ConversationCache::evict_oldest(bool from_slot, ConversationDrop cause, siz
     SavedConversation gone = std::move(entries_[pick]);
     entries_.erase(entries_.begin() + (std::ptrdiff_t) pick);
     forget(gone);
-    if (spill_) spilled_.push_back(std::move(gone));
+    if (spill_ && gone.cache_salt.empty() && !gone.swa_sparse) spilled_.push_back(std::move(gone));
     else { drop_note_(gone, cause); drop_image(gone, recycle_limit); ++dropped_; }   // nowhere below: the park is lost, not moved
     ++evictions_;
     return true;

@@ -207,17 +207,19 @@ __global__ void __launch_bounds__(128) attn_merge_kernel(Attn a, int rows, int m
     const int hd = sh.hd;
     const int r = blockIdx.x / sh.n_head, head = blockIdx.x % sh.n_head;
     if (r >= rows) return;
-    const Split sp = split_of(a.pos[r], sh.window, max_chunks);
+    const SegKv& c = seg_kv(a.kv, r);
+    const Split sp = split_of(a.pos[r], sh.window, max_chunks, c.swa_skip_lo, c.swa_skip_hi);
     const float* part = a.scratch + ((size_t) r * sh.n_head + head) * kMaxChunks * (hd + 2);
     if (threadIdx.x == 0) {
         float M = -INFINITY;
         for (int c = 0; c < sp.chunks; ++c) M = fmaxf(M, part[(size_t) c * (hd + 2)]);
         float L = 0.f;
         for (int c = 0; c < sp.chunks; ++c) {
-            wt[c] = expf(part[(size_t) c * (hd + 2)] - M);
+            const float mc = part[(size_t) c * (hd + 2)];
+            wt[c] = (mc == -INFINITY || M == -INFINITY) ? 0.f : expf(mc - M);
             L += part[(size_t) c * (hd + 2) + 1] * wt[c];
         }
-        inv_l = 1.0f / L;
+        inv_l = L > 0.f ? (1.0f / L) : 0.f;
     }
     __syncthreads();
     for (int d = threadIdx.x; d < hd; d += blockDim.x) {

@@ -805,6 +805,8 @@ private:
     bool slot_cells_source(int b, std::vector<basalt::core::ConversationKvSource>& kv, int64_t positions, std::string& e);
     basalt::model::Result slot_restore_cells_read(int b, const std::vector<basalt::core::ConversationKv>& shapes,
                                                   basalt::core::ConversationKvRead& kv, int64_t positions);
+    basalt::model::Result slot_inject_mongrel_kv(int b, const basalt::core::StagedMongrelKv& staged,
+                                                 basalt::model::ModelSession::MongrelKvInjectResult& out);
     void slot_set_history(int b, const int32_t* tokens, int64_t n);
     /// `self`: the slot's session (a short part is read through its windows: solo when the slot runs alone, else a one-segment batch window); null: the prompt path only
     int64_t slot_read(int b, const basalt::model::PrefillRequest& r, std::string& e, Session* self = nullptr);

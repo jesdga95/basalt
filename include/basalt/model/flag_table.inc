@@ -1,9 +1,9 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
 // table preamble 3557 sha256 ae4442590b8ed6369c176ddb799da725c1dfa5fc0ecec55536da84e8ec6db305
 //
-// table engine 73293 sha256 f3278639009625f37469398c4df0d36b9ee10a1b09b307a3dd7681bfae62e92b
+// table engine 74068 sha256 e97b3bb1901ec970fdf89d165a1301b0831926d8a4bc4778548ca3ea2ae1844f
 //
-// table server 34014 sha256 5f1ef1f14ef091a406cf79e91ed2d8974cd94646845de98856ae61e6e081d7b6
+// table server 35666 sha256 046f56168d6cc4d198c00d292a4394970a5446db6dc236936aadc4a799f94da6
 //
 // table bench 12254 sha256 eb2341445906e4b0b83ae3e05553a0e977c67e42ec49c2c171036c78382c55bc
 //
@@ -66,6 +66,7 @@ BASALT_FLAG(dump_final_r, "--dump-final-r", String, false, false, 0x1, 0x0, 0, "
 BASALT_FLAG(dump_mixed, "--dump-mixed", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(dump_residual, "--dump-residual", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(dump_routing, "--dump-routing", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(enable_mongrel_kv_dir, "--enable-mongrel-kv-dir", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(eos_ids, "--eos-ids", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(exp, "--exp", Custom, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(expert_cache, "--expert-cache", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
@@ -98,6 +99,9 @@ BASALT_FLAG(max_new, "--max-new", I64, true, false, 0x0, 0x0, 0, "", "", "basalt
 BASALT_FLAG(max_running, "--max-running", Int, true, false, 0x140, 0x7ff, 0, "", "", "basalt")
 BASALT_FLAG(mmap_experts, "--mmap-experts", Switch, false, false, 0x201, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(model, "--model", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(mongrel_kv_allow_inline, "--mongrel-kv-allow-inline", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(mongrel_kv_base_fingerprint, "--mongrel-kv-base-fingerprint", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(mongrel_kv_hmac_key_file, "--mongrel-kv-hmac-key-file", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(more_samplers, "--more-samplers", Choice, true, false, 0x0, 0x0, 0, "on|off", "--more-samplers: on or off", "basalt")
 BASALT_FLAG(mtp_max_t, "--mtp-max-t", Int, false, false, 0x1, 0x7ff, 0, "", "", "basalt")
 BASALT_FLAG(mtp_window, "--mtp-window", I64, false, false, 0x1, 0x0, 0, "", "", "basalt")

@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "basalt/adapter/adapter.hpp"
+#include "basalt/core/mongrelkv.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/model/flag_defaults.hpp"
 #include "basalt/model/multi_gpu.hpp"
@@ -248,6 +249,8 @@ struct CommonOptions {
     };
     /// Filled by the model's finish_flags; the start warns about each and --serve reports them (INFO lossy=).
     std::vector<LossyFlag> lossy;
+    /// MongrelKV fail-closed server/engine policy (disabled by default unless --enable-mongrel-kv-dir or --mongrel-kv-allow-inline is set).
+    basalt::core::MongrelKvConfig mongrel_kv{};
 };
 
 }  // namespace basalt::program

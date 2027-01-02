@@ -13,6 +13,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "gemma4: the window runs past the context"};
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
+    if (r.pos == 0) set_swa_skip(0, 0);
     std::string err;
     cells_valid_ = r.pos;
     stale_ = true;
@@ -69,8 +70,14 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     if (TierExperts* ex = m_.experts(); ex && !ex->begin_window(v.stream, err)) return false;
     key.push_back((uint64_t) stage(v.w.tokens.data(), v.w.rows, 0, v.w.positions.data()));
     batch_cells_.clear();
-    for (int i = 0; i < v.n; ++i)
-        batch_cells_.emplace_back(static_cast<Session*>(v.ss[i]), v.reqs[i].pos + v.reqs[i].n_tokens);
+    std::vector<basalt::core::SwaSkipKeySlot> swa_spans((size_t) v.n);
+    for (int i = 0; i < v.n; ++i) {
+        Session& s = *static_cast<Session*>(v.ss[i]);
+        if (v.reqs[i].pos == 0) s.set_swa_skip(0, 0);
+        swa_spans[(size_t) i] = {s.swa_skip_lo_, s.swa_skip_hi_, s.swa_skip_mask_hash_};
+        batch_cells_.emplace_back(&s, v.reqs[i].pos + v.reqs[i].n_tokens);
+    }
+    basalt::core::mongrelkv_append_batch_swa_skip_key(swa_spans.data(), v.n, key);
     for (int i = 0; i < v.n; ++i) {
         Session& s = *static_cast<Session*>(v.ss[i]);
         s.cells_valid_ = v.reqs[i].pos;
@@ -216,6 +223,7 @@ model::Result Session::set_history(const int32_t* tokens, int64_t n) {
 model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     ds_.pending = 0;
     if (!m_.drafter()) return {model::Status::NotImplemented, "gemma4: the pack has no drafter"};
+    if (swa_skip_hi_ > swa_skip_lo_) return {};   // disable neural drafting under sparse SWA (avoids stale SWA / graph aliasing)
     n = std::min(n, kRows - 1);
     if (n < 1 || pos < 1 || pos - 1 < win_pos_ || pos - 1 >= win_pos_ + win_rows_) return {};   // no state for the row before
     ds_.io_h[0] = (int32_t) pos;

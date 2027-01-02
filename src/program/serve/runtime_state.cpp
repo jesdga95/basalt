@@ -110,11 +110,15 @@ void Runtime::clear_solo_book() {
         solo_out->live.clear();
         solo_out->live_imgs.clear();
         solo_out->live_ok = false;
+        solo_out->cache_salt.clear();
+        solo_out->swa_sparse = false;
         solo_out->checks.clear();
     } else {
         live.clear();
         live_imgs.clear();
         live_ok = false;
+        cache_salt.clear();
+        swa_sparse = false;
         checks.clear();
     }
 }

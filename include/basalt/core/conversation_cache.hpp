@@ -23,6 +23,7 @@
 #include <mutex>
 #include <new>
 #include <optional>
+#include <string>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -120,6 +121,10 @@ struct SavedConversation {
     std::vector<ConversationCheckpoint> checkpoints;
     std::vector<ConversationKv> kv; // main layers followed by the draft layer
     uint64_t adapter = 0;   ///< what the state was read with (basalt::adapter::Adapter::id)
+    /// Prefix-cache isolation domain (empty for unsalted standard requests; "mongrelkv:<hex>" or "standard:..." when salted).
+    std::string cache_salt;
+    /// True when the conversation carries an empty-SWA sparse MongrelKV injection (must never enter shared prefix caches).
+    bool swa_sparse = false;
     /// an idle batch slot's conversation moved out of VRAM (ConversationCache::put_slot): counted against the global
     /// budget like every other park, but kept past the budgeted-park count limit while the budget has room
     bool from_slot = false;
@@ -245,7 +250,8 @@ public:
     /// capture instead of dropping it, so only the new cells are copied. False: nothing lent to `owner` is parked, or the
     /// image may still serve another conversation.
     bool reclaim_loan(const void* owner, const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
-                      const std::vector<ConversationCheckpoint>& checkpoints, uint64_t adapter);
+                      const std::vector<ConversationCheckpoint>& checkpoints, uint64_t adapter,
+                      const std::string& cache_salt = {});
     ConversationKvReuse take_reuse(const void* owner = nullptr);
     const ConversationKvReuse* peek_reuse(const void* owner) const;
     size_t retained_bytes() const { return retained_bytes_; }
@@ -255,13 +261,14 @@ public:
     bool can_fit(size_t incoming, size_t held = 0) const;
 
     template<class Token>
-    Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, uint64_t adapter) const {
+    Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, uint64_t adapter,
+               const std::string& cache_salt = {}) const {
         Match best;
         // Ties prefer the most recently parked branch. The caller prefers its
         // already-active state when that offers the same prefix length.
         for (size_t i = entries_.size(); i-- > 0;) {
             const auto& e = entries_[i];
-            if (e.adapter != adapter) continue;
+            if (e.adapter != adapter || e.cache_salt != cache_salt || e.swa_sparse) continue;
             auto consider = [&](const ConversationCheckpoint& c, bool live) {
                 const int64_t n = conversation_prefix(c, prompt, images);
                 if (n > best.tokens) best = {i, n, live};
@@ -275,27 +282,29 @@ public:
     /// Index of a budgeted park that can restore the outgoing conversation and its checkpoints.
     /// A longer image needs a checkpoint at the exact live boundary; matching a slice of its tokens is not enough.
     std::optional<size_t> covers_park(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
-                                     const std::vector<ConversationCheckpoint>& checkpoints, uint64_t adapter) const;
+                                     const std::vector<ConversationCheckpoint>& checkpoints, uint64_t adapter,
+                                     const std::string& cache_salt = {}) const;
 
     /// Re-park the image found by covers_park without copying its payload or losing its hits.
     size_t refresh_park(size_t index, const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
-                        const std::vector<ConversationCheckpoint>& checkpoints, uint64_t adapter);
+                        const std::vector<ConversationCheckpoint>& checkpoints, uint64_t adapter,
+                        const std::string& cache_salt = {});
 
     /// Each parked conversation read with `adapter`: its live tokens, the model's own pieces, and its pictures.
     /// A prompt that spells a reply in other pieces is respelled against these before `best` matches it by
     /// ids (Request::respell_prompt); the references hold until the cache next changes.
     template <class F>
-    void each_live(uint64_t adapter, F&& f) const {
+    void each_live(uint64_t adapter, F&& f, const std::string& cache_salt = {}) const {
         for (const auto& e : entries_)
-            if (e.adapter == adapter && !e.live.ids.empty()) f(e.live.ids, e.live.imgs);
+            if (e.adapter == adapter && e.cache_salt == cache_salt && !e.swa_sparse && !e.live.ids.empty()) f(e.live.ids, e.live.imgs);
     }
 
     /// Each checkpoint of the conversations each_live gives, for a prompt that leaves one before its live end; the
     /// references hold as long.  A merged chain is not ordered by depth, so all of them are given.
     template <class F>
-    void each_checkpoint(uint64_t adapter, F&& f) const {
+    void each_checkpoint(uint64_t adapter, F&& f, const std::string& cache_salt = {}) const {
         for (const auto& e : entries_)
-            if (e.adapter == adapter)
+            if (e.adapter == adapter && e.cache_salt == cache_salt && !e.swa_sparse)
                 for (auto c = e.checkpoints.rbegin(); c != e.checkpoints.rend(); ++c)
                     if (!c->ids.empty()) f(c->ids, c->imgs);
     }
@@ -378,7 +387,7 @@ public:
     // entries without checkpoints or sharing only a shallower root are kept. keep_newest preserves the re-parked entry.
     size_t drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
                            const std::vector<ConversationCheckpoint>& checkpoints, uint64_t adapter,
-                           size_t recycle_limit = 0, bool keep_newest = false);
+                           size_t recycle_limit = 0, bool keep_newest = false, const std::string& cache_salt = {});
     size_t superseded() const { return superseded_; }
 
     // Drop every parked conversation and the retained K/V buffers, to give their RAM back; returns their bytes.  With
@@ -391,10 +400,12 @@ private:
     bool insert_budgeted(SavedConversation&& image, size_t held);
     static bool covers(const SavedConversation& image, const std::vector<int32_t>& ids,
                        const std::vector<ConversationImageKey>& images,
-                       const std::vector<ConversationCheckpoint>& checkpoints, uint64_t adapter);
+                       const std::vector<ConversationCheckpoint>& checkpoints, uint64_t adapter,
+                       const std::string& cache_salt = {});
     static bool supersedes(const SavedConversation& older, const std::vector<int32_t>& ids,
                            const std::vector<ConversationImageKey>& images,
-                           const std::vector<ConversationCheckpoint>& checkpoints, uint64_t adapter);
+                           const std::vector<ConversationCheckpoint>& checkpoints, uint64_t adapter,
+                           const std::string& cache_salt = {});
     /// All budgeted and idle-slot parks, plus retained K/V admitted into the remaining space.
     size_t accounted_bytes() const { return bytes_ + retained_bytes_; }
     std::shared_ptr<std::atomic<size_t>> prefault_reserved_;

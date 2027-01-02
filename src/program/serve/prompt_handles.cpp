@@ -24,10 +24,12 @@ std::vector<Runtime::SlotMeet> Runtime::slot_meets(const std::vector<int32_t>& p
         if (h == nullptr) continue;
         out[b].held = (int64_t) h->size();
         const bool solo0 = b == 0 && slot0_solo() && live_ok && !live.empty();
-        // A slot holding another adapter's KV cannot be restored for this request: keep `held` real (so pick_slot
-        // avoids evicting it when another slot is free) but report match 0.
+        // A slot holding another adapter's KV, a salted prefix, or an empty-SWA sparse MongrelKV injection
+        // cannot be matched by unsalted PMATCH/LEFT: keep `held` real but report match 0.
         const uint64_t slot_ad = solo0 ? solo_adapter() : bs[b].adapter;
-        if (slot_ad != want_adapter) continue;
+        const std::string& slot_salt = solo0 ? solo_cache_salt() : bs[b].cache_salt;
+        const bool slot_sparse = solo0 ? solo_swa_sparse() : bs[b].swa_sparse;
+        if (slot_ad != want_adapter || !slot_salt.empty() || slot_sparse) continue;
         const int64_t shared = shared_start(prompt.data(), n, h->data(), (int64_t) h->size());
         int64_t match = slot_cover(prompt.data(), n, h->data(), (int64_t) h->size(), shared,
                                    !media && text_tokenizer_note.empty(), bytes);

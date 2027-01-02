@@ -13,6 +13,7 @@
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/elastic_kv.hpp"
+#include "basalt/core/mongrelkv.hpp"
 #include "basalt/core/expert_map.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/graph.hpp"
@@ -177,6 +178,8 @@ public:
     size_t cells_bytes(int64_t positions) const override;
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
+    model::Result inject_mongrel_kv(const core::StagedMongrelKv& staged, MongrelKvInjectResult& out) override;
+    void clear_mongrel_kv_state() override;
     bool copies_cells() const override { return true; }
     bool can_copy_cells_from(const model::ModelSession& from, int64_t positions) const override;
     model::Result copy_cells_from(model::ModelSession& from, int64_t positions) override;
@@ -255,6 +258,10 @@ private:
     int history_len_ = 0;
     bk::SamplerParams sampling_;
     int head_rows_ = 0;
+    void set_swa_skip(int32_t lo, int32_t hi, const std::vector<bool>* uncovered_swa = nullptr);
+    int32_t swa_skip_lo_ = 0;
+    int32_t swa_skip_hi_ = 0;
+    uint64_t swa_skip_mask_hash_ = 0;
     int64_t lookups_ = 0;
 };
 

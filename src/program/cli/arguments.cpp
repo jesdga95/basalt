@@ -214,6 +214,22 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     }
     case Flag::trace_dir: basalt::core::diagnostic_names().trace_dir = text; break;
     case Flag::stop_eos: o.stop_eos = true; break;
+    case Flag::enable_mongrel_kv_dir:
+        if (text.empty()) {
+            basalt::log::error("basalt", "--enable-mongrel-kv-dir requires a non-empty directory path");
+            return 2;
+        }
+        o.mongrel_kv.allowed_dirs.push_back(text);
+        break;
+    case Flag::mongrel_kv_hmac_key_file:
+        o.mongrel_kv.hmac_key_file = text;
+        break;
+    case Flag::mongrel_kv_base_fingerprint:
+        o.mongrel_kv.base_fingerprint_file = text;
+        break;
+    case Flag::mongrel_kv_allow_inline:
+        o.mongrel_kv.allow_inline = true;
+        break;
     case Flag::serve: o.serve = true; break;
     case Flag::reproducible: o.reproducible = true; break;
     case Flag::vision: o.vision = true; o.vision_in_engine = true; break;

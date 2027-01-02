@@ -1,10 +1,182 @@
 #include "serving_session_fixture.hpp"
+#include "basalt/core/mongrelkv.hpp"
 
 #include <algorithm>
 
 using namespace serving_session_test;
 
+namespace {
+
+std::string b64_encode_bytes(const std::vector<uint8_t>& in) {
+    static constexpr char kTab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((in.size() + 2) / 3) * 4);
+    for (size_t i = 0; i < in.size(); i += 3) {
+        uint32_t v = ((uint32_t) in[i]) << 16;
+        if (i + 1 < in.size()) v |= ((uint32_t) in[i + 1]) << 8;
+        if (i + 2 < in.size()) v |= (uint32_t) in[i + 2];
+        out.push_back(kTab[(v >> 18) & 0x3F]);
+        out.push_back(kTab[(v >> 12) & 0x3F]);
+        out.push_back(i + 1 < in.size() ? kTab[(v >> 6) & 0x3F] : '=');
+        out.push_back(i + 2 < in.size() ? kTab[v & 0x3F] : '=');
+    }
+    return out;
+}
+
+std::string tiny_mkkv_b64(uint32_t n_tokens) {
+    basalt::core::StagedMkkvPage mp;
+    mp.scope = MK_SCOPE_FA_5_11_17_23;
+    mp.n_tokens = n_tokens;
+    mp.n_kv_heads = 1;
+    for (uint16_t lid : {uint16_t{5}, uint16_t{11}, uint16_t{17}, uint16_t{23}}) {
+        basalt::core::StagedMkkvLayer l;
+        l.layer_id = lid;
+        l.head_dim = 32;
+        l.is_global = true;
+        l.quant = MK_MKKV_QUANT_BF16;
+        l.k_f32.assign((size_t) n_tokens * 32u, 0.25f);
+        l.v_f32.assign((size_t) n_tokens * 32u, -0.25f);
+        mp.layers.push_back(std::move(l));
+    }
+    std::vector<uint8_t> raw;
+    std::string err;
+    check(basalt::core::mongrelkv_encode_mkkv_page(mp, true, MK_MKKV_QUANT_BF16, false, raw, err),
+          "encode tiny MKKV page for serving_session_test");
+    return b64_encode_bytes(raw);
+}
+
+void serving_session_mongrelkv_isolation() {
+    // 1. Bug 5a: drop_superseded must isolate by cache_salt (salted park must not drop unsalted/other-salt entries).
+    {
+        Fixture fixture(false);
+        const std::vector<int32_t> prefix(128, 7);
+        auto unsalted = fixture.image(prefix);
+        unsalted.cache_salt = "";
+        auto tenant_b = fixture.image(prefix);
+        tenant_b.cache_salt = "tenant-b";
+        auto tenant_a = fixture.image(prefix);
+        tenant_a.cache_salt = "tenant-a";
+        const ConvCheckpoint prefix_ck = tenant_a.checkpoints.front();
+        check(fixture.runtime->conversations->put(std::move(unsalted)), "put unsalted entry");
+        check(fixture.runtime->conversations->put(std::move(tenant_b)), "put tenant-b entry");
+        check(fixture.runtime->conversations->put(std::move(tenant_a)), "put tenant-a entry");
+        std::vector<int32_t> longer = prefix;
+        longer.push_back(9);
+        const std::vector<ImgKey> no_imgs;
+        const std::vector<ConvCheckpoint> cks{prefix_ck};
+        check(fixture.runtime->conversations->drop_superseded(longer, no_imgs, cks, 0, 0, false, "tenant-a") == 1,
+              "drop_superseded drops superseded tenant-a entry");
+        check(fixture.runtime->conversations->best(longer, no_imgs, 0, "").tokens == 128,
+              "salted drop_superseded MUST NOT evict unsalted conversation");
+        check(fixture.runtime->conversations->best(longer, no_imgs, 0, "tenant-b").tokens == 128,
+              "salted drop_superseded MUST NOT evict other-salt conversation");
+        check(fixture.runtime->conversations->best(longer, no_imgs, 0, "tenant-a").tokens == 0,
+              "salted drop_superseded removes matching-salt superseded entry");
+    }
+
+    // 2. Bug 5b: Cross-slot salted copy must inherit source cache_salt/adapter so copied checkpoints are NOT wiped.
+    {
+        Fixture fixture(true);
+        std::vector<int32_t> p_a(8193, 17);
+        std::vector<int32_t> p_b(8193, 23);
+        const auto h_a = fixture.hold(p_a);
+        const auto h_b = fixture.hold(p_b);
+        check(fixture.admit(0, h_a, false, 4, "", "cache_salt=tenant-a") == 0, "slot 0 cold read for tenant-a");
+        check(fixture.admit(1, h_b, false, 4, "", "cache_salt=tenant-b") == 0, "slot 1 cold read for tenant-b");
+        fixture.finish();
+        check(!fixture.runtime->bs[0].checks.empty(), "slot 0 retains tenant-a checkpoint");
+        // Now slot 1 (previously holding tenant-b) runs a tenant-a prompt matching slot 0's checkpoint!
+        std::vector<int32_t> p_a2(p_a.begin(), p_a.begin() + 8192);
+        p_a2.push_back(42);
+        const auto h_a2 = fixture.hold(p_a2);
+        const int reads_before = fixture.counts.full_reads;
+        const int64_t reused = fixture.admit(1, h_a2, false, 4, "", "cache_salt=tenant-a");
+        fixture.finish();
+        check(reused == 8192, "cross-slot salted copy preserves copied checkpoints and resumes at checkpoint extent");
+        check(fixture.counts.full_reads == reads_before, "cross-slot salted reuse avoids redundant full prompt read");
+    }
+
+    // 3. Bug 5c: pool_park / park_idle_slot clears cache_salt, swa_sparse, and calls clear_mongrel_kv_state() on trim.
+    {
+        Fixture fixture(true);
+        const std::vector<int32_t> p(256, 7);
+        const auto h = fixture.hold(p);
+        check(fixture.admit(0, h, false, 4, "", "cache_salt=tenant-c") == 0, "cold salted request");
+        fixture.finish();
+        fixture.runtime->bs[0].swa_sparse = true;
+        fixture.runtime->bs[0].cached = true;
+        const int clears_before = fixture.sessions[0]->clear_mk_calls;
+        check(fixture.runtime->pool_park(0, false), "pool_park trims sparse salted idle slot");
+        check(fixture.runtime->bs[0].cache_salt.empty(), "pool_park clears slot cache_salt");
+        check(!fixture.runtime->bs[0].swa_sparse, "pool_park clears slot swa_sparse");
+        check(fixture.sessions[0]->clear_mk_calls > clears_before, "pool_park invokes clear_mongrel_kv_state()");
+    }
+
+    // 4. Bug 5d: swa_sparse suffix prefill takes zero checkpoints and cancelled sparse prefill never sets live_ok=true.
+    {
+        Fixture fixture(true);
+        fixture.options.mongrel_kv.allow_inline = true;
+        fixture.options.turn_token = 99;
+        fixture.sessions[0]->inject_sparse = true;
+        std::vector<int32_t> prompt(9000, 7);
+        prompt[200] = 99;   // turn boundary inside suffix past injected [0..4)
+        prompt[8500] = 99;
+        const auto h = fixture.hold(prompt);
+        const std::string mk_arg = "mk_inline_b64=" + tiny_mkkv_b64(4);
+        int read_calls = 0;
+        fixture.sessions[0]->on_read = [&] {
+            if (++read_calls == 2) fixture.runtime->stop_req.store(true);
+        };
+        fixture.admit(0, h, false, 4, "", mk_arg);
+        fixture.sessions[0]->on_read = {};
+        fixture.runtime->stop_req.store(false);
+        check(!fixture.runtime->live_ok, "cancelled swa_sparse prefill MUST NOT set runtime_.live_ok");
+        check(!fixture.runtime->bs[0].cached, "cancelled swa_sparse prefill MUST NOT mark slot cached");
+        check(fixture.runtime->checks.empty() && fixture.runtime->bs[0].checks.empty(),
+              "swa_sparse suffix prefill MUST NOT capture checkpoints");
+    }
+
+    // 5. reclaim_loan isolates by cache_salt, and pos_offset==0 MKKV injection clears prior retained KV reuse.
+    {
+        Fixture fixture(false, 16 << 20, 2);
+        auto& cache = *fixture.runtime->conversations;
+        for (auto* s : fixture.sessions) s->reuse_cells = true;
+        const std::vector<int32_t> base(128, 7);
+        auto salted = fixture.image(base);
+        salted.cache_salt = "tenant-a";
+        const ConvCheckpoint base_ck = salted.checkpoints.front();
+        cache.lend(salted, fixture.sessions[0]);
+        check(cache.put(std::move(salted)), "park lent tenant-a conversation");
+        std::vector<int32_t> longer = base;
+        longer.push_back(11);
+        check(!cache.reclaim_loan(fixture.sessions[0], longer, {}, {base_ck}, 0, ""),
+              "reclaim_loan refuses cross-salt reclaim with empty salt");
+        check(cache.best(longer, {}, 0, "tenant-a").tokens == 128,
+              "refused cross-salt reclaim leaves tenant-a entry intact");
+        auto salted2 = fixture.image(base);
+        salted2.cache_salt = "tenant-a";
+        cache.lend(salted2, fixture.sessions[1]);
+        check(cache.put(std::move(salted2)), "re-park lent tenant-a conversation");
+        check(cache.reclaim_loan(fixture.sessions[1], longer, {}, {base_ck}, 0, "tenant-a"),
+              "reclaim_loan reclaims matching-salt superseded loan");
+        // Verify pos_offset==0 MongrelKV injection drops prior retained KV on session 0.
+        fixture.options.mongrel_kv.allow_inline = true;
+        auto retained_img = fixture.image(base);
+        cache.retain(std::move(retained_img.kv), (int64_t) base.size(), {}, fixture.sessions[0]);
+        check(cache.peek_reuse(fixture.sessions[0]) != nullptr, "session 0 holds retained KV before MKKV injection");
+        const std::vector<int32_t> mk_prompt(32, 7);
+        const std::string mk_arg = "mk_inline_b64=" + tiny_mkkv_b64(4);
+        fixture.admit(0, fixture.hold(mk_prompt), false, 2, "", mk_arg);
+        fixture.finish();
+        check(cache.peek_reuse(fixture.sessions[0]) == nullptr,
+              "pos_offset==0 MKKV injection invalidates prior retained KV reuse");
+    }
+}
+
+}  // namespace
+
 void serving_session_lifetime() {
+    serving_session_mongrelkv_isolation();
     {   // A continuation outgrows the RAM tier after the original checkpoint leaves the chain.
         Fixture fixture(false, 16 << 20, 2);
         auto& cache = fixture.runtime->conversations;

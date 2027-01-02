@@ -487,12 +487,13 @@ inline int64_t tail_role_boundary(const std::vector<int64_t>& ids, int64_t turn_
 /// change), or with `live_ends` an idle slot's whole conversation. `eligible(slot, ids, imgs)` checks the prompt match
 /// and whether the source can be copied. The first eligible slot wins a tie.
 template <class Slot, class Eligible>
-auto slot_start(const std::vector<Slot>& slots, int own, uint64_t adapter, int64_t floor, bool live_ends, Eligible eligible) {
+auto slot_start(const std::vector<Slot>& slots, int own, uint64_t adapter, int64_t floor, bool live_ends, Eligible eligible,
+                const std::string& cache_salt = {}) {
     using Checkpoint = typename std::decay_t<decltype(std::declval<const Slot&>().checks)>::value_type;
     SlotStart<Checkpoint> best;
     for (int b = 0; b < (int) slots.size(); ++b) {
         const Slot& sl = slots[(size_t) b];
-        if (b == own || (!sl.active && !sl.cached) || sl.adapter != adapter) continue;
+        if (b == own || (!sl.active && !sl.cached) || sl.adapter != adapter || sl.cache_salt != cache_salt || sl.swa_sparse) continue;
         if (live_ends && !sl.active && (int64_t) sl.ids.size() > std::max(floor, best.tokens) && eligible(b, sl.ids, sl.imgs))
             best = {b, (int64_t) sl.ids.size(), nullptr, &sl.checks};
         for (const Checkpoint& c : sl.checks)

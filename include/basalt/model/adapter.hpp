@@ -41,6 +41,7 @@ struct ConversationKvReuse;
 class ConversationSegmentPool;
 struct ConversationKvSource;
 class ConversationKvRead;
+struct StagedMongrelKv;
 struct Json;
 class LoadPlan;
 class ModelFile;
@@ -708,6 +709,19 @@ public:
     /// Two complete pictures with one complete text span between them. A stop before the second picture leaves its
     /// rows for the next read. As with adjacent images, a decline leaves the original serial calls to the caller.
     virtual Result prefill_image_text_pair(const PrefillImageSpan*, const PrefillTextSpan&, const PrefillCallbacks& = {});
+    /// Outcome of an atomic two-phase MongrelKV (MKKV / MHSP) state injection.
+    struct MongrelKvInjectResult {
+        int64_t injected_tokens = 0;   ///< tokens populated by the injected page
+        bool swa_sparse = false;       ///< true when sparse global-only page left SWA unpopulated (must not enter shared prefix cache)
+    };
+    /// Atomically validates geometry/format and injects a Phase-1 staged MongrelKV page into live GPU state.
+    /// Models that do not support the page architecture fail closed with Status::NotImplemented and zero state mutation.
+    virtual Result inject_mongrel_kv(const core::StagedMongrelKv& staged, MongrelKvInjectResult& out) {
+        (void) staged; (void) out;
+        return {Status::NotImplemented, "mongrelkv: unsupported architecture"};
+    }
+    /// Clears any transient sparse-SWA skip span when a session resets to position 0.
+    virtual void clear_mongrel_kv_state() {}
 };
 
 /// A model and its sessions.  Its start runs in three steps (ModelAdapter::start): the model's plan, the one pass that

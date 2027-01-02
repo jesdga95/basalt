@@ -227,4 +227,10 @@ int64_t Session::disk_immutable_cells(int64_t positions) const {
     return e_.mtp.immutable_source_cells(b_, positions);
 }
 
+Result Session::inject_mongrel_kv(const basalt::core::StagedMongrelKv& staged, MongrelKvInjectResult& out) {
+    const Result r = e_.slot_inject_mongrel_kv(b_, staged, out);
+    if (r.ok()) reset();
+    return r;
+}
+
 }  // namespace basalt::models::qwen4exp::serve

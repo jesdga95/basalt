@@ -1,6 +1,7 @@
 // src/models/gemma4/session_state.cpp - a Gemma 4 session's state out of the forward: the rings' checkpoints, the full
 // layers' cells, the KV pool's growth and trim, and the expert counts.
 #include "models/gemma4/session_internal.hpp"
+#include "basalt/core/mongrelkv_upload.hpp"
 
 namespace basalt::models::gemma4 {
 
@@ -109,6 +110,7 @@ model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positi
         stale_ = true;
         return {model::Status::Error, "gemma4: " + err};
     }
+    set_swa_skip(0, 0);
     cells_valid_ = positions;
     return {};
 }
@@ -183,6 +185,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
         ++i;
     }
     if (i != kv.size()) return {model::Status::Error, "gemma4: a parked conversation has other caches"};
+    set_swa_skip(0, 0);
     cells_valid_ = positions;
     return {};
 }
@@ -302,6 +305,7 @@ void Session::kv_room_take() {
 
 // a slot that holds nothing gives back its rings, logits and window graphs (their memory is counted in the pool's)
 void Session::kv_trim(int64_t positions) {
+    if (positions <= 0) set_swa_skip(0, 0);
     cells_valid_ = std::min(cells_valid_, std::max<int64_t>(positions, 0));
     if (pooled_.empty()) return;
     if (positions <= 0) {
@@ -355,6 +359,197 @@ Session::ExpertCounts Session::expert_counts() const {
 std::vector<Session::CardExperts> Session::experts_by_card() const {
     core::ExpertTier* const t = m_.tier();
     return core::tier_cards({&t, 1});
+}
+
+void Session::set_swa_skip(int32_t lo, int32_t hi, const std::vector<bool>* uncovered_swa) {
+    std::vector<uint8_t> skip_flags((size_t) g_.n_layers, 0u);
+    bool any_skipped = false;
+    for (int l = 0; l < g_.n_layers && (size_t) l < caches_.size(); ++l) {
+        const bool skip_layer = g_.swa[(size_t) l] && hi > lo &&
+                                (!uncovered_swa || ((size_t) l < uncovered_swa->size() && (*uncovered_swa)[(size_t) l]));
+        if (skip_layer) {
+            caches_[(size_t) l].swa_skip_lo = lo;
+            caches_[(size_t) l].swa_skip_hi = hi;
+            skip_flags[(size_t) l] = 1u;
+            any_skipped = true;
+        } else {
+            caches_[(size_t) l].swa_skip_lo = 0;
+            caches_[(size_t) l].swa_skip_hi = 0;
+        }
+    }
+    swa_skip_lo_ = any_skipped ? lo : 0;
+    swa_skip_hi_ = any_skipped ? hi : 0;
+    swa_skip_mask_hash_ = any_skipped ? core::mongrelkv_hash_swa_skip_mask(skip_flags.data(), skip_flags.size()) : 0ull;
+}
+
+void Session::clear_mongrel_kv_state() { set_swa_skip(0, 0); }
+
+model::Result Session::inject_mongrel_kv(const core::StagedMongrelKv& staged, MongrelKvInjectResult& out) {
+    out = {};
+    if (staged.format != MK_FORMAT_MKKV) {
+        return {model::Status::NotImplemented,
+                "mongrelkv: gemma4 supports MKKV v1/v2 pages only (hybrid MHSP/CHSP unsupported on gemma4)"};
+    }
+    if (staged.mkkv.is_mla || staged.mkkv.scope == MK_SCOPE_GENERIC_MLA) {
+        return {model::Status::Error,
+                "mongrelkv: gemma4 does not support K-only generic_mla MKKV pages"};
+    }
+    const int64_t pos0 = staged.pos_offset;
+    const int64_t n_tok = static_cast<int64_t>(staged.mkkv.n_tokens);
+    if (pos0 < 0 || n_tok <= 0 || pos0 > m_.context() - n_tok) {
+        return {model::Status::Error, "mongrelkv: MKKV token span exceeds gemma4 context"};
+    }
+    if (pos0 > 0 && pos0 > cells_valid_) {
+        return {model::Status::Error, "mongrelkv: pos_offset exceeds valid warmed prefix cells"};
+    }
+
+    // Phase 1: Validate geometry, RoPE contract, and directly pack every layer in parallel on host
+    // (zero 256 MiB deep copy, zero full-page FP32 scratch, zero GPU mutation on failure).
+    const core::StagedMkkvPage& src = staged.mkkv;
+    int first_global_rot = -1;
+    bool has_any_swa_in_page = false;
+    std::vector<bool> layer_covered((size_t) g_.n_layers, false);
+    for (const core::StagedMkkvLayer& lv : src.layers) {
+        if (lv.layer_id >= (uint16_t) g_.n_layers) {
+            return {model::Status::Error, "mongrelkv: MKKV layer_id exceeds gemma4 block_count"};
+        }
+        const int lid = (int) lv.layer_id;
+        if (layer_covered[(size_t) lid]) {
+            return {model::Status::Error, "mongrelkv: duplicate MKKV layer_id in page"};
+        }
+        const bool model_is_global = !g_.swa[(size_t) lid];
+        if (lv.is_global != model_is_global) {
+            return {model::Status::Error, "mongrelkv: MKKV layer is_global disagrees with gemma4 layer schedule"};
+        }
+        const LayerShape sh = g_.shape(lid);
+        if ((int) src.n_kv_heads != sh.n_kv || (int) lv.head_dim != sh.hd) {
+            return {model::Status::Error, "mongrelkv: MKKV layer geometry mismatch with gemma4"};
+        }
+        if (sh.one) {
+            return {model::Status::Error,
+                    "mongrelkv: gemma4 k_eq_v global layers derive K from V and cannot inject decoupled K/V"};
+        }
+        if (g_.swa[(size_t) lid]) {
+            has_any_swa_in_page = true;
+        } else {
+            if (first_global_rot < 0) first_global_rot = 2 * sh.rot;
+            else if (first_global_rot != 2 * sh.rot) {
+                return {model::Status::Error, "mongrelkv: inconsistent gemma4 global rotary dimensions"};
+            }
+        }
+        layer_covered[(size_t) lid] = true;
+    }
+    for (int l = 0; l < g_.n_layers; ++l) {
+        if (!g_.swa[(size_t) l] && !layer_covered[(size_t) l]) {
+            return {model::Status::Error, "mongrelkv: MKKV page omits a required global attention layer"};
+        }
+    }
+
+    const int64_t delta_pos = pos0 - src.captured_token_origin;
+    const double yarn_ext = m_.flags().rope.type == "yarn" ? 1.0 : m_.flags().rope.ext_factor;
+    std::string rerr;
+    if (delta_pos != 0 && has_any_swa_in_page) {
+        return {model::Status::Error,
+                "mongrelkv: non-zero RoPE delta_pos is forbidden for pages containing local SWA layers"};
+    }
+    if (!core::mongrelkv_validate_mkkv_rope_contract(src, pos0, /*has_k_norm_after_rope=*/false, yarn_ext, rerr)) {
+        return {model::Status::Error, rerr};
+    }
+
+    core::Gemma4RopeRebaseConfig rope_cfg;
+    rope_cfg.delta_pos = delta_pos;
+    rope_cfg.style = MK_ROPE_PROPORTIONAL;
+    rope_cfg.rope_dim = first_global_rot > 0 ? (size_t) first_global_rot : 0u;
+    rope_cfg.rope_base = (double) g_.rope_base;
+    rope_cfg.freq_scale = 1.0;
+
+    const core::Gemma4KvPacking pack_fmt =
+        m_.kv_type() == KvType::F4 ? core::Gemma4KvPacking::F4
+                                   : (m_.kv_type() == KvType::F8 ? core::Gemma4KvPacking::F8 : core::Gemma4KvPacking::F16);
+    struct PackedLayer {
+        int lid = 0;
+        std::vector<uint8_t> k_bytes;
+        std::vector<uint8_t> v_bytes;
+    };
+    std::vector<PackedLayer> packed(src.layers.size());
+    std::vector<core::Gemma4PackedLayerDst> pack_dsts(src.layers.size());
+    for (size_t idx = 0; idx < src.layers.size(); ++idx) {
+        const core::StagedMkkvLayer& lv = src.layers[idx];
+        const int lid = (int) lv.layer_id;
+        const LayerShape sh = g_.shape(lid);
+        const int rb = kv_row_bytes(sh.hd, m_.kv_type());
+        const size_t cell_b = (size_t) sh.n_kv * (size_t) rb;
+        packed[idx].lid = lid;
+        packed[idx].k_bytes.resize((size_t) n_tok * cell_b);
+        packed[idx].v_bytes.resize((size_t) n_tok * cell_b);
+        pack_dsts[idx] = {idx, (m_.kv_type() == KvType::F4 && sh.hd == 256 && !sh.one),
+                          packed[idx].k_bytes.data(), packed[idx].v_bytes.data()};
+    }
+    if (!core::mongrelkv_pack_gemma4_mkkv_layers(src, pack_fmt, delta_pos != 0 ? &rope_cfg : nullptr,
+                                                 pack_dsts.data(), pack_dsts.size(), rerr)) {
+        return {model::Status::Error, rerr};
+    }
+
+    std::vector<bool> uncovered_swa((size_t) g_.n_layers, false);
+    bool any_uncovered_swa = false;
+    for (int l = 0; l < g_.n_layers; ++l) {
+        if (g_.swa[(size_t) l] && !layer_covered[(size_t) l]) {
+            uncovered_swa[(size_t) l] = true;
+            any_uncovered_swa = true;
+        }
+    }
+
+    // Phase 2: Atomic GPU commit (kv_back, reset speculative drafter, contiguous/wrap-split upload, sparse SWA clear).
+    const core::OnDevice on(m_.device());
+    if (model::Result b = kv_back(pos0 + n_tok); !b.ok()) return b;
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+        return {model::Status::Error, "gemma4: session stream sync failed before MongrelKV commit"};
+    }
+    win_rows_ = 0;
+    head_rows_ = 0;
+    ds_.pending = 0;
+
+    for (const PackedLayer& pl : packed) {
+        const SegKv& c = caches_[(size_t) pl.lid];
+        const size_t row_b = cell_bytes(pl.lid);
+        const bool is_ring = g_.swa[(size_t) pl.lid];
+        if (core::mongrelkv_upload_kv_rows_async(c.k, c.cs, c.cap, is_ring, pos0, pl.k_bytes.data(), n_tok, row_b,
+                                                 stream_) != cudaSuccess ||
+            core::mongrelkv_upload_kv_rows_async(c.v, c.vcs, c.cap, is_ring, pos0, pl.v_bytes.data(), n_tok, row_b,
+                                                 stream_) != cudaSuccess) {
+            stale_ = true;
+            return {model::Status::Error, "gemma4: CUDA upload failed during MongrelKV commit"};
+        }
+    }
+
+    // Empty-SWA hygiene (spec/MKKV-v2.md §7): zero any unpopulated SWA ring slots in <= 2 wrap-split calls per cache.
+    if (any_uncovered_swa) {
+        for (int l = 0; l < g_.n_layers; ++l) {
+            if (!g_.swa[(size_t) l] || layer_covered[(size_t) l]) continue;
+            const SegKv& c = caches_[(size_t) l];
+            const size_t row_b = cell_bytes(l);
+            if (core::mongrelkv_clear_kv_ring_async(c.k, c.cs, c.cap, pos0, n_tok, row_b, stream_) != cudaSuccess ||
+                (c.v && core::mongrelkv_clear_kv_ring_async(c.v, c.vcs, c.cap, pos0, n_tok, row_b, stream_) !=
+                            cudaSuccess)) {
+                stale_ = true;
+                return {model::Status::Error, "gemma4: CUDA memset failed clearing sparse SWA ring"};
+            }
+        }
+        set_swa_skip(static_cast<int32_t>(pos0), static_cast<int32_t>(pos0 + n_tok), &uncovered_swa);
+    } else {
+        set_swa_skip(0, 0);
+    }
+
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+        stale_ = true;
+        return {model::Status::Error, "gemma4: CUDA sync failed after MongrelKV commit"};
+    }
+    cells_valid_ = pos0 + n_tok;
+    if ((int64_t) hist_.size() < pos0 + n_tok) hist_.resize((size_t) (pos0 + n_tok), 0);
+    stale_ = false;
+    out.injected_tokens = n_tok;
+    out.swa_sparse = any_uncovered_swa;
+    return {};
 }
 
 }  // namespace basalt::models::gemma4

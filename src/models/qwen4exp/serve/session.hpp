@@ -131,6 +131,8 @@ public:
     basalt::model::Result cells_source(std::vector<basalt::core::ConversationKvSource>& kv, int64_t positions) override;
     basalt::model::Result restore_cells_read(const std::vector<basalt::core::ConversationKv>& shapes,
                                              basalt::core::ConversationKvRead& kv, int64_t positions) override;
+    basalt::model::Result inject_mongrel_kv(const basalt::core::StagedMongrelKv& staged,
+                                            MongrelKvInjectResult& out) override;
     int64_t disk_row_cells() const override { return basalt::kernels::qsa_real_shapes().idx_block; }
     int64_t disk_immutable_cells(int64_t positions) const override;
     basalt::model::Result set_history(const int32_t* tokens, int64_t n) override;

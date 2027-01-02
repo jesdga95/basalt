@@ -606,7 +606,8 @@ void Runtime::end_slot(int b, const char* fin) {
     // A swapped slot's cells are in RAM already: keep its conversation in the RAM tier so a request ended with `room`
     // (or cancelled while preempted) continues on the next turn instead of reading its prompt again.
     // A decode-only slot's swapped cells hold steered live state, never parked under adapter 0.
-    if (was_swapped && !sl.decode_only && o.prompt_cache > 0 && !sl.ids.empty() && conversations.has_value() && conversations->enabled()) {
+    // Empty-SWA sparse MongrelKV slots must never enter the shared prefix cache.
+    if (was_swapped && !sl.decode_only && !sl.swa_sparse && o.prompt_cache > 0 && !sl.ids.empty() && conversations.has_value() && conversations->enabled()) {
         basalt::core::SavedConversation image;
         image.live.ids = std::move(sl.ids);
         image.live.imgs = std::move(sl.imgs);
@@ -614,6 +615,8 @@ void Runtime::end_slot(int b, const char* fin) {
         image.kv = std::move(sl.swap);
         image.checkpoints = std::move(sl.checks);
         image.adapter = sl.adapter;
+        image.cache_salt = sl.cache_salt;
+        image.swa_sparse = sl.swa_sparse;
         const size_t bytes = image.bytes();
         const size_t tokens = image.live.ids.size();
         if (conversations->put(std::move(image), 0)) {
@@ -657,7 +660,7 @@ void Runtime::end_slot(int b, const char* fin) {
         sl.decode_only = false;
         sl.neutral_snap.reset();
     } else {
-        sl.cached = !was_swapped && o.prompt_cache > 0;
+        sl.cached = !was_swapped && !sl.swa_sparse && o.prompt_cache > 0;
         if (!sl.cached) drop_slot(b);
     }
     sl.idle_busy = busy_now();
@@ -675,12 +678,15 @@ void Runtime::drop_slot(int b) {
     sl.ids.clear();
     sl.imgs.clear();
     sl.checks.clear();
+    sl.cache_salt.clear();
+    sl.swa_sparse = false;
     sl.decode_adapter = 0;
     sl.decode_only = false;
     sl.neutral_snap.reset();
     slot_session(b).set_adapter(0);
     if (conversations) conversations->limit_reuse(0, &slot_session(b));
     limit_disk_prefix(b, 0);
+    slot_session(b).clear_mongrel_kv_state();
     slot_session(b).kv_trim(0);
     if (b == 0 && slot0_solo()) clear_solo_book();
 }

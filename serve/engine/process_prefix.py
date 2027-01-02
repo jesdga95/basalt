@@ -6,6 +6,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 
+from serve.api.mongrelkv import CACHE_SALT_KEY, REQUEST_KEY as MONGREL_KV_KEY
 from serve.engine.errors import EngineDied, EngineError
 from serve.prompt import ADAPTER_KEY, REPLY_KEY
 
@@ -37,8 +38,11 @@ def prefix_key(sampling, embeddings, session, pin_session):
         else:
             media = digest.digest()
     adapter = sampling.get(ADAPTER_KEY) or ""
+    cache_salt = sampling.get(CACHE_SALT_KEY) or ""
+    mk_meta = sampling.get(MONGREL_KV_KEY)
+    mk_key = (mk_meta.get("cache_salt"), mk_meta.get("sha256"), mk_meta.get("pos_offset")) if isinstance(mk_meta, dict) else None
     thinking = tuple(str(sampling.get(k)) for k in ("thinking_temperature", "think_close", "think_close_seq", REPLY_KEY))
-    return session, bool(pin_session), adapter, thinking, media
+    return session, bool(pin_session), adapter, cache_salt, mk_key, thinking, media
 
 
 class EnginePrefixes:

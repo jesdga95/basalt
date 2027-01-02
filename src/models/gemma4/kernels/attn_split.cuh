@@ -29,9 +29,12 @@ inline int64_t chunk_bound(int64_t n, int max_chunks = kMaxChunks) {
     const int64_t b = (n + kMinChunk - 1) / kMinChunk;
     return b < max_chunks ? b : max_chunks;
 }
-__device__ __forceinline__ Split split_of(int pos, int window, int max_chunks = kMaxChunks) {
+__device__ __forceinline__ Split split_of(int pos, int window, int max_chunks = kMaxChunks,
+                                          int swa_skip_lo = 0, int swa_skip_hi = 0) {
     Split s;
     s.lo = window > 0 && pos - window + 1 > 0 ? pos - window + 1 : 0;
+    if (window > 0 && swa_skip_lo == 0 && swa_skip_hi > 0 && s.lo < swa_skip_hi)
+        s.lo = swa_skip_hi <= pos ? swa_skip_hi : pos;
     s.n = pos - s.lo + 1;
     s.len = chunk_len(s.n, max_chunks);
     s.chunks = (int) ((s.n + s.len - 1) / s.len);

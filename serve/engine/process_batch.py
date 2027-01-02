@@ -6,6 +6,7 @@ import time
 from dataclasses import dataclass, field
 
 from serve.api.logprobs import parse_line as logprob_line, token as logprob_token
+from serve.api.mongrelkv import REQUEST_KEY as MONGREL_KV_KEY
 from serve.engine.errors import EngineDied
 from serve.engine.process_control import DeadlinePassed, ProgressDeadline, ProgressPump, _NO_LINE
 from serve.prompt import ADAPTER_KEY, PromptText, room_error
@@ -108,6 +109,7 @@ class EngineBatch:
         meet, epoch = [], []          # per slot: the tokens of the prompt it covers, and the slot's epoch when it said so
         turns = set()                 # a match of the latest turn belongs to this prompt and epoch only
         adapter = (sampling or {}).get(ADAPTER_KEY) or ""
+        has_mk = bool((sampling or {}).get(MONGREL_KV_KEY))
         handle = held["handle"]
 
         def attach(match: bool = True) -> None:       # the control lines are held: the prompt on this engine, and what its slots cover of it
@@ -125,7 +127,7 @@ class EngineBatch:
             return keys + (f" gprompt={n}" if out and " grammar=" in keys and " gprompt=" not in keys else "")
 
         def can_yield() -> bool:
-            return not embeddings or self.info.get("prefill_yield_media") == 1
+            return not has_mk and (not embeddings or self.info.get("prefill_yield_media") == 1)
 
         def size() -> int:
             return n + len(extra)
@@ -253,7 +255,9 @@ class EngineBatch:
                     # batch of one.
                     any_slot = bool(self.info.get("solo_any_slot"))
                     # a continuous engine runs every request in a slot (a lone one's window is the solo window)
-                    alone = not any(self.slot_busy) and self.waiting == 0 and getattr(self, "prefix_waiting", 0) == 0 \
+                    # MongrelKV requests stay in a batch slot rather than solo->STOP->BGEN handoff, avoiding re-injection
+                    alone = not has_mk and not any(self.slot_busy) and self.waiting == 0 \
+                        and getattr(self, "prefix_waiting", 0) == 0 \
                         and getattr(self, "prompt_waiting", 0) == 0 \
                         and (any_slot or not self.info.get("slot0_solo")) \
                         and not self.info.get("continuous")
@@ -642,6 +646,7 @@ class EngineBatch:
                         finally:
                             burst_state.more = False
                         if not going_solo and not stop_sent and not cancel.is_set() and \
+                                not (sampling or {}).get(MONGREL_KV_KEY) and \
                                 self._may_go_solo(cap_limit - len(out), solo_again, embeddings):
                             self._send(f"BSTOP {slot}", target=target)         # alone now: continue solo
                             going_solo = True

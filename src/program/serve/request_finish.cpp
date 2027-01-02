@@ -36,11 +36,15 @@ bool Request::leave_in_slot() {
         runtime_.live_imgs = std::move(solo_book.live_imgs);
         runtime_.live_ok = solo_book.live_ok;
         runtime_.adapter_cached = solo_book.adapter;
+        runtime_.cache_salt = std::move(solo_book.cache_salt);
+        runtime_.swa_sparse = solo_book.swa_sparse;
         runtime_.checks = std::move(solo_book.checks);
         if (solo_moved) {   // its cells went to this request (hold_slot)
             runtime_.live.clear();
             runtime_.live_imgs.clear();
             runtime_.live_ok = false;
+            runtime_.cache_salt.clear();
+            runtime_.swa_sparse = false;
             runtime_.checks.clear();
         }
         runtime_.solo_draft_back(!solo_moved);
@@ -107,12 +111,14 @@ Flow Request::complete() {
         // (the checkpoints taken while reading it are still good)
         runtime_.live.swap(consumed);
         runtime_.live_imgs = runtime_.imgs_below(runtime_.req_imgs, (int64_t) runtime_.live.size());
-        runtime_.live_ok = runtime_.o.prompt_cache > 0;
+        // Empty-SWA sparse MongrelKV sessions must never be cached as dense prefixes.
+        runtime_.live_ok = runtime_.o.prompt_cache > 0 && !runtime_.swa_sparse;
     }
     runtime_.ckd_finish();
     // A stopped read still owns the cells before its completed checkpoints. Rewind its running state before its
     // slot keeps them, rather than holding those checkpoints with an invalid live conversation (which no park moves out).
-    if (cancelled && yielded_at < 0 && runtime_.o.prompt_cache > 0 && !(req_decode_only && decode_adapter_on)) {
+    if (cancelled && yielded_at < 0 && runtime_.o.prompt_cache > 0 && !runtime_.swa_sparse &&
+        !(req_decode_only && decode_adapter_on)) {
         if (const ConvCheckpoint* c = stopped_prompt_checkpoint(runtime_.checks)) {
             if (!checkpoint_mount(*c)) {
                 basalt::log::warn("basalt serve", "restoring a stopped prompt checkpoint failed (%s); the slot's prefix is dropped",
@@ -248,6 +254,8 @@ Flow Request::complete() {
             in_batch = true;
             sl.ids = runtime_.live;
             sl.adapter = runtime_.adapter_cached;
+            sl.cache_salt = runtime_.cache_salt;
+            sl.swa_sparse = runtime_.swa_sparse;
             sl.decode_adapter = req_decode_only ? req_adapter : 0;
             sl.decode_only = req_decode_only;
             sl.neutral_snap = std::move(neutral_snap);
@@ -295,8 +303,10 @@ Flow Request::complete() {
             sb.sfx = std::move(sfx);
             sb.ids = runtime_.live;
             sb.adapter = runtime_.adapter_cached;
+            sb.cache_salt = runtime_.cache_salt;
+            sb.swa_sparse = runtime_.swa_sparse;
             sb.imgs = runtime_.live_imgs;
-            sb.cached = runtime_.live_ok && runtime_.o.prompt_cache > 0;
+            sb.cached = runtime_.live_ok && runtime_.o.prompt_cache > 0 && !runtime_.swa_sparse;
             if (sb.cached && req_decode_only) {
                 sb.p = (int64_t) sb.ids.size();
                 sb.x = -1;

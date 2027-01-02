@@ -381,6 +381,8 @@ public:
     uint64_t check_bytes{};
     uint64_t check_clock{};
     uint64_t adapter_cached{};
+    std::string cache_salt{};
+    bool swa_sparse = false;
     std::optional<basalt::core::ConversationCache> conversations;
     // Only the serve thread handles the live model and the recycle pool. The worker publishes storage in its job.
     std::shared_ptr<basalt::core::ConversationPrefault> park_prefault_;
@@ -550,6 +552,8 @@ public:
         double park_refused_busy = -1.0; ///< busy clock when ParkRefusal::Permanent was first noted in this idle spell
         Clock::time_point idle_wall{}; ///< the wall clock when it last became idle (idle_expired)
         uint64_t adapter = 0;          ///< the adapter `ids` were read with (0 for decode-only: prompt & checkpoints stay neutral)
+        std::string cache_salt;        ///< prefix-cache isolation salt (empty for unsalted requests)
+        bool swa_sparse = false;       ///< true when slot holds empty-SWA sparse MongrelKV injection
         uint64_t decode_adapter = 0;   ///< active decode adapter when decode_only is true (0 otherwise)
         bool decode_only = false;      ///< prompt/checkpoints stay on base; decode_adapter steers decode only
         std::optional<ConvCheckpoint> neutral_snap;   ///< neutral prompt snapshot at n - 1 restored when slot ends
@@ -697,6 +701,8 @@ public:
         std::vector<ImgKey> live_imgs;
         bool live_ok = false;
         uint64_t adapter = 0;
+        std::string cache_salt;
+        bool swa_sparse = false;
         std::vector<ConvCheckpoint> checks;
     };
     SoloBook* solo_out{};
@@ -705,6 +711,8 @@ public:
     void clear_solo_book();
     std::vector<ConvCheckpoint>& solo_checks() { return solo_out != nullptr ? solo_out->checks : checks; }
     uint64_t solo_adapter() const { return solo_out != nullptr ? solo_out->adapter : adapter_cached; }
+    const std::string& solo_cache_salt() const { return solo_out != nullptr ? solo_out->cache_salt : cache_salt; }
+    bool solo_swa_sparse() const { return solo_out != nullptr ? solo_out->swa_sparse : swa_sparse; }
     bool solo_busy{};                    ///< a request reads or decodes in the solo session
     double solo_idle_busy{};             ///< the busy clock when the solo conversation last became idle
     double solo_idle_decode_busy{};      ///< decode_busy_s when the solo conversation last became idle

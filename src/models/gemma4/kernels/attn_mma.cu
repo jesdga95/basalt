@@ -255,7 +255,7 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, MIN_BLKS) attn_mma_
         kmin = INT32_MAX;
         kmax = -1;
         for (int r = first; r <= last; ++r) {
-            const Split sp = split_of(a.pos[r], W, a.max_chunks);
+            const Split sp = split_of(a.pos[r], W, a.max_chunks, cache.swa_skip_lo, cache.swa_skip_hi);
             if (ch < sp.chunks) {
                 const int lo = (int) (sp.lo + ch * sp.len);
                 const int hi = (int) min(sp.lo + (ch + 1) * sp.len, sp.lo + sp.n) - 1;
@@ -270,7 +270,7 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, MIN_BLKS) attn_mma_
             const int row = first + rr / G;
             rhead[e] = h * G + (rr % G);
             if (row <= last) {
-                const Split sp = split_of(a.pos[row], W, a.max_chunks);
+                const Split sp = split_of(a.pos[row], W, a.max_chunks, cache.swa_skip_lo, cache.swa_skip_hi);
                 rok[e] = ch < sp.chunks;
                 rrow[e] = row;
                 if (rok[e]) {
@@ -302,6 +302,8 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, MIN_BLKS) attn_mma_
             kmax = min(kmax, a.seg1 - 1);
         }
         cache = a.kv.c[0];
+        if (W > 0 && cache.swa_skip_lo == 0 && cache.swa_skip_hi > 0 && kmin < cache.swa_skip_hi)
+            kmin = min(kmax, cache.swa_skip_hi);
 #pragma unroll
         for (int e = 0; e < 2; ++e) {
             const int rr = rg * 16 + g + 8 * e;
@@ -311,7 +313,9 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, MIN_BLKS) attn_mma_
             rhead[e] = kByHead ? (int) blockIdx.y : h * G + rr / P;
             const int p = (int) a.pos0 + rrow[e];
             rhi[e] = span ? kmax : p;
-            rlo[e] = W > 0 ? p - W + 1 : 0;
+            rlo[e] = W > 0 ? max(0, p - W + 1) : 0;
+            if (W > 0 && cache.swa_skip_lo == 0 && cache.swa_skip_hi > 0 && rlo[e] < cache.swa_skip_hi)
+                rlo[e] = min(rhi[e], cache.swa_skip_hi);
         }
     }
     const int t0 = kmin / kKeys, t1 = kmax / kKeys;
@@ -349,7 +353,9 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, MIN_BLKS) attn_mma_
             const int rem = which ? i - per_mat : i;
             const int j = rem / PR, c = rem - j * PR;
             const int key = tile * kKeys + j;
-            const bool ok = key >= kmin && key <= kmax;
+            const bool swa_skip = W > 0 && cache.swa_skip_hi > cache.swa_skip_lo &&
+                                  key >= cache.swa_skip_lo && key < cache.swa_skip_hi;
+            const bool ok = key >= kmin && key <= kmax && !swa_skip;
             const int64_t cell = ok ? (W > 0 ? (int64_t) (key % cap_i) : (int64_t) key) : 0;
             const bool use_v = which == 0 && !one;
             const uint8_t* src = (use_v ? v_hbase : k_hbase) + cell * (use_v ? v_stride : k_stride) + 16 * c;
@@ -367,7 +373,9 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, MIN_BLKS) attn_mma_
         for (int i = tid; i < n; i += C::kThreads) {
             const int isv = i >= kKeys * per_row, rem = isv ? i - kKeys * per_row : i, j = rem / per_row, c = rem - j * per_row;
             const int key = tile * kKeys + j;
-            const bool ok = key >= kmin && key <= kmax;
+            const bool swa_skip = W > 0 && cache.swa_skip_hi > cache.swa_skip_lo &&
+                                  key >= cache.swa_skip_lo && key < cache.swa_skip_hi;
+            const bool ok = key >= kmin && key <= kmax && !swa_skip;
             const int64_t cell = !ok ? 0 : SEG ? (int64_t) (key - a.seg0) : (W > 0 ? (int64_t) (key % cap_i) : (int64_t) key);
             const __half* src = reinterpret_cast<const __half*>(
                 (isv ? v_hbase : k_hbase) + cell * (isv ? v_stride : k_stride)) + 8 * c;
@@ -595,7 +603,9 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, MIN_BLKS) attn_mma_
                         for (int d = 1; d < C::DS; ++d) x += sx_grp[d * 16 * C::kSLd + off];
                     }
                     const int key = tile * kKeys + nt * 8 + 2 * t + c;
-                    const bool ok = key >= rlo[e] && key <= rhi[e];
+                    const bool swa_skip = W > 0 && cache.swa_skip_hi > cache.swa_skip_lo &&
+                                          key >= cache.swa_skip_lo && key < cache.swa_skip_hi;
+                    const bool ok = key >= rlo[e] && key <= rhi[e] && !swa_skip;
                     v[nt][c] = ok ? x * kLog2e : -INFINITY;
                     mx = fmaxf(mx, v[nt][c]);
                 }
@@ -659,7 +669,7 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, MIN_BLKS) attn_mma_
                     continue;
                 }
             }
-            const float inv = 1.f / L;
+            const float inv = L > 0.f ? (1.f / L) : 0.f;
             float* out = a.out + ((size_t) rrow[e] * sh.n_head + rhead[e]) * HD + ds * C::SW + 2 * t;
 #pragma unroll
             for (int dt = 0; dt < NT; ++dt)

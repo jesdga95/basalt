@@ -4,6 +4,7 @@ from __future__ import annotations
 import time
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from serve.api.mongrelkv import capabilities_for as mongrelkv_capabilities
 from serve.api.responses import error_body as responses_error_body
 from serve.engine.errors import EngineDied, EngineStuck, GpuBusy
 from serve.config_edit import Conflict
@@ -132,6 +133,7 @@ def page_routes(router, shared):
             # "video" only where a video can be read: image input on, a model that reads video, FFmpeg found
             props["basalt"] = {"version": str(version) if version else None,
                                "capabilities": list(CAPABILITIES) + (["video"] if svc.video_on() else [])}
+            props.update(mongrelkv_capabilities(svc))
             self._json(200, props)
 
         def _control_body(self) -> bool:
