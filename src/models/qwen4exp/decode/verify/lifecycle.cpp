@@ -125,6 +125,7 @@ Verifier::~Verifier() {
     if (ring_hi_) cudaStreamSynchronize(ring_hi_);
     for (cudaStream_t q : qs_)
         if (q) cudaStreamSynchronize(q);
+    l2_vault_.reset();
     dm_free();
     for (auto& e : exec_)
         if (e) cudaGraphExecDestroy(e);
@@ -209,6 +210,7 @@ void Verifier::give_back() {
     const OnDevice on_device(device_);
     if (cs_) cudaStreamSynchronize(cs_);
     if (cm_) cudaStreamSynchronize(cm_);
+    l2_vault_.reset();
     for (auto& e : exec_)
         if (e) { cudaGraphExecDestroy(e); e = nullptr; }
     for (auto& e : exec_nr_)
@@ -571,6 +573,16 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         cudaStreamCreateWithFlags(&sh_cs_, cudaStreamNonBlocking) != cudaSuccess) {
         err = "verify: stream create failed";
         return false;
+    }
+    if (basalt::core::exp_flag("l2_vault", 1) != 0 && arena_ != nullptr && arena_b > 0) {
+        const int l2_dev = device_ >= 0 ? device_ : 0;
+        if (l2_vault_.attach(l2_dev, cs_, arena_, static_cast<size_t>(arena_b))) {
+            const L2PersistPlan& p = l2_vault_.plan();
+            basalt::log::info("basalt verify", "L2 vault: pinning %.1f MiB (hit %.0f%%) of %.1f MiB arena",
+                              static_cast<double>(p.persist_bytes) / 1048576.0,
+                              static_cast<double>(p.hit_ratio) * 100.0,
+                              static_cast<double>(p.window_bytes) / 1048576.0);
+        }
     }
     {
         int least = 0, greatest = 0;
