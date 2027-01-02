@@ -209,9 +209,11 @@ int main(int argc, char** argv) {
               "card at exact fit keeps token_embd on GPU");
 
         const uint64_t tight_vram = full_need - 1;
+        check(!mg::decide_single_card_placement(p, all_weights, ws_bytes, res_bytes, conv_bytes, full_need, true, te_bytes).map_embd_host,
+              "spare pins do not move an embedding that fits");
         const mg::SingleCardPlacement host_at_cutoff =
             mg::decide_single_card_placement(p, all_weights, ws_bytes, res_bytes, conv_bytes, tight_vram, true, te_bytes);
-        check(host_at_cutoff.map_embd_host && host_at_cutoff.host_embedding == te_bytes &&
+        check(host_at_cutoff.map_embd_host && !host_at_cutoff.embd_fits_card && host_at_cutoff.host_embedding == te_bytes &&
                   host_at_cutoff.gpu_weights == all_weights - embd_vram,
               "tight card at exact host-memory cutoff maps token_embd to host");
 

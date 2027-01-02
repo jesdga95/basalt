@@ -199,6 +199,7 @@ struct SingleCardPlacement {
     uint64_t reserve = 0;           ///< VRAM reserve + vision_room(...)
     uint64_t conv = 0;              ///< kSessionOwn + conv_bytes(...)
     bool map_embd_host = false;     ///< true when token_embd is placed in mapped pinned host RAM
+    bool embd_fits_card = false;    ///< a refused optional mapping can use the original device allocation
     bool map_draft_selectors_host = false; ///< true when dflash.selector.{pred,succ} are placed in mapped pinned host RAM
 
     /// Move only the table, charging its stored bytes to RAM and releasing its rounded device allocation.
@@ -220,6 +221,11 @@ SingleCardPlacement decide_single_card_placement(const Pack& pack, uint64_t pack
                                                  bool vram_known, std::optional<uint64_t> host_pinnable,
                                                  bool draft = true);
 
+/// Test the explicit host-KV pool with and without the deferred input table.
+void place_host_embedding(SingleCardPlacement& pl, const Pack& pack, const model::LoadRequest& req, int64_t want,
+                          KvType kv, uint64_t free_before_table, uint64_t reserve, std::optional<uint64_t> pins,
+                          uint64_t attach_margin);
+
 /// The other weights are in place. Would moving just token_embd to host recover a conversation that no longer fits?
 bool embedding_spill_fits(uint64_t table_bytes, uint64_t one_conv, uint64_t free_vram, bool has_scale);
 
@@ -235,6 +241,7 @@ uint64_t conv_bytes(const Geometry& g, int64_t context, KvType kv, bool drafter,
 /// Whether an optional second staging buffer (counted in `need`) leaves room for the rest of the requested KV pool.
 bool staging_fits(uint64_t need, uint64_t free_b, const core::KvFloorPlan& plan, int64_t floor);
 int global_layers(const Geometry& g);
+uint64_t host_kv_bytes(const Geometry& g, int64_t context, KvType kv, uint64_t slots, int layers, uint64_t gran);
 /// Whether the prompt path's staging planes hold two decode staging slots at `context` positions.
 bool prompt_aliases_two(const Geometry& g, int64_t context, KvType kv);
 

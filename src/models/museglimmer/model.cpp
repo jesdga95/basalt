@@ -417,7 +417,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const int64_t E = g.n_embd, Vr = g.vocab_rows();
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
 
-    // Keep token_embd in mapped pinned host RAM on single-card loads whose weights + workspace + one conversation exceed free VRAM.
+    // Single-card placement can map token_embd for explicit host KV or when one conversation would not fit.
     SingleCardPlacement placement;
     bool defer_embd = false;
     std::optional<uint64_t> host_pinnable;
@@ -433,8 +433,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         placement =
             kv_auto ? plan_auto_placement(pack_, req, want, kv_, (uint64_t) free_b0, mem_err == cudaSuccess, host_pinnable, adapter_cost.dense)
                     : plan_single_card_placement(pack_, req, want, kv_, (uint64_t) free_b0, mem_err == cudaSuccess, host_pinnable, adapter_cost.dense);
-        // With device KV, `auto` included, leave a resident input table until the other allocations reveal the actual remaining VRAM.
-        defer_embd = (kv_auto || !req.kv_host_vmm) && mem_err == cudaSuccess && !placement.map_embd_host;
+        // Defer a resident table so the pool decision uses measured free memory.
+        defer_embd = mem_err == cudaSuccess && !placement.map_embd_host;
     }
 
     // Keep the input first in the file reads even when its allocation comes last.
@@ -444,7 +444,15 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const auto load_vocab = [&](const std::string& name, core::LoadPlan& dst, int index, Mat& m, bool host) {
         return pack_.mx8 ? mx8_mat(name, Vr, E, dst, index, m, err, host) : mat(name, Vr, E, dst, index, m, err, host);
     };
-    const auto load_embd = [&] { return load_vocab("token_embd", reads, file, embd_, placement.map_embd_host); };
+    const auto load_embd = [&] {
+        if (load_vocab("token_embd", reads, file, embd_, placement.map_embd_host)) return true;
+        // A failed mapping queues no read. Once the table is queued, a scale failure must propagate.
+        if (!placement.embd_fits_card || embd_.w) return false;
+        (void) cudaGetLastError();
+        basalt::log::warn("basalt museglimmer", "%s; keeping token_embd on device", err.c_str());
+        err.clear();
+        return load_vocab("token_embd", reads, file, embd_, false);
+    };
     if (!defer_embd && !load_embd()) return fail(err);
     if (!load_vocab("output", head_reads, head_file, head_, false)) return fail(err);
     // [split] the final norm runs in the last layer's ffn_end: on that layer's card
@@ -661,6 +669,16 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
     if (req.kv_floor != 0 && gran == 0) return fail("--kv-pool " + core::kv_floor_text(req.kv_floor) + " needs the driver's virtual memory management");
     kv_floor_ = req.kv_floor;
+    if (defer_embd && kv_host_vmm_ && !kv_auto) {
+        if (const auto pins = platform::known_pinnable_memory()) host_pinnable = pins;
+        // Unlike the dry plan, the measured free bytes have no allowance for modules and multi-slot
+        // resources still to be created at attach. Keep the same margin as automatic placement.
+        place_host_embedding(placement, pack_, req, want, kv_, free_b, spare + vision_extra, host_pinnable,
+                             n_sess > 1 ? kAutoUncounted : 0);
+        if (!load_embd()) return fail(err);
+        if (auto r = measure(); !r.ok()) return r;
+        defer_embd = false;
+    }
     if (kv_auto) {
         const auto pick_chunk = [&] {
             pack_.geo.chunk = auto_chunk(pack_, req, want, kv_, gran, verify_rows(), spare, free_b);

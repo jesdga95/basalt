@@ -81,6 +81,11 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
   projections' (the normed residual, the gated attention) with per-token scales. The attention runs flash style on the
   fp16 tensor cores. A global layer sums 32 channels of a score and one tile of values in fp16 before adding the
   partial sums in fp32. A window layer sums in fp32 throughout. The chunk does not run the head.
+- **Embedding with host KV:** on one card, `--kv-resident host` keeps the token embedding on the GPU when the
+  requested pool fits. If moving the table to RAM would make the pool fit, the loader checks that the host pin
+  budget covers the embedding and each page-rounded K and V array. Look for `token_embd mapped` in the weights log.
+  Near the limit, `--gpu-plan` can predict a shortfall even when the load succeeds. It allows 384 MiB for runtime
+  allocations up front. The loader measures free VRAM again after allocating the other weights.
 - **Chunk of a `--kv-resident auto` start:** the engine tries 4,096, 2,048 and 1,024 rows in order. It uses the
   largest chunk that leaves room for every global layer in VRAM. If all three would spill, it uses 4,096
   rows for throughput. Available VRAM and the reserve still determine whether the full cache fits.

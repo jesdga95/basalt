@@ -243,7 +243,8 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t wa
     const uint64_t reserve = split_main_reserve(ask.req);
     const bool draft = ask.req.draft && g.draft.layers > 0;
     const int rows = split_verify_rows(pack, ask.req, want, kv, cards);
-    const bool kv_host_vmm = ask.req.kv_host_vmm && core::vmm::host_granularity() > 0;
+    const uint64_t host_gran = ask.req.kv_host_vmm ? core::vmm::host_granularity() : 0;
+    const bool kv_host_vmm = host_gran > 0;
     const int64_t stage_cells = kv_host_vmm ? want : kStageCells;
     const size_t kv_stage = kv_host_vmm ? (size_t) want * (size_t) kv_cell_bytes(kv, g.n_kv, g.hd) : 0;
     const int stage_slots = kv_host_vmm ? 1 : 0;
@@ -279,10 +280,7 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t wa
         m.weights -= m.workspace;
     }
     p.host.available = ask.host_available;
-    if (kv_host_vmm) {
-        for (int l = 0; l < g.n_layers; ++l)
-            if (!g.swa[(size_t) l]) p.host.pinned += (uint64_t) n * 2 * (uint64_t) kv_cell_bytes(kv, g.n_kv, g.hd) * (uint64_t) want;
-    }
+    if (kv_host_vmm) p.host.pinned += host_kv_bytes(g, want, kv, n, global_layers(g), host_gran);
 }
 
 }  // namespace basalt::models::museglimmer

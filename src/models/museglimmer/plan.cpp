@@ -3,6 +3,7 @@
 
 #include "models/museglimmer/places.hpp"
 
+#include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/models/context_room.hpp"
 #include "basalt/models/vram_reserve.hpp"
@@ -54,7 +55,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.free = ask.cards[0].free;
     c.total = ask.cards[0].total;
     const bool drafter = req.draft && g.draft.layers > 0;
-    bool kv_host_vmm = req.kv_host_vmm && core::vmm::host_granularity() > 0;
+    const uint64_t host_gran = req.kv_host_vmm ? core::vmm::host_granularity() : 0;
+    bool kv_host_vmm = host_gran > 0;
     const bool kv_auto = kv_host_vmm && req.kv_host_vmm_auto;
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
@@ -76,8 +78,15 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                                                                         models::kMuseglimmerReserve.mib, 0).mib * kMiB;
         pack.geo.chunk = auto_chunk(pack, req, want, kv, gran, rows, spare, place_free > w ? place_free - w : 0);
     }
-    const SingleCardPlacement pl = kv_auto ? plan_auto_placement(pack, req, want, kv, place_free, true, host_pinnable, adapters.dense)
-                                           : plan_single_card_placement(pack, req, want, kv, place_free, true, host_pinnable, adapters.dense);
+    SingleCardPlacement pl = kv_auto ? plan_auto_placement(pack, req, want, kv, place_free, true, host_pinnable, adapters.dense)
+                                     : plan_single_card_placement(pack, req, want, kv, place_free, true, host_pinnable, adapters.dense);
+    if (kv_host_vmm && !kv_auto) {
+        if (const auto* t = pack.find("token_embd.weight")) {
+            const uint64_t table = core::cuda_malloc_bytes(t->bytes) + (pack.mx8 ? 0 : core::cuda_malloc_bytes(sizeof(float)));
+            const uint64_t other = pl.gpu_weights - std::min(pl.gpu_weights, table);
+            place_host_embedding(pl, pack, req, want, kv, place_free > other ? place_free - other : 0, pl.reserve, host_pinnable, 0);
+        }
+    }
     c.weights = pl.gpu_weights;
     c.reserve = pl.reserve;
     c.kv_full = pl.conv;
@@ -140,7 +149,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
     p.cards.push_back(c);
     p.host.available = ask.host_available;
-    p.host.pinned += n_sess * (uint64_t) spilled * 2 * cell_bytes(g, kv, false) * (uint64_t) want;
+    p.host.pinned += host_kv_bytes(g, want, kv, n_sess, spilled, host_gran);
 }
 
 }  // namespace basalt::models::museglimmer

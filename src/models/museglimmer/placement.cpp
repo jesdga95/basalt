@@ -56,14 +56,15 @@ bool layer_proj_slab_bytes(const Pack& pack, const std::string& name, int64_t ro
     return false;
 }
 
-uint64_t conv_host_bytes(const Geometry& g, int64_t context, KvType kv) {
-    uint64_t n = 0;
-    for (int l = 0; l < g.n_layers; ++l)
-        if (!g.swa[(size_t) l]) n += 2 * cell_bytes(g, kv, false) * (uint64_t) context;
-    return n;
-}
-
 }  // namespace
+
+uint64_t host_kv_bytes(const Geometry& g, int64_t context, KvType kv, uint64_t slots, int layers, uint64_t gran) {
+    if (!gran || !layers) return 0;
+    // Each slot opens separate ElasticArrays for K and V in every host layer.
+    const uint64_t bytes = cell_bytes(g, kv, false) * (uint64_t) context;
+    const uint64_t per_array = (bytes + gran - 1) / gran * gran;
+    return slots * (uint64_t) layers * 2 * per_array;
+}
 
 bool make_layer_slab(const Pack& pack, int l, LayerSlab& out) {
     const Geometry& g = pack.geo;
@@ -266,7 +267,8 @@ SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::Lo
                                                uint64_t adapter_bytes) {
     const Geometry& g = pack.geo;
     const bool drafter = req.draft && g.draft.layers > 0;
-    const bool kv_host_vmm = req.kv_host_vmm && core::vmm::host_granularity() > 0;
+    const uint64_t host_gran = req.kv_host_vmm ? core::vmm::host_granularity() : 0;
+    const bool kv_host_vmm = host_gran > 0;
     const program::VramReserve reserve =
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0);
     const int64_t stage_cells = kv_host_vmm ? want : 0;
@@ -288,11 +290,7 @@ SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::Lo
             alloc_slots = staging_fits(need2, free_b0, shape.plan, req.kv_floor) ? 2 : (n_sess == 1 ? 0 : 1);
         }
     }
-    std::optional<uint64_t> embd_pinnable = host_pinnable;
-    if (kv_host_vmm && embd_pinnable.has_value()) {
-        const uint64_t kv_host_b = n_sess * conv_host_bytes(g, want, kv);
-        *embd_pinnable = *embd_pinnable > kv_host_b ? *embd_pinnable - kv_host_b : 0;
-    }
+    // Explicit host KV defers the table until place_host_embedding can check the entire pool.
     return decide_single_card_placement(
         pack,
         packed_w,
@@ -301,9 +299,50 @@ SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::Lo
         res_b,
         conv_b,
         free_vram,
-        vram_known,
-        embd_pinnable,
+        vram_known && !kv_host_vmm,
+        host_pinnable,
         allow_selector_offload(req));
+}
+
+void place_host_embedding(SingleCardPlacement& pl, const Pack& pack, const model::LoadRequest& req, int64_t want,
+                          KvType kv, uint64_t free_before_table, uint64_t reserve, std::optional<uint64_t> pins,
+                          uint64_t attach_margin) {
+    const TensorRef* t = pack.find("token_embd.weight");
+    if (!t || t->type != (pack.mx8 ? kTypeMxfp8 : kTypeNvfp4Planes)) return;
+    const int slots = std::max(req.sessions, 1), rows = verify_rows(pack, req, false);
+    const bool draft = req.draft && pack.geo.draft.layers > 0;
+    const uint64_t host = host_kv_bytes(pack.geo, want, kv, slots, global_layers(pack.geo), core::vmm::host_granularity());
+    if (pins && (*pins < host || *pins - host < t->bytes)) return;
+    const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
+    const auto shape = kv_floor_shape(pack, kv, want, slots, draft, rows, gran, 0, -1, true, true);
+    const auto& g = pack.geo;
+    // Staging can change when the table leaves the card. Check both plan-time and attach-time budgets.
+    const auto fits = [&](uint64_t free) {
+        const auto need = [&](int buffers) {
+            return shared_bytes(g, want, kv, slots, draft, pack.stq_trunk(), pack.mx8, rows, true, buffers,
+                                false, false, pack.stq_drafter(), pack.drafter_blas) + reserve + pl.conv;
+        };
+        const int buffers = slots == 1 && prompt_aliases_two(g, want, kv) ? 0
+                          : staging_fits(need(2), free, shape.plan, req.kv_floor) ? 2 : (slots == 1 ? 0 : 1);
+        const uint64_t first = need(buffers);
+        if (first > free) return false;
+        const uint64_t held = attach_bytes(pack, want, kv, slots, draft, rows, true, buffers) + reserve + attach_margin;
+        const uint64_t one = shape.plan.conv(want);
+        if (held > free || one + kSessionGraphs > free - held) return false;
+        if (!req.kv_floor) return true;
+        std::vector<model::KvFloorLaid> laid;
+        return model::plan_kv_floor(req.kv_floor, {{shape, free - first, UINT64_MAX, 0, one}}, laid).empty() &&
+               model::plan_kv_floor(req.kv_floor, {{shape, free - held, free - held, (uint64_t) slots * kSessionGraphs, 0}}, laid).empty();
+    };
+    const uint64_t scale = pack.mx8 ? 0 : core::cuda_malloc_bytes(sizeof(float));
+    const uint64_t table = core::cuda_malloc_bytes(t->bytes) + scale;
+    if (free_before_table >= table && fits(free_before_table - table)) return;
+    if (free_before_table < scale || !fits(free_before_table - scale)) return;
+    // Keep the existing driver fallback for a mandatory one-conversation spill only.
+    if (!pins && free_before_table >= table && free_before_table - table >= pl.workspace + reserve + pl.conv) return;
+    if (pins) *pins -= host;
+    pl.try_map_embedding(*t, pins);
+    pl.embd_fits_card = pl.map_embd_host && free_before_table >= table;
 }
 
 static uint64_t auto_attach_margin(int slots) { return slots > 1 ? kAutoUncounted : 0; }
