@@ -51,7 +51,7 @@
         args.scratch = d_pair1_scr_ ? d_pair1_scr_ : (void*) d_gu_;
         args.swiglu_limit = job.swiglu_limit;
         basalt::prefill::stq::run(b, args, comp_st_);
-        return queue_out_copy(ob, job.experts[b0].out_off, (int) batch_rows, job);
+        return finish_out(ob, job.experts[b0].out_off, tok_off, (int) batch_rows, job);
     }
 
     // One PAIR1 expert (on_peer or staged from pinned RAM, any row count) via fused FP16 block-MMA using d_gu_.
@@ -97,7 +97,7 @@
             b.row0[0] = 0;
             b.n_rows[0] = nc;
             basalt::prefill::stq::run(b, args, comp_st_);
-            if (!queue_out_copy(ob, e.out_off + r0, nc, job)) return false;
+            if (!finish_out(ob, e.out_off + r0, tok_off + r0, nc, job)) return false;
         }
         if (blob_slot >= 0 && !ck(cudaEventRecord(blob_free_ev_[blob_slot], comp_st_), "record blob_free"))
             return false;

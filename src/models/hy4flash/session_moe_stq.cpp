@@ -438,13 +438,20 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
         int64_t batch_pos0 = 0, b_rows = 0;
         auto flush_res_pair1 = [&]() -> bool {
             if (b.n <= 0) return true;
-            Stage& BT = stage_[launch_++ & 1];
+            const int lslot = launch_++ & 1;
+            Stage& BT = stage_[lslot];
+            int32_t* const bt_pair = direct ? stq_pair_d_[lslot] : nullptr;
             if (!stage_ok(cudaMemcpyAsync(BT.tok, tok_h + batch_pos0, (size_t) b_rows * sizeof(int32_t),
                                           cudaMemcpyHostToDevice, st)))
                 return false;
+            if (direct && !stage_ok(cudaMemcpyAsync(bt_pair, pair_h + batch_pos0, (size_t) b_rows * sizeof(int32_t),
+                                                    cudaMemcpyHostToDevice, st)))
+                return false;
             pair1_args.src_ids = BT.tok;
-            pair1_args.dm = pair_rows_ + (size_t) batch_pos0 * (size_t) L;
+            pair1_args.dm = direct ? stq_out_ : pair_rows_ + (size_t) batch_pos0 * (size_t) L;
             basalt::prefill::stq::run(b, pair1_args, st);
+            if (direct)
+                kernels::accum_weighted_rows(lat_out_, stq_out_, BT.tok, rw_, bt_pair, b_rows, L, st);
             b.n = 0;
             b_rows = 0;
             return true;
@@ -563,8 +570,11 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
                         b.n_rows[j - i] = (int32_t) ej.ne;
                     }
                     pair1_args.src_ids = BT.tok + local_off;
-                    pair1_args.dm = pair_rows_ + (size_t) epos * (size_t) L;
+                    pair1_args.dm = direct ? stq_out_ : pair_rows_ + (size_t) epos * (size_t) L;
                     basalt::prefill::stq::run(b, pair1_args, st);
+                    if (direct)
+                        kernels::accum_weighted_rows(lat_out_, stq_out_, BT.tok + local_off, rw_,
+                                                    bt_pair + local_off, brows, L, st);
                     if (!stage_ok(cudaEventRecord(B.done, st))) return false;
                     i = b1;
                     continue;
@@ -588,11 +598,18 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
                 for (int64_t r0 = 0; r0 < ne; r0 += pair1_cap) {
                     const int nc = (int) std::min<int64_t>(pair1_cap, ne - r0);
                     const int32_t* chunk_tok = BT.tok + local_off + r0;
+                    const int32_t* chunk_pair = bt_pair ? (bt_pair + local_off + r0) : nullptr;
                     if (ln.solo) {
                         if (!stage_ok(cudaMemcpyAsync(BT.tok, tok_h + epos + r0, (size_t) nc * sizeof(int32_t),
                                                       cudaMemcpyHostToDevice, st)))
                             return false;
                         chunk_tok = BT.tok;
+                        if (direct) {
+                            if (!stage_ok(cudaMemcpyAsync(bt_pair, pair_h + epos + r0, (size_t) nc * sizeof(int32_t),
+                                                          cudaMemcpyHostToDevice, st)))
+                                return false;
+                            chunk_pair = bt_pair;
+                        }
                     }
                     basalt::prefill::stq::Batch b;
                     b.n = 1;
@@ -600,8 +617,10 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
                     b.row0[0] = 0;
                     b.n_rows[0] = nc;
                     pair1_args.src_ids = chunk_tok;
-                    pair1_args.dm = pair_rows_ + (size_t) (epos + r0) * (size_t) L;
+                    pair1_args.dm = direct ? stq_out_ : pair_rows_ + (size_t) (epos + r0) * (size_t) L;
                     basalt::prefill::stq::run(b, pair1_args, st);
+                    if (direct)
+                        kernels::accum_weighted_rows(lat_out_, stq_out_, chunk_tok, rw_, chunk_pair, nc, L, st);
                 }
                 if (staged && !stage_ok(cudaEventRecord(staged->done, st))) return false;
                 continue;

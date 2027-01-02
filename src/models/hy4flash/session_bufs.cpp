@@ -282,7 +282,7 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
     b.gu = f(gu_n); b.h = f(h_n);
     b.gu_bytes = (size_t) gu_n * 4;
     b.h_bytes = (size_t) h_n * 4;
-    b.pair_rows_bytes = pair_rows_b;
+    b.pair_rows_bytes = stq_direct ? 0 : pair_rows_b;
     if (fp4_geom) {
         const int64_t np = (int64_t) R * g_.n_used;
         b.fp4_bounds = (int32_t*) f(g_.n_expert + 1);
