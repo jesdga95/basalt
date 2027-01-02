@@ -384,8 +384,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         const int64_t nl = l + 2;
         const int64_t nqi = qsa_idx[(size_t) nl];
         const QsaState& nst = ss.qsa_states[nqi];
-        if (nst.kv_mode == 1 && nst.kv_disk != nullptr && nst.kv_disk_layer >= 0 && nst.page_table != nullptr &&
-            nst.idx_pooled != nullptr && nst.map.n_blocks > nst.map.n_slots &&
+        if (nst.kv_mode == 1 && nst.kv_disk != nullptr && nst.kv_disk->prefetch_enabled() && nst.kv_disk_layer >= 0 &&
+            nst.page_table != nullptr && nst.idx_pooled != nullptr && nst.map.n_blocks > nst.map.n_slots &&
             nst.kv_disk->max_blocks() <= v_.max_blocks_) {
             const LayerView nv(wt, nl);
             const WeightRef *nwn = nv.get("hc_attn_norm.weight"), *nwd = nv.get("hc_attn_down.weight"),

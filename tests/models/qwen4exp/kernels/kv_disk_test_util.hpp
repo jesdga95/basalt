@@ -1,7 +1,7 @@
 // tests/models/qwen4exp/kernels/kv_disk_test_util.hpp - pool, map and selection helpers shared by the kv-disk tests.
 //
 // `Pools` holds one KV layout: INT8 (int8 codes + fp16 scales, 4 planes, 4096 B per block) or FP16 (raw uint16 K/V,
-// 2 planes, no scales).  Every helper below is format-agnostic so a test body can run for both.
+// 2 planes, no scales), or NVFP4 (2 packed planes with inline scales).
 #pragma once
 
 #include "basalt/kernels/wait_abort.hpp"
@@ -80,6 +80,19 @@ struct Pools {
                 dev.k_scale = dalloc<uint16_t>(scale_elems);
                 dev.v_scale = dalloc<uint16_t>(scale_elems);
             }
+        } else if (fmt == k::kKvQ4) {
+            const size_t bytes = (size_t) pages * block_plane_bytes(s);
+            if (host) {
+                uint8_t *kh, *vh;
+                halloc_pair<uint8_t>(bytes, &kh, &dev.k_q4);
+                halloc_pair<uint8_t>(bytes, &vh, &dev.v_q4);
+                h_kq = reinterpret_cast<int8_t*>(kh);
+                h_vq = reinterpret_cast<int8_t*>(vh);
+                dev.ring_blocks = ring_blocks;
+            } else {
+                dev.k_q4 = dalloc<uint8_t>(bytes);
+                dev.v_q4 = dalloc<uint8_t>(bytes);
+            }
         } else if (host) {
             halloc_pair<uint16_t>(elems, &h_kp, &dev.k_pool);
             halloc_pair<uint16_t>(elems, &h_vp, &dev.v_pool);
@@ -96,7 +109,7 @@ struct Pools {
                 cudaFreeHost(p);
         } else {
             for (void* p : {(void*) dev.k_q, (void*) dev.v_q, (void*) dev.k_scale, (void*) dev.v_scale,
-                            (void*) dev.k_pool, (void*) dev.v_pool})
+                            (void*) dev.k_pool, (void*) dev.v_pool, (void*) dev.k_q4, (void*) dev.v_q4})
                 cudaFree(p);
         }
         dev = k::KvHostPools{};
@@ -105,10 +118,9 @@ struct Pools {
         h_kp = h_vp = nullptr;
     }
 
-    /// Bytes of one block's K (or V) plane: 2048 int8 codes or 4096 fp16 bytes.
+    /// Bytes of one block's K (or V) plane: including inline NVFP4 scales.
     size_t block_plane_bytes(const k::QsaShapes& s) const {
-        const size_t elems = (size_t) s.n_head_kv * (size_t) s.page_size * (size_t) s.head_dim;
-        return fmt == k::kKvInt8 ? elems : elems * 2;
+        return (size_t) k::kv_disk_half_code_bytes(s, fmt);
     }
 
     /// FP16 scale elements of one block's K plane (always 0 for FP16).
@@ -118,29 +130,36 @@ struct Pools {
     }
 
     /// Byte views of the K/V planes in the pool (device memory, or mapped host memory when `is_host`).
-    int8_t* k_bytes() const { return fmt == k::kKvInt8 ? dev.k_q : reinterpret_cast<int8_t*>(dev.k_pool); }
-    int8_t* v_bytes() const { return fmt == k::kKvInt8 ? dev.v_q : reinterpret_cast<int8_t*>(dev.v_pool); }
-    int8_t* h_k_bytes() const { return fmt == k::kKvInt8 ? h_kq : reinterpret_cast<int8_t*>(h_kp); }
-    int8_t* h_v_bytes() const { return fmt == k::kKvInt8 ? h_vq : reinterpret_cast<int8_t*>(h_vp); }
+    int8_t* k_bytes() const { return fmt == k::kKvQ4 ? reinterpret_cast<int8_t*>(dev.k_q4) :
+                                     fmt == k::kKvInt8 ? dev.k_q : reinterpret_cast<int8_t*>(dev.k_pool); }
+    int8_t* v_bytes() const { return fmt == k::kKvQ4 ? reinterpret_cast<int8_t*>(dev.v_q4) :
+                                     fmt == k::kKvInt8 ? dev.v_q : reinterpret_cast<int8_t*>(dev.v_pool); }
+    int8_t* h_k_bytes() const { return fmt != k::kKvF16 ? h_kq : reinterpret_cast<int8_t*>(h_kp); }
+    int8_t* h_v_bytes() const { return fmt != k::kKvF16 ? h_vq : reinterpret_cast<int8_t*>(h_vp); }
 
     /// One token's K/V into the paged pool (and the host copy when `host` is given).
     void append_step(const int32_t* table, const int32_t* step, const float* kc, const float* vc,
                      const k::QsaShapes& s, const k::KvHostPools* host) const {
         if (fmt == k::kKvInt8)
             k::kv_append_q8_step(dev.k_q, dev.v_q, dev.k_scale, dev.v_scale, table, step, kc, vc, s, nullptr, host);
+        else if (fmt == k::kKvQ4)
+            k::kv_append_q4_step(dev.k_q4, dev.v_q4, table, step, kc, vc, s, nullptr, host, true);
         else
             k::kv_append_step(dev.k_pool, dev.v_pool, table, step, kc, vc, s, nullptr, host);
     }
 
     /// Registers this pool's host ring pointers with the backing store (FP16 passes no scale tables).
     bool register_layer(k::KvDiskBacking& disk, int layer, std::string& err) const {
-        if (fmt == k::kKvInt8) return disk.register_layer(layer, h_kq, h_vq, h_ks, h_vs, err);
+        if (fmt != k::kKvF16) return disk.register_layer(layer, h_kq, h_vq, h_ks, h_vs, err);
         return disk.register_layer(layer, reinterpret_cast<int8_t*>(h_kp), reinterpret_cast<int8_t*>(h_vp), nullptr,
                                    nullptr, err);
     }
 
     k::QsaAttnPools attn(const int32_t* table) const {
         k::QsaAttnPools a{};
+        a.kv_fp4 = fmt == k::kKvQ4;
+        a.k_q4 = dev.k_q4;
+        a.v_q4 = dev.v_q4;
         a.k_pool = dev.k_pool;
         a.v_pool = dev.v_pool;
         a.k_q = dev.k_q;

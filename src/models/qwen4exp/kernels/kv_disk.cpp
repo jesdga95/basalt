@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <type_traits>
@@ -92,6 +93,9 @@ void free_direct_mapped(uint8_t*& h, uint8_t*& d) {
 
 }  // namespace
 
+static_assert(offsetof(KvDiskDoorbell, req_seq) == 64 && offsetof(KvDiskDoorbell, done_seq) == 128,
+              "KvDiskDoorbell req_seq/done_seq must stay on separate 64-byte cache lines");
+
 KvDiskBacking::~KvDiskBacking() { release(); }
 
 #include "kv_disk_init.inc"
@@ -125,19 +129,21 @@ bool KvDiskBacking::register_layer(int layer, int8_t* ring_k, int8_t* ring_v, ui
     L.ring_vs = ring_vs;
     if (L.registered) {
         actual_bytes_.pageable -= (uint64_t) (L.h_k_scale.size() + L.h_v_scale.size()) * sizeof(uint16_t);
-        registered_ring_bytes_ -= (uint64_t) ring_blocks_ * ((uint64_t) page_bytes_ + 2ull * (uint64_t) half_scale_bytes_);
+        registered_ring_bytes_ -= (uint64_t) ring_blocks_ *
+                                  (2ull * (uint64_t) half_code_bytes_ + 2ull * (uint64_t) half_scale_bytes_);
     }
     L.h_k_scale.assign((size_t) max_blocks_ * (size_t) half_scale_elems_, 0);
     L.h_v_scale.assign((size_t) max_blocks_ * (size_t) half_scale_elems_, 0);
     actual_bytes_.pageable += (uint64_t) (L.h_k_scale.size() + L.h_v_scale.size()) * sizeof(uint16_t);
-    registered_ring_bytes_ += (uint64_t) ring_blocks_ * ((uint64_t) page_bytes_ + 2ull * (uint64_t) half_scale_bytes_);
+    registered_ring_bytes_ += (uint64_t) ring_blocks_ *
+                              (2ull * (uint64_t) half_code_bytes_ + 2ull * (uint64_t) half_scale_bytes_);
     publish_flushed(layer, 0);
     L.registered = true;
     return true;
 }
 
 uint64_t KvDiskBacking::file_offset(int layer, int64_t block_id) const {
-    return (uint64_t) ((layer * max_blocks_) + block_id) * (uint64_t) page_bytes_;
+    return ((uint64_t) layer * (uint64_t) max_blocks_ + (uint64_t) block_id) * (uint64_t) page_bytes_;
 }
 
 bool KvDiskBacking::flush_committed(int layer, int64_t upto_blocks, std::string& err) {
@@ -198,14 +204,20 @@ bool KvDiskBacking::flush_committed(int layer, int64_t upto_blocks, std::string&
     return true;
 }
 
-bool KvDiskBacking::flush_all_layers(int64_t upto_blocks, std::string& err, int64_t min_batch) {
+bool KvDiskBacking::flush_slot_layers(int slot_id, int64_t upto_blocks, std::string& err, int64_t min_batch) {
     if (!wait_async_flush(err)) return false;
-    for (int l = 0; l < n_layers_; ++l) {
+    if (slot_id < 0 || slot_id >= n_slots_) { err = "kv_disk: invalid slot_id in flush_slot_layers"; return false; }
+    const int lo = slot_id * n_qsa_layers_, hi = lo + n_qsa_layers_;
+    for (int l = lo; l < hi; ++l) {
         if (!layers_[(size_t) l].registered) continue;
         if (upto_blocks - layers_[(size_t) l].flushed_blocks < min_batch) continue;
         if (!flush_committed(l, upto_blocks, err)) return false;
     }
     return true;
+}
+
+bool KvDiskBacking::flush_all_layers(int64_t upto_blocks, std::string& err, int64_t min_batch) {
+    return flush_slot_layers(0, upto_blocks, err, min_batch);
 }
 
 bool KvDiskBacking::write_staged_blocks(int layer, int64_t blk0, int64_t n, std::string& err) {
@@ -506,16 +518,20 @@ bool KvDiskBacking::copy_tail_block_to_ring(int layer, const QsaAttnPools& stage
     return true;
 }
 
-bool KvDiskBacking::prepare_decode_pos(int64_t pos, int64_t page_size, bool& rewound, std::string& err) {
+bool KvDiskBacking::prepare_slot_decode_pos(int slot_id, int64_t pos, int64_t page_size, bool& rewound,
+                                            std::string& err) {
     rewound = false;
     if (!wait_async_flush(err)) return false;
     if (!initialized_.load(std::memory_order_acquire) || pos < 0 || page_size <= 0) return true;
-    drain_prefetch();
+    if (slot_id < 0 || slot_id >= n_slots_) { err = "kv_disk: invalid slot_id in prepare_slot_decode_pos"; return false; }
     const int64_t blk = pos / page_size;
     const bool partial = (pos % page_size) != 0;
-    for (int l = 0; l < n_layers_; ++l) {
+    const int lo = slot_id * n_qsa_layers_, hi = lo + n_qsa_layers_;
+    bool drained = false;
+    for (int l = lo; l < hi; ++l) {
         LayerState& L = layers_[(size_t) l];
         if (!L.registered || blk >= L.flushed_blocks) continue;
+        if (!drained) { drain_prefetch(); drained = true; }
         rewound = true;
         if (partial) {
             if (!file_.read_all(file_offset(l, blk), h_flush_buf_, (uint32_t) page_bytes_, err)) {
@@ -543,6 +559,10 @@ bool KvDiskBacking::prepare_decode_pos(int64_t pos, int64_t page_size, bool& rew
     return true;
 }
 
+bool KvDiskBacking::prepare_decode_pos(int64_t pos, int64_t page_size, bool& rewound, std::string& err) {
+    return prepare_slot_decode_pos(0, pos, page_size, rewound, err);
+}
+
 void KvDiskBacking::reset_state() {
     {
         std::string ignored;
@@ -559,10 +579,22 @@ void KvDiskBacking::reset_state() {
         h_doorbell_->miss_count = 0;
         h_doorbell_->ring_count = 0;
         h_doorbell_->failed = 0;
+        h_doorbell_->multi_owner = 0;
         h_doorbell_->pf_count = 0;
     }
     for (int l = 0; l < (int) layers_.size(); ++l) publish_flushed(l, 0);
     reset_prefetch_device(-1, 0);
+}
+
+void KvDiskBacking::reset_slot(int slot_id) {
+    { std::string ignored; (void) wait_async_flush(ignored); }
+    if (slot_id < 0 || slot_id >= n_slots_) return;
+    drain_prefetch();
+    const int lo = slot_id * n_qsa_layers_, hi = lo + n_qsa_layers_;
+    for (int l = lo; l < hi && l < (int) layers_.size(); ++l) {
+        publish_flushed(l, 0);
+        reset_prefetch_device(l, 0);
+    }
 }
 
 void KvDiskBacking::rewind_blocks(int layer, int64_t new_blocks) {
@@ -582,8 +614,10 @@ KvDiskDev KvDiskBacking::dev_for_layer(int layer) const {
     KvDiskDev d{};
     d.doorbell = d_doorbell_;
     d.dev_ctl = d_dev_ctl_;
+    d.miss_owners = d_miss_owners_;
     d.miss_blocks = d_miss_blocks_;
     d.miss_slots = d_miss_slots_;
+    d.ring_owners = d_ring_owners_;
     d.ring_blocks = d_ring_blocks_;
     d.ring_slots = d_ring_slots_;
     d.stage_codes = d_stage_codes_;
@@ -593,7 +627,15 @@ KvDiskDev KvDiskBacking::dev_for_layer(int layer) const {
     d.flushed_blocks = (d_flushed_blocks_ != nullptr && layer >= 0 && layer < n_layers_) ? (d_flushed_blocks_ + layer) : nullptr;
     d.half_code_bytes = half_code_bytes_;
     d.half_scale_bytes = half_scale_bytes_;
+    d.page_bytes = (int) page_bytes_;
     d.fmt = fmt_;
+    d.n_qsa_layers = n_qsa_layers_;
+    return d;
+}
+
+KvDiskDev KvDiskBacking::dev_for_batch(int qsa_layer) const {
+    KvDiskDev d = dev_for_layer(qsa_layer);
+    d.flushed_blocks = d_flushed_blocks_;
     return d;
 }
 
@@ -667,9 +709,10 @@ void KvDiskBacking::worker_loop() {
             std::atomic_thread_fence(std::memory_order_acquire);
             const uint32_t layer = h_doorbell_->layer;
             const uint32_t count = h_doorbell_->miss_count;
+            const bool multi_owner = h_doorbell_->multi_owner != 0;
             const uint64_t pf_req = h_doorbell_->pf_req_seq;
-            if (pf_req != handled_pf_seq && h_doorbell_->pf_layer == layer) handled_pf_seq = pf_req;
-            handle_read_batch(layer, count);
+            if (pf_req != handled_pf_seq && !multi_owner && h_doorbell_->pf_layer == layer) handled_pf_seq = pf_req;
+            handle_read_batch(layer, count, multi_owner);
             handled_seq = req;
             std::atomic_thread_fence(std::memory_order_release);
             h_doorbell_->done_seq = req;
@@ -684,7 +727,7 @@ void KvDiskBacking::worker_loop() {
             const uint32_t pf_layer = h_doorbell_->pf_layer;
             const uint32_t pf_count = h_doorbell_->pf_count;
             handled_pf_seq = pf_req;
-            handle_prefetch_request(pf_layer, pf_count);
+            if (prefetch_enabled()) handle_prefetch_request(pf_layer, pf_count);
             idle_since = std::chrono::steady_clock::now();
             yield_at = idle_since + kYieldEvery;
             continue;
@@ -733,8 +776,8 @@ void KvDiskBacking::worker_loop() {
     drain_cv_.notify_all();
 }
 
-void KvDiskBacking::handle_read_batch(uint32_t layer, uint32_t count) {
-    resolve_with_prefetch(layer, count);
+void KvDiskBacking::handle_read_batch(uint32_t layer, uint32_t count, bool multi_owner) {
+    resolve_with_prefetch(layer, count, multi_owner);
 }
 
 }  // namespace basalt::kernels

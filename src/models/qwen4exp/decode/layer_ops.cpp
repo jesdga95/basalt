@@ -356,4 +356,89 @@ bool moe_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer,
 if (!moe_route(tables, g, layer, k, b, x, stream, err, db)) return false;
     return moe_finish(tables, g, layer, k, b, x, parts, out, stream, err);}
 
+bool qsa_state_copy_cells(QsaState& dst, const QsaState& src, const ModelGeometry& g, int64_t cell0, int64_t cell1,
+                          const DeviceCopy& copy, std::string& err, const DeviceCopy2D& copy_2d) {
+    const QsaShapes s = qsa_shapes(g);
+    if (dst.kv_mode == 2 || src.kv_mode == 2 || (dst.kv_mode == 1 && !dst.host.present()) ||
+        (src.kv_mode == 1 && !src.host.present()) || dst.kv_int8 != src.kv_int8 || dst.kv_q4 != src.kv_q4 ||
+        dst.kv_hybrid != src.kv_hybrid || dst.kv_k8v5 != src.kv_k8v5) {
+        err = "a QSA state copy needs two states of one format, each whole in VRAM or streamed";
+        return false;
+    }
+    if (cell0 < 0 || cell1 < cell0 || cell1 > dst.max_cells || cell1 > src.max_cells) {
+        err = "a QSA state copy past a state's cells";
+        return false;
+    }
+    if (cell1 == cell0) return true;
+    // the pools, page by page: each array holds a page's rows (kv heads x page cells) back to back
+    const uint64_t pr = (uint64_t) s.n_head_kv * s.page_size;
+    const uint64_t code = pr * s.head_dim, scale = pr * (s.head_dim / basalt::kernels::KV_Q8_GROUP) * 2;
+    const uint64_t q4 = pr * basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim);
+    const uint64_t k80 = pr * basalt::kernels::kv_k8v5_key_bytes_per_head((int) s.head_dim);
+    const uint64_t q51 = pr * basalt::kernels::kv_k8v5_value_bytes_per_head((int) s.head_dim);
+    // a streamed state's cells are its host copy, which has the identity layout of a whole pool; a non-streamed
+    // elastic grouped state (QsaKvGroup, page_mul > 1) stores logical page p at offset p * page_mul * page_bytes
+    const bool dh = dst.kv_mode == 1, sh = src.kv_mode == 1;
+    const uint64_t dst_mul = (!dh && dst.page_mul > 1 && dst.kv_group != nullptr) ? (uint64_t) dst.page_mul : 1;
+    const uint64_t src_mul = (!sh && src.page_mul > 1 && src.kv_group != nullptr) ? (uint64_t) src.page_mul : 1;
+    struct Arr { void* d; const void* s; uint64_t page; };
+    std::vector<Arr> arrs;
+    if (src.kv_hybrid) arrs = {{dst.k_q, src.k_q, code}, {dst.k_scale, src.k_scale, scale}, {dst.v_q4, src.v_q4, q4}};
+    else if (src.kv_k8v5)
+        arrs = {{dh ? dst.host.k_q80 : dst.k_q80, sh ? src.host.k_q80 : src.k_q80, k80},
+                {dh ? dst.host.v_q51 : dst.v_q51, sh ? src.host.v_q51 : src.v_q51, q51}};
+    else if (src.kv_q4)
+        arrs = {{dh ? dst.host.k_q4 : dst.k_q4, sh ? src.host.k_q4 : src.k_q4, q4},
+                {dh ? dst.host.v_q4 : dst.v_q4, sh ? src.host.v_q4 : src.v_q4, q4}};
+    else if (src.kv_int8)
+        arrs = {{dh ? dst.host.k_q : dst.k_q, sh ? src.host.k_q : src.k_q, code},
+                {dh ? dst.host.v_q : dst.v_q, sh ? src.host.v_q : src.v_q, code},
+                {dh ? dst.host.k_scale : dst.k_scale, sh ? src.host.k_scale : src.k_scale, scale},
+                {dh ? dst.host.v_scale : dst.v_scale, sh ? src.host.v_scale : src.v_scale, scale}};
+    else
+        arrs = {{dh ? dst.host.k_pool : dst.k_pool, sh ? src.host.k_pool : src.k_pool, code * 2},
+                {dh ? dst.host.v_pool : dst.v_pool, sh ? src.host.v_pool : src.v_pool, code * 2}};
+    const int64_t p0 = cell0 / s.page_size, p1 = (cell1 + s.page_size - 1) / s.page_size;
+    bool ok = true;
+    for (const Arr& a : arrs) {
+        const size_t dst_pitch = (size_t) (a.page * dst_mul);
+        const size_t src_pitch = (size_t) (a.page * src_mul);
+        uint8_t* dp = (uint8_t*) a.d + (size_t) p0 * dst_pitch;
+        const uint8_t* sp = (const uint8_t*) a.s + (size_t) p0 * src_pitch;
+        if (dst_mul == 1 && src_mul == 1) {
+            ok = ok && copy(dp, sp, (uint64_t) (p1 - p0) * a.page);
+        } else if (copy_2d) {
+            ok = ok && copy_2d(dp, dst_pitch, sp, src_pitch, (size_t) a.page, (size_t) (p1 - p0));
+        } else {
+            for (int64_t p = 0; ok && p < p1 - p0; ++p)
+                ok = copy(dp + (size_t) p * dst_pitch, sp + (size_t) p * src_pitch, a.page);
+        }
+    }
+    // the pooled keys of the blocks the cells reach and the spare row after them, the tail, the spare, the block position
+    const uint64_t row = (uint64_t) s.idx_dim * 4;
+    const int64_t r0 = cell0 / s.idx_block;
+    const int64_t r1 = std::min<int64_t>({cell1 / s.idx_block + 2, dst.idx_pooled_rows, src.idx_pooled_rows});
+    if (r1 > r0) {
+        float* dp = dst.idx_pooled + (size_t) r0 * dst.idx_pooled_stride;
+        const float* sp = src.idx_pooled + (size_t) r0 * src.idx_pooled_stride;
+        const size_t dpitch = (size_t) dst.idx_pooled_stride * 4, spitch = (size_t) src.idx_pooled_stride * 4;
+        if (dpitch == row && spitch == row) ok = ok && copy(dp, sp, (uint64_t) (r1 - r0) * row);
+        else if (copy_2d) ok = ok && copy_2d(dp, dpitch, sp, spitch, (size_t) row, (size_t) (r1 - r0));
+        else
+            for (int64_t r = 0; ok && r < r1 - r0; ++r)
+                ok = copy((uint8_t*) dp + (size_t) r * dpitch, (const uint8_t*) sp + (size_t) r * spitch, row);
+    }
+    ok = ok && copy(dst.idx_tail, src.idx_tail, (uint64_t) (s.idx_block - 1) * row) &&
+         copy(dst.idx_dead, src.idx_dead, row) && copy(dst.idx_block_pos, src.idx_block_pos, 4);
+    if (dst.idx_q8 != nullptr) {
+        const int64_t keep = std::min(dst.idx_q8_synced_h, cell0 / s.idx_block);
+        if (keep < dst.idx_q8_synced_h) {
+            dst.idx_q8_synced_h = keep;
+            dst.idx_q8_dev_dirty = true;
+        }
+    }
+    if (!ok) err = "a QSA state copy could not be queued";
+    return ok;
+}
+
 }  // namespace basalt::core

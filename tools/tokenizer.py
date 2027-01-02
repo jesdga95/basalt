@@ -176,6 +176,7 @@ class Tokenizer:
         # longest literal first so `<|im_end|>` cannot match a shorter prefix; regex.escape for metacharacters
         self._always_re = self._alt(always)
         self._special_re = self._alt(list(self.special_tokens))
+        self._longest_special = max(map(len, self.special_tokens), default=0)
 
     @staticmethod
     def _alt(literals: list[str]):
@@ -334,6 +335,52 @@ class Tokenizer:
         out.extend(self._encode_plain(text[a:b]))
         return out
 
+    # A chat is resent whole with every call. The last encodings are kept, at most this many and this many characters, and a
+    # text that starts like one goes on from the last kept control token both share.
+    KEPT_TEXTS = 8
+    KEPT_CHARS = 8 << 20
+    KEPT_MIN = 2048
+    KEPT_MARKS = 1 << 13       # the first control tokens of a text
+
+    def _resume(self, text: str, pat, spans: list, cuts: list) -> tuple[list[int], list[tuple[int, int]]]:
+        """The ids and (end of a control token, ids up to it) marks that `text` shares with a kept encoding."""
+        best, upto = None, 0
+        for kept in self.__dict__.get("_kept", ()):
+            old, old_pat, old_spans, old_cuts, marks, _ = kept
+            if old_pat is not pat or marks[-1][0] <= upto:
+                continue
+            end = marks[bisect.bisect_left(marks, (upto + 1,))][0] + self._longest_special
+            if text[upto:end] != old[upto:end]:  # it does not reach a mark past the best one
+                continue
+            lo, hi = 0, min(len(text), len(old))
+            if text.startswith(old):
+                lo = hi
+            while lo < hi:                       # the length of the common start
+                mid = (lo + hi + 1) // 2
+                lo, hi = (mid, hi) if text[lo:mid] == old[lo:mid] else (lo, mid - 1)
+            lo -= self._longest_special          # a longer literal may begin where the texts part
+            for x, y in ((spans, old_spans), (cuts, old_cuts)):
+                k = next((k for k, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y)))
+                lo = min([lo] + [v[0] if isinstance(v, tuple) else v for v in x[k:k + 1] + y[k:k + 1]])
+            n = bisect.bisect_left(marks, (lo + 1,))
+            if n and marks[n - 1][0] > upto:
+                best, upto = (kept, n), marks[n - 1][0]
+        if best is None:
+            return [], []
+        (_, _, _, _, marks, ids), n = best
+        return ids[:marks[n - 1][1]], marks[:n]
+
+    def _keep(self, *encoding) -> None:
+        kept, held = [encoding], len(encoding[0])
+        for e in self.__dict__.get("_kept", ()):
+            if encoding[0].startswith(e[0]):     # the chat's last call: one text a chat
+                continue
+            held += len(e[0])
+            if len(kept) == self.KEPT_TEXTS or held > self.KEPT_CHARS:
+                break
+            kept.append(e)
+        self._kept = tuple(kept)
+
     def _encode_matching(self, text: str, pat, plain=(), cuts=()) -> list[int]:
         """Encode `text`, emitting literal `pat` matches as single tokens and BPE-ing the rest. The split is on raw
         text; matches inside `plain` spans are left to the text around them; the text between two `cuts` is
@@ -351,9 +398,10 @@ class Tokenizer:
                     spans.append((a, b))
         n_spans = len(spans)
         j = 0
-        out: list[int] = []
-        pos = 0
-        for m in pat.finditer(text, concurrent=False):
+        keep = self.KEPT_MIN <= len(text) <= self.KEPT_CHARS // 2
+        out, marks = self._resume(text, pat, spans, cuts) if keep else ([], [])
+        pos = marks[-1][0] if marks else 0
+        for m in pat.finditer(text, pos, concurrent=False):
             start = m.start()
             if n_spans:
                 while j < n_spans and spans[j][1] <= start:
@@ -364,8 +412,12 @@ class Tokenizer:
                 out.extend(self._encode_run(text, pos, start, cuts))
             out.append(self.special_tokens[m.group(0)])
             pos = m.end()
+            if keep and start < pos and len(marks) < self.KEPT_MARKS:
+                marks.append((pos, len(out)))
         if pos < len(text):
             out.extend(self._encode_run(text, pos, len(text), cuts))
+        if marks:
+            self._keep(text, pat, spans, cuts, marks, out.copy())
         return out
 
     def encode(self, text: str, parse_special: bool = False, plain=(), cuts=()) -> list[int]:
