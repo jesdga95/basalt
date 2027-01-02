@@ -645,7 +645,7 @@ __global__ void router_select_dual_kernel(const float* __restrict__ logits, cons
     const int b = (int) blockIdx.x;
     if (b < n_tokens) {
         router_select_token<kPrior>(logits + (size_t) b * n_expert, bias, n_expert, k, scale, gate,
-                                    ids + (size_t) b * k, weights + (size_t) b * k, sh, held, prior);
+                                    ids + (size_t) b * k, weights ? weights + (size_t) b * k : nullptr, sh, held, prior);
     } else {
         const int t = b - n_tokens;
         router_select_token<false>(logits_next + (size_t) t * n_expert, bias_next, n_expert, k_ahead, scale, gate,

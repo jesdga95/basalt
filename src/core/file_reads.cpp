@@ -431,6 +431,8 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs, bool speculative, ui
             int p_added = 0;
             while (allow_spec && p_added < room_primary && next < pieces_.size()) {
                 if (is_canceled(pieces_[next].blob)) {
+                    // Keep primary piece indices contiguous in a batch so partial submit_batch rewind never re-lands a skipped piece.
+                    if (p_added > 0) break;
                     landed(pieces_[next++], false);
                     continue;
                 }

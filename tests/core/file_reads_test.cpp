@@ -416,6 +416,33 @@ int main() {
             CHECK(std::memcmp(md0.data(), adata.data() + 8192, md0.size()) == 0);
             CHECK(std::memcmp(md1.data(), adata.data() + (1u << 20), md1.size()) == 0);
         }
+
+        // 7. Mixed cancel pattern (uncanceled, canceled, uncanceled) with concurrent demand reads on direct and buffered.
+        for (const FileCache cache : {FileCache::Bypass, FileCache::Use}) {
+            FileReads mr;
+            CHECK(mr.open(apath, afd, err, cache));
+            FileReads::ReadState mpst[3]{}, mdst_st{};
+            std::atomic<bool> mcancel[3]{};
+            mcancel[1].store(true, std::memory_order_release);
+            std::vector<uint8_t> mpbuf[3];
+            std::vector<FileReads::Blob> mpblobs;
+            for (int i = 0; i < 3; ++i) {
+                mpbuf[i].assign(1u << 20, 0);
+                mpblobs.push_back({(uint64_t) i * (1u << 20), mpbuf[i].size(), mpbuf[i].data(), &mpst[i], &mcancel[i]});
+            }
+            const uint64_t mg = mr.start_prefetch(mpblobs);
+            mr.promote_prefetch(mg);
+            std::vector<uint8_t> md(512u << 10, 0);
+            mr.start({{4096, md.size(), md.data(), &mdst_st}});
+            CHECK(mr.wait(err));
+            mr.wait_prefetch(mg);
+            CHECK(mpst[0].load() == FileReads::State::Ready);
+            CHECK(mpst[1].load() == FileReads::State::Failed);
+            CHECK(mpst[2].load() == FileReads::State::Ready);
+            CHECK(std::memcmp(mpbuf[0].data(), adata.data(), mpbuf[0].size()) == 0);
+            CHECK(std::memcmp(mpbuf[2].data(), adata.data() + (2u << 20), mpbuf[2].size()) == 0);
+            CHECK(std::memcmp(md.data(), adata.data() + 4096, md.size()) == 0);
+        }
     }
 
     basalt::platform::close_fd(afd);

@@ -394,6 +394,7 @@ private:
     std::vector<core::FileReads::Blob> blobs_;    ///< the reads of the last lookup or visit
     FileReads::ReadState read_states_[kMaxK] = {};
     const FileReads::ReadState* read_ptrs_[kMaxK] = {};
+    bool read_ahead_[kMaxK] = {};                ///< entry satisfied by a Ready lookahead prefetch hit in the last lookup
     int read_index_[kMaxK] = {};                 ///< its entry -> blob in the current batch (duplicate picks share a blob)
     int read_experts_[kMaxK] = {};               ///< blob -> expert, for invalidating failed reads
     int read_layer_ = 0;

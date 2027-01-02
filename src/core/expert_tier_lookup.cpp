@@ -198,6 +198,7 @@ void ExpertTier::begin_token(int n_tokens) {
 }
 
 void ExpertTier::forget_use() {
+    cancel_ahead();
     prompt_hits_.clear();
     prompt_until_.clear();
     std::fill(looks_.begin(), looks_.end(), (uint16_t) 0);
@@ -217,8 +218,12 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
     if (tier_failed_) { err = s_.name + ": the VRAM expert tier could not be restored safely"; return false; }
     const uint64_t now = ++tick_;
     lk.k = k;
-    if (reads_.is_open() && !direct_vram_ssd_ && !visit_reads_ && !read_misses(layer, ids, k, lk.reading, err)) return false;
-    if (direct_vram_ssd_ || visit_reads_) std::fill(lk.reading, lk.reading + k, false);
+    const bool did_read_misses = reads_.is_open() && !direct_vram_ssd_ && !visit_reads_;
+    if (did_read_misses && !read_misses(layer, ids, k, lk.reading, err)) return false;
+    if (!did_read_misses) {
+        std::fill(lk.reading, lk.reading + k, false);
+        std::fill(read_ahead_, read_ahead_ + k, false);
+    }
     int n_main_hits = 0, n_peer_hits = 0;
     for (int i = 0; i < k; ++i) {
         const int e = ids[i];
@@ -257,7 +262,7 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
             lk.again[i] = s_.admit_uses > 0 ? core::policy::count_use(uses_[idx], s_.admit_uses)
                                             : core::policy::repeat_miss(last_miss_[idx], token_, core::policy::kPromoteWindow);
             const bool file = visit_reads_ ? std::exchange(from_file_[idx], (uint8_t) 0) != 0
-                                           : core::policy::file_lookup(pinned(layer, e), lk.reading[i]);
+                                           : (core::policy::file_lookup(pinned(layer, e), lk.reading[i]) || read_ahead_[i]);
             ++(file ? file_hits_ : ram_hits_);
             last_miss_[idx] = token_ + 1;
             ++cpu_;

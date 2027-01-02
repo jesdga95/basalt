@@ -239,8 +239,9 @@ static int check_spill(const std::string& path, int fd, const std::vector<uint8_
         CHECK(tier.open({}, nullptr, plan, err) && loader.run(plan, err) && tier.attach(err));
         CHECK(tier.has_file_reads() && tier.has_file_experts(1));
 
-        // 2a. Prefetch layer 1 disk expert and let it land before lookup -> instant RAM hit.
+        // 2a. Prefetch layer 1 disk expert and let it land before lookup -> instant hit, accurately counted in file_lookups().
         const int32_t e_ready = kExperts - 1;
+        const int64_t files_before = tier.file_lookups();
         CHECK(tier.prefetch_ahead(1, &e_ready, 1, 1, err));
         CHECK(tier.ahead_issued() == 1);
         for (int spin = 0; spin < 200; ++spin) std::this_thread::yield();
@@ -248,16 +249,29 @@ static int check_spill(const std::string& path, int fd, const std::vector<uint8_
         core::ExpertTier::Lookup lk;
         CHECK(tier.lookup(1, &e_ready, 1, lk, err));
         CHECK(tier.ahead_hits() + tier.ahead_inflight_hits() == 1);
+        CHECK(tier.file_lookups() == files_before + 1);
         CHECK(tier.await_reads(err));
         CHECK(lk.host[0] && std::memcmp(lk.host[0], data.data() + ((size_t) 1 * kExperts + e_ready) * blob, blob) == 0);
 
+        // 2a-dup. Duplicate expert id in lookup matches a single prefetched blob cleanly without double-issuing.
+        const int32_t e_dup = kExperts - 10;
+        CHECK(tier.prefetch_ahead(1, &e_dup, 1, 1, err));
+        tier.begin_token(1);
+        const int32_t dup_ids[] = {e_dup, e_dup};
+        CHECK(tier.lookup(1, dup_ids, 2, lk, err));
+        CHECK(tier.await_reads(err));
+        CHECK(lk.host[0] && lk.host[1] &&
+              std::memcmp(lk.host[0], data.data() + ((size_t) 1 * kExperts + e_dup) * blob, blob) == 0 &&
+              std::memcmp(lk.host[1], data.data() + ((size_t) 1 * kExperts + e_dup) * blob, blob) == 0);
+
         // 2b. Immediate lookup after prefetch_ahead with 1 matched + 1 unmatched -> promoted or hit, unmatched canceled.
         const int32_t pair_ahead[] = {kExperts - 2, kExperts - 3};
+        const int64_t hits_2b = tier.ahead_hits() + tier.ahead_inflight_hits();
         CHECK(tier.prefetch_ahead(1, pair_ahead, 1, 2, err));
         tier.begin_token(1);
         const int32_t want_one = kExperts - 2;
         CHECK(tier.lookup(1, &want_one, 1, lk, err));
-        CHECK(tier.ahead_hits() + tier.ahead_inflight_hits() == 2);
+        CHECK(tier.ahead_hits() + tier.ahead_inflight_hits() == hits_2b + 1);
         CHECK(tier.await_reads(err));
         CHECK(lk.host[0] && std::memcmp(lk.host[0], data.data() + ((size_t) 1 * kExperts + want_one) * blob, blob) == 0);
 
@@ -297,7 +311,10 @@ static int check_spill(const std::string& path, int fd, const std::vector<uint8_
         CHECK(lk.host[0] && std::memcmp(lk.host[0], data.data() + ((size_t) 2 * kExperts + want_r0[0]) * blob, blob) == 0);
         CHECK(lk.host[1] && std::memcmp(lk.host[1], data.data() + ((size_t) 2 * kExperts + want_r0[1]) * blob, blob) == 0);
 
-        // 2f. Active prefetch at destructor time drains cleanly without race/crash.
+        // 2f. forget_use() drains any active prefetch cleanly, and destructor drains an active prefetch without race/crash.
+        const int32_t e_forget = kExperts - 11;
+        CHECK(tier.prefetch_ahead(2, &e_forget, 1, 1, err));
+        tier.forget_use();
         const int32_t e_dtor = kExperts - 5;
         CHECK(tier.prefetch_ahead(2, &e_dtor, 1, 1, err));
     }

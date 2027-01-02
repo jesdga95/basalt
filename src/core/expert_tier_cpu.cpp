@@ -311,6 +311,7 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
         if (v < 0) return -1;
         return std::exchange(ram_idx_[base + v], -1);
     };
+    std::fill(read_ahead_, read_ahead_ + k, false);
     if (ahead_cur_ >= 0) {
         if (ahead_[ahead_cur_].layer != layer) {
             cancel_ahead_slot(ahead_cur_);
@@ -338,9 +339,12 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
                     if (slot >= 0) {
                         std::memcpy(place_ptr(layer, slot), ab.stage_ptr[a], blob_bytes_at(layer, e));
                         ram_idx_[base + e] = slot;
+                        ++read_;
                     } else {
                         keep_stage = true;
                     }
+                    for (int i = 0; i < k; ++i)
+                        if (ids[i] == e) read_ahead_[i] = true;
                     ab.slots[a] = -1;
                     ab.matched[a] = true;
                     ++ahead_hits_;
@@ -376,13 +380,14 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
             bool attached = false;
             for (int a = 0; a < ab.count; ++a) {
                 if (!ab.matched[a] || ab.experts[a] != e) continue;
-                if (ab.states[a].load(std::memory_order_acquire) == FileReads::State::Pending || ab.slots[a] >= 0) {
+                const FileReads::State st = ab.states[a].load(std::memory_order_acquire);
+                if (st == FileReads::State::Pending || st == FileReads::State::Failed || ab.slots[a] >= 0) {
                     reading[i] = true;
                     read_ptrs_[i] = &ab.states[a];
                     attached = true;
                     break;
                 }
-                if (ram_idx_[base + e] < 0) {
+                if (st == FileReads::State::Ready && ram_idx_[base + e] < 0) {
                     attached = true;   // Ready in staging buffer (keep_stage); blob_of() serves stage_ptr directly
                     break;
                 }
@@ -444,6 +449,7 @@ bool ExpertTier::finish_reads(std::string& err) {
                     if (ab.slots[a] >= 0 && ab.stage_ptr[a]) {
                         std::memcpy(place_ptr(ab.layer, ab.slots[a]), ab.stage_ptr[a], blob_bytes_at(ab.layer, e));
                         ram_idx_[(size_t) ab.layer * n_expert_ + e] = ab.slots[a];
+                        ++read_;
                     }
                 } else {
                     if (ab.slots[a] >= 0) vacant_ram_[(size_t) ab.layer].push_back(ab.slots[a]);
