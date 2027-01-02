@@ -310,7 +310,7 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
   On one card or beside a peer it can propose up to 31 tokens (15 with several slots) from a matching suffix or a repeating
   sequence in the reply, including cycles and numbers that advance by a constant step. In tensor mode at `--spec 2` or `3`,
   a greedy request without a grammar or script filter can verify up to 15 repeating-series drafts (ordinary suffix copies
-  keep the one- or two-draft cap); at `--spec 4` tensor mode keeps its existing adaptive caps. On one card, unless
+  keep the one- or two-draft cap); at `--spec 4` tensor mode keeps its existing adaptive caps. On one card or beside a peer, unless
   `--reproducible` is set, a repeating row can also follow the numeric tokens in the last 2,048 prompt tokens when
   the previous three identify a unique next numeric token, and three completed rows can identify a table's input
   columns in the last 4,096 prompt tokens (the mapping must be unique and agree with the start of any unfinished
