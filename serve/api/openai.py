@@ -11,8 +11,50 @@ import uuid
 from contextlib import closing
 
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, logprobs_part
+from serve.api.responses import ResponsesError, allowed_tool_choice
 from serve.frontend import Event
 from serve.service import Service
+
+
+def _allowlist(choice) -> bool:
+    return isinstance(choice, dict) and choice.get("type") == "allowed_tools"
+
+
+def chat_tool_choice(req, tools):
+    """The offered declarations, choice and raw tools for Chat and /apply-template. Only an offered tool's
+    strict flag can request a grammar. Keep the original request (including calls in history) intact."""
+    choice, raw = req.get("tool_choice"), req.get("tools")
+    if not _allowlist(choice):
+        return tools, choice, raw
+    spec, path = choice, "tool_choice"
+    if "allowed_tools" in choice:
+        spec, path = choice["allowed_tools"], "tool_choice.allowed_tools"
+        if not isinstance(spec, dict) or "mode" in choice or "tools" in choice:
+            raise ValueError(f"{path}: expected one object with mode and tools")
+
+    # Chat wraps a function name; the flat form uses the same references as Responses.
+    entries = spec.get("tools")
+    refs = []
+    for i, entry in enumerate(entries if isinstance(entries, list) else []):
+        param = f"{path}.tools[{i}]"
+        if (not isinstance(entry, dict) or entry.get("type") != "function" or "namespace" in entry
+                or ("function" in entry and "name" in entry)):
+            raise ValueError(f"{param}: expected a function reference")
+        fn = entry.get("function", entry)
+        name = fn.get("name") if isinstance(fn, dict) else None
+        if not isinstance(name, str) or not name.strip() or "namespace" in fn:
+            raise ValueError(f"{param}: expected a named function")
+        refs.append({"type": "function", "name": name})
+    # The frontend has unwrapped functions and carried strict onto each declaration. A second
+    # wrapper would give the prompt and the grammar different names for the same function.
+    names = {t["name"]: (None, t["name"], "function") for t in tools or []
+             if t.get("type", "function") == "function" and "function" not in t and "namespace" not in t}
+    try:
+        offered, mode = allowed_tool_choice({"type": "allowed_tools", "mode": spec.get("mode"), "tools": refs},
+                                            tools, names)
+    except ResponsesError as e:
+        raise ValueError(f"{e.param.replace('tool_choice', path)}: {e}") from None
+    return offered, mode, None
 
 
 def checked_return_progress(req: dict) -> bool:
@@ -67,11 +109,15 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     lps: list[dict] = []
     lps_reasoning: list[dict] = []
     lps_tools: dict[int, list[dict]] = {}
+    allowed = {t["name"] for t in tools or []} if _allowlist(req.get("tool_choice")) else None
+    parsed = 0
+    visible = {}                                   # parser call index -> wire index for an allowlist
 
     def chunk(delta, finish=None, *, heartbeat=False):
         choice = {"index": 0, "delta": delta, "finish_reason": finish}
         if want_lp and not heartbeat and (lps or lps_reasoning or lps_tools or delta.get("content") or finish):
-            choice["logprobs"] = logprobs_part(lps, lps_reasoning, lps_tools)
+            shown = lps_tools if allowed is None else {visible[i]: v for i, v in lps_tools.items() if i in visible}
+            choice["logprobs"] = logprobs_part(lps, lps_reasoning, shown)
             lps.clear()
             lps_reasoning.clear()
             lps_tools.clear()
@@ -127,6 +173,16 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                     lps_tools.setdefault(index, []).append(entry)
             elif kind == "event":
                 ev: Event = x
+                # Without a grammar a parser can recognize a call outside the offered set. Never announce
+                # it, even in a partial stream. Its logprobs arrive before its events, in parser order.
+                if allowed is not None and ev.call is not None:
+                    permitted = ev.call.name in allowed
+                    if permitted and want_lp and ev.kind in ("tool_start", "tool_call"):
+                        visible[parsed] = streamed.get(ev.call.id, calls)
+                    if ev.kind == "tool_call":
+                        parsed += 1
+                    if not permitted or (ev.kind == "tool_args" and ev.call.id not in streamed):
+                        continue
                 if ev.kind == "reasoning" and ev.text:
                     yield chunk({"reasoning_content": ev.text})
                 elif ev.kind == "content" and ev.text:

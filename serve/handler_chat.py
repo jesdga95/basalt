@@ -15,7 +15,8 @@ from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bia
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, checked as checked_logprobs
 from serve.config import checked_sampling
 from serve.frontend import anthropic_to_messages
-from serve.api.openai import checked_n, checked_return_progress, checked_stream_options, openai_chunks, openai_collect
+from serve.api.openai import (chat_tool_choice, checked_n, checked_return_progress, checked_stream_options,
+                              openai_chunks, openai_collect)
 from serve.api.responses import ResponsesError
 from serve.prompt import ContextOverflow, primed
 from serve.service import _debug_req
@@ -38,7 +39,8 @@ class ChatRoutes:
     def _openai(self, req):
         messages, tools, kw = self.svc.dialect.openai_to_messages(req)
         session = self._session_id(req)
-        prompt_tools, tools, force = self.svc.chat_tools(req.get("tool_choice"), tools, req.get("tools"))
+        tools, choice, raw_tools = chat_tool_choice(req, tools)
+        prompt_tools, tools, force = self.svc.chat_tools(choice, tools, raw_tools)
         check_format(req.get("response_format"))
         kw.update(self.svc.dialect.format_kwargs(req.get("response_format")))
         self.svc.require_grammar(req.get("response_format"))
@@ -49,7 +51,7 @@ class ChatRoutes:
         checked_return_progress(req)                      # and a return_progress that is not a boolean
         max_new = _checked_max_tokens(req, "max_completion_tokens", "max_tokens")   # 0/-1: the rest of the context
         req[GRAMMAR_KEY] = self._explicit_grammar(req, self.svc.grammar_for(
-            tools, req.get("tool_choice"), req.get("tools"), req.get("response_format"),
+            tools, choice, raw_tools, req.get("response_format"),
             req.get("parallel_tool_calls") is not False), tools)
         self.svc.reasoning_budget(req)                         # a bad value is a 400 before streaming
         stop_strings(req)                                 # likewise a bad stop
