@@ -45,6 +45,10 @@ __device__ __forceinline__ void store_pair(float* out, float a, float b) {
     *reinterpret_cast<float2*>(out) = make_float2(a, b);
 }
 
+__device__ __forceinline__ void store_pair(__half* out, float a, float b) {
+    *reinterpret_cast<__half2*>(out) = __floats2half2_rn(a, b);
+}
+
 // One head, four warps of 16 queries. Keys span a whole frame or one window. The output starts at out_begin.
 // Q.K uses all HDP (zero-padded) columns. P.V writes only the HD real columns.
 template <int HD, int HDP, class Out>
@@ -54,7 +58,15 @@ __device__ __forceinline__ void run(const __half* Q, const __half* K, const __ha
     constexpr int DS = HDP + 8;              // shared-memory row stride (halves), conflict-free
     constexpr int KS = HDP / 16, NT = HD / 8, CH = HDP / 8;
     const int OW = heads * HD;
-    __shared__ __align__(16) __half sQ[BQ * DS], sK[BK * DS], sV[BK * DS];
+    // Three 128-wide tiles exceed the 48 KiB static shared memory limit. Once Q is in registers K can reuse it.
+    constexpr bool reuse = (BQ + 2 * BK) * DS * sizeof(__half) > 48 * 1024;
+    static_assert(!reuse || BQ == BK);
+    __shared__ __align__(16) __half sQ[BQ * DS], sV[BK * DS];
+    __half* sK = sQ;
+    if constexpr (!reuse) {
+        __shared__ __align__(16) __half keys[BK * DS];
+        sK = keys;
+    }
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int gq = lane >> 2, tg = lane & 3;
     const __half* Qh = Q + (size_t) h * n * HDP;
@@ -81,6 +93,7 @@ __device__ __forceinline__ void run(const __half* Q, const __half* K, const __ha
     for (int i = 0; i < NT; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
     float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f;
 
+    if constexpr (reuse) __syncthreads();
     stage_tile<HDP, DS>(sK, Kh, k_begin, k_end);
     for (int k0 = k_begin; k0 < k_end; k0 += BK) {
         // Wait for K and finish reading the previous V before starting the V copy alongside Q.K.

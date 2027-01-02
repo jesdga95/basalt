@@ -38,6 +38,31 @@ struct Want {
     double sum, abs, s0, s1, s2;
 };
 
+bool test_weights() {
+    // Includes both halfway cases at the bottom of the scaled FP16 range, signed zeros and its largest normal binade.
+    std::vector<uint16_t> w = {0, 0x8000, 0x2c00, 0xac80, 0x2cc0, 0x3f80, 0xbf80, 0x4044};
+    const std::vector<uint16_t> want = {0, 0x8000, 0, 0x8001, 2, 0x7400, 0xf400, 0x7a20};
+    float scale = 0.f;
+    if (!stage_vision_weights(w.data(), w.size(), scale) || scale != std::ldexp(1.f, -14) || w != want) return false;
+    uint16_t peak = 0xff7f;
+    if (!stage_vision_weights(&peak, 1, scale) || scale != std::ldexp(1.f, 112) || peak != 0xfbf8) return false;
+    uint16_t tiny = 0x3380;
+    if (!stage_vision_weights(&tiny, 1, scale) || scale != std::ldexp(1.f, -24) || tiny != 0x3c00) return false;
+    // Both signs, a small weight in the middle and a peak in the tail. All blocks must use the same scale.
+    std::vector<uint16_t> mixed(2051, 0x3f80), converted(2051, 0x7400);
+    mixed[7] = 0xbf80;
+    converted[7] = 0xf400;
+    mixed[1200] = 0x2cc0;
+    converted[1200] = 2;
+    mixed.back() = 0x4044;
+    converted.back() = 0x7a20;
+    if (!stage_vision_weights(mixed.data(), mixed.size(), scale) || mixed != converted) return false;
+    for (uint16_t bad : {0x7f80, 0xff80, 0x7fc0}) {
+        if (stage_vision_weights(&bad, 1, scale)) return false;
+    }
+    return true;
+}
+
 enum class FullStage { Ok, RefusedPinnedRing, RefusedPageable, Fail };
 
 FullStage classify_full_stage(bool stage_ok, bool full_refused, bool pinned,
@@ -51,7 +76,8 @@ FullStage classify_full_stage(bool stage_ok, bool full_refused, bool pinned,
 Geometry small_vision_geo() {
     Geometry g;
     g.vision = true;
-    g.n_embd = g.v_width = 64; g.v_ff = 128; g.v_heads = 4;
+    // The shared attention tile consumes 128 columns per head, and packs require a multiple of 256.
+    g.n_embd = g.v_width = 256; g.v_ff = 128; g.v_heads = 2;
     g.v_patch = 14; g.v_merge = 2; g.v_image = 56; g.v_layers = 3;
     return g;
 }
@@ -97,7 +123,8 @@ int pageable_fallback_gpu_case() {
     Pack pack;
     pack.geo = small_vision_geo();
     const Geometry& g = pack.geo;
-    const uint64_t W = g.v_width, F = g.v_ff, E = g.n_embd, pp = 3ull * g.v_patch * g.v_patch, bf16 = W * pp * 2 + 1024;
+    const uint64_t W = g.v_width, F = g.v_ff, E = g.n_embd, pp = 3ull * g.v_patch * g.v_patch;
+    const uint64_t bf16 = std::max(W * pp * 2, W * W * 8) + 1024; // patch or merger, plus tensor offsets
     std::vector<uint16_t> weights(bf16 / 2);
     for (uint32_t i = 0, s = 1; i < weights.size(); ++i) {
         s = s * 1664525u + 1013904223u;
@@ -202,7 +229,8 @@ int main(int argc, char** argv) {
         {900, 300, 308, 924, 374, 159636.004689, 762272.083145, -1.793648, 0.111563, -0.686893},
         {2000, 1000, 784, 1540, 1568, 678059.727529, 3233894.769391, -1.776178, 0.143664, 1.164397},
     };
-    int fail = 0;
+    int fail = !test_weights();
+    if (fail) std::printf("FAIL vision weight scaling\n");
     for (const Want& t : wants) {
         const ImagePlan p = plan_image(t.w, t.h, 1540);
         std::vector<float> img;

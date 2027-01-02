@@ -5,7 +5,7 @@
 //   2. the DeltaProduct: gdp_conv, gdp_prep and gdp_scan (one call against row by row, bitwise),
 //      gdp_gate_norm
 //   3. the sparse MQA: kv_store (FP8, int8) and sdsa_attend over the stored rows; idx_prepare, idx_scores, idx_topk
-//   4. the vision glue: v_qkv_rope, v_softmax_bf16, v_unfold2, v_swiglu
+//   4. the vision tower: v_rms_f16, v_qkv_rope, v_attention, v_unfold2, v_swiglu, v_gelu_f16
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -22,6 +22,7 @@
 #include "moe_ring_parity.hpp"
 #include "prompt_prefill_bench.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -32,6 +33,7 @@
 #include <cstring>
 #include <numeric>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -442,82 +444,8 @@ void test_topk_split() {
     }
 }
 
-// ---- 4. the vision glue ---------------------------------------------------------------------------------------------
-void test_vision() {
-    const int gx = 6, gy = 4, rows = gx * gy, heads = 2, hd = 64;
-    const float theta = 10000.f;
-    auto qkv = rnd((size_t) rows * 3 * heads * hd, -2, 2, 61);
-    float* d_qkv = dev(qkv);
-    uint16_t *d_q = zeros<uint16_t>((size_t) rows * heads * hd), *d_k = zeros<uint16_t>((size_t) rows * heads * hd),
-             *d_v = zeros<uint16_t>((size_t) rows * heads * hd);
-    v_qkv_rope(d_qkv, rows, gx, heads, hd, theta, d_q, d_k, d_v, nullptr);
-    const auto q = host(d_q, (size_t) rows * heads * hd), v = host(d_v, (size_t) rows * heads * hd);
-    // pair i of a head: (2i, 2i + 1); the first half of the pairs turn by the row, the second by the column, frequency
-    // theta^(-2m / hd) with m = 2i (first half) or 2(i - half) + 1 (second half)
-    double qerr = 0, verr = 0;
-    const int half = hd / 4;
-    for (int r = 0; r < rows; ++r)
-        for (int h = 0; h < heads; ++h)
-            for (int i = 0; i < hd / 2; ++i) {
-                const int m = i < half ? 2 * i : 2 * (i - half) + 1;
-                const double f = std::pow((double) theta, -2.0 * m / hd), a = (i < half ? r / gx : r % gx) * f;
-                const double x0 = qkv[(size_t) r * 3 * heads * hd + h * hd + 2 * i], x1 = qkv[(size_t) r * 3 * heads * hd + h * hd + 2 * i + 1];
-                const double y0 = x0 * std::cos(a) - x1 * std::sin(a), y1 = x0 * std::sin(a) + x1 * std::cos(a);
-                const size_t at = ((size_t) r * heads + h) * hd + 2 * i;
-                qerr = std::max({qerr, std::fabs(bf16(q[at]) - y0), std::fabs(bf16(q[at + 1]) - y1)});
-                verr = std::max(verr, (double) std::fabs(bf16(v[at]) - qkv[(size_t) r * 3 * heads * hd + 2 * heads * hd + h * hd + 2 * i]));
-            }
-    expect(qerr < 0.02 && verr < 0.01, "v_qkv_rope");
-
-    auto s = rnd(5 * 77, -8, 8, 62);
-    float* d_s = dev(s);
-    uint16_t* d_p = zeros<uint16_t>(s.size());
-    v_softmax_bf16(d_s, 5, 77, d_p, nullptr);
-    const auto p = host(d_p, s.size());
-    double perr = 0;
-    for (int r = 0; r < 5; ++r) {
-        double mx = -1e300, sum = 0;
-        for (int i = 0; i < 77; ++i) mx = std::max(mx, (double) s[r * 77 + i]);
-        for (int i = 0; i < 77; ++i) sum += std::exp(s[r * 77 + i] - mx);
-        for (int i = 0; i < 77; ++i) perr = std::max(perr, std::fabs(bf16(p[r * 77 + i]) - std::exp(s[r * 77 + i] - mx) / sum));
-    }
-    expect(perr < 4e-3, "v_softmax_bf16");
-
-    // unfold: merged row (y, x) holds, for each channel c, the patches (2y + dy, 2x + dx) at c * 4 + dy * 2 + dx
-    const int w = 8;
-    std::vector<uint16_t> xin((size_t) rows * w);
-    for (size_t i = 0; i < xin.size(); ++i) xin[i] = (uint16_t) i;
-    uint16_t* d_x = dev(xin);
-    uint16_t* d_u = zeros<uint16_t>(xin.size());
-    v_unfold2(d_x, gx, gy, w, d_u, nullptr);
-    const auto u = host(d_u, xin.size());
-    bool ok = true;
-    for (int y = 0; y < gy / 2; ++y)
-        for (int x = 0; x < gx / 2; ++x)
-            for (int c = 0; c < w; ++c)
-                for (int dy = 0; dy < 2; ++dy)
-                    for (int dx = 0; dx < 2; ++dx)
-                        ok = ok && u[((size_t) y * (gx / 2) + x) * 4 * w + c * 4 + dy * 2 + dx] ==
-                                       xin[((size_t) (2 * y + dy) * gx + 2 * x + dx) * w + c];
-    expect(ok, "v_unfold2");
-
-    auto gu = rnd(3 * 2 * 40, -4, 4, 63);
-    float* d_gu = dev(gu);
-    uint16_t* d_h = zeros<uint16_t>(3 * 40);
-    v_swiglu(d_gu, 3, 40, d_h, nullptr);
-    const auto hh = host(d_h, 3 * 40);
-    double herr = 0;
-    for (int r = 0; r < 3; ++r)
-        for (int i = 0; i < 40; ++i) {
-            const double g = gu[r * 80 + i], ref = g * sig(g) * gu[r * 80 + 40 + i];
-            herr = std::max(herr, std::fabs(bf16(hh[r * 40 + i]) - ref) / (std::fabs(ref) + 1e-2));
-        }
-    expect(herr < 8e-3, "v_swiglu");
-    for (void* x : {(void*) d_qkv, (void*) d_q, (void*) d_k, (void*) d_v, (void*) d_s, (void*) d_p, (void*) d_x, (void*) d_u,
-                    (void*) d_gu, (void*) d_h})
-        cudaFree(x);
-}
-
+// ---- 4. the vision tower -------------------------------------------------------------------------------------------
+#include "vision_parity.inc"
 
 // The head's 2-bit screen (mx_screen_top1) and its exact rows (native_mxfp8_mmvq_rows) against the full MXFP8 head.
 void test_head_screen() {
@@ -676,7 +604,7 @@ int main(int argc, char** argv) {
         test_sdsa(KvFmt::Fp8);
         test_sdsa(KvFmt::Int8);
         test_topk_split();
-        test_vision();
+        test_vision(do_bench);
         test_head_screen();
         if (do_bench) {
             run_batch_exact_bench();

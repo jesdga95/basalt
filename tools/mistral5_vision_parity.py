@@ -5,8 +5,8 @@
 
 The reference's rows are saved beside them as imgN.ref.npy. For each picture: the rows' cosine to the reference's, the smallest and the mean over rows, and the relative L2 error.
 Exits 1 when a picture's mean cosine is below --min-cos or its relative L2 error above --max-rel. The engine keeps the tower's
-activations in BF16 with FP32 accumulation, so single rows whose reference norm is small can sit well below the mean; the
-same tower run in BF16 in torch is about twice as far from the FP32 reference as the engine is."""
+projection inputs and scaled weights in FP16 with FP32 accumulation. Single rows whose reference norm is small can sit
+well below the mean."""
 import argparse
 import glob
 import pathlib
