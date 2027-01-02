@@ -152,7 +152,9 @@ Result Session::restore_cells(const std::vector<basalt::core::ConversationKv>& k
     return e_.slot_restore_cells(b_, kv, positions);
 }
 
-bool Session::copies_cells() const { return e_.o.batch > 1 && (!e_.draft_cells() || e_.batch_spec); }
+bool Session::copies_cells() const {
+    return e_.o.kv_disk.empty() && e_.o.batch > 1 && (!e_.draft_cells() || e_.batch_spec);
+}
 
 bool Session::can_copy_cells_from(const basalt::model::ModelSession& from, int64_t positions) const {
     const auto* f = dynamic_cast<const Session*>(&from);

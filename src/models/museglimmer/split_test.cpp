@@ -517,6 +517,15 @@ int main() {
     cut.first[1] = 1;
     check(!split_ahead(pack, cut, true) && split_ahead(pack, cut, false), "without projection room only plain reads overlap");
     check(prompt_grid(pack, cut, 0) == 2048 && prompt_grid(pack, cut, 8192) == 2048, "chunks that overlap on two cards are half as long");
+    check(prompt_fits_window(pack, cut, 0, 2048, 8) && prompt_fits_window(pack, cut, 8192, 2056, 8) &&
+              !prompt_fits_window(pack, cut, 0, 2056, 9) && !prompt_fits_window(pack, cut, 0, 2047, 2),
+          "short text folds only in the split grid's first window");
+    check(!prompt_fits_window(pack, cut, 0, -1, 1) && !prompt_fits_window(pack, cut, 0, 0, 0) &&
+              !prompt_fits_window(pack, cut, 0, big_pos, 8),
+          "invalid and overflowing ranges do not fold");
+    check(!prompt_fits_window(pack, one, 0, 2048, 8) && prompt_fits_window(pack, one, 2048, 2048, 8) &&
+              prompt_fits_window(pack, one, 0, 4096, kRows),
+          "one card keeps full chunks unless checkpoints cut them");
     cut.first[1] = 26;
     check(split_ahead(pack, cut, true), "two later taps fit");
     cut.first[1] = 50;
