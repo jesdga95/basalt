@@ -118,7 +118,7 @@ class EngineBatch:
                 handle, meet, epoch, turns = held["handle"], [], [], set()
             if match and (not meet or epoch != self.slot_epoch):
                 snap = list(self.slot_epoch)
-                meet, turns = self._meet(handle, self.gen, adapter) if adapter else self._meet(handle, self.gen)
+                meet, turns = self._meet(handle, held["gen"], adapter) if adapter else self._meet(handle, held["gen"])
                 epoch = snap
 
         def gen_keys() -> str:      # a run that continues after tokens were generated tells the grammar where the prompt ends

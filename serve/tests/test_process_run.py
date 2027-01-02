@@ -12,6 +12,7 @@ from serve.engine.process_lines import conversation_facts
 
 CHILD = """
 import sys
+held = False
 for line in sys.argv[1:]:
     print(line, flush=True)
 for line in sys.stdin:
@@ -27,9 +28,10 @@ for line in sys.stdin:
     elif line.startswith("GEN "):
         print("T 7", flush=True)
     elif line.startswith("PROMPTI "):
+        held = True
         print("PROMPT 1 1", flush=True)
     elif line.startswith("PMATCH "):
-        print("PMATCH 1 0:0 0:0", flush=True)
+        print("PMATCH 1 0:0 0:0" if held else "ERR the held prompt is gone", flush=True)
     elif line.startswith("SGEN 1 "):
         print("PP 2 8 1 100", flush=True)
     elif line.startswith("BYIELD 1"):
@@ -190,6 +192,28 @@ class ProcessRunTest(unittest.TestCase):
         finally:
             e.slot_q[0].put("BDONE 0 2 cancel\n")
             e.slot_cv.replacement.close()
+
+    def test_prompt_match_cannot_pollute_a_replacement_child(self):
+        self.headers.insert(0, "INFO batch_slots=2 continuous=1")
+        self.start()
+        e = self.engine
+        original = e._send
+
+        def send(text, **kw):
+            if text.startswith("PMATCH ") and len(self.children) == 1:
+                e.proc.kill()
+                e.proc.wait(timeout=2)
+                self.start()
+            return original(text, **kw)
+
+        with mock.patch.object(e, "_send", send), self.assertRaises(EngineDied):
+            next(e.generate([1], 3, {}, threading.Event()))
+        reply = e.generate([2], 3, {}, threading.Event())
+        try:
+            self.assertEqual(next(reply), 7)
+        finally:
+            e.slot_q[0].put("BDONE 0 2 cancel")
+            reply.close()
 
     def test_control_commands_cannot_cross_a_restart_between_drain_and_send(self):
         e = self.engine
