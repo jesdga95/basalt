@@ -31,7 +31,7 @@ faulthandler.enable()   # a segfault leaves a Python traceback on stderr, before
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # also runnable as a script
 from serve import ROOT, service  # noqa: E402
-from serve.config import (build_parser,  # noqa: E402
+from serve.config import (build_parser, effort_end_words,  # noqa: E402
                           engine_build_of, engine_flags_of, grammar_words, model_line, model_settings, more_samplers_on, settings_view,
                           sampling_defaults_from_config, sampling_items, shared_line, slots_text)
 from serve.engine import process as engine_process  # noqa: E402
@@ -252,8 +252,16 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         tok = Lazy(lambda: tokenizer_of(files))
     else:
         tok = tokenizer_of(files)
+    # the model's exported template, else the bundled one
+    template = files["chat_template.jinja"].decode("utf-8") if "chat_template.jinja" in files else \
+        (ROOT / "serve/chat_template.jinja").read_text(encoding="utf-8")
+    dialect = dialect_for(cfg.get("arch"), template, cfg.get("chat_protocol"))
     has_grammar = False
     more_samplers, gbnf_grammar = a.more_samplers == "on", a.gbnf_grammar == "on"
+    margs = [] if a.mock_engine else engine_args(cfg)
+    ewords, effort_end, ewarn = effort_end_words(getattr(a, "effort_position", "start"), dialect, known, margs, files, a.mock_engine)
+    if ewarn:
+        print(tagged("warning", f"{cfg.get('model_name', 'basalt')}: {ewarn}"), flush=True)
     if not a.mock_engine:
         vision = None
         env = child_env(cfg)
@@ -299,10 +307,9 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         if cdir and cmib != "0" and a.debug:
             print(tagged("disk", f"conversations={cdir} disk-mib={cmib}"), flush=True)
         # --debug turns the engine's decode-gap warnings and flight recorder on, unless the model's args carry one
-        margs = engine_args(cfg)
         gwarn_words = debug_gap_words(a.debug, known, margs) + debug_trace_words(a.debug, known, margs)
         # always built unloaded: the load itself is the lazy path's, started by the caller instead of by a request
-        engine = ProcessEngine(cfg["engine_bin"], margs + gwords + gwarn_words, log=cfg.get("log"), env=env, lazy=True)
+        engine = ProcessEngine(cfg["engine_bin"], margs + gwords + gwarn_words + ewords, log=cfg.get("log"), env=env, lazy=True)
         if cfg.get("log"):                              # follow the engine's log file
             log_key = _log_key(cfg["log"])
             with _LOG_LOCK:
@@ -323,10 +330,6 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         engine, vision, sampling_defaults = MockEngine(tok, a.script or [
             "Thinking about it.</think>\n\nHello from the mock engine."], batch=a.max_running or 0), None, dict(a.sampling_launch)
         has_grammar = True
-    # the model's exported template, else the bundled one
-    template = files["chat_template.jinja"].decode("utf-8") if "chat_template.jinja" in files else \
-        (ROOT / "serve/chat_template.jinja").read_text(encoding="utf-8")
-    dialect = dialect_for(cfg.get("arch"), template, cfg.get("chat_protocol"))
     if cfg.get("tokenizer") is not None and "chat_template.jinja" not in files and dialect.uses_template_source:
         print(tagged("model", f"{cfg.get('model_name', 'basalt')}: no chat template in pack; using bundled template"), flush=True)
     svc = Service(engine, tok, Lazy(lambda: dialect.template(template)),
@@ -344,6 +347,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     svc.max_output_tokens = a.max_output_tokens
     svc.answer_room = a.answer_room
     svc.reasoning_effort = a.reasoning_effort
+    svc.effort_end = effort_end
     svc.terse = a.terse
     svc.thinking_loop_tokens = a.thinking_loop_tokens
     svc.thinking_max_codeblocks = a.thinking_max_codeblocks
