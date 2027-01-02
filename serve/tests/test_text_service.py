@@ -114,6 +114,23 @@ class TextService(unittest.TestCase):
                 self.assertEqual(status, 200, body)
                 self.assertEqual(json.loads(body)["usage"]["completion_tokens"], 1)
 
+    def test_floor_before_engine_tokenization(self):
+        msgs = [{"role": "user", "content": "hi"}]
+        with mock.patch.object(self.svc, "min_output_tokens", 32):
+            for max_new, want in ((8, 32), (32, 32), (100, 100), (None, CTX - CTX_SLACK), (0, CTX - CTX_SLACK)):
+                with self.subTest(max_new=max_new):
+                    _, _, got = self.svc._prepare_text(msgs, None, {}, max_new, None)
+                    self.assertEqual(got, want)
+            with mock.patch.object(self.svc, "min_output_tokens", 0):
+                self.assertEqual(self.svc._prepare_text(msgs, None, {}, 8, None)[2], 8)
+            self.assertEqual(self.svc._prepare_text(msgs, None, {}, 8, None)[2], 32)
+            # a floor past the context bound is held to the bound, the room the engine would settle
+            with mock.patch.object(self.svc, "min_output_tokens", CTX * 2):
+                self.assertEqual(self.svc._prepare_text(msgs, None, {}, 8, None)[2], CTX - CTX_SLACK)
+        # the ceiling still wins over the floor
+        with mock.patch.object(self.svc, "min_output_tokens", 32), mock.patch.object(self.svc, "max_output_tokens", 16):
+            self.assertEqual(self.svc._prepare_text(msgs, None, {}, 8, None)[2], 16)
+
     def test_a_prompt_over_the_context_is_a_400_before_streaming(self):
         for stream in (False, True):
             status, body = self.post("/v1/chat/completions", self.chat("y" * (CTX + 10), max_tokens=8, stream=stream))

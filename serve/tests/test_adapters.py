@@ -48,6 +48,13 @@ class Config(Files):
         a, _, _, _ = model_settings(build_parser(), ["--config", path])[0]
         self.assertEqual([own.max_output_tokens for _, own in a.adapters], [4, 32])
 
+    def test_adapter_output_floor_inherits_from_engine(self):
+        path = self.file({**BASE, "min-output-tokens": 16},
+                         {"alias": "brief", "base": "Qwen4", "adapter": "a", "min-output-tokens": 4},
+                         {"alias": "normal", "base": "Qwen4", "adapter": "b"}, engine={"min-output-tokens": 32})
+        a, _, _, _ = model_settings(build_parser(), ["--config", path])[0]
+        self.assertEqual([own.min_output_tokens for _, own in a.adapters], [4, 32])
+
     def test_the_base_engine_gets_every_entry_by_name(self):
         path = self.file({"alias": "tone/1, new", "base": "Qwen4", "adapter": ["a", {"file": "b.gguf", "scale": 0.8}]},
                          {**BASE, "adapter": "always"},

@@ -285,6 +285,10 @@ class ConfigFile(unittest.TestCase):
         with self.assertRaises(SystemExit):
             parse(["--max-output-tokens", "-1"])
 
+    def test_negative_output_floor_is_refused(self):
+        with self.assertRaises(SystemExit):
+            parse(["--min-output-tokens", "-1"])
+
     def test_model_output_limit_inherits_and_can_be_disabled(self):
         path = conf({"version": 2, "engine": {"max-output-tokens": 512},
                      "models": [{"model": "a.basalt"}, {"model": "b.basalt", "max-output-tokens": 0},
@@ -295,6 +299,17 @@ class ConfigFile(unittest.TestCase):
         self.assertEqual([a.max_output_tokens for a, _, _, _ in forced], [8, 8, 8])
         for _, _, args, _ in settings:
             self.assertNotIn("--max-output-tokens", args)
+
+    def test_model_output_floor_inherits_and_can_be_disabled(self):
+        path = conf({"version": 2, "engine": {"min-output-tokens": 256},
+                     "models": [{"model": "a.basalt"}, {"model": "b.basalt", "min-output-tokens": 0},
+                                {"model": "c.basalt", "min-output-tokens": 64}]})
+        settings = model_settings(build_parser(), ["--config", path])
+        self.assertEqual([a.min_output_tokens for a, _, _, _ in settings], [256, 0, 64])
+        forced = model_settings(build_parser(), ["--config", path, "--min-output-tokens", "8"])
+        self.assertEqual([a.min_output_tokens for a, _, _, _ in forced], [8, 8, 8])
+        for _, _, args, _ in settings:
+            self.assertNotIn("--min-output-tokens", args)
 
     def test_model_entry_boolean_false_overrides_engine_true(self):
         p = conf({
