@@ -47,7 +47,8 @@ class DataUriHashCache:
         return None
 
     def put(self, source: str, raw: bytes, rkey: str) -> None:
-        entry_bytes = len(source.encode("utf-8")) + len(raw)
+        uri_bytes = len(source) if source.isascii() else len(source.encode("utf-8"))
+        entry_bytes = uri_bytes + len(raw)
         if entry_bytes > (16 << 20) or entry_bytes > self._max_bytes:
             return
         old = self._cache.pop(source, None)
