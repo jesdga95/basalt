@@ -248,6 +248,14 @@ int main() {
         const auto* q = l.wt.find(QKV);
         check(q && q->native_data && q->native_type == 8, "qkv still served natively (Q8_0)");
         check(l.dense.tensor_count() == 2, "two native matrices");
+
+        // An F16 (type 1) GGUF tensor against a BF16 (index kind 4) unquantized row must be refused.
+        const fs::path bad_pack = tmp.path / "f16k_bf16_idx";
+        write_pack(bad_pack, true, ATTN_K, 4);
+        Loaded bad;
+        load(bad_pack, shard, bad, NativeDense::LoadRole::Optional);
+        check(!bad.ok && bad.err == std::string("native dense: incompatible matrix ") + ATTN_K,
+              "F16 GGUF tensor against BF16 index row is refused");
     }
 
     std::printf(g_fail ? "native_dense_ple_key_test: %d FAILED\n" : "native_dense_ple_key_test: all passed\n", g_fail);

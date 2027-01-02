@@ -65,7 +65,7 @@ int main(int argc, char** argv) {
             int be = 0, bb = 0;
             if (!basalt::block_geometry(t, be, bb)) continue;
             const int64_t cols = (int64_t) t.shape[0];
-            if (type == 30 && (cols % 32) != 0) continue;
+            if ((type == 1 || type == 30) && (cols % 32) != 0) continue;
             const int64_t rows = (std::min<int64_t>)(4, (int64_t) t.shape[1]);
             const int64_t row_bytes = cols / be * bb;
             const uint8_t* host = (const uint8_t*) gguf.tensor_data(t);
