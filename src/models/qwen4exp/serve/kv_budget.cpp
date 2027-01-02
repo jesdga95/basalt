@@ -52,7 +52,8 @@ int64_t Engine::tracked_kv_vram(int side) const {
     return (int64_t) bytes + pool_floor_free(0);
 }
 
-int64_t Engine::kv_vram_room(int side, int64_t live_free, int64_t reserve) const {
+int64_t Engine::kv_vram_room(int side, size_t free_bytes, int64_t reserve) const {
+    const int64_t live_free = (int64_t) std::min<size_t>(free_bytes, INT64_MAX);
     if (!o.reproducible) return live_free - reserve;
     const std::optional<int64_t> budget = repro_budget(side);
     const int64_t tracked = budget ? tracked_kv_vram(side) : 0;
@@ -69,15 +70,12 @@ int64_t Engine::read_kv_vram_room(int side, int64_t reserve) const {
     // (kv_ceiling_note runs inside a stage's kv_fit_side / kv_release_side). One card: -1, no switch.
     const basalt::core::OnDevice on(side > 0 ? stages[(size_t) side - 1]->dev : (stages.empty() ? -1 : 0));
     const size_t base_res = o.vram_reserve_mib > 0 ? ((size_t) o.vram_reserve_mib << 20) : 0;
-    size_t avail_b = 0, free_b = 0, total_b = 0;
-    if (basalt::core::gpu_mem_info_after_reserve(base_res, &avail_b, &total_b) == cudaSuccess) {
-        if (avail_b > 0) free_b = avail_b + base_res;
-        else (void) basalt::core::gpu_mem_info(&free_b, &total_b);
-    } else if (repro_budget(side)) {
-        (void) cudaGetLastError();
+    size_t free_b = 0, total_b = 0;
+    if (basalt::core::gpu_mem_info_for_reserve(base_res, &free_b, &total_b) != cudaSuccess) {
+        if (repro_budget(side)) (void) cudaGetLastError();
         free_b = 0;
     }
-    return kv_vram_room(side, (int64_t) free_b, reserve);
+    return kv_vram_room(side, free_b, reserve);
 }
 
 // the smallest chunk a prompt loan is planned for: 256 tokens, or an explicit --prefill below that
