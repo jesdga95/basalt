@@ -633,9 +633,9 @@ DeviceInfo device_info(int ordinal) {
     check(cudaDriverGetVersion(&d.driver_version), "cudaDriverGetVersion");
     check(cudaRuntimeGetVersion(&d.runtime_version), "cudaRuntimeGetVersion");
 
-    // The binary holds code for one compute capability only; a card of another compute capability is refused here rather than failing
-    // at its first kernel launch.
-    if (!cuda_cc_is_ours(d.cc_major, d.cc_minor)) {
+    // The binary holds code for this build's compute capability (and, with -DSPLIT_THOR=ON, sm_110 for the split second
+    // card); a card of another compute capability is refused here rather than failing at its first kernel launch.
+    if (!cuda_cc_split_compiled(d.cc_major, d.cc_minor)) {
         const std::string hint = cuda_cc_package_hint(d.cc_major, d.cc_minor, kCudaCC);
         if (!hint.empty()) throw CudaError("device " + d.name + " is " + hint, -1);
         throw CudaError("device " + d.name + " reports compute capability " + std::to_string(d.cc_major) + "." +

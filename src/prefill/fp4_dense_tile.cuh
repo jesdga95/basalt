@@ -344,10 +344,14 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
 #pragma unroll
                         for (int k = 0; k < 2; ++k) {
                             const int f = 2 * grp + k;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
                             unsigned short c;
                             asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
                                 : "=h"(c) : "f"(v[f][0] * inv), "f"(v[f][1] * inv));   // the first source is the high nibble
                             w[k] = (uint32_t) (c & 0xff) << (8 * (lane & 3));
+#else
+                            w[k] = (uint32_t) e2m1_pair_byte(v[f][1] * inv, v[f][0] * inv) << (8 * (lane & 3));
+#endif
                             w[k] |= __shfl_xor_sync(0xffffffffu, w[k], 1);
                             w[k] |= __shfl_xor_sync(0xffffffffu, w[k], 2);
                         }

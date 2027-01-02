@@ -30,6 +30,24 @@ static bool peer_head_compiled(int dev) {
     return basalt::core::cuda_cc_peer_compiled(ccx, ccy);
 }
 
+// One-time head-share copy between cards. cudaMemcpyPeer needs hardware P2P, which the Thor
+// iGPU and a discrete card do not have (cudaDeviceCanAccessPeer == 0), so stage through pinned
+// host memory when P2P is unavailable; with P2P, take the direct path.
+static bool peer_copy_sync(void* dst, int dst_dev, const void* src, int src_dev, size_t n) {
+    int can = 0;
+    if (cudaDeviceCanAccessPeer(&can, src_dev, dst_dev) == cudaSuccess && can)
+        return cudaMemcpyPeer(dst, dst_dev, src, src_dev, n) == cudaSuccess;
+    void* h = nullptr;
+    if (cudaHostAlloc(&h, n, cudaHostAllocPortable) != cudaSuccess) { cudaGetLastError(); return false; }
+    bool ok = false;
+    if (cudaSetDevice(src_dev) == cudaSuccess && cudaMemcpy(h, src, n, cudaMemcpyDeviceToHost) == cudaSuccess &&
+        cudaSetDevice(dst_dev) == cudaSuccess && cudaMemcpy(dst, h, n, cudaMemcpyHostToDevice) == cudaSuccess)
+        ok = cudaDeviceSynchronize() == cudaSuccess;
+    cudaFreeHost(h);
+    if (!ok) cudaGetLastError();
+    return ok;
+}
+
 static int hs_plan(size_t rb, int type, int V, int N, int T, int dev0, int dev1) {
     if (type == 13 ? !basalt::kernels::q5k_head_supported(N, T) : type == 14) return 0;
     const double bw0 = card_bandwidth(dev0), bw1 = card_bandwidth(dev1);
@@ -92,8 +110,8 @@ void Verifier::hs_init() {
                  cudaMalloc((void**) &hs_y_, (size_t) T * r1 * 4) == cudaSuccess &&
                  cudaMalloc(&hs_scr_, basalt::kernels::q80p_vhead_scratch_bytes()) == cudaSuccess &&
                  cudaMemset(hs_scr_, 0, basalt::kernels::q80p_vhead_scratch_bytes()) == cudaSuccess;
-            ok = ok && cudaMemcpyPeer(hs_w_, dm_->pdev, (const uint8_t*) head_->weights() + (size_t) rows * rb, device_,
-                                      (size_t) r1 * rb) == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess;
+            ok = ok && peer_copy_sync(hs_w_, dm_->pdev, (const uint8_t*) head_->weights() + (size_t) rows * rb, device_,
+                                      (size_t) r1 * rb);
             if (ok) basalt::kernels::q80p_vhead_prepare();   // launched behind the peer's persistent window later
         }
         {
@@ -141,8 +159,8 @@ void Verifier::hs_init() {
              cudaMalloc((void**) &hs_y_, (size_t) max_t_ * r1 * 4) == cudaSuccess &&
              cudaStreamCreateWithFlags(&hs_s_, cudaStreamNonBlocking) == cudaSuccess &&
              cudaEventCreateWithFlags(&hs_out_, cudaEventDisableTiming) == cudaSuccess;
-        ok = ok && cudaMemcpyPeer(hs_w_, dm_->pdev, (const uint8_t*) head_->weights() + (size_t) rows * rb, device_,
-                                  (size_t) r1 * rb) == cudaSuccess;
+        ok = ok && peer_copy_sync(hs_w_, dm_->pdev, (const uint8_t*) head_->weights() + (size_t) rows * rb, device_,
+                                  (size_t) r1 * rb);
     }
     {
         const OnDevice on(device_);

@@ -120,12 +120,16 @@ __device__ __forceinline__ void quad_transpose(unsigned (&w)[4], int q) {
 // moe_mxfp8's mma: byte `bid` of each thread's scale word scales k32 step bid
 __device__ __forceinline__ void mma_mx(float (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1, unsigned sfa,
                                        unsigned sfb, unsigned short bid) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+    (void) c; (void) a; (void) b0; (void) b1; (void) sfa; (void) sfb; (void) bid;   // sm_110 uses mma_mxfp8_scaled
+#else
     constexpr unsigned short tid = 0;
     asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sfa), "h"(bid), "h"(tid), "r"(sfb),
                    "h"(bid), "h"(tid));
+#endif
 }
 // the TMA 128-byte swizzle of a [rows][128] tile
 __device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^ ((row & 7) << 4)); }
@@ -263,6 +267,20 @@ __device__ __forceinline__ void dense_tiles(const Args& p, int cta, int ctas, un
                     sfb[mr] = v & ~__vcmpeq4(v, 0xffffffffu);   // a NaN scale byte (0xFF) as 0x00, as moe_mxfp8 takes it
                 }
             }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+            // sm_110: gather the block-scaled MMA's scale distribution by hand (see mxfp8_scale.cuh)
+            unsigned sfa_lo[MT], sfa_hi[MT], sfb_lo[MR], sfb_hi[MR];
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+                sfa_lo[mt] = __shfl_sync(0xffffffffu, sfa[mt], lane & ~1);
+                sfa_hi[mt] = __shfl_sync(0xffffffffu, sfa[mt], lane | 1);
+            }
+#pragma unroll
+            for (int mr = 0; mr < MR; ++mr) {
+                sfb_lo[mr] = __shfl_sync(0xffffffffu, sfb[mr], (2 * q) * 4);
+                sfb_hi[mr] = __shfl_sync(0xffffffffu, sfb[mr], (2 * q + 1) * 4);
+            }
+#endif
             unsigned af[2][MT][4], bf[2][MR][2];
             auto load = [&](int ks, unsigned (&a)[MT][4], unsigned (&bb)[MR][2]) {
 #pragma unroll
@@ -298,9 +316,18 @@ __device__ __forceinline__ void dense_tiles(const Args& p, int cta, int ctas, un
 #pragma unroll
                 for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
-                    for (int mr = 0; mr < MR; ++mr)
+                    for (int mr = 0; mr < MR; ++mr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+                        mma_mxfp8_scaled(acc[mt][mr], af[slot][mt], bf[slot][mr][0], bf[slot][mr][1],
+                                         ue8m0_scale((sfa_lo[mt] >> (8 * ks)) & 0xFFu),
+                                         ue8m0_scale((sfa_hi[mt] >> (8 * ks)) & 0xFFu),
+                                         ue8m0_scale((sfb_lo[mr] >> (8 * ks)) & 0xFFu),
+                                         ue8m0_scale((sfb_hi[mr] >> (8 * ks)) & 0xFFu));
+#else
                         mma_mx(acc[mt][mr], af[slot][mt], bf[slot][mr][0], bf[slot][mr][1], sfa[mt], sfb[mr],
                                (unsigned short) ks);
+#endif
+                    }
             }
             // the stage's reads (generic proxy) are ordered before the producer's async-proxy refill
             ft::cta_fence_reads_before_refill();

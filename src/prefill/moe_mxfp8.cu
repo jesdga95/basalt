@@ -75,6 +75,9 @@ __device__ __forceinline__ int swa(int rr, int lb) { return rr * kBK + (lb ^ ((r
 template <int KS, bool BF4 = false>
 __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
                                           unsigned sfb) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+    (void) c; (void) a; (void) b0; (void) b1; (void) sfa; (void) sfb;   // sm_110 calls mma_mxfp8_scaled
+#else
     constexpr unsigned short kBid = (unsigned short) KS;
     constexpr unsigned short kTid = 0;
     if constexpr (BF4) {
@@ -91,6 +94,7 @@ __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned 
                      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
                        "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb), "h"(kBid), "h"(kTid));
+#endif
 }
 
 // ---------------------------------------------------------------------------------------- planning & quantizer
@@ -134,101 +138,7 @@ __device__ __forceinline__ float gelu_tanh(float g) {
 
 // One warp's 128 contiguous elements of row r (4 MXFP8 32-element blocks, 4 elements a lane) as E4M3 codes and UE8M0
 // block scales: packed uint32_t (4x E4M3) stores and one coalesced uint32_t (4x UE8M0) scale store a warp.
-__device__ __forceinline__ void store_mxfp8_4(float4 v, int64_t r, int64_t cols, int g, int lane, uint8_t* __restrict__ codes,
-                                              uint8_t* __restrict__ scales) {
-    const int col = (g << 7) + (lane << 2);
-    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-#pragma unroll
-    for (int m = 4; m >= 1; m >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, m));
-
-    float inv;
-    const uint8_t sb = block_scale(amax, inv);
-
-    const uint16_t p0 = (uint16_t) __nv_cvt_float2_to_fp8x2(make_float2(v.x * inv, v.y * inv), __NV_SATFINITE, __NV_E4M3);
-    const uint16_t p1 = (uint16_t) __nv_cvt_float2_to_fp8x2(make_float2(v.z * inv, v.w * inv), __NV_SATFINITE, __NV_E4M3);
-    *reinterpret_cast<uint32_t*>(codes + r * cols + col) = (uint32_t) p0 | ((uint32_t) p1 << 16);
-
-    const uint32_t s0 = __shfl_sync(0xffffffffu, (uint32_t) sb, 0);
-    const uint32_t s1 = __shfl_sync(0xffffffffu, (uint32_t) sb, 8);
-    const uint32_t s2 = __shfl_sync(0xffffffffu, (uint32_t) sb, 16);
-    const uint32_t s3 = __shfl_sync(0xffffffffu, (uint32_t) sb, 24);
-    if (lane == 0) {
-        *reinterpret_cast<uint32_t*>(scales + r * (cols >> 5) + (g << 2)) =
-            s0 | (s1 << 8) | (s2 << 16) | (s3 << 24);
-    }
-}
-
-// One warp processes 128 contiguous elements of a row via vectorized float4 / uint2 loads.
-// `first` / `end` (device): only rows [*first, *end), block x being row *first + x; null: rows [0, rows).
-// `ids` (device, optional): row r reads row ids[r] of x.
-template <typename T>
-__global__ void quantize_mxfp8_kernel(const T* __restrict__ x, int64_t rows, int64_t cols, int64_t ld,
-                                      uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
-                                      const int32_t* __restrict__ first, const int32_t* __restrict__ end,
-                                      const int32_t* __restrict__ ids) {
-    const int gpr = (int) (cols >> 7);   // 128-element groups per row
-    const int64_t r = (int64_t) blockIdx.x + (first ? (int64_t) *first : 0);
-    const int g = (int) blockIdx.y * (blockDim.x >> 5) + (int) (threadIdx.x >> 5);
-    if (r >= (end ? (int64_t) *end : rows) || g >= gpr) return;
-    const int lane = threadIdx.x & 31;
-    const int col = (g << 7) + (lane << 2);
-    const int64_t src = ids ? (int64_t) ids[r] : r;
-
-    float4 v;
-    if constexpr (sizeof(T) == 4) {
-        v = *reinterpret_cast<const float4*>(x + src * ld + col);
-    } else {
-        const uint2 raw = *reinterpret_cast<const uint2*>(x + src * ld + col);
-        const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
-        const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
-        v = make_float4(lo.x, lo.y, hi.x, hi.y);
-    }
-    store_mxfp8_4(v, r, cols, g, lane, codes, scales);
-}
-
-// The clamped SwiGLU of the prompt path's dense FFN (llama.cpp's MMQ quantizer's clamped_swiglu_val, fast exp), each row's
-// n_ff values then quantized as quantize_mxfp8_kernel quantizes a row: gate [rows][2 n_ff] (gate, then up) when up is
-// null, else gate and up [rows][n_ff].
-__global__ void swiglu_clamped_mxfp8_kernel(const float* __restrict__ gate, const float* __restrict__ up, int64_t rows,
-                                            int64_t n_ff, float limit, uint8_t* __restrict__ codes,
-                                            uint8_t* __restrict__ scales) {
-    const int gpr = (int) (n_ff >> 7);
-    const int64_t r = blockIdx.x;
-    const int g = (int) blockIdx.y * (blockDim.x >> 5) + (int) (threadIdx.x >> 5);
-    if (r >= rows || g >= gpr) return;
-    const int lane = threadIdx.x & 31;
-    const int col = (g << 7) + (lane << 2);
-    const float4 gv = *reinterpret_cast<const float4*>(gate + r * (up ? n_ff : 2 * n_ff) + col);
-    const float4 uv = up ? *reinterpret_cast<const float4*>(up + r * n_ff + col)
-                         : *reinterpret_cast<const float4*>(gate + r * 2 * n_ff + n_ff + col);
-    const auto h = [limit](float gx, float ux) {
-        gx = fminf(gx, limit);
-        ux = fminf(fmaxf(ux, -limit), limit);
-        return __fdiv_rn(gx, 1.0f + __expf(-gx)) * ux;
-    };
-    store_mxfp8_4(make_float4(h(gv.x, uv.x), h(gv.y, uv.y), h(gv.z, uv.z), h(gv.w, uv.w)), r, n_ff, g, lane, codes, scales);
-}
-
-// ---------------------------------------------------------------------------------------- GEMM
-
-struct GemmArgs {
-    const uint8_t* base;
-    const unsigned long long* blobs;
-    size_t stride, w_off;
-    const uint8_t* a_codes;
-    const uint8_t* a_scales;
-    const int32_t *bounds, *blk_off, *ids, *dst_ids, *dst_tok;
-    const float* dst_weights;
-    float* dst;
-    uint16_t* dst_f16;
-    int64_t ld_dst;
-    int n, w_cols, half, row_tiles;
-    float gate_softcap, up_softcap;
-    bool gelu;
-    uint8_t* mx_codes;   // fused MXFP8 activation planes (relu2_act on plain product, swiglu_act on SWIGLU) in place of dst
-    uint8_t* mx_scales;
-    float relu2_cap;
-};
+#include "moe_mxfp8_quant.cuh"
 
 template <bool SWIGLU>
 __device__ __forceinline__ int b_row(int rb, int sr, int half) {
@@ -509,6 +419,35 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                     }
                 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+                // sm_110: the block-scaled MMA's scale distribution, gathered by hand. sfa[mt] is the scale word
+                // of row g (even lanes) or g+8 (odd lanes); sfb[r] is the word (E4M3) or one block's byte (W4)
+                // of the column held by this lane's group. Output columns 2t and 2t+1 live in groups 2t and 2t+1.
+                unsigned sfa_lo[LiveMT], sfa_hi[LiveMT], sfb_lo[4], sfb_hi[4];
+#pragma unroll
+                for (int mt = 0; mt < LiveMT; ++mt) {
+                    sfa_lo[mt] = __shfl_sync(0xffffffffu, sfa[mt], lane & ~1);
+                    sfa_hi[mt] = __shfl_sync(0xffffffffu, sfa[mt], lane | 1);
+                }
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    if constexpr (W4) {
+                        unsigned lo = 0u, hi = 0u;
+                        const int c0 = 2 * tig, c1 = c0 + 1;
+#pragma unroll
+                        for (int k = 0; k < 4; ++k) {
+                            lo |= (__shfl_sync(0xffffffffu, sfb[r], c0 * 4 + k) & 0xFFu) << (8 * k);
+                            hi |= (__shfl_sync(0xffffffffu, sfb[r], c1 * 4 + k) & 0xFFu) << (8 * k);
+                        }
+                        sfb_lo[r] = lo;
+                        sfb_hi[r] = hi;
+                    } else {
+                        sfb_lo[r] = __shfl_sync(0xffffffffu, sfb[r], (2 * tig) * 4);
+                        sfb_hi[r] = __shfl_sync(0xffffffffu, sfb[r], (2 * tig + 1) * 4);
+                    }
+                }
+#endif
+
                 auto step = [&]<int KS>() {
                     unsigned af[LiveMT][4];
 #pragma unroll
@@ -546,8 +485,22 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                             b1 = *reinterpret_cast<const uint32_t*>(q + 16 + 4 * tig) & mask;
                         }
 #pragma unroll
-                        for (int mt = 0; mt < LiveMT; ++mt)
+                        for (int mt = 0; mt < LiveMT; ++mt) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+                            unsigned bb0 = b0, bb1 = b1;
+                            if constexpr (W4) {   // E2M1 is exact in E4M3: feed the plain E4M3 MMA
+                                bb0 = e2m1x4_to_e4m3x4(b0);
+                                bb1 = e2m1x4_to_e4m3x4(b1);
+                            }
+                            mma_mxfp8_scaled(acc[mt][r], af[mt], bb0, bb1,
+                                             ue8m0_scale((sfa_lo[mt] >> (8 * KS)) & 0xFFu),
+                                             ue8m0_scale((sfa_hi[mt] >> (8 * KS)) & 0xFFu),
+                                             ue8m0_scale((sfb_lo[r] >> (8 * KS)) & 0xFFu),
+                                             ue8m0_scale((sfb_hi[r] >> (8 * KS)) & 0xFFu));
+#else
                             mma_mxfp8<KS, W4>(acc[mt][r], af[mt], b0, b1, sfa[mt], sfb[r]);
+#endif
+                        }
                     }
                 };
                 step.template operator()<0>();

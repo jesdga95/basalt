@@ -27,6 +27,7 @@
 
 #include "basalt/models/deepseek41/attn_index.hpp"
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <mma.h>
@@ -149,6 +150,7 @@ __device__ __forceinline__ void cp_wait() {
 
 // c += A (16 heads x 64 dims, E2M1 + UE8M0 scale per 32) * B (64 dims x 8 keys, same format).
 // sfa / sfb carry the step's two UE8M0 scale bytes in bits [15:0].
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1200
 __device__ __forceinline__ void mma16864_mxfp4(float c[4], const uint32_t a[4], uint32_t b0, uint32_t b1,
                                                uint32_t sfa, uint32_t sfb) {
     constexpr uint16_t kId = 0;
@@ -222,9 +224,90 @@ __device__ __forceinline__ void load_q_mxfp4(const float* iq, int tok_idx, int h
     sfa0 = (hi ? sb_hi[0] : sb_lo[0]) | ((hi ? sb_hi[1] : sb_lo[1]) << 8);
     sfa1 = (hi ? sb_hi[2] : sb_lo[2]) | ((hi ? sb_hi[3] : sb_lo[3]) << 8);
 }
+#else
+// ---- sm_110 (CC < 12): plain BF16 m16n8k16 path for the indexer score ------------------------------------------
+// The block-scaled mxf4nvf4 MMA and cvt.e2m1x2 do not exist before CC 12. The query (already rounded to E2M1
+// with a power-of-two scale per 32 by idx_rope_round_kernel) and the key rows (E2M1 codes with UE8M0 scales
+// per 32) are decoded to exact BF16 values and multiplied with plain BF16 k16 MMAs: E2M1 values and
+// power-of-two scales are exact in BF16, so the products match the reference; only the FP32 accumulation
+// order differs from the sm_120 MMA.
+__device__ __forceinline__ uint32_t pack_bf16x2(float lo, float hi) {
+    const __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi);
+    return *reinterpret_cast<const uint32_t*>(&v);
+}
+
+__device__ __forceinline__ float ue8m0_scale_byte(uint32_t b) {
+    b &= 0xFFu;
+    return b == 0u ? __uint_as_float(0x00400000u) : __uint_as_float(b << 23);
+}
+
+// One packed E2M1 byte (even dim in the low nibble, odd dim in the high nibble) times its 32-dim scale, as BF16.
+__device__ __forceinline__ uint32_t bf16x2_e2m1(uint32_t byte, float scale) {
+    const float lo = rows::e2m1_value14(byte & 0xFu) * 16384.0f * scale;
+    const float hi = rows::e2m1_value14((byte >> 4) & 0xFu) * 16384.0f * scale;
+    return pack_bf16x2(lo, hi);
+}
+
+__device__ __forceinline__ void mma_bf16_k16(float* c, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                             uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+// The 16 query heads of this warp's half for `tok_idx`, as the eight k16 A fragments (rows g, g+8; cols 2t,2t+1
+// and 2t+8,2t+9). `valid` must be warp-uniform.
+__device__ __forceinline__ void load_q_bf16(const float* iq, int tok_idx, int half, bool valid, uint32_t afrag[8][4]) {
+    if (!valid) {
+#pragma unroll
+        for (int s = 0; s < 8; ++s)
+            afrag[s][0] = afrag[s][1] = afrag[s][2] = afrag[s][3] = 0u;
+        return;
+    }
+    const int lane = threadIdx.x & 31;
+    const int group = lane >> 2;
+    const int tig = lane & 3;
+    const float* qbase = iq + ((size_t) tok_idx * kIdxHeads + half * 16) * kIdxDim;
+    const float* qg = qbase + (size_t) group * kIdxDim;
+    const float* qh = qg + 8 * kIdxDim;
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        const int k = s * 16 + tig * 2;
+        afrag[s][0] = pack_bf16x2(qg[k], qg[k + 1]);
+        afrag[s][1] = pack_bf16x2(qh[k], qh[k + 1]);
+        afrag[s][2] = pack_bf16x2(qg[k + 8], qg[k + 9]);
+        afrag[s][3] = pack_bf16x2(qh[k + 8], qh[k + 9]);
+    }
+}
+
+// acc (rows g, g+8 x cols 2t, 2t+1) += one key tile's 8 keys (this lane's key row in smem) over K = kIdxDim,
+// with the key rows' UE8M0 scale per 32 dims.
+__device__ __forceinline__ void score_tile_bf16(float acc[4], const uint32_t afrag[8][4], const uint8_t* row, int tig) {
+    const uint32_t sfbw = reinterpret_cast<const uint32_t*>(row)[16];   // 4 UE8M0 scale bytes at row[64..67]
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        const int k0 = s * 16;
+        const float sb = ue8m0_scale_byte((sfbw >> (8 * (s >> 1))) & 0xFFu);
+        const uint32_t b0 = bf16x2_e2m1(row[k0 / 2 + tig], sb);
+        const uint32_t b1 = bf16x2_e2m1(row[k0 / 2 + tig + 4], sb);
+        mma_bf16_k16(acc, afrag[s][0], afrag[s][1], afrag[s][2], afrag[s][3], b0, b1);
+    }
+}
+#endif
+
+// The sm_110 path keeps the query fragments and accumulators in registers (about 90-110 per thread), so it asks
+// for fewer blocks per SM than the sm_120 path's launch bounds.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+#define DS41_IDX_MIN_BLOCKS(kTok) 1
+#define DS41_IDX_L2_MIN_BLOCKS 1
+#else
+#define DS41_IDX_MIN_BLOCKS(kTok) (kTok == 2 ? 6 : kTok == 4 ? 4 : 2)
+#define DS41_IDX_L2_MIN_BLOCKS 6
+#endif
 
 template <int kTok>
-__global__ void __launch_bounds__(kTok * 64, kTok == 2 ? 6 : kTok == 4 ? 4 : 2)
+__global__ void __launch_bounds__(kTok * 64, DS41_IDX_MIN_BLOCKS(kTok))
 idx_score_tc_kernel(const float* __restrict__ iq, const float* __restrict__ iw,
                     const int32_t* __restrict__ pos, int n_tokens,
                     const uint8_t* __restrict__ ik, int n_comp, int ratio,
@@ -247,8 +330,13 @@ idx_score_tc_kernel(const float* __restrict__ iq, const float* __restrict__ iw,
     const int n_eff = eff_rows(pos, n_tokens, ratio, n_comp);
     if (blockIdx.x * kTcRows >= n_eff) return;
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+    uint32_t afrag[8][4];
+    load_q_bf16(iq, t0 + tok, half, tok < nt, afrag);
+#else
     uint32_t a0[4], a1[4], sfa0, sfa1;
     load_q_mxfp4(iq, t0 + tok, half, tok < nt, a0, a1, sfa0, sfa1);
+#endif
     const float w0 = tok < nt ? (iw[(t0 + tok) * kIdxHeads + half * 16 + group] * w_scale) : 0.f;
     const float w1 = tok < nt ? (iw[(t0 + tok) * kIdxHeads + half * 16 + group + 8] * w_scale) : 0.f;
     const int nv_tok = (tok < nt) ? ((pos[t0 + tok] + 1) / ratio) : 0;
@@ -295,6 +383,9 @@ idx_score_tc_kernel(const float* __restrict__ iq, const float* __restrict__ iw,
 #pragma unroll
             for (int n = 0; n < 8; ++n) {
                 const uint32_t* br = Bcur + (n * 8 + group) * kIdxRowWords;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+                score_tile_bf16(acc[n], afrag, reinterpret_cast<const uint8_t*>(br), tig);
+#else
                 const uint32_t sfb = br[16];
                 const uint32_t b0 = br[tig];
                 const uint32_t b1 = br[4 + tig];
@@ -302,6 +393,7 @@ idx_score_tc_kernel(const float* __restrict__ iq, const float* __restrict__ iw,
                 const uint32_t b2 = br[8 + tig];
                 const uint32_t b3 = br[12 + tig];
                 mma16864_mxfp4(acc[n], a1, b2, b3, sfa1, sfb >> 16);
+#endif
             }
 
             // In-register ReLU * w_scaled reduction across the 16 heads owned by this warp.
@@ -349,7 +441,7 @@ constexpr int kL2Threads = 128;  // 4 warps: 2 head-halves x 2 N-halves of 32 ke
 constexpr int kL2Blocks = 64;
 constexpr size_t kL2Smem = (size_t) kBsStages * kTcRows * kIdxRowBytes + (size_t) kTcRows * sizeof(float);
 
-__global__ void __launch_bounds__(kL2Threads, 6) idx_score_l2_tc_kernel(
+__global__ void __launch_bounds__(kL2Threads, DS41_IDX_L2_MIN_BLOCKS) idx_score_l2_tc_kernel(
     const float* __restrict__ iq, const float* __restrict__ iw, const int32_t* __restrict__ pos,
     const uint8_t* __restrict__ ik, int n_comp, int ratio, int block_size,
     const int32_t* __restrict__ cand_ids, const int32_t* __restrict__ cand_n, float w_scale,
@@ -375,8 +467,13 @@ __global__ void __launch_bounds__(kL2Threads, 6) idx_score_l2_tc_kernel(
     if (blockIdx.x * kTcRows >= n_cand) return;
 
     const int32_t* cids = cand_ids ? cand_ids + (size_t) t * kMaxCandBlocks : nullptr;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+    uint32_t afrag[8][4];
+    load_q_bf16(iq, t, half, true, afrag);
+#else
     uint32_t a0[4], a1[4], sfa0, sfa1;
     load_q_mxfp4(iq, t, half, true, a0, a1, sfa0, sfa1);
+#endif
     const float w0 = iw[t * kIdxHeads + half * 16 + group] * w_scale;
     const float w1 = iw[t * kIdxHeads + half * 16 + group + 8] * w_scale;
 
@@ -425,6 +522,9 @@ __global__ void __launch_bounds__(kL2Threads, 6) idx_score_l2_tc_kernel(
 #pragma unroll
         for (int n = 0; n < 4; ++n) {
             const uint32_t* br = Bcur + (n_base + n * 8 + group) * kIdxRowWords;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+            score_tile_bf16(acc[n], afrag, reinterpret_cast<const uint8_t*>(br), tig);
+#else
             const uint32_t sfb = br[16];
             const uint32_t b0 = br[tig];
             const uint32_t b1 = br[4 + tig];
@@ -432,6 +532,7 @@ __global__ void __launch_bounds__(kL2Threads, 6) idx_score_l2_tc_kernel(
             const uint32_t b2 = br[8 + tig];
             const uint32_t b3 = br[12 + tig];
             mma16864_mxfp4(acc[n], a1, b2, b3, sfa1, sfb >> 16);
+#endif
         }
 
         float s_even[4], s_odd[4];
