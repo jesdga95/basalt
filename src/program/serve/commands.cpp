@@ -40,6 +40,12 @@ void drop_gent_ref(Runtime& rt, const char* tail) {
     rt.gent_ids.erase((uint64_t) seq);
 }
 
+void note_between_requests(Runtime& rt) {
+    rt.slot_session(0).between_requests();
+    rt.idle_reclaim_pending = basalt::platform::ram_guard_idle_reclaim_enabled();
+    rt.idle_reclaim_since = Clock::now();
+}
+
 }  // namespace
 
 bool Runtime::is_request_line(const std::string& line) {
@@ -199,14 +205,12 @@ Flow Runtime::dispatch() {
             stats_tick(active != (size_t) std::count_if(bs.begin(), bs.end(), [](const BSlot& b) { return b.active; }));
             if (!batch_on()) {
                 stats_peer_slots();
-                slot_session(0).between_requests();
-                idle_reclaim_pending = basalt::platform::ram_guard_idle_reclaim_enabled();
-                idle_reclaim_since = Clock::now();
+                note_between_requests(*this);
             }
             return Flow::next;
         }
         if (!drain_split_pipeline()) return Flow::error;
-        if (!batch_on() && line != "QUIT" && !is_request_line(line)) slot_session(0).between_requests();
+        if (!batch_on() && line != "QUIT" && !is_request_line(line)) note_between_requests(*this);
     } else {
         if (trace_state_.load() != 0) trace_reply(true);   // a TRACE taken while slots decoded, its dump not
                                                            // finished then: idle now, so wait for it here
@@ -415,11 +419,7 @@ Flow Runtime::dispatch() {
     const BusyScope busy_scope("request");
     const BusyClock busy(busy_s, busy_on, busy_from);
     const Flow flow = run_request();
-    if (flow == Flow::next && !batch_on()) {
-        slot_session(0).between_requests();
-        idle_reclaim_pending = basalt::platform::ram_guard_idle_reclaim_enabled();
-        idle_reclaim_since = Clock::now();
-    }
+    if (flow == Flow::next && !batch_on()) note_between_requests(*this);
     return flow;
 }
 

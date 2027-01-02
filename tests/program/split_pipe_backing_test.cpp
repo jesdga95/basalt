@@ -1,5 +1,6 @@
 // tests/program/split_pipe_backing_test.cpp - a slot whose split-pipeline window is drained inside a round is backed
-// from the KV pool again before its next window (CPU only: a fake two-stage session on a one-page-per-position pool).
+// from the KV pool again before its next window; a dispatch drain that ends the last slot also resets idle reclaim state.
+// CPU only: a fake two-stage session on a one-page-per-position pool.
 #include "session_runtime.hpp"
 
 #include <cstdio>
@@ -210,11 +211,38 @@ void test_drain_before_preemption() {
     h.rt->stop_split_pipeline();
 }
 
+void test_idle_reclaim_reset_after_dispatch_drain() {
+    Harness h(2);
+    h.admit(0, 8);
+    h.admit(1, 8);
+    until_in_flight(h, 0);
+    bool flying = false;
+    for (int b = 0; b < 2; ++b) {
+        if (h.rt->pipeline_slot_inflight(b)) {
+            h.rt->bs[(size_t) b].stop = true;
+            flying = true;
+        } else {
+            h.rt->bs[(size_t) b].active = false;
+        }
+    }
+    CHECK(flying);
+    h.rt->idle_reclaim_pending = true;
+    h.rt->idle_reclaim_since = Clock::now() - std::chrono::seconds(60);
+    h.rt->in_lines.push_back("BYIELD");
+    const auto before = Clock::now();
+    CHECK(h.rt->dispatch() == Flow::next);
+    CHECK(!h.rt->batch_on());
+    CHECK(!h.rt->idle_reclaim_pending);
+    CHECK(h.rt->idle_reclaim_since >= before);
+    h.rt->stop_split_pipeline();
+}
+
 }  // namespace
 
 int main() {
     test_drain_in_round();
     test_drain_before_preemption();
+    test_idle_reclaim_reset_after_dispatch_drain();
     std::printf(g_fail ? "split_pipe_backing_test: %d failed\n" : "split_pipe_backing_test: ok\n", g_fail);
     return g_fail != 0;
 }

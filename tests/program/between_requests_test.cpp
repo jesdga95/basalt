@@ -36,6 +36,7 @@ struct TestRuntime final : Runtime {
     std::vector<std::string> events{};
     bool queue_line_on_park = false;
     bool advance_on_wait = false;
+    std::string line_on_idle = "QUIT";
 
     TestRuntime(basalt::program::CommonOptions& opts, basalt::core::ModelFile& mf,
                 std::string& err_s, const int64_t& nv,
@@ -85,7 +86,7 @@ struct TestRuntime final : Runtime {
             r = idle_results.front();
             idle_results.erase(idle_results.begin());
         }
-        if (r == 1) line = "QUIT";
+        if (r == 1) line = line_on_idle;
         return r;
     }
     int64_t disk_min_tokens() const override { return 0; }
@@ -124,11 +125,16 @@ void test_between_requests_dispatch() {
     CHECK(rt.bs[0].active);
     CHECK(rt.sess.between_calls == 1);
 
-    // 5. Final batch window drains slot -> fires once.
+    // 5. Final batch window drains slot -> fires once and starts a fresh idle deadline.
     rt.finish_on_window = true;
+    rt.idle_reclaim_pending = true;
+    rt.idle_reclaim_since = Clock::now() - std::chrono::seconds(60);
+    const auto before = Clock::now();
     CHECK(rt.dispatch() == Flow::next);
     CHECK(!rt.bs[0].active);
     CHECK(rt.sess.between_calls == 2);
+    CHECK(!rt.idle_reclaim_pending);
+    CHECK(rt.idle_reclaim_since >= before);
 
     // 6. QUIT does not fire between_requests (at_exit saves on exit).
     rt.in_lines.push_back("QUIT");
@@ -190,6 +196,51 @@ void test_idle_reclaim_schedule() {
     CHECK(rt.idle_reclaim_pending);
 }
 
+void test_idle_reclaim_input_edges() {
+    basalt::program::CommonOptions opts{};
+    basalt::core::ModelFile model_file{};
+    std::string err_s{};
+    int64_t nv = 0;
+    std::optional<basalt::program::grammar::PackVocab> pv{};
+    TestRuntime rt(opts, model_file, err_s, nv, pv);
+    rt.bs.resize(1);
+    rt.idle_reclaim_pending = true;
+    rt.idle_reclaim_since = Clock::now();
+
+    // A command already waiting at idle entry is consumed before expiry, parking or reclaim.
+    rt.in_lines.push_back("BYIELD");
+    CHECK(rt.dispatch() == Flow::next);
+    const std::vector<std::string> expect_queued = {"idle_entry"};
+    CHECK(rt.events == expect_queued);
+    CHECK(rt.wait_args.empty());
+    CHECK(rt.idle_reclaim_pending);
+
+    // A command returned by the extended wait also skips parking and keeps the pending reclaim.
+    rt.line.clear();
+    rt.events.clear();
+    rt.wait_args.clear();
+    rt.idle_results = {1};
+    rt.line_on_idle = "BYIELD";
+    CHECK(rt.dispatch() == Flow::next);
+    const std::vector<std::string> expect_waited = {"idle_entry", "expire", "wait"};
+    CHECK(rt.events == expect_waited);
+    CHECK(rt.wait_args.size() == 1 && rt.wait_args[0] > 4900 && rt.wait_args[0] <= 5000);
+    CHECK(rt.idle_reclaim_pending);
+
+    // The retained request deadline still drives the next idle interval.
+    rt.line.clear();
+    rt.events.clear();
+    rt.wait_args.clear();
+    rt.idle_results = {0, 1};
+    rt.line_on_idle = "QUIT";
+    rt.advance_on_wait = true;
+    CHECK(rt.dispatch() == Flow::quit);
+    CHECK(rt.wait_args.size() == 2);
+    CHECK(rt.wait_args[0] > 4900 && rt.wait_args[0] <= 5000);
+    CHECK(rt.wait_args[1] == -1);
+    CHECK(!rt.idle_reclaim_pending);
+}
+
 void test_stop_dispatch() {
     basalt::program::CommonOptions opts{};
     basalt::core::ModelFile model_file{};
@@ -242,6 +293,7 @@ void test_stop_dispatch() {
 int main() {
     test_between_requests_dispatch();
     test_idle_reclaim_schedule();
+    test_idle_reclaim_input_edges();
     test_stop_dispatch();
     if (g_fail) return 1;
     std::printf("between_requests_test: ok\n");
