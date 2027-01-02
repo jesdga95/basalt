@@ -93,18 +93,6 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
     bool ok = pin(ring, (size_t) pieces * slot, kPortable) &&
               pin(stage[0], stage_cap * slot, kPortable) &&
               pin(stage[1], stage_cap * slot, kPortable);
-    // An all-STQ/EXL3 pack's STQ routed Phase-2 staging ring: the pinned twins of stages [2, kStqStageRing), one expert
-    // (slot) each. Optional: if one cannot be pinned, free the extras and leave them null — PrefillFfnImpl::init reads
-    // stage[2..] and keeps its ring at 2 (never a start failure for the extras).
-    if (ok && all_stq) {
-        for (int i = 2; i < prefillp::kStqStageRing; ++i) {
-            if (!pin(stage[i], slot, kPortable)) {
-                cudaGetLastError();
-                for (int j = 2; j < i; ++j) { cudaFreeHost(stage[j]); stage[j] = nullptr; pinned_ -= slot; }
-                break;
-            }
-        }
-    }
     // Each distinct input serves at least one pair. Quantize all inputs before overwriting them with outputs.
     auto cpu_buffers = [&](int rows) {
         if (pin(hrows, (size_t) rows * n * sizeof(float), kPortable)) {
@@ -150,6 +138,24 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
     // a picture's decode and patch rows grow in its slot's vectors while it is read and are freed with images_done: standing
     // buffers sized for the largest picture would take RAM from the experts' homes at rest
     if (vision) images_.resize((size_t) slots);
+    // Pin optional STQ stages only after the CPU and Engram inputs have their required buffers.
+    if (all_stq) {
+        const uint64_t before = pinned_;
+        for (int i = 2; i < prefillp::kStqStageRing; ++i) {
+            if (pin(stage[i], slot, kPortable)) continue;
+            if (cudaGetLastError() != cudaErrorMemoryAllocation) {
+                err = "deepseek41: cannot pin the STQ staging ring";
+                return false;
+            }
+            for (int j = 2; j < i; ++j) {
+                cudaFreeHost(stage[j]);
+                stage[j] = nullptr;
+            }
+            pinned_ = before;
+            break;
+        }
+        bytes_ += pinned_ - before;
+    }
     return true;
 }
 

@@ -236,11 +236,11 @@ inline int64_t stage_rows(int64_t n_used, int chunk, int64_t experts = 0) {
 inline uint64_t fixed_bytes(const Dims& d, int chunk) {
     const uint64_t R = (uint64_t) stage_rows(d.n_used, chunk, d.n_expert);
     const uint64_t q8 = (uint64_t) d.n_embd * R * 36 / 32 + (uint64_t) d.n_ff_exp * R * 36 / 32;
-    // An all-STQ/EXL3 pack stages kStqStageRing stages of one expert each; the other paths two launches of kStageExperts.
-    const uint64_t stage_exp = d.native_experts ? (uint64_t) kStageExperts : 1ull;
+    // Two stages use token maps. Extra STQ stages hold only one blob each.
+    const uint64_t blobs = d.native_experts ? 2ull * kStageExperts : (uint64_t) kStqStageRing;
     const int extra = engram_scratch_rows(chunk) - chunk;
-    return (uint64_t) extra * d.n_embd * sizeof(float) + q8 + R * (uint64_t) d.n_ff_exp * 8 + (d.native_experts ? 2ull : (uint64_t) kStqStageRing) * (d.expert_blob_bytes * stage_exp + R * 4) + d.attn_fixed_bytes +
-           d.stq_dq_bytes;
+    return (uint64_t) extra * d.n_embd * sizeof(float) + q8 + R * (uint64_t) d.n_ff_exp * 8 +
+           blobs * d.expert_blob_bytes + 2ull * R * 4 + d.attn_fixed_bytes + d.stq_dq_bytes;
 }
 
 inline uint64_t workspace_bytes(const Dims& d, int chunk) { return fixed_bytes(d, chunk) + per_token_bytes(d) * (uint64_t) chunk; }

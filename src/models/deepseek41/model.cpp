@@ -436,6 +436,8 @@ prefillp::Dims DsModel::prompt_dims() const {
         d.stq_dq_bytes = (uint64_t) basalt::prefill::stq::scratch_bytes(512, 8, g.n_embd, g.n_ff_exp);
     }
     d.native_experts = pack_.experts.empty() || !std::all_of(pack_.experts.begin(), pack_.experts.end(), layer_is_exl3);
+    if (!d.native_experts)
+        for (const ExpertLayer& e : pack_.experts) d.expert_blob_bytes = std::max(d.expert_blob_bytes, staged_stride(e));
     d.attn_fixed_bytes = attn_batch_fixed_bytes(cache_format_, g.adapter_rank);
     d.attn_token_bytes = attn_batch_token_bytes();
     return d;

@@ -492,16 +492,15 @@ int main() {
         both.native_experts = true;
         CHECK(ahead_bytes(both) == 0);
         CHECK(chunk_bytes(both, 16384, kLong) == workspace_bytes(both, 16384));
-        const uint64_t Rs = (uint64_t) stage_rows(d.n_used, 1024);
         CHECK(fixed_bytes(both, 1024) - fixed_bytes(s, 1024) ==
-              2ull * (kStageExperts - 1) * d.expert_blob_bytes - (uint64_t) (kStqStageRing - 2) * (d.expert_blob_bytes + Rs * 4));
+              (2ull * kStageExperts - kStqStageRing) * d.expert_blob_bytes);
         CHECK(per_token_bytes(both) == per_token_bytes(s) + (uint64_t) d.n_embd * 36 / 32);
     }
     // the all-STQ staging ring is kStqStageRing one-expert stages: fixed_bytes counts exactly kStqStageRing stages
     {
         Dims r;
         r.n_used = 1; r.n_expert = 8; r.native_experts = false; r.expert_blob_bytes = 1000;
-        CHECK(fixed_bytes(r, 1024) == (uint64_t) kStqStageRing * (1000ull + (uint64_t) stage_rows(1, 1024, 8) * 4));
+        CHECK(fixed_bytes(r, 1024) == kStqStageRing * 1000ull + 2ull * stage_rows(1, 1024, 8) * 4);
         r.native_experts = true;
         CHECK(fixed_bytes(r, 1024) == 2ull * (kStageExperts * 1000ull + (uint64_t) stage_rows(1, 1024, 8) * 4));
     }
