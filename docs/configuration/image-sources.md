@@ -15,7 +15,9 @@ Videos follow the same rules, with 1 GiB per video and per request.
 **Earlier pictures and videos:** one from the last user message on, which the model has not replied after, is refused when it cannot be
 read. An earlier one that does not read (a file gone, a link expired, bytes the encoder refuses) becomes `[image omitted: it could not
 be read]` or `[video omitted: it could not be read]` in the prompt, with a warning in the log, so the conversation goes on. A source the
-policy below refuses is refused in any turn.
+policy below refuses is refused in any turn. A server without `--vision` reads nothing: a picture or video in the turn being
+asked is refused, and an earlier one becomes the note when it is a `data:` URL or a path or URL from a client on this machine.
+A `file_id` source, a part with `uuid`, any other earlier source and a picture or video in the system prompt are refused.
 
 **This machine** means a loopback peer with no forwarding header, no non-local `Host`, and no `Origin` or `Sec-Fetch-Site` other than
 `none` (any web page counts as remote, including the server's own page). `--image-remote-only` makes every request remote.

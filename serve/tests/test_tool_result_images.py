@@ -21,7 +21,7 @@ from serve.handler import serve
 from serve.models import deepseek41_encoding as enc
 from serve.models.deepseek41 import DeepSeek41, DeepseekTemplate
 from serve.service import Service
-from serve.service_prompt import OMITTED_IMAGE
+from serve.service_prompt import OMITTED_IMAGE, OMITTED_VIDEO
 from serve.util.text import ByteTokenizer
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -483,6 +483,85 @@ class History(Base):
                 status, raw, log = self.post_logged(post, "/v1/chat/completions", body)
                 self.assertEqual(status, 200, raw)
                 self.assertLeftOut(dialect, engine, log, "RA", OMITTED_IMAGE, "RB", "[2]")
+
+    def test_without_vision_an_earlier_picture_becomes_a_note(self):
+        for dialect, api, path, build in CASES:
+            with self.subTest(dialect=dialect.name, api=api):
+                post, engine, _ = self.serve(dialect, vision=False)
+                body = build({"a": [text("RA"), image(A)]}, user=[text("NEXT")])
+                status, raw, log = self.post_logged(post, path, body)
+                self.assertEqual(status, 200, raw)
+                self.assertLeftOut(dialect, engine, log, "RA", OMITTED_IMAGE, "NEXT")
+                if path == "/v1/messages":
+                    status, raw, _ = self.post_logged(post, "/v1/messages/count_tokens", body)
+                    self.assertEqual(status, 200, raw)
+                    self.assertEqual(json.loads(raw)["input_tokens"], len(engine.requests[-1][0]))
+
+    def test_without_vision_a_system_picture_keeps_its_refusal(self):
+        bodies = {"/v1/chat/completions": {"model": MODEL, "messages": [
+                      {"role": "system", "content": [openai_part(image(A))]}, {"role": "user", "content": "go"}]},
+                  "/v1/messages": {"model": MODEL, "max_tokens": 2, "system": [anthropic_part(image(A))],
+                                   "messages": [{"role": "user", "content": "go"}]},
+                  "/v1/responses": {"model": MODEL, "instructions": [responses_part(image(A))], "input": "go"}}
+        post, engine, _ = self.serve(Qwen, vision=False)
+        for path, body in bodies.items():
+            with self.subTest(path=path):
+                status, raw, log = self.post_logged(post, path, body)
+                self.assertEqual(status, 400, raw)
+                self.assertNotIn("was left out", log)
+        self.assertEqual(engine.requests, [])
+
+    def test_without_vision_video_options_are_still_checked(self):
+        video = {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}}
+        post, engine, _ = self.serve(Qwen, vision=False)
+        for fps, status, why in (([], 400, "a video's fps must be"), (1, 200, "chat.completion")):
+            with self.subTest(fps=fps):
+                body = {"model": MODEL, "max_tokens": 2, "messages": [
+                    {"role": "user", "content": [{**video, "fps": fps}]}, {"role": "user", "content": "NEXT"}]}
+                got, raw, _ = self.post_logged(post, "/v1/chat/completions", body)
+                self.assertEqual(got, status, raw)
+                self.assertIn(why, raw)
+        self.assertIn(OMITTED_VIDEO, self.view(Qwen, engine.requests[-1][0]))
+
+    def test_without_vision_an_earlier_video_becomes_a_note_on_a_model_that_reads_none(self):
+        post, engine, _ = self.serve(Deepseek, vision=False)
+        body = {"model": MODEL, "max_tokens": 2, "messages": [
+            {"role": "user", "content": [{"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}}]},
+            {"role": "assistant", "content": "ok"}, {"role": "user", "content": "NEXT"}]}
+        status, raw, _ = self.post_logged(post, "/v1/chat/completions", body)
+        self.assertEqual(status, 200, raw)
+        self.assertIn(OMITTED_VIDEO, self.view(Deepseek, engine.requests[-1][0]))
+
+    def test_without_vision_the_source_policy_holds_in_an_earlier_turn(self):
+        post, engine, _ = self.serve(Qwen, vision=False)
+        for source in ("C:/secret.png", "file:///etc/passwd", "http://127.0.0.1/a.png"):
+            body = openai_request({"a": [image(source)]}, user=[text("NEXT")])
+            with self.subTest(source=source, client="remote"):
+                status, raw, log = self.post_logged(post, "/v1/chat/completions", body, Policy.REMOTE)
+                self.assertEqual(status, 400, raw)
+                self.assertNotIn("was left out", log)
+            with self.subTest(source=source, client="local"):
+                self.assertEqual(self.post_logged(post, "/v1/chat/completions", body)[0], 200)
+        self.assertEqual(len(engine.requests), 3)
+
+    def test_without_vision_many_earlier_pictures_make_one_warning(self):
+        post, _, _ = self.serve(Qwen, vision=False)
+        body = openai_request({"a": [image(A), image(B), image(C)]}, user=[text("NEXT")])
+        status, raw, log = self.post_logged(post, "/v1/chat/completions", body, Policy.REMOTE)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual([line for line in log.splitlines() if "was left out of the prompt" in line],
+                         ["[server] warning: earlier media was left out of the prompt (3 in all): this server was "
+                          "started without image input (--vision)"])
+
+    def test_without_vision_a_file_id_or_uuid_picture_keeps_its_refusal(self):
+        post, engine, _ = self.serve(Qwen, vision=False)
+        for name, part in (("file_id", {"type": "image", "source": {"type": "file", "file_id": "f"}}),
+                           ("uuid", {**anthropic_part(image(A)), "uuid": "u"})):
+            with self.subTest(name):
+                status, raw, _ = self.post_logged(post, "/v1/messages", {"model": MODEL, "max_tokens": 2, "messages": [
+                    {"role": "user", "content": [part]}, {"role": "user", "content": "NEXT"}]})
+                self.assertEqual(status, 400, raw)
+        self.assertEqual(engine.requests, [])
 
     def test_a_picture_in_the_turn_being_asked_keeps_its_refusal(self):
         for dialect, api, path, build in CASES:
