@@ -1,0 +1,41 @@
+{
+  "submitter": "serenkyy-del",
+  "date": "2027-01-02",
+  "commit": "7c9711e8c2",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "3.0 x8",
+      "h2d_gbps": 6.9,
+      "sm_mhz": 2812,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 31,
+  "cpu": "Intel Core i9-7980XE, 18 cores",
+  "ram_gbps": 61.5,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "ple_io": "direct",
+  "prefill_16k_tps": 9860.5,
+  "prefill_64k_tps": 9141.0,
+  "decode_tps": 397.8,
+  "decode_conv_tps": 225.1,
+  "decode_struct_tps": 585.6,
+  "decode_prose_tps": 182.9,
+  "accept_conv_pct": 58.8,
+  "accept_struct_pct": 99.0,
+  "accept_prose_pct": 51.8,
+  "draft_len_conv": 2.9,
+  "draft_len_struct": 9.2,
+  "draft_len_prose": 2.0,
+  "ssd_experts": 0,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "Qwen4-35B-A3B-Uncensored, single GPU, Linux."
+}

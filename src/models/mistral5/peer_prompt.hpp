@@ -25,8 +25,6 @@ public:
     bool eligible() const { return eligible_; }
     /// True after begin() succeeded for the current prompt read.
     bool active() const { return active_; }
-    /// True when the active peer state may be reused for a read/group of `total_rows` rows.
-    bool allows_total_rows(int total_rows) const { return peer_prompt_no_p2p_allows(all_p2p_, total_rows); }
     /// True when expert (l, e) is executed on a peer card instead of staged on the main card.
     bool owns(int l, int e) const;
 
@@ -56,13 +54,11 @@ private:
     static constexpr int kMaxSubRows = 4096;
     static constexpr int kMinSubRows = 512;
     static constexpr int kAsymMaxRows = 1024;
-    static constexpr int kNoP2pMaxPromptTokens = kNoP2pPeerPromptMaxTokens;
     static constexpr size_t kPeerMargin = 128ull << 20;
 
     struct Card {
         int device = -1;
         bool supported = false;
-        bool p2p = false;
         int sm_count = 0;
         int sub_rows = 0;
         cudaStream_t st = nullptr;
@@ -83,7 +79,6 @@ private:
     Mistral5Model& m_;
     int main_sms_ = 0;
     bool eligible_ = false;
-    bool all_p2p_ = true;
     bool active_ = false;
     int rows_ = 0;
     int last_layer_ = -1;

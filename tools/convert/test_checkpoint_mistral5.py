@@ -280,10 +280,10 @@ class Mxfp8ScaledValidation(unittest.TestCase):
         # Avoid forking a multithreaded test runner.
         ctx = multiprocessing.get_context("spawn")
         with self.assertRaisesRegex(S.ConvertError, "bad tensor"):
-            with M.drain_on_convert_error(ctx.Pool(1)) as pool:
-                pending = pool.apply_async(bytes, (65536,))
+            with M.drain_on_convert_error(S.worker_pool(1, mp_context=ctx)) as pool:
+                pending = pool.submit(bytes, 65536)
                 raise S.ConvertError("bad tensor")
-        self.assertEqual(pending.get(timeout=0), bytes(65536))
+        self.assertEqual(pending.result(timeout=0), bytes(65536))
 
     def test_rejects_zero_inf_negative_and_nan_scales(self):
         x = np.ones((1, 128), dtype=np.float32)

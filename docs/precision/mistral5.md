@@ -92,9 +92,10 @@ Over the whole suite: top-1 agreement **97.32%**, PPL ratio **1.0053**. The erro
 [suite](quality-suite.md#design). Most of the weights are the release's own bits, and what the pack rounds (MXFP8 under the release's block
 scales) is the format the model was trained in.
 
-`--kv int8` is absent from the main table above. In `--gpu-mode peer`, the peer card runs its resident experts with the same
-weights as the main card. During prompt prefill, `PeerPrompt` returns each peer result to its router slot. The main card
-then runs the usual `latent_combine` in slot order, even when every slot belongs to the peer.
+`--kv int8` is absent from the main table above. In `--gpu-mode peer`, eligible peers can run their resident experts
+during prefill for passes of up to 4,096 rows across all streams. The results travel through host memory even on P2P
+links, so longer passes use the existing weight staging path. `PeerPrompt` returns each result to its router slot
+before the main card runs `latent_combine` in slot order, even when every slot belongs to the peer.
 
 The following measurements cover an earlier implementation that added a peer subtotal before RMSNorm. It was scored
 on the full 417-conversation suite (`--gpu 0,1 --gpu-mode peer --kv fp8 --spec 0`, 491,059 assistant rows,

@@ -178,18 +178,15 @@ inline PromptBorrowable prompt_borrowable_bytes(bool frozen, bool copies_only, b
     return {copies_only && partial_lend ? 0 : ext_b, copies_only && partial_lend ? base_b : 0};
 }
 
-/// Exact 0..k-1 slot-order peer prompt returns send [n_active][768] FP32 across PCIe twice when P2P is absent;
-/// keep non-P2P peer prefill limited to short prompts/groups where peer weight staging dominates.
-inline constexpr int kNoP2pPeerPromptMaxTokens = 4096;
-
 /// Total prompt rows covered by a PromptPath::begin() call: a grouped pass multiplies the chunk width across streams.
 inline int peer_prompt_total_rows(int rows, int chunk_rows, int pass_chunks) {
     return pass_chunks > 1 ? pass_chunks * chunk_rows : rows;
 }
 
-/// Whether a peer card may run peer-side prompt prefill for a pass of `total_rows` rows.
-inline bool peer_prompt_no_p2p_allows(bool has_p2p, int total_rows) {
-    return has_p2p || total_rows <= kNoP2pPeerPromptMaxTokens;
+/// Peer results travel through pinned host memory even on P2P links. Above 4096 rows it is
+/// cheaper to stage the weights once than to return the FP32 results in router order.
+inline bool peer_prompt_allows(int total_rows) {
+    return total_rows <= 4096;
 }
 
 }  // namespace basalt::models::mistral5

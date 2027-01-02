@@ -67,11 +67,6 @@ bool PeerPrompt::init(std::string& err) {
             continue;
         }
         cudaDeviceGetAttribute(&c.sm_count, cudaDevAttrMultiProcessorCount, c.device);
-        int a01 = 0, a10 = 0;
-        if (cudaDeviceCanAccessPeer(&a01, main_dev, c.device) != cudaSuccess) (void) cudaGetLastError();
-        if (cudaDeviceCanAccessPeer(&a10, c.device, main_dev) != cudaSuccess) (void) cudaGetLastError();
-        c.p2p = (a01 != 0 && a10 != 0);
-        if (!c.p2p) all_p2p_ = false;
         c.supported = true;
         any_supported = true;
         cudaSetDevice(c.device);
@@ -145,9 +140,11 @@ bool PeerPrompt::owns(int l, int e) const {
 }
 
 bool PeerPrompt::begin(int rows, int total_rows, cudaStream_t main_st) {
-    if (!eligible_) return false;
-    const bool no_p2p_long = !all_p2p_ && total_rows > kNoP2pMaxPromptTokens;
-    if (active_ && !no_p2p_long && rows_ >= rows) return true;
+    if (!eligible_ || !peer_prompt_allows(total_rows)) {
+        if (active_) free_read_bufs();
+        return false;
+    }
+    if (active_ && rows_ >= rows) return true;
     free_read_bufs();
 
     const Geometry& g = m_.geo();
@@ -167,7 +164,6 @@ bool PeerPrompt::begin(int rows, int total_rows, cudaStream_t main_st) {
         const Card& c = cards_[ci];
         if (!c.supported) return false;
         if (c.sm_count > 0 && main_sms_ > 2 * c.sm_count && rows > kAsymMaxRows) return false;
-        if (!c.p2p && total_rows > kNoP2pMaxPromptTokens) return false;
         return true;
     };
     for (const Card& c : cards_) {
@@ -176,10 +172,6 @@ bool PeerPrompt::begin(int rows, int total_rows, cudaStream_t main_st) {
             basalt::log::info("basalt mistral5",
                               "peer prompt: skipping GPU %d (%d SMs vs main %d SMs, rows=%d > %d); keeping host staging",
                               c.device, c.sm_count, main_sms_, rows, kAsymMaxRows);
-        } else if (!c.p2p && total_rows > kNoP2pMaxPromptTokens) {
-            basalt::log::info("basalt mistral5",
-                              "peer prompt: skipping GPU %d (no P2P, prompt %d > %d tokens); keeping host staging",
-                              c.device, total_rows, kNoP2pMaxPromptTokens);
         }
     }
 
@@ -374,7 +366,7 @@ const int32_t* PeerPrompt::launch(int l, const void* xq_lat, const int32_t* ids,
                "D2D xq_slice scales");
             xq_in = c.xq_slice;
         }
-        const bool colmajor_dn = m_.tier() && m_.tier()->sparse_down();
+        const bool colmajor_dn = m_.tier() && m_.tier()->fmt(l).sparse_down;
         const bool down_sectors = m_.tier() && m_.tier()->fmt(l).down_sectors;
         expert_products(g, c.eb, c.up_ptrs + (size_t) l * NE, c.dn_ptrs + (size_t) l * NE, xq_in, n,
                         c.ids + (size_t) r0 * k, n, (int64_t) n * k, c.ex_rows, c.st, colmajor_dn, down_sectors);

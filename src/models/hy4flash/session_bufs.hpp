@@ -88,7 +88,8 @@ struct alignas(32) StqFusedPlan {
 };
 
 // The buffers that scale with the rows of a call: a decode window's, or a prompt chunk's (opened while a prompt runs, with the tier's
-// slots lent to them).
+// slots lent to them). `dev` and `host` own the memory; the named pointers only point into it, and some of a prompt chunk's share
+// bytes (make_bufs, ctxp::prompt_scratch).
 struct Bufs {
     int rows = 0, arows = 0, steps = 0;   // the chunk's rows, the rows of an attention step, and the steps of a chunk
     std::vector<void*> dev, host;
@@ -171,6 +172,8 @@ struct Scratch {
     const float** rowptr_d = nullptr;
     const float** h_rowptr = nullptr;
     void* h_plan = nullptr;
+    int32_t* ad_rows = nullptr;
+    float* ad_z = nullptr;
     ~Scratch() {
         const core::OnDevice on(device);
         for (cudaGraphExec_t& g : gbx)

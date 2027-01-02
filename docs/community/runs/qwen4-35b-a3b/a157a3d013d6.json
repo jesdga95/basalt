@@ -1,0 +1,47 @@
+{
+  "submitter": "Fast_and_Curious",
+  "date": "2027-01-01",
+  "commit": "09a63c2896",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 300,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 57.1,
+      "sm_mhz": 2872,
+      "mem_mhz": 13801
+    },
+    {
+      "name": "RTX 3060",
+      "vram_gib": 12,
+      "power_w": 170,
+      "pcie": "4.0 x4",
+      "h2d_gbps": 6.5,
+      "sm_mhz": 1995,
+      "mem_mhz": 7301
+    }
+  ],
+  "ram_gib": 31,
+  "cpu": "Intel Core Ultra 7 265K, 20 cores",
+  "ram_gbps": 109.4,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 14796.8,
+  "prefill_64k_tps": 17600.3,
+  "decode_tps": 561.5,
+  "decode_conv_tps": 322.9,
+  "decode_struct_tps": 752.2,
+  "decode_prose_tps": 314.1,
+  "accept_conv_pct": 57.7,
+  "accept_struct_pct": 93.1,
+  "accept_prose_pct": 52.0,
+  "draft_len_conv": 2.7,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.3,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 66661 --kv int8"
+}

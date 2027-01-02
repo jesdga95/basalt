@@ -43,12 +43,15 @@ pages 40-55 of a long manual without parsing it.
   its own, with its box in thousandths of the image (`{"bbox_2d": [left, top, right, bottom], "text_content": "Marta"}`). Hidden ones
   are left out. On a page with over 65,536 bytes of text, or with Hebrew or Arabic, all of them follow the text.
 - A Word (`.docx`) file is its paragraphs and tables (cells split by ` | `, the rows of a table in a cell by `; `), with the text of
-  content controls and text boxes in place and tracked changes as accepted. A word with a pronunciation above it is read without
+  content controls and text boxes in place and tracked changes as accepted. The numbers and bullets that Word shows in front of
+  paragraphs (`3.2`, `(a)`, `Article 5`) are part of the text. A word with a pronunciation above it is read without
   the pronunciation. Footnotes, endnotes and comments stand where their marks do (`[footnote 2: ...]`, `[comment by NAME: ...]`). The
   headers of its pages come first and the footers last, each text once (`[header: ...]`, `[footer: ...]`).
 - A PowerPoint (`.pptx`) file is its slides' text and tables in presentation order (`[slide K]`, `slides="N"`), an Excel (`.xlsx`) file
   each sheet's rows (`[sheet NAME]`, `sheets="N"`), a blank cell an empty place between its neighbours, a date as `2026-12-31`, a time
-  as `14:30` and a time past 24 hours as `36:15`, whatever format the sheet shows them in. A file saved as Strict Open XML reads the same.
+  as `14:30`, a time past 24 hours as `36:15` and a percentage as `41.5%`, whatever format the sheet shows them in, and other numbers
+  without the digits that only their storing adds (`0.415`, not `0.41499999999999998`). A file saved as Strict Open XML reads the same.
+- A sign that an Office file takes from a symbol font (Symbol, Wingdings, Webdings) is that sign: `50 μg`, not `50 mg`.
 - A text document (`text/*`, JSON, YAML, XML) is its text. A `content` document (Anthropic) is its own text and image blocks.
 
 The same bytes give the same text every time, and a parsed PDF is kept, so a conversation that resends its document on every turn keeps
