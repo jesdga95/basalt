@@ -210,7 +210,8 @@ def _write_zeros(f, n: int) -> None:
         n -= k
 
 
-def append_section(path: str, name: str, src: str, new_meta: bytes, undo_dir: str) -> None:
+def append_section(path: str, name: str, src: str, new_meta: bytes, undo_dir: str, *,
+                   expected_digest: bytes | None = None) -> None:
     """Adds a section to a file without moving or changing any other: the section and `new_meta` go past the file's end,
     then one write replaces the header and table, then the old meta's bytes, now a gap, are zeroed. Until that one write the
     file reads as it did. `undo_dir` (new) keeps what undo_append restores."""
@@ -252,6 +253,8 @@ def append_section(path: str, name: str, src: str, new_meta: bytes, undo_dir: st
                     h.update(b)
                     f.write(b)
                     size += len(b)
+            if expected_digest is not None and h.digest() != expected_digest:
+                raise ValueError(f"{src}: input changed while appending {name}")
             meta_off = _align(off + size)
             _write_zeros(f, meta_off - (off + size))
             f.write(new_meta)

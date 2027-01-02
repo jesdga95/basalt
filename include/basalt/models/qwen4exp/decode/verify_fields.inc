@@ -134,6 +134,7 @@ private:
     const int32_t* bh_d_ = nullptr;        ///< set_batch_history
     int bh_len_ = 0;
     int last_nseg_ = 0, last_seg_slot_[basalt::kernels::kVerifyMaxT] = {}, last_seg_len_[basalt::kernels::kVerifyMaxT] = {};   ///< its segments
+    int64_t last_seg_pos0_[basalt::kernels::kVerifyMaxT] = {};   ///< each segment's starting position (for multi-slot kv_disk flush)
     std::chrono::steady_clock::time_point commit_t0_;   ///< commit_slots_begin
     std::vector<int> commit_next_keep_;                 ///< its counts, for the next stage
     uint64_t bkey(int S) const { return (uint64_t) S << 32 | (ar_off_ ? 1ull << 63 : 0ull) | (adapted_ ? 1ull : 0ull); }
@@ -170,10 +171,13 @@ private:
     basalt::kernels::QsaSeg* d_qrows_ = nullptr;   ///< kQsaSegMaxRows row entries, then the segment entries
     basalt::kernels::QsaSeg* d_qsegs_ = nullptr;
     std::vector<basalt::kernels::QsaSegSlot*> d_qslots_;   ///< per QSA layer ordinal: [slot] (null outside the stage)
+    std::vector<basalt::kernels::KvSharedMap> shared_maps_;   ///< per QSA layer ordinal: shared CLOCK pool map (when batch_shared_)
     float** d_ple_slots_ = nullptr;        ///< each slot's PLE history
     float* ple_work_ = nullptr;            ///< each row's PLE history while the window runs
     bool batch_dm_ = false;                ///< a batch window runs the device-planned tail
     bool batch_stream_ = false;            ///< a slot's QSA K/V is streamed: batch windows resolve before attending
+    bool batch_shared_ = false;            ///< streamed slots share one VRAM pool per QSA layer (KvSharedMap)
+    bool batch_disk_ = false;              ///< streamed slots are disk-backed via shared KvDiskBacking
     void* arena_b_ = nullptr;
     int64_t last_pos_b_[basalt::kernels::kVerifyMaxT] = {};
     bool capture_batch(int R, std::string& err);
