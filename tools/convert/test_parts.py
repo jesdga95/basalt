@@ -236,6 +236,83 @@ class Parts(unittest.TestCase):
         self.assertFalse(self.one.exists())
         self.assertFalse(self.one.with_suffix(".split").exists())
 
+    def limit_header_write(self, interrupt=False):
+        def substitute(path, *args, **kwargs):
+            f = open(path, *args, **kwargs)
+            if Path(path) == self.one and f.mode == "rb+":
+                write = f.write
+
+                def limited(data):
+                    n = write(data[:40])
+                    if interrupt:
+                        raise OSError("power cut")
+                    return n
+
+                f.write = limited
+            return f
+
+        return mock.patch.object(M, "open", substitute, create=True)
+
+    def test_short_final_write(self):
+        with self.limit_header_write():
+            files = M.split_in_place(str(self.one), LIMIT, chunk=MIB)
+        self.check_sections(files[0])
+
+    def test_failed_first_header_readback_keeps_journal(self):
+        read = M._read_head
+        original = read(str(self.one))
+
+        def mismatch(path):
+            head = read(path)
+            if Path(path) == self.one and head != original:
+                return b""
+            return head
+
+        with mock.patch.object(M, "_read_head", mismatch), self.assertRaisesRegex(OSError, "read back"):
+            M.split_in_place(str(self.one), LIMIT, chunk=MIB)
+        self.assertTrue(self.one.exists())
+        self.assertTrue(self.one.with_suffix(".split").exists())
+        self.check_sections(M.split_in_place(str(self.one), LIMIT, chunk=MIB)[0])
+
+    def test_resume_torn_first_header(self):
+        with self.limit_header_write(True), self.assertRaisesRegex(OSError, "power cut"):
+            M.split_in_place(str(self.one), LIMIT, chunk=MIB)
+        journal = self.one.with_suffix(".split")
+        self.assertTrue(journal.exists())
+        torn = self.one.read_bytes()
+        self.one.write_bytes(b"X" + torn[1:])
+        with self.assertRaisesRegex(ValueError, "another split"):
+            M.split_in_place(str(self.one), LIMIT, chunk=MIB)
+        self.assertEqual(self.one.read_bytes(), b"X" + torn[1:])
+        self.one.write_bytes(torn[:-1] + bytes([torn[-1] ^ 1]))
+        with self.assertRaisesRegex(ValueError, "damaged section"):
+            M.split_in_place(str(self.one), LIMIT, chunk=MIB)
+        self.assertEqual(M._read_head(str(self.one)), torn[:M.HEADER_BYTES])
+        self.assertTrue(journal.exists())
+        self.one.write_bytes(torn)
+        self.check_sections(M.split_in_place(str(self.one), LIMIT, chunk=MIB)[0])
+        self.assertFalse(journal.exists())
+
+    def test_competing_resume_and_unrelated_journal_temp(self):
+        tmp = self.one.with_suffix(".split.tmp")
+        tmp.write_bytes(b"unrelated")
+        real = M._chunk_read_back
+        attempted = False
+
+        def compete(*args):
+            nonlocal attempted
+            if not attempted:
+                attempted = True
+                with self.assertRaises(OSError):
+                    M.split_in_place(str(self.one), LIMIT, chunk=MIB)
+            return real(*args)
+
+        with mock.patch.object(M, "_chunk_read_back", compete):
+            files = M.split_in_place(str(self.one), LIMIT, chunk=MIB)
+        self.assertTrue(attempted)
+        self.assertEqual(tmp.read_bytes(), b"unrelated")
+        self.check_sections(files[0])
+
     def test_interruption_before_first_part_rename(self):
         first = self.one.with_name("T-01.basalt")
         rename = M._rename_part
@@ -249,7 +326,14 @@ class Parts(unittest.TestCase):
             M.split_in_place(str(self.one), LIMIT, chunk=MIB)
         # Some mounts report zero inode numbers for unrelated files.
         unknown = os.stat_result((0, 0, 1, 1, 0, 0, 0, 0, 0, 0))
-        with mock.patch.object(os, "lstat", return_value=unknown), self.assertRaises(FileExistsError):
+        lstat = os.lstat
+
+        def unknown_part_inode(path, *args, **kwargs):
+            if Path(path) in (self.one, first):
+                return unknown
+            return lstat(path, *args, **kwargs)
+
+        with mock.patch.object(os, "lstat", unknown_part_inode), self.assertRaises(FileExistsError):
             M.split_in_place(str(self.one), LIMIT)
         self.assertTrue(self.one.exists())
         self.assertTrue(self.one.with_suffix(".split").exists())
@@ -279,7 +363,15 @@ class Parts(unittest.TestCase):
         self.assertEqual(self.one.read_bytes(), shortened[:M.HEADER_BYTES])
         self.assertEqual(other.read_bytes(), saved)
         self.assertTrue(self.one.with_suffix(".split").exists())
+        self.one.write_bytes(shortened + bytes(size - len(shortened) + 1))
+        with self.assertRaisesRegex(ValueError, "source grew"):
+            M.split_in_place(str(self.one), LIMIT, chunk=MIB)
+        self.assertEqual(self.one.stat().st_size, size + 1)
         self.one.write_bytes(shortened)
+        other.write_bytes(saved + b"unrelated")
+        with self.assertRaisesRegex(ValueError, "not what this split wrote"):
+            M.split_in_place(str(self.one), LIMIT, chunk=MIB)
+        self.assertEqual(other.read_bytes(), saved + b"unrelated")
         other.write_bytes(saved[:-1])
         with self.assertRaisesRegex(ValueError, "truncated after"):
             M.split_in_place(str(self.one), LIMIT, chunk=MIB)
