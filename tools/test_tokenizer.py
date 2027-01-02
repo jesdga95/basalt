@@ -141,6 +141,19 @@ class PieceMemo(unittest.TestCase):
             memo.encode(str(i) + conv, parse_special=True)
         self.assertEqual(len(memo._kept), memo.KEPT_TEXTS)
 
+    def test_marks_are_bounded_and_still_used(self):
+        mark, memo, plain = "<|im_end|>", make(*self.data), make(*self.data)
+        memo.KEPT_MARKS, plain.KEPT_MIN = 128, 1 << 30
+        text = ("hello world" + mark) * 1000
+        for more in ("", "one more" + mark, "and another"):
+            text += more
+            self.assertEqual(memo.encode(text, parse_special=True), plain.encode(text, parse_special=True))
+            self.assertEqual(len(memo._kept[0][4]), 128)
+        self.assertEqual(len(memo._resume(text, memo._special_re, [], [])[1]), 128)
+        memo._kept, memo.KEPT_CHARS = (), 1024                      # a text too long to keep collects none
+        memo.encode(text, parse_special=True)
+        self.assertEqual(memo._kept, ())
+
     def test_bounded(self):
         memo = make(*self.data, cap=5)
         plain = make(*self.data, cap=0)
