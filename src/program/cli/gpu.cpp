@@ -1,4 +1,5 @@
 #include "gpu.hpp"
+#include "doctor.hpp"
 
 #include "basalt/core/card_link.hpp"
 #include "basalt/kernels/wait_abort.hpp"
@@ -118,6 +119,12 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
     basalt::log::info("basalt", "system: %s, CUDA driver %d.%d / runtime %d.%d",
                       basalt::platform::host_os_name().c_str(),
                       drv / 1000, (drv % 1000) / 10, rt / 1000, (rt % 1000) / 10);
+    {
+        basalt::platform::HostMemory hm;
+        (void) basalt::platform::host_available_memory(hm);
+        if (const Finding w = check_kho_cma(hm.cma_total >> 20, hm.cma_free >> 20); !w.text.empty())
+            basalt::log::warn("basalt", "%s", w.text.c_str());
+    }
     basalt::log::info("basalt", "%s", basalt::model::gpu_start_line(gc).c_str());
     // An integrated GPU takes its memory from the system's: what the driver reports for it, beside the RAM the host has
     // and the reserve the planner keeps clear of that report.

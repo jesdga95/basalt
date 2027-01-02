@@ -104,6 +104,17 @@ Finding check_wsl(const std::string& os_name) {
             true, "wsl"};
 }
 
+Finding check_kho_cma(unsigned long long cma_total_mib, unsigned long long cma_free_mib) {
+    if (cma_total_mib != 0 || cma_free_mib < kCmaKhoWarnMib) return {};
+    char buf[256];
+    std::snprintf(buf, sizeof buf,
+                  "%.1f GiB of free RAM is in unaccounted CMA pageblocks (CmaTotal 0, likely kernel KHO scratch) "
+                  "and cannot be pinned for the GPU: if KHO scratch is enabled, check whether kho=off is appropriate "
+                  "for this host",
+                  (double) cma_free_mib / 1024.0);
+    return {false, buf, true, "cma"};
+}
+
 Finding check_video(const std::string& version, const std::string& path, const std::string& why) {
     if (!version.empty())
         return {false, "video input: " + version + (path.empty() ? "" : " from " + path), false, "video"};

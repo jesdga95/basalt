@@ -55,6 +55,12 @@ Finding check_commit(unsigned long long available_mib, unsigned long long vram_m
 /// `Finding` (no line) on any other host.
 Finding check_wsl(const std::string& os_name);
 
+/// Free RAM in unaccounted CMA pageblocks (`CmaTotal` 0 with `CmaFree` at least `kCmaKhoWarnMib`), as Linux kernels
+/// with default-on Kexec HandOver (KHO) scratch report: long-term GPU pins cannot use those blocks, and where KHO
+/// scratch is enabled `kho=off` may reclaim them. An empty `Finding` (no line) otherwise.
+constexpr unsigned long long kCmaKhoWarnMib = 256;
+Finding check_kho_cma(unsigned long long cma_total_mib, unsigned long long cma_free_mib);
+
 /// Video input's FFmpeg libraries: `version` ("FFmpeg 8 (libavformat 62.3.100)") and `path`, empty when they did
 /// not load (`why` then says why). Missing FFmpeg is a warning, not a problem: images and text work without it.
 Finding check_video(const std::string& version, const std::string& path, const std::string& why);
