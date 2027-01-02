@@ -176,4 +176,8 @@ if(BUILD_TESTING)
   target_link_libraries(mistral5_tp2_parity PRIVATE model_mistral5 ${_gpu_runtime_target})
   basalt_gpu_test(NAME mistral5_tp2_parity COMMAND mistral5_tp2_parity)
   set_tests_properties(mistral5_tp2_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+  # run by tests/models/mistral5/dflash_parity_test.py, which writes its pack and case
+  add_executable(mistral5_dflash_parity src/models/mistral5/dflash_parity.cpp)
+  target_include_directories(mistral5_dflash_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(mistral5_dflash_parity PRIVATE model_mistral5 ${_gpu_runtime_target})
 endif()
