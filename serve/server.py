@@ -522,23 +522,6 @@ def main() -> int:
     router = Router([], shared=shared, registry=registry, max_loaded=a.max_loaded_models, max_queue=a.max_queue,
                     queue_timeout=a.queue_timeout, pool_spread=a.pool_spread,
                     session_dates_path=modelfile.cache_root() / "session-dates.json")
-    httpd = serve(router, host=a.host, port=a.port, web_host=web_host, web_port=a.web_port, sock=listen)
-    page_host, page_port = (web_host, a.web_port) if split else (a.host, a.port)
-    here, page = url_host(a.host), f"http://{url_host(page_host)}:{page_port}/"
-    # the one place the addresses and the APIs are printed: the server listens before the models are checked
-    print(tagged("ready", f"http://{here}:{a.port}/v1  openai+anthropic  stats {page}"
-                 + (" api-key=on" if shared.api_key else "") + (f" listen-fd={a.listen_fd}" if listen else "")), flush=True)
-    # reachable from other devices: print the addresses
-    listeners = [(a.host, a.port, "/v1")] + ([(web_host, a.web_port, "/")] if split else [])
-    for host, port, path in [x for x in listeners if x[0] not in LOOPBACK_NAMES]:
-        ips = lan_addresses()
-        for ip in ips:
-            print(tagged("network", f"http://{url_host(ip)}:{port}{path}"), flush=True)
-        if not ips:
-            print(tagged("network", f"port={port}"), flush=True)
-    if any(exposed_without_key(host, shared.api_key) for host, _, _ in listeners):
-        print(tagged("warning", "no api key, open to the network (--api-key KEY)"), flush=True)
-
     def announcer(s: Service, m):
         first_load, said_video = [True], [False]
 
@@ -565,6 +548,30 @@ def main() -> int:
         return announce
 
     stopped = threading.Event()
+
+    def close_all(closers):
+        for close in filter(None, closers):
+            try:
+                close()
+            except KeyboardInterrupt:                   # second Ctrl+C: do not wait for the engine
+                for s in router.engines:
+                    if getattr(s.engine, "proc", None):
+                        s.engine.proc.kill()
+            except Exception as exc:                    # an engine that would not end (EngineStuck): the rest still close
+                print(f"[server] warning: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+
+    def model_closers(replicas):
+        for replica in replicas:
+            yield getattr(replica.engine, "close", None)
+            if replica.vision:
+                yield replica.vision.close
+
+    def server_closers():
+        # Stop accepting models before enumerating the engines we own.
+        yield router.stop
+        yield httpd.shutdown
+        yield httpd.server_close
+        yield from model_closers(router.engines)
 
     def register() -> None:
         """Check each model with the engine and put its Service on the router, in the config's order. A model that fails
@@ -642,10 +649,18 @@ def main() -> int:
                 s.totals_path = tp
                 s.load_totals(pricing_cli)
             for replica in replicas:
+                replica.on_loaded = announcer(replica, m)
+            if not router.add_service(s, i, pool, adapted):
+                close_all(r.stop for r in replicas)
+                close_all(model_closers(replicas))
+                return
+            for replica in replicas:
+                if replica.stopping.is_set():
+                    return
                 replica.start_idle_unload(unloader=lambda idle_for=None, r=replica: router.unload(r, idle_for=idle_for))
                 replica.start_idle_sleep(announce=not shared_sleep, name=s.model if multi else None)
-                replica.on_loaded = announcer(replica, m)
-            router.add_service(s, i, pool, adapted)
+        if stopped.is_set():
+            return
         services = list(router.services)
         if not services:
             return no_models()
@@ -664,7 +679,11 @@ def main() -> int:
                 router.set_cache(*model_cache_plan(a, services))
         except SystemExit:                              # fail() printed why
             return give_up(None)
+        if stopped.is_set():
+            return
         router.start_telemetry()
+        if stopped.is_set():
+            return
         if router.cache is not None:
             router.start_guard()
         registry.finish()
@@ -675,7 +694,7 @@ def main() -> int:
         # A fast engine can finish while the registration thread prepares the tokenizer.
         if a.open:
             open_when_ready(router.front, page, now=bool(a.mock_engine or a.lazy))
-        if not a.mock_engine and not a.lazy and first is not None:
+        if not a.mock_engine and not a.lazy and first is not None and not router.stopping and not stopped.is_set():
             if multi or first in router.pools:
                 router.preload(first)                   # the first entry; a failed load leaves the others servable
             else:
@@ -703,7 +722,6 @@ def main() -> int:
             traceback.print_exc()
             give_up("the model checks crashed")
 
-    threading.Thread(target=register_guarded, daemon=True, name="register").start()
     # SIGTERM takes Ctrl+C's path (QUIT to the engine) so a container stop does not orphan it
     def on_sigterm(signum, frame):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)   # one stop: a later TERM must not cut the engine's QUIT short
@@ -716,7 +734,24 @@ def main() -> int:
     except (ValueError, OSError, AttributeError):         # not the main thread
         pass
     rc = 0
+    httpd = serve(router, host=a.host, port=a.port, web_host=web_host, web_port=a.web_port, sock=listen)
     try:
+        page_host, page_port = (web_host, a.web_port) if split else (a.host, a.port)
+        here, page = url_host(a.host), f"http://{url_host(page_host)}:{page_port}/"
+        # the one place the addresses and the APIs are printed: the server listens before the models are checked
+        print(tagged("ready", f"http://{here}:{a.port}/v1  openai+anthropic  stats {page}"
+                     + (" api-key=on" if shared.api_key else "") + (f" listen-fd={a.listen_fd}" if listen else "")), flush=True)
+        # reachable from other devices: print the addresses
+        listeners = [(a.host, a.port, "/v1")] + ([(web_host, a.web_port, "/")] if split else [])
+        for host, port, path in [x for x in listeners if x[0] not in LOOPBACK_NAMES]:
+            ips = lan_addresses()
+            for ip in ips:
+                print(tagged("network", f"http://{url_host(ip)}:{port}{path}"), flush=True)
+            if not ips:
+                print(tagged("network", f"port={port}"), flush=True)
+        if any(exposed_without_key(host, shared.api_key) for host, _, _ in listeners):
+            print(tagged("warning", "no api key, open to the network (--api-key KEY)"), flush=True)
+        threading.Thread(target=register_guarded, daemon=True, name="register").start()
         while True:
             time.sleep(1)                               # a timed wait keeps Ctrl+C deliverable
             first = registry.slots[0].svc
@@ -728,22 +763,11 @@ def main() -> int:
                 rc = 1
                 raise KeyboardInterrupt
     except KeyboardInterrupt:
-        stopped.set()
         if not rc:
             print("[server] stopping (Ctrl+C again to force)", flush=True)
-        services = list(router.services)
-        closers = [router.stop, httpd.shutdown]
-        for s in router.engines:
-            closers += [getattr(s.engine, "close", None), s.vision.close if s.vision else None]
-        for close in filter(None, closers):
-            try:
-                close()
-            except KeyboardInterrupt:                   # second Ctrl+C: do not wait for the engine
-                for s in router.engines:
-                    if getattr(s.engine, "proc", None):
-                        s.engine.proc.kill()
-            except Exception as exc:                    # an engine that would not end (EngineStuck): the rest still close
-                print(f"[server] warning: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+    finally:
+        stopped.set()
+        close_all(server_closers())
         # no engine outlives a server that says it stopped: whatever one an engine object no longer holds ends here
         if lifeline.reap():
             print("[server] an engine was still running and was ended", file=sys.stderr, flush=True)

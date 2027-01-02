@@ -84,6 +84,159 @@ class Startup(unittest.TestCase):
                     code = e.code
         return code, err.getvalue(), p.call_args_list, made[0] if made else None
 
+    def test_register_launch_failure_closes_both_listeners(self):
+        self.check_listener_rollback("register")
+
+    def test_ready_announcement_failure_closes_both_listeners(self):
+        self.check_listener_rollback("ready")
+
+    def check_listener_rollback(self, failure):
+        from serve.server import serve, tagged
+        from serve.handler_server import Server
+        listeners, threads = [], []
+
+        def announce(tag, *args, **kwargs):
+            if failure == "ready" and tag == "ready":
+                raise RuntimeError("ready refused")
+            return tagged(tag, *args, **kwargs)
+
+        real_start = threading.Thread.start
+
+        def start(thread):
+            if isinstance(getattr(thread._target, "__self__", None), Server):
+                threads.append(thread)
+            if failure == "register" and thread.name == "register":
+                raise RuntimeError("register refused")
+            return real_start(thread)
+
+        def listen(router, **kw):
+            httpd = serve(router, port=0, web_port=0)
+            listeners.append(httpd)
+            return httpd
+
+        try:
+            with (mock.patch.object(threading.Thread, "start", start),
+                  mock.patch("serve.server.tagged", announce),
+                  self.assertRaisesRegex(RuntimeError, failure + " refused")):
+                self.run_main({"models": [{"model": "a.basalt"}]}, listen=listen)
+            httpd, = listeners
+            self.assertTrue(httpd.router.stopping)
+            self.assertEqual(len(threads), 2)
+            for thread in threads:
+                thread.join(2)
+                self.assertFalse(thread.is_alive())
+            for listener in (httpd, httpd.web):
+                self.assertTrue(listener.log_stop.is_set())
+                self.assertEqual(listener.fileno(), -1)
+        finally:
+            for httpd in listeners:
+                if httpd.fileno() != -1:
+                    httpd.shutdown()
+                    httpd.server_close()
+
+    def test_stop_before_registration_leaves_cleanup_with_builder(self):
+        from serve.router import Router
+        add = Router.add_service
+        built = []
+
+        def stop_first(router, svc, index, pool, adapted):
+            for replica in pool:
+                replica.engine.close = mock.Mock()
+                replica.vision = mock.Mock()
+                built.append((router, replica))
+            router.stop()
+            accepted = add(router, svc, index, pool, adapted)
+            router.registry.finish()
+            return accepted
+
+        with (mock.patch.object(Router, "add_service", stop_first),
+              mock.patch("serve.server.replica_configs", side_effect=lambda cfg: [dict(cfg), dict(cfg)]),
+              mock.patch.object(Service, "start_idle_unload") as unload,
+              mock.patch.object(Service, "start_idle_sleep") as sleep):
+            code, err, _, registry = self.run_main({"models": [{"model": "a.basalt"}]}, lazy=False)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(built), 2)
+        self.assertIsNone(registry.slots[0].svc)
+        for router, svc in built:
+            self.assertEqual(router.engines, [])
+            self.assertTrue(svc.stopping.is_set())
+            svc.engine.close.assert_called_once_with()
+            svc.vision.close.assert_called_once_with()
+            router.preload(svc)
+            self.assertFalse(router.queue)
+            self.assertIsNone(router.worker)
+        unload.assert_not_called()
+        sleep.assert_not_called()
+
+    def test_shutdown_stops_the_service_first(self):
+        stopped_at_close = []
+
+        def listen(router, **kw):
+            finish = router.registry.finish
+
+            def registered():
+                for svc in router.engines:
+                    svc.engine.close = lambda s=svc: stopped_at_close.append((router.stopping, s.stopping.is_set()))
+                finish()
+
+            router.registry.finish = registered
+            return mock.MagicMock()
+
+        code, err, _, _ = self.run_main({"models": [{"model": "a.basalt"}, {"model": "b.basalt"}]}, listen=listen)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(stopped_at_close, [(True, True), (True, True)])
+
+    def test_stop_after_registration_closes_model_without_boot_load(self):
+        def listen(router, **kw):
+            finish = router.registry.finish
+
+            def stop_at_finish():
+                router.engines[0].engine.close = mock.Mock()
+                router.stop()
+                finish()
+
+            router.registry.finish = stop_at_finish
+            return mock.MagicMock()
+
+        with mock.patch.object(Service, "start_load") as load:
+            code, err, _, registry = self.run_main({"models": [{"model": "a.basalt"}]}, listen=listen, lazy=False)
+        self.assertEqual(code, 0, err)
+        svc = registry.slots[0].svc
+        svc.engine.close.assert_called_once_with()
+        load.assert_not_called()
+        with mock.patch.object(threading.Thread, "start") as start:
+            svc.start_load()
+            start.assert_not_called()
+        self.assertFalse(svc.loading)
+
+    def test_stop_interrupts_idle_sleep(self):
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "ok"), tok, ChatTemplate.from_file(TEMPLATE))
+        svc.idle_sleep_s = 120
+        svc.engine.can_sleep = lambda: True
+        svc.engine.sleep = mock.Mock()
+        started = []
+        start = threading.Thread.start
+
+        def capture(thread):
+            start(thread)
+            started.append(thread)
+
+        with mock.patch.object(threading.Thread, "start", capture):
+            svc.start_idle_sleep(announce=False)
+        worker, = started
+        svc.stop()
+        worker.join(2)
+        self.assertFalse(worker.is_alive())
+
+    def test_refused_boot_worker_clears_loading(self):
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "ok"), tok, ChatTemplate.from_file(TEMPLATE))
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("no worker")):
+            with self.assertRaisesRegex(RuntimeError, "no worker"):
+                svc.start_load()
+        self.assertFalse(svc.loading)
+
     def test_open_is_armed_even_if_the_engine_finishes_before_start_load_returns(self):
         events = []
 

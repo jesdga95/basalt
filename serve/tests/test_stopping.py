@@ -78,11 +78,6 @@ class Stopping(unittest.TestCase):
         self.assertIn("[server] stopped", out)
         self.assertNotIn("Traceback", out)
 
-    def test_shutdown_stops_the_service_first(self):
-        source = (ROOT / "serve/server.py").read_text()
-        closers = source[source.index("closers = ["):]
-        self.assertLess(closers.index("router.stop"), closers.index("s.engine"))
-
 
 if __name__ == "__main__":
     unittest.main()

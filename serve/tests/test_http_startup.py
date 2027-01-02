@@ -3,7 +3,7 @@ import socket
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
@@ -21,6 +21,26 @@ class HTTPStartup(unittest.TestCase):
         self.svc = Service(MockEngine(tok, "ok"), tok, template)
         self.router = Router([self.svc])
         self.addCleanup(self.router.stop_telemetry)
+
+    def test_stop_during_sampler_construction_retires_the_new_sampler(self):
+        from serve.util.telemetry import Telemetry
+        created = []
+
+        def construct(**kwargs):
+            sampler = Telemetry(**kwargs)
+            self.addCleanup(sampler.stop)
+            sampler.stop = Mock(wraps=sampler.stop)
+            created.append(sampler)
+            self.router.stop()
+            return sampler
+
+        with patch("serve.util.telemetry.Telemetry", construct):
+            self.router.start_telemetry()
+            self.router.start_telemetry()
+        self.assertEqual(len(created), 1)
+        created[0].stop.assert_called_once_with(wait=True)
+        self.assertTrue(created[0].stopped())
+        self.assertIsNot(getattr(self.svc, "telemetry", None), created[0])
 
     def test_bind_failure_does_not_leave_a_sampler(self):
         with socket.socket() as busy:

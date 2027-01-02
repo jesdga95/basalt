@@ -210,9 +210,11 @@ class Router(RouterQueue, RouterStatus):
         status = self.registry.status() if self.registry else {"checked": 0, "total": 0}
         return f"the server is starting: {status['checked']} of {status['total']} models checked; try again shortly"
 
-    def add_service(self, svc, index: int, replicas=(), adapted=()) -> None:
-        """Register the model of slot `index`, and `adapted`, its adapter entries: requests are served by them from now on."""
+    def add_service(self, svc, index: int, replicas=(), adapted=()) -> bool:
+        """Take ownership of the model and its replicas unless shutdown has already begun."""
         with self.cv:
+            if self.stopping:
+                return False
             self.adapted.extend(adapted)
             if replicas:
                 self.pools[svc] = replicas
@@ -225,7 +227,8 @@ class Router(RouterQueue, RouterStatus):
                 self._front = svc
             if not self.multi and svc not in self.pools:
                 self.current = svc
-        self.registry.ready(index, svc, adapted)
+            self.registry.ready(index, svc, adapted)
+            return True
 
     def set_cache(self, cache_mib: int, ram_floor_mib: int) -> None:
         """The model cache of a router whose models came after its start."""
@@ -367,6 +370,8 @@ class Router(RouterQueue, RouterStatus):
     def preload(self, svc) -> None:
         """Load `svc` through the queue, with no request behind it."""
         with self.cv:
+            if self.stopping:
+                return
             if self.paused:
                 raise ServerPaused("the server is paused; POST /wake before loading a model")
             if self.slept or self._sleep_control:
@@ -787,12 +792,17 @@ class Router(RouterQueue, RouterStatus):
     def start_telemetry(self) -> None:
         """One hardware sampler over the cards of every model; the speeds are the shown model's."""
         current = getattr(self.shared, "telemetry", None)
-        if current is None or current.stopped():
+        if not self.stopping and (current is None or current.stopped()):
             from serve.util.telemetry import Telemetry
             sampler = Telemetry(extra=self.telemetry_extra, active_cards=self.telemetry_cards,
                                 tick=lambda: note_peaks(self))
-            for svc in [*self.engines, self.shared]:
-                svc.telemetry = sampler
+            with self.cv:
+                if not self.stopping:
+                    for svc in [*self.engines, self.shared]:
+                        svc.telemetry = sampler
+                    return
+            # Shutdown won the race. The sampler may need the router lock to finish its tick.
+            sampler.stop(wait=True)
 
     def telemetry_cards(self):
         """Sleeping and parked engines still have a live process."""
