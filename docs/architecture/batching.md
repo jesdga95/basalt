@@ -68,6 +68,10 @@ With four active slots, single-card Muse Glimmer with NVFP4 weights and KV and a
 rows per slot. With three active slots on the same start, each can use up to ten rows. This keeps both rounds within
 32 rows. A reading slot keeps the ordinary planner.
 
+In a packed round, a slot can skip its next neural draft if a matching suffix of at least 16 committed tokens
+supplies its entire share. A tool grammar must accept every proposed token in a preview that leaves the parse
+state unchanged. The target still verifies each proposed token. Other slots can draft in the same round.
+
 A short text part before a prompt's last token (`Request::kWindowReadMax`, a model with `prompt_fold_window` above 1) is
 read as decode windows of forced rows. A batch admission leaves it to its slot (`BSlot::pend`), so many prompts share
 one pass over the weights. A solo request reads the same windows itself (`read_windows`). When another slot is running
@@ -125,14 +129,17 @@ The session runtime (`session_engine.cpp`) backs a request's prompt and first wi
 active slot's next window before each round (`next_batch_window`). A short pool parks idle conversations first, the longest
 idle first, into the RAM tier (`ConversationCache::put_slot`) or only on disk, else they are dropped; then a batch admission
 answers `BWAIT <slot>` and the server asks again after the next `BDONE`, no admission runs while a slot waits, and a slot
-that cannot grow sits out (`slot_ready`). A request the pool cannot back with nothing running that could give room back
+that cannot grow sits out (`slot_ready`). A parked conversation can extend beyond the KV that the
+admission backed: when its restore is refused and it covers more than half of the prompt, the runtime tries to park eligible
+idle conversations for it, and the admission can answer `BWAIT` too, before the prompt is read from its start. A request the pool cannot back with nothing running that could give room back
 ends with `ERR context_kv_room` and the pool's own reason (`protocol.hpp`), which the server answers as it answers a prompt
 over the context: a 400. When every running slot waits, the newest ends with finish `room` and keeps its
 conversation, which the next round parks. Cached KV also gives way to experts: before a session backs cells, while
 `kv_room_wanted` says experts that gave their room to caches (expert copies, an expert tier's slots) want it, or the grow
 would send some back, idle conversations park the same way and `kv_room_take` puts the experts back on the card; a request's
 start also gives the pool the cells past its prompt and first window. For the experts a conversation leaves only after
-`kParkAfterBusy` seconds of work beside it, or earlier ahead of a cold prompt when keeping it would degrade that prompt
+`kParkAfterBusy` seconds of work beside it (measured against decode busy time during decode windows so a long prefill
+does not stall the following decode), or earlier ahead of a cold prompt when keeping it would degrade that prompt
 (`prompt_preempt_wanted`: narrower chunk, cache floor breach, >50% live-cache collapse, or decode-window fallback); one no
 tier keeps stays after its first refusal (dropped after `kDropRefusedAfterBusy` s of busy pressure while experts stay short),
 and a copy's live source (`park_keep`, including solo slot 0) stays until the copy finishes. Nothing parks between backs: an

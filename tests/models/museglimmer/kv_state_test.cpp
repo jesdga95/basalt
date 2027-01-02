@@ -14,6 +14,7 @@
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/kernels/logprobs.hpp"
+#include "basalt/model/session_check.hpp"
 #include "basalt/program/options.hpp"
 
 #include <cuda_runtime.h>
@@ -379,6 +380,58 @@ void run(const std::string& pack, const char* kv, bool drafter, bool split, bool
           "a short-context graph gives the same logits after the ring wraps as a fresh window" + at_kv);
 }
 
+void run_session_copy(const std::string& pack, const char* kv, bool drafter, bool split, bool kv_host_vmm = false,
+                      bool kv_auto = false) {
+    const std::unique_ptr<model::ModelAdapter> a = models::museglimmer::make_adapter();
+    constexpr int kContext = 8192, kPrompt = 6400;   // past a window layer's 6240-cell ring
+    model::LoadRequest req;
+    req.paths = {pack};
+    req.max_context = kContext;
+    req.sessions = 2;
+    req.kv = kv;
+    req.kv_host_vmm = kv_host_vmm;
+    req.kv_host_vmm_auto = kv_auto;
+    req.draft = drafter;
+    req.spec = drafter ? 16 : 0;
+    req.prompt_cache_every = models::museglimmer::kChunk;
+    if (split) {
+        req.gpus.mode = program::GpuMode::Split;
+        req.gpus.given = {0.5, 0.5};
+        for (int i = 0; i < 2; ++i) {
+            model::GpuCards::Card c;
+            c.device = c.index = i;
+            c.label = "GPU " + std::to_string(i);
+            size_t free = 0, total = 0;
+            if (cudaSetDevice(i) != cudaSuccess || cudaMemGetInfo(&free, &total) != cudaSuccess) std::exit(1);
+            c.free = free;
+            req.gpus.cards.push_back(c);
+        }
+        if (cudaSetDevice(0) != cudaSuccess) std::exit(1);
+    }
+    model::Started started;
+    need(a->start(req, started), "start 2-session copy check");
+    const std::string tag = " (" + std::string(kv) + (kv_auto ? " host-vmm auto" : kv_host_vmm ? " host-vmm" : "") +
+                            (split ? " split" : "") + ")";
+    if (started.sessions.size() < 2) {
+        std::printf("note: only %zu session(s) started%s; skipping copy check\n", started.sessions.size(), tag.c_str());
+        return;
+    }
+    std::vector<int32_t> prompt(kPrompt);
+    for (int i = 0; i < kPrompt; ++i) prompt[(size_t) i] = token_at(i);
+    std::vector<model::ModelSession*> ss = {started.sessions[0].get(), started.sessions[1].get()};
+    check(!ss[1]->can_copy_cells_from(*ss[0], 1), "unpopulated source cannot copy cells" + tag);
+    model::SessionCopyCheck out;
+    const model::Result r = model::check_session_copy(
+        ss.data(), (int) ss.size(), prompt, 8, started.model->desc().n_vocab,
+        {core::running_copy_out, core::running_copy_in}, out);
+    check(r.ok() && out.supported && out.copies == 2 && out.max_logprob_delta == 0.0,
+          "check_session_copy current+advanced identical" + tag + (r.ok() ? "" : ": " + r.message));
+    check(!ss[0]->can_copy_cells_from(*ss[0], 64), "self copy is rejected" + tag);
+    check(!ss[1]->can_copy_cells_from(*ss[0], kPrompt + 64), "copy past valid cells is rejected" + tag);
+    ss[0]->kv_trim(0);
+    check(!ss[1]->can_copy_cells_from(*ss[0], 64), "trimmed source cannot copy cells" + tag);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -397,12 +450,15 @@ int main(int argc, char** argv) {
     const bool split = wide || (argc > 2 && std::string(argv[2]) == "--split");
     if (split && devices < 2) return 77;
     for (const char* kv : {"int8", "fp16", "nvfp4"}) run(pack, kv, drafter, split, false, wide);
+    run_session_copy(pack, "int8", drafter, split);
     if (split) run(pack, "fp8", drafter, true, false, wide);
     if (split && drafter) run(pack, "int8", false, true);
     if (wide && core::vmm::host_granularity() > 0) run(pack, "int8", drafter, true, true, true);
     if (!split && core::vmm::host_granularity() > 0) {
         for (const char* kv : {"int8", "fp16", "nvfp4"}) run(pack, kv, drafter, false, true);
         run(pack, "int8", drafter, false, true, false, /*kv_auto=*/true);
+        run_session_copy(pack, "int8", drafter, false, true);
+        run_session_copy(pack, "int8", drafter, false, true, /*kv_auto=*/true);
     }
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;

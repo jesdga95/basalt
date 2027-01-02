@@ -293,7 +293,11 @@ class TestSseBurstDrain(unittest.TestCase):
             nonlocal calls
             calls += 1
             if calls == 1:
-                yield from orig_gen(*a, **kw)
+                max_new = a[1]
+                for i, t in enumerate(orig_gen(*a, **kw)):
+                    if i >= max_new:
+                        break
+                    yield t
             else:
                 eng.last = {"finish": "stop", "reused": 0}
 
@@ -565,6 +569,29 @@ class TestSseBurstDrain(unittest.TestCase):
         self.assertEqual("".join(seen).count("```"), 2)
         self.assertEqual(max(fences_seen), 2)
         self.assertEqual(watches[0].fences, 2)
+
+    def test_mistral5_content_newlines_before_call_match_burst_and_single(self):
+        from unittest import mock
+        from serve.models.mistral5 import Mistral5, Mistral5Template
+
+        tok = self._make_think_tok()
+        tools = [{"name": "ping"}]
+        for text in ('Hello\n\n[TOOL_CALLS]ping[ARGS]{"x":1}</s>',
+                     '[THINK]plan[/THINK]\n\nHello\n\n[TOOL_CALLS]ping[ARGS]{"x":1}</s>'):
+            seq = tok.encode(text, parse_special=True)
+            results = {}
+            for mode, bursts in (("single", [[t] for t in seq]), ("burst", [seq])):
+                eng = _BurstMockEngine(tok, seq, bursts)
+                eng.eos_ids = lambda: {304}
+                svc = Service(eng, tok, Mistral5Template(), dialect=Mistral5())
+                with mock.patch.object(svc, "answer_budget", return_value=0):
+                    evs = [val for kind, val in svc.run([1, 2], True, tools, 128, {}, threading.Event())
+                           if kind == "event"]
+                results[mode] = ("".join(e.text for e in evs if e.kind == "content"),
+                                 [(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"])
+            with self.subTest(text=text):
+                self.assertEqual(results["single"], ("Hello\n\n", [("ping", {"x": 1})]))
+                self.assertEqual(results["burst"], results["single"])
 
 
 if __name__ == "__main__":

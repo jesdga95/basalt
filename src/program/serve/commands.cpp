@@ -265,11 +265,10 @@ Flow Runtime::dispatch() {
         if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
         return Flow::next;
     }
-    if (line.rfind("BYIELD", 0) == 0) return Flow::next;   // for a prompt read that has ended meanwhile
+    if (line.rfind("BYIELD", 0) == 0 || line == "EYIELD") return Flow::next;   // for a prompt read or an encode that has ended meanwhile
     if (line.rfind("ENC ", 0) == 0 || line.rfind("ENCM ", 0) == 0 || line.rfind("ENCV ", 0) == 0) {   // the in-engine encoder, between requests and windows
         const BusyScope busy_scope("encode");
-        enc_command(line);
-        return Flow::next;
+        return enc_command(line) ? Flow::next : Flow::error;
     }
     if (line.rfind("VRAM", 0) == 0) {   // between requests, not a request
         std::string verr;
@@ -383,11 +382,14 @@ Flow Runtime::dispatch() {
         }
         admit_slot = (int) b;
         admit_max_new = mn;
-        std::string rest(e2);
-        const size_t more = rest.find(" more=1");
+        // Rewrite the owned command in place. The tail ends at the first NUL.
+        const size_t body = size_t(e2 - line.c_str());
+        const size_t nul = line.find('\0', body);
+        if (nul != std::string::npos) line.resize(nul);
+        const size_t more = line.find(" more=1", body);
         admit_hold = more != std::string::npos;
-        if (admit_hold) rest.erase(more, 7);
-        line = std::string(bimg ? "GENI 1" : "GEN 1") + rest;
+        if (admit_hold) line.erase(more, 7);
+        line.replace(0, body, bimg ? "GENI 1" : "GEN 1");
     }
     if (line == "QUIT") return Flow::quit;
     // the watchdog watches a request from here until this iteration ends, whichever way it ends

@@ -98,7 +98,7 @@ int main() {
     check(!host_range_pinned(std::vector<uint8_t>(16).data()), "an ordinary vector is not");
 
     {   // copy out: bitwise equal to the device bytes; copy in: the device state returns bitwise after being destroyed
-        check(checkpoint_copy_out({{a.data(), d.regions()}}, nullptr, err), "copy out");
+        check(checkpoint_copy_out({{a.edit(), d.regions()}}, nullptr, err), "copy out");
         check(std::equal(a.begin(), a.end(), original.begin()), "copy out is bitwise the device state");
         d.fill(99);
         check(checkpoint_copy_in({{a.data(), d.regions()}}, nullptr, err), "copy in");
@@ -112,8 +112,8 @@ int main() {
         check((loose[0] == 0) == any_integrated_device() && kept(loose.data(), loose.size()) != any_integrated_device(),
               "ordinary memory is mapped exactly when a GPU is integrated");
         if (b_pinned) {
-            std::fill(b.begin(), b.end(), (uint8_t) 7);
-            map_copy_target(b.data(), total);
+            std::fill_n(b.edit(), b.size(), (uint8_t) 7);
+            map_copy_target(b.edit(), total);
             check(kept(b.data(), total), "page-locked memory is not written");
         }
         map_copy_target(d.bufs[0], d.sizes[0]);   // a device pointer: not touched by the CPU
@@ -123,7 +123,7 @@ int main() {
               "copy out to ordinary memory is bitwise the device state");
     }
     {   // a missing buffer is refused
-        check(!checkpoint_copy_out({{a.data(), {{nullptr, 8}}}}, nullptr, err) && !err.empty(), "a region without a buffer is refused");
+        check(!checkpoint_copy_out({{a.edit(), {{nullptr, 8}}}}, nullptr, err) && !err.empty(), "a region without a buffer is refused");
     }
 
     check(CheckpointDeferral::bounce_bytes_for(total, true) == CheckpointDeferral::kBounceBytes,
@@ -175,7 +175,7 @@ int main() {
         d.fill(1);
         const size_t b_loose = b_pinned ? 0 : total;
         const bool b_fits = b_loose <= deferral.bounce_capacity();
-        check(deferral.save({{b.data(), d.regions()}}, work, b.data(), err), "deferred save");
+        check(deferral.save({{b.edit(), d.regions()}}, work, b.data(), err), "deferred save");
         check(b_fits ? deferral.pending() == b.data() : deferral.pending() == nullptr,
               "save to b defers iff its loose bytes fit the bounce buffer");
         for (void* p : d.bufs) cuda_check(cudaMemsetAsync(p, 0x5a, 1, work));   // later work on the same stream
@@ -191,10 +191,10 @@ int main() {
     }
     {   // two saves in a row: the second waits for the first; both land
         d.fill(1);
-        check(deferral.save({{b.data(), d.regions()}}, work, b.data(), err), "first save");
+        check(deferral.save({{b.edit(), d.regions()}}, work, b.data(), err), "first save");
         d.fill(2);
         const std::vector<uint8_t> second = d.read();
-        check(deferral.save({{c.data(), d.regions()}}, work, c.data(), err), "second save");
+        check(deferral.save({{c.edit(), d.regions()}}, work, c.data(), err), "second save");
         check(deferral.finish(err), "finish the second");
         check(std::equal(b.begin(), b.end(), original.begin()) && std::equal(c.begin(), c.end(), second.begin()),
               "each save holds the state of its own call");
@@ -208,7 +208,7 @@ int main() {
         std::vector<uint8_t> loose(total - head_bytes);   // not page-locked
         const size_t total_loose = (b_pinned ? 0 : head_bytes) + loose.size();
         const bool fits = total_loose <= deferral.bounce_capacity();
-        check(deferral.save({{b.data(), head}, {loose.data(), tail}}, work, b.data(), err), "save to a pooled and an ordinary segment");
+        check(deferral.save({{b.edit(), head}, {loose.data(), tail}}, work, b.data(), err), "save to a pooled and an ordinary segment");
         check(fits ? deferral.pending() == b.data() : deferral.pending() == nullptr,
               "ordinary bytes defer iff they fit the bounce buffer");
         check(deferral.finish(err), "finish");

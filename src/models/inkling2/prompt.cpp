@@ -1,5 +1,7 @@
 // src/models/inkling2/prompt.cpp - the prompt path of an Inkling 2 session: setup, the card lanes, the chunk loop and the cross-card steps.
+#include "basalt/core/card_link.hpp"
 #include "models/inkling2/prompt_internal.hpp"
+#include "basalt/core/cuda_error.hpp"
 
 namespace basalt::models::inkling2 {
 
@@ -176,15 +178,20 @@ bool Prompt::init(std::string& err) {
             return false;
         }
     }
-    if (m_.cards() > 1) {   // the crossings' page-locked slots, then one per drafter tap
-        size_t pulls = 0;
-        for (const Segment& sg : segs_) pulls = std::max(pulls, sg.pull.size());
-        tap_slot0_ = (int) pulls;
-        const size_t bytes = (pulls + kDsTargets) * (size_t) chunk_ * g_.n_embd * 4;
-        if (cudaHostAlloc((void**) &hand_, bytes, cudaHostAllocPortable) != cudaSuccess) {
-            cudaGetLastError();
-            err = "cannot pin " + std::to_string(bytes >> 20) + " MiB for the layer split's prompt hand-offs";
-            return false;
+    if (m_.cards() > 1) {   // direct peer copies when verified; otherwise page-locked slots
+        const int d0 = m_.card_device(0), d1 = m_.card_device(1);
+        same_dev_ = d0 == d1;
+        peer_ = !same_dev_ && core::enable_peer_access_pair(d0, d1) && core::enable_peer_access_pair(d1, d0);
+        if (!peer_ && !same_dev_) {
+            size_t pulls = 0;
+            for (const Segment& sg : segs_) pulls = std::max(pulls, sg.pull.size());
+            tap_slot0_ = (int) pulls;
+            const size_t bytes = (pulls + kDsTargets) * (size_t) chunk_ * g_.n_embd * 4;
+            if (cudaHostAlloc((void**) &hand_, bytes, cudaHostAllocPortable) != cudaSuccess) {
+                cudaGetLastError();
+                err = "cannot pin " + std::to_string(bytes >> 20) + " MiB for the layer split's prompt hand-offs";
+                return false;
+            }
         }
     }
     return true;
@@ -468,8 +475,22 @@ void Prompt::bind(const std::vector<VisitCache>& caches, DsparkHook& dspark, voi
 void Prompt::cross(int from, const Segment& sg, int rows) {
     Lane& a = lane_[from];
     Lane& k = lane_[sg.card];
-    const size_t n = (size_t) rows * g_.n_embd, slot = (size_t) chunk_ * g_.n_embd;
+    const size_t n = (size_t) rows * g_.n_embd;
     cudaSetDevice(a.device);
+    if (peer_ || same_dev_) {
+        for (Buf buf : sg.pull) {
+            if (peer_)
+                cudaMemcpyPeerAsync(k.b.role[(int) buf], k.device, a.b.role[(int) buf], a.device, n * 4, a.stream);
+            else
+                cudaMemcpyAsync(k.b.role[(int) buf], a.b.role[(int) buf], n * 4, cudaMemcpyDeviceToDevice, a.stream);
+        }
+        cudaEventRecord(a.hand, a.stream);
+        cudaSetDevice(k.device);
+        cudaStreamWaitEvent(k.stream, a.hand, 0);
+        cur_ = sg.card;
+        return;
+    }
+    const size_t slot = (size_t) chunk_ * g_.n_embd;
     for (size_t i = 0; i < sg.pull.size(); ++i)
         cudaMemcpyAsync(hand_ + i * slot, a.b.role[(int) sg.pull[i]], n * 4, cudaMemcpyDeviceToHost, a.stream);
     cudaEventRecord(a.hand, a.stream);
@@ -484,6 +505,17 @@ void Prompt::cross(int from, const Segment& sg, int rows) {
 void Prompt::tap_across(int t, const float* rows_dev, int rows) {
     Lane& a = lane_[1];
     const size_t n = (size_t) rows * g_.n_embd;
+    if (peer_ || same_dev_) {
+        if (peer_)
+            cudaMemcpyPeerAsync(ds_->tap(t), lane_[0].device, rows_dev, a.device, n * 4, a.stream);
+        else
+            cudaMemcpyAsync(ds_->tap(t), rows_dev, n * 4, cudaMemcpyDeviceToDevice, a.stream);
+        cudaEventRecord(a.hand, a.stream);
+        cudaSetDevice(lane_[0].device);
+        cudaStreamWaitEvent(lane_[0].stream, a.hand, 0);
+        cudaSetDevice(a.device);
+        return;
+    }
     float* slot = hand_ + (size_t) (tap_slot0_ + t) * chunk_ * g_.n_embd;
     cudaMemcpyAsync(slot, rows_dev, n * 4, cudaMemcpyDeviceToHost, a.stream);
     cudaEventRecord(a.hand, a.stream);
@@ -557,10 +589,13 @@ model::Result Prompt::run(const int32_t* tokens, const float* emb, int n, int64_
         if (k > 0 && r.progress) r.progress(reported);   // the chunk before this one has run
         reported = t0 + rows;
     }
-    if (cudaStreamSynchronize(strm()) != cudaSuccess) return {model::Status::Error, "inkling2: the prompt failed"};
+    if (const cudaError_t e = cudaStreamSynchronize(strm()); e != cudaSuccess)
+        return {model::Status::Error, core::cuda_error_message("inkling2", "the prompt failed", e)};
     // a stopped read may leave the next chunk's copies queued (staging_read)
-    if (lane_[0].copy && cudaStreamSynchronize(lane_[0].copy) != cudaSuccess)
-        return {model::Status::Error, "inkling2: the prompt staging failed"};
+    if (lane_[0].copy) {
+        if (const cudaError_t e = cudaStreamSynchronize(lane_[0].copy); e != cudaSuccess)
+            return {model::Status::Error, core::cuda_error_message("inkling2", "the prompt staging failed", e)};
+    }
     if (!narrow(true)) return {model::Status::Error, "inkling2: a long prompt read's borrowed memory did not all come back"};
     guard.armed = false;
     if (r.progress && reported > 0) r.progress(reported);
