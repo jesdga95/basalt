@@ -259,19 +259,43 @@ class Parts(unittest.TestCase):
         self.check_sections(files[0])
 
     def test_failed_first_header_readback_keeps_journal(self):
-        read = M._read_head
-        original = read(str(self.one))
+        read = M._chunk_read_back
 
-        def mismatch(path):
-            head = read(path)
-            if Path(path) == self.one and head != original:
+        def mismatch(path, off, size, buf):
+            if Path(path) == self.one and off == 0:
                 return b""
-            return head
+            return read(path, off, size, buf)
 
-        with mock.patch.object(M, "_read_head", mismatch), self.assertRaisesRegex(OSError, "read back"):
+        with mock.patch.object(M, "_chunk_read_back", mismatch), self.assertRaisesRegex(OSError, "read back"):
             M.split_in_place(str(self.one), LIMIT, chunk=MIB)
         self.assertTrue(self.one.exists())
         self.assertTrue(self.one.with_suffix(".split").exists())
+        self.check_sections(M.split_in_place(str(self.one), LIMIT, chunk=MIB)[0])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX journal locking")
+    def test_journal_locked_until_removal(self):
+        import fcntl
+        remove = os.remove
+
+        def check_lock(path):
+            with open(path, "rb") as other, self.assertRaises(BlockingIOError):
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            remove(path)
+
+        with mock.patch.object(os, "remove", check_lock):
+            self.check_sections(M.split_in_place(str(self.one), LIMIT, chunk=MIB)[0])
+        self.assertFalse(self.one.with_suffix(".split").exists())
+
+    def test_resume_out_of_order_header_sectors(self):
+        old = M._read_head(str(self.one))
+        with mock.patch.object(M, "_finish_header", side_effect=OSError("cut")) as finish:
+            with self.assertRaisesRegex(OSError, "cut"):
+                M.split_in_place(str(self.one), LIMIT, chunk=MIB)
+        expected = finish.call_args.args[1]
+        self.assertNotEqual(old[512:], expected[512:])
+        with self.one.open("r+b") as f:
+            f.seek(512)
+            f.write(expected[512:])
         self.check_sections(M.split_in_place(str(self.one), LIMIT, chunk=MIB)[0])
 
     def test_resume_torn_first_header(self):

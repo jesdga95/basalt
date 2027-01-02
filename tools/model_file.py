@@ -647,12 +647,18 @@ def _write_all(f, data: bytes) -> None:
         remaining = remaining[written:]
 
 
+def _check_first_header(path, head: bytes) -> None:
+    import mmap
+    with mmap.mmap(-1, len(head)) as buf:
+        if _chunk_read_back(path, 0, len(head), buf) != head:
+            raise OSError(f"{path}: first header did not read back correctly")
+
+
 def _finish_header(src, head: bytes) -> None:
     src.seek(0)
     _write_all(src, head)
     _sync(src)
-    if _read_head(src.name) != head:
-        raise OSError(f"{src.name}: first header did not read back correctly")
+    _check_first_header(src.name, head)
 
 
 def _publish_part(path: str, head: bytes) -> None:
@@ -694,7 +700,11 @@ def split_in_place(path: str, limit: int, chunk: int = 256 << 20) -> list[str]:
         if state["limit"] != limit:
             raise ValueError(f"{journal}: belongs to another split of this file")
         paths = _split_in_place(path, limit, chunk, journal, state)
-    os.remove(journal)
+        if os.name != "nt":
+            os.remove(journal)  # retire this inode before releasing its lock
+            _sync_dir(os.path.dirname(journal))
+    if os.name == "nt":
+        os.remove(journal)  # Windows requires closing the handle first
     return paths
 
 
@@ -735,10 +745,15 @@ def _split_in_place(path, limit, chunk, journal, state):
         if len(paths) < 2 or (renamed and torn):
             raise ValueError(f"{journal}: belongs to another split of this file")
         if torn:
-            # A short write leaves a prefix of the final header and the original suffix.
-            prefix = len(os.path.commonprefix([current, expected]))
-            if current[prefix:] != head[prefix:]:
+            # Sectors can persist out of order. Within each, a short write
+            # leaves a prefix of the final bytes and the original suffix.
+            if len(current) != HEADER_BYTES:
                 raise ValueError(f"{journal}: belongs to another split of this file")
+            for start in range(0, HEADER_BYTES, 512):
+                end = start + 512
+                prefix = len(os.path.commonprefix([current[start:end], expected[start:end]]))
+                if current[start + prefix:end] != head[start + prefix:end]:
+                    raise ValueError(f"{journal}: belongs to another split of this file")
         actual = [first if renamed else path, *paths[1:]]
         for k, p in enumerate(actual):
             if os.path.getsize(p) != plan.sizes[k] or (k and _read_head(p) != plan.header(k)):
@@ -749,6 +764,8 @@ def _split_in_place(path, limit, chunk, journal, state):
                     raise ValueError(f"{actual[k]}: damaged section {name}")
             with open(path, "r+b", buffering=0) as src:
                 _finish_header(src, expected)
+        else:
+            _check_first_header(actual[0], expected)
         if not renamed and path != first:
             linked = False
             if os.name == "posix" and os.path.lexists(first):
