@@ -10,6 +10,7 @@
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/flag_table.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/cpu.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/process.hpp"
@@ -221,6 +222,26 @@ std::optional<int> prepare_model_process(const CommonOptions& o) {
         basalt::log::error("basalt generate", "--model FILE.basalt is required");
         usage();
         return 2;
+    }
+    // The pack's section digests are checked once here, at the load boundary: metadata reads and --gpu-plan keep
+    // reading only the header and meta, and a corrupted pack is refused before any loader touches its weights.
+    {
+        core::ModelFile container;
+        std::string verr;
+        if (!container.open(o.model, verr, true)) {
+            basalt::log::error("basalt", "--model: %s", verr.c_str());
+            return 2;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!container.verify_sections(verr)) {
+            basalt::log::error("basalt", "--model: %s", verr.c_str());
+            return 2;
+        }
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        uint64_t section_bytes = 0;
+        for (const auto& section : container.sections()) section_bytes += section.bytes;
+        basalt::log::info("basalt", "container digest check: %zu sections, %.2f GiB in %.1f s",
+                          container.sections().size(), (double) section_bytes / 1073741824.0, s);
     }
     // a load that exhausts the RAM ends here instead of swapping the machine to a halt; stopped at READY
     if (o.serve) basalt::platform::start_memory_watchdog(basalt::platform::load_ram_floor(basalt::platform::ram_reserve()));

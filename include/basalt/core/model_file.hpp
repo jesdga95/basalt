@@ -96,6 +96,7 @@ public:
         std::string name;
         uint64_t offset = 0;
         uint64_t bytes = 0;
+        uint8_t sha256[32] = {};   ///< the digest the header records for the section's bytes
         std::string path;   ///< the part file that holds it; `offset` is inside that file
         uint8_t part = 0;
     };
@@ -105,7 +106,12 @@ public:
     /// `err` is "<file>: not part 1", "<file>: missing" or "<file>: not this pack" when one is not right).
     /// A loader that reads every tensor at an offset of one file (not each section from its own part) leaves
     /// `allow_parts` false and a pack of several parts is refused; the ranges of `range()` name each section's own file.
+    /// A file longer than its declared `file_bytes` (or a part longer than its table entry) is refused as well.
     bool open(const std::string& path, std::string& err, bool allow_parts = false);
+    /// Hashes every section and compares it with the digest the header records.  Called once at the engine's load
+    /// boundary (not from open, so metadata-only reads and --gpu-plan stay cheap): sections are hashed in parallel,
+    /// and a missing digest, an unreadable section or a mismatch is refused, naming the section and both hashes.
+    bool verify_sections(std::string& err) const;
     const std::string& path() const { return path_; }
     uint64_t file_bytes() const { return file_bytes_; }   ///< part 1's size
     uint64_t pack_bytes() const { return pack_bytes_; }   ///< every part's size together
