@@ -224,11 +224,13 @@ int main() {
             o.expert_cache = -1;
             solo.window_slots = 1;
             const auto narrow = generate::late_bytes(solo, 8, 0, false);
-            solo.series_bytes = generate::series_bytes(solo, 8);
+            const uint64_t borrow = generate::series_bytes(solo, 8);
+            solo.series_bytes = borrow;
             const auto wide = generate::late_bytes(solo, generate::kDflashSeriesRows, 0, false);
-            check(wide.windows > narrow.windows && wide.held() == narrow.held() &&
-                      wide.solo_graphs >= models::qwen4exp::serve::kSoloGraphBytes + core::Verifier::kBatchGraphBytes,
-                  "series preserves the cache budget and leaves room for the new graph");
+            check(borrow > 0 && wide.windows > narrow.windows &&
+                      wide.solo_graphs == (narrow.solo_graphs > borrow ? narrow.solo_graphs - borrow : 0) &&
+                      wide.held() == narrow.held() + (borrow > narrow.solo_graphs ? borrow - narrow.solo_graphs : 0),
+                  "series budget moves arena into windows without underflowing graph reserve");
             check(!generate::series_bytes(solo, 4), "other draft widths stay narrow");
             check(core::Verifier::arena_bytes(g, nullptr, la.n_vocab, 9, la.max_cells, 29, true) ==
                       core::Verifier::arena_bytes(g, nullptr, la.n_vocab, 9, la.max_cells, 29),

@@ -34,7 +34,7 @@ uint64_t series_bytes(const LateAsk& a, int block) {
     // Transfer only the arena growth. The drafter's taps are already reflected in free
     // memory; crediting their logical size can change the ranked prefix after rounding.
     const uint64_t extra = window_bytes(a, kDflashSeriesRows) - window_bytes(a, block);
-    return extra <= serve::kSoloGraphBytes - core::Verifier::kBatchGraphBytes ? extra : 0;
+    return extra <= 3 * serve::kSoloGraphBytes ? extra : 0;
 }
 
 uint64_t batch_graph_budget(int rows, int64_t left, bool batch_windows) {
@@ -54,7 +54,8 @@ LateBytes late_bytes(const LateAsk& a, int rows, uint64_t graph_budget, bool tak
     if (a.one_card) {
         b.hist = serve::kHistSlots * sizeof(int32_t);
         b.solo_graphs = serve::kSoloGraphBytes * (a.slot0_is_solo ? 2 : 1);
-        if (rows == kDflashSeriesRows) b.solo_graphs -= a.series_bytes;
+        if (rows == kDflashSeriesRows)
+            b.solo_graphs = b.solo_graphs > a.series_bytes ? b.solo_graphs - a.series_bytes : 0;
         b.first += basalt::kernels::sampler_wide_bytes((int) a.n_vocab);
     }
     if (a.mtp) b.draft_graphs = serve::kDraftGraphBytes;

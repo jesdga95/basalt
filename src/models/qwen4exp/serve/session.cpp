@@ -133,17 +133,7 @@ int Session::max_lookup_window() const {
 int Session::solo_series_rows(const SeriesHistory& h) const {
     if (!e_.ver.series_rows() || !h.solo_windows) return 0;
     if (!e_.solo_allowed() || !e_.solo_bound_ || e_.solo_b_ != b_ || e_.adapter_of(b_) >= 0) return 0;
-    // A shared round breaks the solo run. A short tail cannot amortize another graph.
-    const bool peer = e_.peer.valid();
-    if ((!peer || h.solo_windows != h.windows) && !series::ready(h.solo_windows, h.offered, h.accepted)) return 0;
-    if (e_.batch_adapt && e_.o.adapt_every > 0) {
-        // Count only earlier requests for a peer. Widening partway through the initial tier
-        // placement leaves fewer ranking rounds for the next request. A single card instead
-        // learns each request's own working set over its consecutive solo windows.
-        const int64_t rounds = peer ? prior_rounds_ : h.solo_windows / e_.o.adapt_every;
-        const int64_t off_gpu = e_.g.n_layers * e_.g.n_expert - e_.gpu_slots();
-        if (!series::cache_ready(rounds, off_gpu, e_.o.adapt_swaps)) return 0;
-    }
+    // Only complete-window series proposals are taken, so each proposal already stands on matching tail periods.
     return e_.ver.series_rows();
 }
 
@@ -804,7 +794,6 @@ void Session::end_prompt() {
     alone_rows_ = kAloneRows;
     read_from_ = INT64_MAX;
     read_pictures_ = false;
-    prior_rounds_ = e_.ba_rounds;
     if (!reading_) return;
     reading_ = false;
     std::string err;

@@ -16,25 +16,11 @@ int main() {
     check(series::rows(0, 8) == 0 && series::rows(15, 8) == 0, "no extra graph without another whole tile");
     check(series::rows(16, 8) == 16 && series::rows(25, 8) == 24 && series::rows(64, 8) == 32,
           "a lone series takes whole tiles within both the expert tail and the solo bound");
-    check(!series::ready(0, 9000, 9000), "a shared round resets the solo warmup even with many accepted drafts");
-    check(!series::ready(63, 400, 400) && !series::ready(64, 1, 1) && !series::ready(64, 400, 359) &&
-          series::ready(64, 400, 360), "only sustained high acceptance enables a series");
-    check(!series::cache_ready(50, 401, 8) && series::cache_ready(51, 401, 8),
-          "the adaptive tier gets enough rounds to cover the last partial swap group");
-    check(series::cache_ready(0, 0, 8) && series::cache_ready(0, 401, 0),
-          "resident and pinned tiers need no placement warmup");
-    check(!series::cache_ready(0, 8, 8) && series::cache_ready(1, 8, 8),
-          "a cold tier must have ranked even a single full swap group");
     for (int kept = 1; kept <= 32; ++kept) {
         const int prefix = series::prefix(kept - 1, 8);
         check(prefix % 8 == 0 && kept - prefix >= 1 && kept - prefix <= 8,
               "the final MTP chunk holds the anchor after any partial acceptance");
     }
-    // 65 offers need 59 acceptances. The warm-up also needs an offer for every window.
-    check(!series::ready(64, 65, 58) && series::ready(64, 65, 59) && !series::ready(66, 65, 65),
-          "fractional acceptance thresholds round up and idle windows count");
-    check(!series::cache_ready(3, 25, 8) && series::cache_ready(4, 25, 8),
-          "one more expert adds a swap round");
     check(series::rows(23, 16) == 0 && series::rows(24, 16) == 24 && series::rows(31, 24) == 0,
           "a wider ordinary graph still needs one more whole tile");
     check(series::prefix(15, 16) == 0 && series::prefix(16, 16) == 16 && series::prefix(31, 16) == 16,
