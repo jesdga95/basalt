@@ -551,6 +551,49 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
     s.ple_token = -1;
 }
 
+bool qsa_state_idx_q8_needs_sync(const QsaState& st, const ModelGeometry& g, int64_t committed_blocks, bool force) {
+    if (st.idx_q8 == nullptr || st.idx_q8_synced == nullptr) return false;
+    const QsaShapes s = qsa_shapes(g);
+    int64_t max_blk = st.max_cells / s.idx_block;
+    if (st.idx_q8_arena != nullptr) max_blk = std::min(max_blk, st.idx_q8_arena->cells() / s.idx_block);
+    const int64_t target = std::clamp<int64_t>(committed_blocks, 0, max_blk);
+    if (target < st.idx_q8_synced_h || st.idx_q8_dev_dirty) return true;
+    if (target == st.idx_q8_synced_h) return false;
+    if (st.idx_q8_arena != nullptr && st.idx_q8_arena->needs_privatize(st.idx_q8_synced_h * s.idx_block)) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); dev = 0; }
+    const int64_t min_sync = basalt::kernels::qsa_dec_q8_min_active_blocks(dev, 1);
+    return force || (target >= min_sync &&
+                     (st.idx_q8_synced_h == 0 || target - st.idx_q8_synced_h >= basalt::kernels::kQsaDecQ8SyncStride));
+}
+
+void qsa_state_idx_q8_sync(const QsaState& st, const ModelGeometry& g, int64_t committed_blocks, bool force, void* stream) {
+    if (st.idx_q8 == nullptr || st.idx_q8_synced == nullptr) return;
+    const QsaShapes s = qsa_shapes(g);
+    int64_t max_blk = st.max_cells / s.idx_block;
+    if (st.idx_q8_arena != nullptr) max_blk = std::min(max_blk, st.idx_q8_arena->cells() / s.idx_block);
+    const int64_t target = std::clamp<int64_t>(committed_blocks, 0, max_blk);
+    const bool clamped = target < st.idx_q8_synced_h;
+    if (clamped) st.idx_q8_synced_h = target;
+    const bool writable = st.idx_q8_arena == nullptr || !st.idx_q8_arena->needs_privatize(st.idx_q8_synced_h * s.idx_block);
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); dev = 0; }
+    const int64_t min_sync = basalt::kernels::qsa_dec_q8_min_active_blocks(dev, 1);
+    const bool quant = writable && target > st.idx_q8_synced_h &&
+                       (force || (target >= min_sync &&
+                                  (st.idx_q8_synced_h == 0 ||
+                                   target - st.idx_q8_synced_h >= basalt::kernels::kQsaDecQ8SyncStride)));
+    if (quant) {
+        basalt::kernels::qsa_idx_q8_quantize_range(st.idx_pooled, st.idx_pooled_stride, st.idx_q8, st.idx_q8_stride,
+                                                   st.idx_q8_synced_h, target, st.idx_q8_synced, (int32_t) target, stream);
+        st.idx_q8_synced_h = target;
+        st.idx_q8_dev_dirty = false;
+    } else if (clamped || st.idx_q8_dev_dirty) {
+        basalt::kernels::qsa_idx_q8_set_synced(st.idx_q8_synced, (int32_t) st.idx_q8_synced_h, stream);
+        st.idx_q8_dev_dirty = false;
+    }
+}
+
 bool session_idx_q8_active(const SessionState& s, const ModelGeometry& g, int64_t pos0, int64_t min_active_blocks) {
     if (s.qsa_states == nullptr || pos0 < 0 || min_active_blocks <= 0) return false;
     const int64_t blk = pos0 / std::max<int64_t>(g.idx_block, 1);

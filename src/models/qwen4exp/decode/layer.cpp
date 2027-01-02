@@ -746,49 +746,6 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     if (st.idx_q8_synced != nullptr) cudaMemsetAsync(st.idx_q8_synced, 0, 4, cs);
 }
 
-bool qsa_state_idx_q8_needs_sync(const QsaState& st, const ModelGeometry& g, int64_t committed_blocks, bool force) {
-    if (st.idx_q8 == nullptr || st.idx_q8_synced == nullptr) return false;
-    const QsaShapes s = qsa_shapes(g);
-    int64_t max_blk = st.max_cells / s.idx_block;
-    if (st.idx_q8_arena != nullptr) max_blk = std::min(max_blk, st.idx_q8_arena->cells() / s.idx_block);
-    const int64_t target = std::clamp<int64_t>(committed_blocks, 0, max_blk);
-    if (target < st.idx_q8_synced_h || st.idx_q8_dev_dirty) return true;
-    if (target == st.idx_q8_synced_h) return false;
-    if (st.idx_q8_arena != nullptr && st.idx_q8_arena->needs_privatize(st.idx_q8_synced_h * s.idx_block)) return false;
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); dev = 0; }
-    const int64_t min_sync = basalt::kernels::qsa_dec_q8_min_active_blocks(dev, 1);
-    return force || (target >= min_sync &&
-                     (st.idx_q8_synced_h == 0 || target - st.idx_q8_synced_h >= basalt::kernels::kQsaDecQ8SyncStride));
-}
-
-void qsa_state_idx_q8_sync(const QsaState& st, const ModelGeometry& g, int64_t committed_blocks, bool force, void* stream) {
-    if (st.idx_q8 == nullptr || st.idx_q8_synced == nullptr) return;
-    const QsaShapes s = qsa_shapes(g);
-    int64_t max_blk = st.max_cells / s.idx_block;
-    if (st.idx_q8_arena != nullptr) max_blk = std::min(max_blk, st.idx_q8_arena->cells() / s.idx_block);
-    const int64_t target = std::clamp<int64_t>(committed_blocks, 0, max_blk);
-    const bool clamped = target < st.idx_q8_synced_h;
-    if (clamped) st.idx_q8_synced_h = target;
-    const bool writable = st.idx_q8_arena == nullptr || !st.idx_q8_arena->needs_privatize(st.idx_q8_synced_h * s.idx_block);
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); dev = 0; }
-    const int64_t min_sync = basalt::kernels::qsa_dec_q8_min_active_blocks(dev, 1);
-    const bool quant = writable && target > st.idx_q8_synced_h &&
-                       (force || (target >= min_sync &&
-                                  (st.idx_q8_synced_h == 0 ||
-                                   target - st.idx_q8_synced_h >= basalt::kernels::kQsaDecQ8SyncStride)));
-    if (quant) {
-        basalt::kernels::qsa_idx_q8_quantize_range(st.idx_pooled, st.idx_pooled_stride, st.idx_q8, st.idx_q8_stride,
-                                                   st.idx_q8_synced_h, target, st.idx_q8_synced, (int32_t) target, stream);
-        st.idx_q8_synced_h = target;
-        st.idx_q8_dev_dirty = false;
-    } else if (clamped || st.idx_q8_dev_dirty) {
-        basalt::kernels::qsa_idx_q8_set_synced(st.idx_q8_synced, (int32_t) st.idx_q8_synced_h, stream);
-        st.idx_q8_dev_dirty = false;
-    }
-}
-
 namespace {
 // The prompt-time state's layout, the pool part as qsa_state_init's whole-in-VRAM one
 uint64_t qsa_prompt_layout(const ModelGeometry& g, int64_t max_cells, uint8_t* base, QsaState& st) {
