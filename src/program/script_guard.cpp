@@ -161,6 +161,8 @@ uint16_t target_script(std::string_view line) {
     if (word != "into" && word != "to") return 0;
     word = next();
     if (word == "natural" || word == "polite" || word == "formal" || word == "informal") word = next();
+    if (word == "traditional" || word == "simplified")
+        return next() == "chinese" && line.empty() ? kScriptCJK : 0;
     if (!line.empty()) return 0;
     if (word == "japanese") return kScriptKana;  // begin also allows Kanji for Kana
     if (word == "chinese") return kScriptCJK;
