@@ -238,13 +238,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         const int bslot = (int) (sh_->batch_stage_n++ % kStage);
         core::window_sync::host_sync(sh_->batch_ev[bslot]);
         auto* base_h = static_cast<uint8_t*>(sh_->batch_dev_h) + (size_t) bslot * sh_->batch_dev_bytes;
-        auto* kv_h = reinterpret_cast<KvSegs*>(base_h);
-        const bk::WindowSegs ws = v.w.device_segs();
-        for (int l = 0; l < g_.n_layers; ++l) {
-            kv_h[l].dev = nullptr;
-            kv_h[l].at = ws;
-            for (int i = 0; i < v.n; ++i) kv_h[l].c[i] = static_cast<const Session*>(v.ss[i])->caches_[(size_t) l];
-        }
+        *reinterpret_cast<bk::WindowSegs*>(base_h) = v.w.device_segs();
         int max_seg = 1;
         for (int i = 0; i < v.n; ++i) max_seg = std::max(max_seg, std::min(v.w.segs[(size_t) i].rows, kRows));
         const int rg_win = max_seg > 1 ? 4 : 1;
@@ -253,7 +247,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         sh_->batch_rg_glob = rg_glob;
         constexpr int kChunks = kBatchRows / kRows;
         auto* grp_h = reinterpret_cast<AttnGroupDev*>(base_h + sh_->batch_dev_grp_off);
-        const auto fill_grp = [&](AttnGroupDev& dst, int r0, int n, int rg) {
+        const auto fill_grp = [&](AttnGroupDev& dst, int r0, int n, int rg) -> int {
             int ngrp = 0;
             for (int k = 0; k < v.n; ++k) {
                 const int b = std::max(v.w.segs[(size_t) k].row0, r0) - r0;
@@ -267,12 +261,19 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
                 }
             }
             dst.ngrp = ngrp;
+            return ngrp;
         };
+        int max_ngrp_win = 1, max_ngrp_glob = 1;
         for (int r0 = 0, ci = 0; r0 < v.w.rows; r0 += kRows, ++ci) {
             const int n = std::min(kRows, v.w.rows - r0);
-            fill_grp(grp_h[ci], r0, n, rg_win);
-            fill_grp(grp_h[kChunks + ci], r0, n, rg_glob);
+            max_ngrp_win = std::max(max_ngrp_win, fill_grp(grp_h[ci], r0, n, rg_win));
+            max_ngrp_glob = std::max(max_ngrp_glob, fill_grp(grp_h[kChunks + ci], r0, n, rg_glob));
         }
+        auto bucket_ngrp = [](int n) { return n <= 2 ? 2 : n <= 4 ? 4 : n <= 8 ? 8 : n <= 12 ? 12 : kRows; };
+        const int ngrp_win = bucket_ngrp(max_ngrp_win);
+        const int ngrp_glob = bucket_ngrp(max_ngrp_glob);
+        sh_->batch_ngrp_win = ngrp_win;
+        sh_->batch_ngrp_glob = ngrp_glob;
         if (commit) {
             auto* dmeta = reinterpret_cast<bk::AttnBatchMeta*>(base_h + sh_->batch_dev_dmeta_off);
             *dmeta = {};
@@ -294,6 +295,13 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
                 }
             }
         }
+        // Pack SegKv layer-major [layer][batch_dev_slots] for contiguous L1 locality across segments within each layer.
+        auto* kv_h = reinterpret_cast<SegKv*>(base_h + sh_->batch_dev_kv_off);
+        const size_t stride = (size_t) sh_->batch_dev_slots;
+        for (int l = 0; l < g_.n_layers; ++l) {
+            SegKv* row = kv_h + (size_t) l * stride;
+            for (int i = 0; i < v.n; ++i) row[i] = static_cast<const Session*>(v.ss[i])->caches_[(size_t) l];
+        }
         const size_t copy_bytes = commit ? sh_->batch_dev_bytes : sh_->batch_dev_dmeta_off;
         if (cudaMemcpyAsync(sh_->batch_dev, base_h, copy_bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
             err = "batch segment staging failed";
@@ -302,6 +310,8 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         cudaEventRecord(sh_->batch_ev[bslot], stream_);
         key.push_back((uint64_t) rg_win);
         key.push_back((uint64_t) rg_glob);
+        key.push_back((uint64_t) ngrp_win);
+        key.push_back((uint64_t) ngrp_glob);
         key.push_back((uint64_t) commit);
     }
     if (commit) {   // the drafter context's positions (batch_commit, in the graph)

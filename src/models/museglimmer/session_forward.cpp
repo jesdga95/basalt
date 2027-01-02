@@ -120,7 +120,9 @@ KvSegs Session::kv_segs(int l) const {
         return s;
     }
     if (batch_dev_segs()) {
-        s.dev = static_cast<const KvSegs*>(sh_->batch_dev) + l;
+        const auto* base_d = static_cast<const uint8_t*>(sh_->batch_dev);
+        s.dev_at = reinterpret_cast<const bk::WindowSegs*>(base_d);
+        s.dev_c = reinterpret_cast<const SegKv*>(base_d + sh_->batch_dev_kv_off) + (size_t) l * (size_t) sh_->batch_dev_slots;
         return s;
     }
     s.at = view_->w.device_segs();
@@ -131,7 +133,7 @@ KvSegs Session::kv_segs(int l) const {
 // The attention of `rows` rows in groups of up to kRows (its split scratch holds kRows rows), each group's segments
 // those of its rows: a row's arithmetic does not depend on the rows beside it.
 void Session::attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st) {
-    const bool dev_batch = a.kv.dev != nullptr;
+    const bool dev_batch = a.kv.dev_c != nullptr;
     const AttnGroupDev* grp_base = dev_batch
         ? reinterpret_cast<const AttnGroupDev*>(static_cast<const uint8_t*>(sh_->batch_dev) + sh_->batch_dev_grp_off) +
               (a.sh.window > 0 ? 0 : (kBatchRows / kRows))
@@ -148,6 +150,7 @@ void Session::attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st) {
         if (dev_batch) {
             g.dev_grp = grp_base + ci;
             g.dev_rg = a.sh.window > 0 ? sh_->batch_rg_win : sh_->batch_rg_glob;
+            g.dev_ngrp = std::min(n, a.sh.window > 0 ? sh_->batch_ngrp_win : sh_->batch_ngrp_glob);
         } else if (a.kv.at.n > 0) {   // the segments that hold rows r0 .. r0 + n - 1, their first rows from r0
             g.kv.at.n = 0;
             for (int k = 0; k < a.kv.at.n; ++k) {

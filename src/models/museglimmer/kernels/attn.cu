@@ -37,8 +37,9 @@ __device__ __forceinline__ float warp_sum(float v) {
 }
 
 __device__ __forceinline__ const SegKv& seg_kv(const KvSegs& kv, int row) {
-    const KvSegs& s = kv.dev ? *kv.dev : kv;
-    return s.c[s.at.n > 0 ? bk::seg_of(s.at, row) : 0];
+    const bk::WindowSegs& at = kv.dev_at ? *kv.dev_at : kv.at;
+    const int seg = at.n > 0 ? bk::seg_of(at, row) : 0;
+    return (kv.dev_c ? kv.dev_c : kv.c)[seg];
 }
 
 // The rotation of a head row held across the warp: lanes 0..15 hold the first half's dims, 16..31 their partners. Dim i
@@ -68,8 +69,8 @@ __device__ __forceinline__ void rotate(float (&x)[D], int lane, int rot, int pos
 __device__ __forceinline__ void warm_keys(const Prep& p, int rows) {
     const int r = blockIdx.y;
     if (r >= rows) return;
-    const KvSegs& kv = p.kv.dev ? *p.kv.dev : p.kv;
-    if (r + 1 < rows && (kv.at.n == 0 || bk::seg_of(kv.at, r + 1) == bk::seg_of(kv.at, r))) return;
+    const bk::WindowSegs& at = p.kv.dev_at ? *p.kv.dev_at : p.kv.at;
+    if (r + 1 < rows && (at.n == 0 || bk::seg_of(at, r + 1) == bk::seg_of(at, r))) return;
     const int64_t pos = p.pos[r];
     int64_t lo = p.sh.window > 0 ? pos - p.sh.window + 1 : 0;
     if (lo < pos - p.warm_keys) lo = pos - p.warm_keys;

@@ -90,7 +90,7 @@ struct Shared {
     float* gu = nullptr;                                                 // with adapters: the MLP's gate and up rows [2][R][n_ff]
     float* ad_z = nullptr;                                               // and their steps' scratch
     int32_t* tree = nullptr;                                             // a tree window's key tables [kRows][kTreeSlots], then its rows' depths [kRows]
-    void* batch_dev = nullptr;                                           // device-staged batch segment tables (KvSegs[L], AttnGroupDev[8], draft meta/kv)
+    void* batch_dev = nullptr;                                           // device-staged batch segment tables (WindowSegs, AttnGroupDev[8], SegKv[L][slots], draft meta/kv)
     void* batch_dev_h = nullptr;                                         // pinned host mirror for batch_dev (kStage ring slots)
     cudaEvent_t batch_ev[kStage] = {};                                   // completion events for batch_dev_h ring slots
     uint64_t batch_stage_n = 0;
@@ -98,8 +98,12 @@ struct Shared {
     size_t batch_dev_grp_off = 0;
     size_t batch_dev_dmeta_off = 0;
     size_t batch_dev_dkv_off = 0;
+    size_t batch_dev_kv_off = 0;
+    int batch_dev_slots = 0;
     int batch_rg_win = 1;
     int batch_rg_glob = 1;
+    int batch_ngrp_win = 1;
+    int batch_ngrp_glob = 1;
     model::BatchShared batch;
     DraftScratch draft;                                                  // with a drafter (drafter.hpp)
     cudaEvent_t draft_done = nullptr;                                    // the last drafter pass on `draft`

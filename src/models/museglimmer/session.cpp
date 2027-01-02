@@ -70,11 +70,14 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
     if (main && sessions > 1 && !split) {
         auto up16 = [](size_t n) { return (n + 15) & ~(size_t) 15; };
         constexpr size_t kChunks = kBatchRows / kRows;
-        const size_t kv_bytes = (size_t) g.n_layers * sizeof(KvSegs);
-        s.batch_dev_grp_off = up16(kv_bytes);
-        s.batch_dev_dmeta_off = up16(s.batch_dev_grp_off + 2 * kChunks * sizeof(AttnGroupDev));
+        const int max_slots = std::min(sessions, bk::kWindowSegsMax);
+        s.batch_dev_slots = max_slots;
+        s.batch_dev_grp_off = up16(sizeof(bk::WindowSegs));
+        s.batch_dev_kv_off = up16(s.batch_dev_grp_off + 2 * kChunks * sizeof(AttnGroupDev));
+        const size_t kv_bytes = (size_t) max_slots * (size_t) g.n_layers * sizeof(SegKv);
+        s.batch_dev_dmeta_off = up16(s.batch_dev_kv_off + kv_bytes);
         s.batch_dev_dkv_off = up16(s.batch_dev_dmeta_off + sizeof(bk::AttnBatchMeta));
-        s.batch_dev_bytes = (size_t) batch_dev_bytes(g, drafts);
+        s.batch_dev_bytes = (size_t) batch_dev_bytes(g, drafts, max_slots);
         s.batch_dev = a(s.batch_dev_bytes);
     }
     // Side prefill runs body with zero head rows and commits the context. It never proposes a block.
@@ -131,15 +134,17 @@ void lay_own(int32_t*& pick, float*& lp, DraftState* ds, const Geometry& g, int 
 
 }  // namespace
 
-uint64_t batch_dev_bytes(const Geometry& g, bool drafter) {
+uint64_t batch_dev_bytes(const Geometry& g, bool drafter, int sessions) {
     auto up16 = [](size_t n) { return (n + 15) & ~(size_t) 15; };
     constexpr size_t kChunks = kBatchRows / kRows;
-    const size_t kv_bytes = (size_t) g.n_layers * sizeof(KvSegs);
-    const size_t grp_off = up16(kv_bytes);
-    const size_t dmeta_off = up16(grp_off + 2 * kChunks * sizeof(AttnGroupDev));
+    const int max_slots = std::clamp(sessions, 1, bk::kWindowSegsMax);
+    const size_t grp_off = up16(sizeof(bk::WindowSegs));
+    const size_t kv_off = up16(grp_off + 2 * kChunks * sizeof(AttnGroupDev));
+    const size_t kv_bytes = (size_t) max_slots * (size_t) g.n_layers * sizeof(SegKv);
+    const size_t dmeta_off = up16(kv_off + kv_bytes);
     const size_t dkv_off = up16(dmeta_off + sizeof(bk::AttnBatchMeta));
     const size_t dkv_bytes = (drafter && g.draft.layers > 0)
-        ? (size_t) bk::kWindowSegsMax * (size_t) g.draft.layers * sizeof(bk::AttnSegKv)
+        ? (size_t) max_slots * (size_t) g.draft.layers * sizeof(bk::AttnSegKv)
         : 0;
     return (uint64_t) up16(dkv_off + dkv_bytes);
 }

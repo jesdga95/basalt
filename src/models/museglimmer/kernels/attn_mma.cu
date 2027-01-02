@@ -168,8 +168,7 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
         rn = a.grp_rn[gi];
         seg = a.grp_seg[gi];
     }
-    const KvSegs& kv_ref = a.kv.dev ? *a.kv.dev : a.kv;
-    const SegKv cache = kv_ref.c[seg];
+    const SegKv cache = (a.kv.dev_c ? a.kv.dev_c : a.kv.c)[seg];
     int kmin = INT_MAX, kmax = -1, wlo = 0, whi = -1, w0_min = INT_MAX;
     for (int j = 0; j < rn; ++j) {
         const Split sp = split_of(a.pos[r0 + j], W);
@@ -648,7 +647,8 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
     if (d.dev_grp) {
         a.dev_grp = d.dev_grp;
         const int rg = d.dev_rg > 0 ? d.dev_rg : 1;
-        const dim3 grid((unsigned) rows, (unsigned) chunk_bound(keys), d.first_group ? 1u : (unsigned) d.sh.n_kv);
+        const int gx = d.dev_ngrp > 0 && d.dev_ngrp < rows ? d.dev_ngrp : rows;
+        const dim3 grid((unsigned) gx, (unsigned) chunk_bound(keys), d.first_group ? 1u : (unsigned) d.sh.n_kv);
         if (rg == kDecRows8) launch<kDecRows8>(a, rows, grid, st);
         else if (rg == kDecRows4) launch<kDecRows4>(a, rows, grid, st);
         else launch<1>(a, rows, grid, st);

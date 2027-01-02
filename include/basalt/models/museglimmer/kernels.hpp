@@ -94,11 +94,12 @@ inline int64_t kv_elem(int64_t cs, int64_t cell, int n_kv, int h, int hd, int eb
     return cs ? cell * (cs / eb) + (int64_t) h * hd : (cell * n_kv + h) * hd;
 }
 /// The caches of the rows of one call: segment i's rows (at.row0[i]..) take c[i]'s; at.n = 0: every row takes c[0].
-/// When `dev` is non-null, kernels read `*dev` from device memory instead (graph-reusable batches).
+/// When `dev_c` is non-null, kernels read `*dev_at` and `dev_c[seg]` from device memory (graph-reusable batches).
 struct KvSegs {
     basalt::kernels::WindowSegs at;
     SegKv c[basalt::kernels::kWindowSegsMax];
-    const KvSegs* dev = nullptr;
+    const basalt::kernels::WindowSegs* dev_at = nullptr;
+    const SegKv* dev_c = nullptr;
 };
 
 /// Device-resident same-segment row groups for one `attn_rows` chunk of up to `kRows` rows.
@@ -171,6 +172,7 @@ struct Attn {
     bool first_group = false;            ///< split attention: just KV head zero, keeping the full row strides
     const AttnGroupDev* dev_grp = nullptr;   ///< device-resident groups for this chunk (graph-reusable batch)
     int dev_rg = 0;                          ///< RG (1, 4 or 8) matching `dev_grp`
+    int dev_ngrp = 0;                        ///< grid.x upper bound matching `dev_grp` (0: rows)
 };
 /// A tree window's kept path into place: in every layer's caches (`n` layers, k and v), the cell of position w0 + path[k]
 /// copied to the cell of w0 + k for k = 1 .. len - 1 in order (path[k] >= k and rising, so no source is overwritten
