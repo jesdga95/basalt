@@ -389,20 +389,24 @@ bool Verifier::commit(int n_keep, std::string& err, int parts) {
         }
     if ((orig_parts & 1) && ss_->kv_disk != nullptr && next_ == nullptr) {
         const int64_t complete_blocks = (fl_.pos0 + n_keep) / shapes_of(*g_).page_size;
-        bool synced_cm = false;
-        for (int64_t qi = ss_->qsa_ord0; qi < ss_->qsa_ord0 + ss_->qsa_alloc; ++qi) {
-            const QsaState& qst = ss_->qsa_states[qi];
-            if (qst.kv_disk == nullptr || qst.kv_disk_layer < 0) continue;
-            const int64_t prev_fl = qst.kv_disk->flushed_blocks(qst.kv_disk_layer);
-            if (complete_blocks - prev_fl < 64) continue;
-            if (!qst.kv_disk->flush_committed(qst.kv_disk_layer, complete_blocks, err)) return false;
-            if (!synced_cm && commit_pending_) {
-                cudaStreamWaitEvent(cs_, commit_done_, 0);
-                synced_cm = true;
+        if (!ss_->kv_disk->prefetch_enabled()) {
+            if (!ss_->kv_disk->flush_slot_layers(ss_->kv_disk_slot, complete_blocks, err, 64)) return false;
+        } else {
+            bool synced_cm = false;
+            for (int64_t qi = ss_->qsa_ord0; qi < ss_->qsa_ord0 + ss_->qsa_alloc; ++qi) {
+                const QsaState& qst = ss_->qsa_states[qi];
+                if (qst.kv_disk == nullptr || qst.kv_disk_layer < 0) continue;
+                const int64_t prev_fl = qst.kv_disk->flushed_blocks(qst.kv_disk_layer);
+                if (complete_blocks - prev_fl < 64) continue;
+                if (!qst.kv_disk->flush_committed(qst.kv_disk_layer, complete_blocks, err)) return false;
+                if (!synced_cm && commit_pending_) {
+                    cudaStreamWaitEvent(cs_, commit_done_, 0);
+                    synced_cm = true;
+                }
+                basalt::kernels::kv_disk_idx_q8p_quantize_range(qst.idx_pooled, qst.idx_pooled_stride,
+                                                                qst.kv_disk->prefetch_dev(qst.kv_disk_layer), prev_fl,
+                                                                complete_blocks, cs_);
             }
-            basalt::kernels::kv_disk_idx_q8p_quantize_range(qst.idx_pooled, qst.idx_pooled_stride,
-                                                            qst.kv_disk->prefetch_dev(qst.kv_disk_layer), prev_fl,
-                                                            complete_blocks, cs_);
         }
     }
     ms_commit += ms_since(t0);

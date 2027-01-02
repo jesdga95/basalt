@@ -237,6 +237,7 @@ core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
     s.share_max_tokens = kMaxChunk;
     s.share_stride = expert_stride();
     s.lend_segment = kExpertLendSegment;
+    if (cards() == 1 && gpus_.cards.size() <= 1 && !s.diag_tier_frozen) s.segment_homes = true;
     if (has_stq_layers()) {   // the STQ decode's non-evicting fetch slots for cold RAM misses, and the peer card's
         s.fetch_scratch = 24;                 // reserved prefill buffers beside its decode tier (the tier caps them at 10% of its free VRAM)
         s.fetch_spill_hits = gpus_.cards.size() <= 1;   // stage ready pinned RAM hits through non-evicting scratch while spilling

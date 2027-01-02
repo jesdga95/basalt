@@ -39,6 +39,8 @@ struct SessionState {
     QsaState* qsa_states = nullptr;      ///< one per QSA layer
     void* qsa_state_arena = nullptr;
     basalt::kernels::KvDiskBacking* kv_disk = nullptr;   ///< shared disk backing for all QSA layers (--kv-disk)
+    int kv_disk_slot = 0;                                ///< conversation slot index in `kv_disk` (`0..n_slots-1`)
+    bool owns_kv_disk = false;                           ///< true for slot 0 (releases `kv_disk` in `session_release`)
     /// Elastic arenas of state that grows with the sequence but is not a QSA layer of this session (the MTP draft
     /// layer's K/V): `session_kv_*` below map and give back theirs with the layers'.  Not owned.
     std::vector<KvArena*> kv_extra;
@@ -117,7 +119,7 @@ uint64_t slot_state_bytes(const ModelGeometry& g, int64_t max_cells, int64_t lay
 /// The page-locked host memory a session's or a slot's QSA states of a layer range take (qsa_state_host_bytes each).
 uint64_t session_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo = 0, int64_t layer_hi = -1);
 uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                         const SessionState& rope_from, int64_t layer_lo = 0, int64_t layer_hi = -1);
+                         const SessionState& rope_from, int64_t layer_lo = 0, int64_t layer_hi = -1, int slot_id = -1);
 /// A slot whose state was given back and backed again (zeroed): its streaming maps (mode 1) and PLE window as a new
 /// session's. Returns false with `err` on a CUDA synchronization error.
 bool slot_state_remap(SessionState& s, std::string& err);

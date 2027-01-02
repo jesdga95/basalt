@@ -2,6 +2,7 @@
 // element loader, the score kernels (pre-Ampere, tensor-core and generic) and the cached single-block select.
 #pragma once
 
+#include "basalt/kernels/narrow_bf16.cuh"
 #include "mla_dsa_common.cuh"
 
 #include "basalt/kernels/pdl.hpp"
@@ -107,8 +108,9 @@ __global__ void dsa_indexer_score_fast128_kernel(const float* __restrict__ iq, c
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 
 // Tensor-Core BF16 Lightning Indexer scorer for idx_dim == 128 && idx_heads <= 64 (CUDA-graph & PDL safe).
-// MXFP4 E2M1 + UE8M0 index keys are bit-exact in BF16; two tokens share each 32-key tile in XOR-swizzled shared
-// memory (41.5 KB total <= 48 KB default limit, 2 blocks/SM, zero opt-in attribute needed during graph capture).
+// MXFP4 E2M1 + UE8M0 index keys convert to BF16 in hardware (signed zero for nibble 0x8 follows OCP MX / PTX E2M1
+// semantics; ReLU + positive-zero accumulation keeps finite scores identical); queries preload into registers so
+// decoded key tiles reuse the same BF16 shared-memory buffer (<= 38.7 KB total <= 48 KB default limit, 2 blocks/SM).
 constexpr int kIdxTcDim = 128;
 constexpr int kIdxTcHeads = 64;
 constexpr int kIdxTcTok = 2;
@@ -122,7 +124,7 @@ __device__ __forceinline__ int swiz_idx128(int row, int col8) {
 __device__ __forceinline__ void ldsm4_idx(uint32_t d[4], const void* p) {
     const uint32_t a = (uint32_t) __cvta_generic_to_shared(p);
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(a));
+                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(a) : "memory");
 }
 
 __device__ __forceinline__ void mma16816_bf16(float c[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
@@ -131,6 +133,19 @@ __device__ __forceinline__ void mma16816_bf16(float c[4], const uint32_t a[4], u
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
+
+__device__ __forceinline__ void cp_async16_idx(void* smem, const void* gmem) {
+    const uint32_t a = (uint32_t) __cvta_generic_to_shared(smem);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(a), "l"(gmem) : "memory");
+}
+
+__device__ __forceinline__ void cp_async4_idx(void* smem, const void* gmem, bool valid) {
+    const uint32_t a = (uint32_t) __cvta_generic_to_shared(smem);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" :: "r"(a), "l"(gmem), "r"(valid ? 4 : 0) : "memory");
+}
+
+__device__ __forceinline__ void cp_async_commit_idx() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
+__device__ __forceinline__ void cp_async_wait0_idx() { asm volatile("cp.async.wait_group 0;\n" ::: "memory"); }
 
 __device__ __forceinline__ uint4 f8_to_bf16x8(const float k[8]) {
     const __nv_bfloat162 b0 = __floats2bfloat162_rn(k[0], k[1]);
@@ -141,98 +156,151 @@ __device__ __forceinline__ uint4 f8_to_bf16x8(const float k[8]) {
                       *reinterpret_cast<const uint32_t*>(&b2), *reinterpret_cast<const uint32_t*>(&b3));
 }
 
-template <bool FP8>
-__global__ void __launch_bounds__(kIdxTcThreads) dsa_indexer_score_tc128_kernel(
+// ONE_TOK=false: 2 tokens x 32 keys/tile (warps 0..3 -> tok 0, warps 4..7 -> tok 1).
+// ONE_TOK=true:  1 token  x 64 keys/tile (warps 0..3 -> keys 0..31, warps 4..7 -> keys 32..63), avoiding wasted
+// padded-token MMAs during single-token decode while preserving identical per-key head reduction order.
+template <bool FP8, bool ONE_TOK = false>
+__global__ void __launch_bounds__(kIdxTcThreads, 2) dsa_indexer_score_tc128_kernel(
     const float* __restrict__ iq, const float* __restrict__ iweights, const uint8_t* __restrict__ idx_k_cache,
     const int32_t* __restrict__ pos, int n_tokens, int idx_heads, int top_k, int win_size,
     float* __restrict__ scores_buf, int scores_stride) {
-    bk::pdl_wait();
-    const int t0 = blockIdx.y * kIdxTcTok;
-    const int nt = min(kIdxTcTok, n_tokens - t0);
-    int older_t[kIdxTcTok];
-    int max_older = 0;
-#pragma unroll
-    for (int u = 0; u < kIdxTcTok; ++u) {
-        if (u < nt) {
-            const int seq_len = pos[t0 + u] + 1;
-            const int o = seq_len > win_size ? (seq_len - win_size) : 0;
-            older_t[u] = o > top_k ? o : 0;
-            if (older_t[u] > max_older) max_older = older_t[u];
-        } else {
-            older_t[u] = 0;
-        }
-    }
-    if (max_older == 0 || (int) blockIdx.x * kIdxTcRows >= max_older) return;
+    constexpr int kToks = ONE_TOK ? 1 : kIdxTcTok;
+    constexpr int kRows = ONE_TOK ? (2 * kIdxTcRows) : kIdxTcRows;
+    constexpr int kRawWords = kRows * 17;   // 68 B/row = 17 uint32_t per MXFP4 key row
+    static_assert(kIdxFp4RowBytes == 68 && (kRows * kIdxFp4RowBytes) % 16 == 0, "MXFP4 tile must be 16-byte multiple");
 
-    __shared__ __align__(128) uint16_t As[kIdxTcTok * kIdxTcHeads * kIdxTcDim];
-    __shared__ __align__(128) uint16_t Bs[kIdxTcRows * kIdxTcDim];
-    __shared__ float part[kIdxTcTok][4][kIdxTcRows];
-    __shared__ float wsh[kIdxTcTok][kIdxTcHeads];
+    bk::pdl_wait();
+    const int t0 = blockIdx.y * kToks;
+    const int nt = min(kToks, n_tokens - t0);
+    auto calc_older = [&](int u) {
+        if (u >= nt) return 0;
+        const int seq_len = pos[t0 + u] + 1;
+        const int o = seq_len > win_size ? (seq_len - win_size) : 0;
+        return o > top_k ? o : 0;
+    };
+    const int older0 = calc_older(0);
+    const int older1 = ONE_TOK ? 0 : calc_older(1);
+    const int max_older = max(older0, older1);
+    if (max_older == 0 || (int) blockIdx.x * kRows >= max_older) return;
+
+    // Plain non-union shared buffers: query As and decoded key Bs share one BF16 uint16_t array (As is preloaded
+    // into a_reg[8][4] before Bs is written); raw[2] stages MXFP4 bytes via cp.async; part holds warp head sums.
+    constexpr int kAbElems = ((kToks * kIdxTcHeads > kRows) ? (kToks * kIdxTcHeads) : kRows) * kIdxTcDim;
+    __shared__ __align__(128) uint16_t sm_ab[kAbElems];
+    __shared__ __align__(16) uint32_t raw[2][FP8 ? kRawWords : 1];
+    __shared__ float part[2][4][kIdxTcRows];
+    __shared__ float wsh[kToks][kIdxTcHeads];
+    static_assert(sizeof(sm_ab) + sizeof(raw) + sizeof(part) + sizeof(wsh) <= 46 * 1024,
+                  "tc128 shared memory must keep 2 CTAs/SM under 48 KiB default limit");
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int r8 = lane & 7;
     const int id = lane >> 3;
-    const int tok = warp >> 2;
-    const int hgrp = warp & 3;
+    const int grp = warp >> 2;    // ONE_TOK ? key-half (0..1) : token (0..1)
+    const int tok = ONE_TOK ? 0 : grp;
+    const int hgrp = warp & 3;    // 0..3 -> 16 heads per warp
 
     const float wscale = rsqrtf((float) (kIdxTcDim * idx_heads));
-    if (tid < kIdxTcTok * kIdxTcHeads) {
-        const int u = tid >> 6;
+    if (tid < kToks * kIdxTcHeads) {
+        const int u = ONE_TOK ? 0 : (tid >> 6);
         const int h = tid & 63;
-        wsh[u][h] = (u < nt && h < idx_heads && older_t[u] > 0)
+        wsh[u][h] = (u < nt && h < idx_heads && (u == 0 ? older0 : older1) > 0)
                         ? (iweights[(size_t) (t0 + u) * idx_heads + h] * wscale)
                         : 0.0f;
     }
 
-    // Load up to kIdxTcTok * 64 query heads into XOR-swizzled BF16 shared memory (8 floats -> uint4 per iter).
-    constexpr int kQChunks = kIdxTcTok * kIdxTcHeads * (kIdxTcDim / 8);
+    // Load up to kToks * 64 query heads into XOR-swizzled BF16 sm_ab, then pull each warp's slice into registers.
+    constexpr int kQChunks = kToks * kIdxTcHeads * (kIdxTcDim / 8);
     for (int i = tid; i < kQChunks; i += kIdxTcThreads) {
         const int r = i >> 4;
         const int col8 = i & 15;
-        const int u = r >> 6;
+        const int u = ONE_TOK ? 0 : (r >> 6);
         const int h = r & 63;
         uint4 v = make_uint4(0, 0, 0, 0);
-        if (u < nt && h < idx_heads && older_t[u] > 0) {
+        if (u < nt && h < idx_heads && (u == 0 ? older0 : older1) > 0) {
             const float* qp = iq + ((size_t) (t0 + u) * idx_heads + h) * kIdxTcDim + (col8 << 3);
-            const float4 f0 = *reinterpret_cast<const float4*>(qp);
-            const float4 f1 = *reinterpret_cast<const float4*>(qp + 4);
-            const float qv[8] = {f0.x, f0.y, f0.z, f0.w, f1.x, f1.y, f1.z, f1.w};
-            v = f8_to_bf16x8(qv);
+            const float4 q0 = *reinterpret_cast<const float4*>(qp);
+            const float4 q1 = *reinterpret_cast<const float4*>(qp + 4);
+            const float qa[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+            v = f8_to_bf16x8(qa);
         }
-        *reinterpret_cast<uint4*>(As + swiz_idx128(r, col8)) = v;
+        *reinterpret_cast<uint4*>(sm_ab + swiz_idx128(r, col8)) = v;
     }
     __syncthreads();
 
-    const float w0 = wsh[tok][hgrp * 16 + (lane >> 2)];
-    const float w1 = wsh[tok][hgrp * 16 + (lane >> 2) + 8];
-    const int older_tok = older_t[tok];
-    float* const out_tok = (tok < nt) ? (scores_buf + (size_t) (t0 + tok) * scores_stride) : nullptr;
-    const int m_base = warp * 16;
-
-    constexpr int kKChunks = kIdxTcRows * (kIdxTcDim / 8);   // 32 * 16 = 512 (2 chunks per thread)
-    for (int base = (int) blockIdx.x * kIdxTcRows; base < max_older; base += (int) gridDim.x * kIdxTcRows) {
+    const int m_base = tok * kIdxTcHeads + hgrp * 16;
+    uint32_t a_reg[kIdxTcDim / 16][4];
 #pragma unroll
-        for (int i = tid; i < kKChunks; i += kIdxTcThreads) {
+    for (int k = 0; k < kIdxTcDim / 16; ++k) {
+        ldsm4_idx(a_reg[k], sm_ab + swiz_idx128(m_base + (id & 1) * 8 + r8, (k << 1) + (id >> 1)));
+    }
+    const int head0 = hgrp * 16 + (lane >> 2);
+    const float w0 = wsh[tok][head0];
+    const float w1 = wsh[tok][head0 + 8];
+    const int older_tok = tok < nt ? (tok == 0 ? older0 : older1) : 0;
+    float* out_tok = older_tok > 0 ? (scores_buf + (size_t) (t0 + tok) * scores_stride) : nullptr;
+    __syncthreads();   // sm_ab query reads complete; sm_ab now holds decoded key tiles Bs
+
+    const int64_t kstride = (int64_t) gridDim.x * kRows;
+    const int64_t base0 = (int64_t) blockIdx.x * kRows;
+    const int64_t max_older64 = (int64_t) max_older;
+    const uintptr_t kaddr = reinterpret_cast<uintptr_t>(idx_k_cache);
+    const bool aligned16 = (kaddr & 15u) == 0u;
+    const bool aligned4 = (kaddr & 3u) == 0u;
+
+    auto prefetch_raw = [&](int64_t base, int stage) {
+        if constexpr (FP8) {
+            if (base >= max_older64) return;
+            uint32_t* dst = raw[stage];
+            const uint8_t* src_b = idx_k_cache + (size_t) base * (size_t) kIdxFp4RowBytes;
+            if (aligned16 && base + kRows <= max_older64) {
+                constexpr int kVec16 = (kRows * kIdxFp4RowBytes) / 16;
+#pragma unroll
+                for (int i = tid; i < kVec16; i += kIdxTcThreads) {
+                    cp_async16_idx(dst + i * 4, src_b + (size_t) i * 16);
+                }
+            } else if (aligned4) {
+                const int valid_rows = (int) min((int64_t) kRows, max_older64 - base);
+                const int valid_words = valid_rows * 17;
+                for (int i = tid; i < kRawWords; i += kIdxTcThreads) {
+                    const bool ok = i < valid_words;
+                    const void* gp = ok ? (const void*) (src_b + (size_t) i * 4) : (const void*) idx_k_cache;
+                    cp_async4_idx(dst + i, gp, ok);
+                }
+            } else {
+                // Byte-safe fallback when idx_k_cache is not 4-byte aligned (uniform across CTA).
+                const int valid_bytes = (int) min((int64_t) kRows, max_older64 - base) * kIdxFp4RowBytes;
+                uint8_t* dst_b = reinterpret_cast<uint8_t*>(dst);
+                constexpr int kRawBytes = kRows * kIdxFp4RowBytes;
+                for (int i = tid; i < kRawBytes; i += kIdxTcThreads) {
+                    dst_b[i] = i < valid_bytes ? src_b[i] : 0u;
+                }
+            }
+            cp_async_commit_idx();
+        }
+    };
+
+    auto decode_to_bs = [&](int64_t base, int stage) {
+        constexpr int kBChunks = kRows * (kIdxTcDim / 8);
+        for (int i = tid; i < kBChunks; i += kIdxTcThreads) {
             const int r = i >> 4;
             const int col8 = i & 15;
-            const int j = base + r;
+            const int64_t j = base + r;
             uint4 v = make_uint4(0, 0, 0, 0);
-            if (j < max_older) {
+            if (j < max_older64) {
                 if constexpr (FP8) {
-                    const uint8_t* row = idx_k_cache + (size_t) j * (size_t) kIdxFp4RowBytes;
-                    const uint32_t w = *reinterpret_cast<const uint32_t*>(row + (col8 << 2));
-                    const uint8_t e = row[64 + (col8 >> 2)];
-                    const float sc = e ? __uint_as_float((uint32_t) e << 23) : __uint_as_float(0x00400000u);
-                    float kv[8];
-#pragma unroll
-                    for (int q = 0; q < 4; ++q) {
-                        const uint32_t b = (w >> (q * 8)) & 0xffu;
-                        kv[2 * q] = kE2M1[b & 0x0fu] * sc;
-                        kv[2 * q + 1] = kE2M1[b >> 4] * sc;
-                    }
-                    v = f8_to_bf16x8(kv);
+                    const uint32_t* rrow = raw[stage] + r * 17;
+                    const uint32_t w = rrow[col8];
+                    const uint32_t e = (rrow[16] >> ((col8 >> 2) * 8)) & 0xffu;
+                    const unsigned s = e ? (e << 7) : 0x0040u;
+                    const unsigned sc2 = s | (s << 16);
+                    unsigned h[4];
+                    // OCP MX / PTX E2M1 decodes nibble 0x8 to -0.0 BF16 (0x8000); ReLU + positive-zero accumulation
+                    // keeps all finite scores bit-identical to +0.0 LUT decoding.
+                    bk::e2m1x8_bf16x2_scaled(w, sc2, h);
+                    v = make_uint4(h[0], h[1], h[2], h[3]);
                 } else {
                     const __half2* hp =
                         reinterpret_cast<const __half2*>(reinterpret_cast<const __half*>(idx_k_cache) + (size_t) j * kIdxTcDim) +
@@ -247,28 +315,46 @@ __global__ void __launch_bounds__(kIdxTcThreads) dsa_indexer_score_tc128_kernel(
                     v = f8_to_bf16x8(kv);
                 }
             }
-            *reinterpret_cast<uint4*>(Bs + swiz_idx128(r, col8)) = v;
+            *reinterpret_cast<uint4*>(sm_ab + swiz_idx128(r, col8)) = v;
         }
+    };
+
+    // Prologue: fetch tile 0, decode into sm_ab, and kick off tile 1 prefetch before entering the 2-barrier loop.
+    if constexpr (FP8) {
+        prefetch_raw(base0, 0);
+        cp_async_wait0_idx();
         __syncthreads();
+    }
+    decode_to_bs(base0, 0);
+    if constexpr (FP8) {
+        if (base0 + kstride < max_older64) prefetch_raw(base0 + kstride, 1);
+    }
+
+    int it = 0;
+    for (int64_t base = base0; base < max_older64; base += kstride, ++it) {
+        const int cur = it & 1;
+        const int nxt = cur ^ 1;
+        const int64_t next_base = base + kstride;
+        const int64_t next2_base = next_base + kstride;
+        __syncthreads();   // sm_ab (Bs) ready for MMA; prior iteration's part reads complete
 
         float acc[4][4];
 #pragma unroll
         for (int n = 0; n < 4; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
 
+        const int row_off = ONE_TOK ? (grp * kIdxTcRows) : 0;
 #pragma unroll
-        for (int k0 = 0; k0 < kIdxTcDim; k0 += 16) {
-            uint32_t a[4];
-            ldsm4_idx(a, As + swiz_idx128(m_base + (id & 1) * 8 + r8, (k0 >> 3) + (id >> 1)));
+        for (int k = 0; k < kIdxTcDim / 16; ++k) {
 #pragma unroll
             for (int nb = 0; nb < 2; ++nb) {
                 uint32_t b[4];
-                ldsm4_idx(b, Bs + swiz_idx128(nb * 16 + (id >> 1) * 8 + r8, (k0 >> 3) + (id & 1)));
-                mma16816_bf16(acc[2 * nb], a, b[0], b[1]);
-                mma16816_bf16(acc[2 * nb + 1], a, b[2], b[3]);
+                ldsm4_idx(b, sm_ab + swiz_idx128(row_off + nb * 16 + (id >> 1) * 8 + r8, (k << 1) + (id & 1)));
+                mma16816_bf16(acc[2 * nb], a_reg[k], b[0], b[1]);
+                mma16816_bf16(acc[2 * nb + 1], a_reg[k], b[2], b[3]);
             }
         }
 
-        // In-register ReLU * w reduction across this warp's 16 heads for all 32 keys.
+        // In-register ReLU * w reduction across this warp's 16 heads for its 32 keys.
 #pragma unroll
         for (int n = 0; n < 4; ++n) {
             float se = fmaxf(acc[n][0], 0.0f) * w0 + fmaxf(acc[n][2], 0.0f) * w1;
@@ -280,20 +366,29 @@ __global__ void __launch_bounds__(kIdxTcThreads) dsa_indexer_score_tc128_kernel(
             se += __shfl_xor_sync(0xffffffffu, se, 4);
             so += __shfl_xor_sync(0xffffffffu, so, 4);
             if (lane < 4) {
-                part[tok][hgrp][n * 8 + lane * 2] = se;
-                part[tok][hgrp][n * 8 + lane * 2 + 1] = so;
+                part[grp][hgrp][n * 8 + lane * 2] = se;
+                part[grp][hgrp][n * 8 + lane * 2 + 1] = so;
             }
         }
-        __syncthreads();
+        if constexpr (FP8) {
+            if (next_base < max_older64) cp_async_wait0_idx();
+        }
+        __syncthreads();   // MMA done reading sm_ab, part ready, and raw[nxt] landed
 
-        // Coalesced 32-lane global write of all 32 keys per token.
+        // Coalesced 32-lane global write of this tile's keys (overlapped with next tile decode/prefetch).
         if (hgrp == 0 && out_tok != nullptr) {
-            const int j = base + lane;
-            if (j < older_tok) {
-                out_tok[j] = part[tok][0][lane] + part[tok][1][lane] + part[tok][2][lane] + part[tok][3][lane];
+            const int64_t j = base + row_off + lane;
+            if (j < (int64_t) older_tok) {
+                out_tok[j] = part[grp][0][lane] + part[grp][1][lane] +
+                             part[grp][2][lane] + part[grp][3][lane];
             }
         }
-        __syncthreads();
+        if (next_base < max_older64) {
+            decode_to_bs(next_base, nxt);
+            if constexpr (FP8) {
+                if (next2_base < max_older64) prefetch_raw(next2_base, cur);
+            }
+        }
     }
 }
 

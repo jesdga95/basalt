@@ -47,6 +47,57 @@ class RetireCase(unittest.TestCase):
         eng.wlock = threading.Lock()
         return eng, lines
 
+    def test_restart_during_reply_never_reads_or_retires_the_replacement(self):
+        for first in (None, "ENC OK 5 1 1 9"):
+            with self.subTest(first=first):
+                eng, old = self._engine([])
+                replacement, fresh = self._engine([("empty",)])
+
+                def read(timeout):
+                    eng._run = replacement._run
+                    if first is None:
+                        raise queue.Empty
+                    return first
+
+                old.get = read
+                with self.assertRaises(EngineDied):
+                    eng.encode_images([("a", "out1"), ("b", "out2")])
+                self.assertTrue(eng.alive())
+                self.assertIsNone(eng.silent_note)
+                self.assertEqual(replacement.stopped, [])
+                self.assertEqual(fresh.script, [("empty",)])
+                self.assertEqual(fresh.commands, [])
+
+    def test_restart_between_image_commands_does_not_send_the_next_one(self):
+        eng, old = self._engine([("line", "ENC OK 5 1 1 9")])
+        replacement, fresh = self._engine([("line", "ENC OK 6 1 1 9")])
+
+        def enough(lines):
+            if lines:
+                eng._run = replacement._run
+            return False
+
+        with self.assertRaises(EngineDied):
+            eng.encode_images([("a", "out1"), ("b", "out2")], pixels=[eng.ENC_PIXELS] * 2, enough=enough)
+        self.assertEqual(len(old.commands), 1)
+        self.assertEqual(fresh.commands, [])
+
+    def test_yielded_video_cannot_resume_on_a_replacement_engine(self):
+        eng, old = self._engine([("line", "ENC YIELDED 2")])
+        replacement, fresh = self._engine([("line", "ENC OK 3 1 1 5 0.5")])
+        encode = eng._encode
+
+        def yield_then_restart(*args):
+            result = encode(*args)
+            eng._run = replacement._run
+            return result
+
+        eng._encode = yield_then_restart
+        with self.assertRaises(EngineDied):
+            eng.encode_video("clip", "out")
+        self.assertEqual(len(old.commands), 1)
+        self.assertEqual(fresh.commands, [])
+
     def test_a_timeout_retires_the_engine_and_names_it(self):
         eng, _ = self._engine([("empty",)])
         with self.assertRaises(EngineDied):
