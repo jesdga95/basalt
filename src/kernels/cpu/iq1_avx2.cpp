@@ -29,8 +29,10 @@ bool iq1_256_fits(int n) noexcept { return n > 0 && n % QK_K == 0; }
 void iq1_256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
                   float* const* out, int r0, int r1) {
     static const bool vnni = cpu_avxvnni_ok();
+    static const bool vnni_i8 = vnni && cpu_avxvnni_int8_ok();
     const bool bmi2fast = nt == 1 && cpu_bmi2_fast_ok();
-    if (vnni) iq1_256_rows_vnni(type, w, row_bytes, n, act, nt, out, r0, r1);
+    if (vnni_i8) iq1_256_rows_vnni_int8(type, w, row_bytes, n, act, nt, out, r0, r1);
+    else if (vnni) iq1_256_rows_vnni(type, w, row_bytes, n, act, nt, out, r0, r1);
     else if (bmi2fast) iq1_256_rows_bmi2(type, w, row_bytes, n, act, nt, out, r0, r1);
     else iq1_256_rows_base(type, w, row_bytes, n, act, nt, out, r0, r1);
 }

@@ -217,6 +217,8 @@ public:
     }
     /// The last draft's tokens and chances (block - 1 of them, at most max_n); syncs `s`.
     bool take(cudaStream_t s, int32_t* ids, float* conf, int max_n, int& out_n, std::string& err);
+    /// Capture session zero's draft without running it. False only on a device failure.
+    bool warm_solo_graph(cudaStream_t s, std::string& err);
     static bool batch_plan_valid(const int* sess, int count) {
         if (count < 1 || count > kBatchSlots) return false;
         bool seen[kBatchSlots] = {};

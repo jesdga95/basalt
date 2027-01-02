@@ -80,7 +80,18 @@ def page_routes(router, shared):
             self._json(200, s)
 
         def _v1_status(self):
-            status = router.shown().v1_status() if router.services else {"service": "basalt"}
+            svc = router.shown() if router.services else None
+            status = svc.v1_status() if svc is not None else {"service": "basalt"}
+            if svc in router.pools:
+                vram = status["vram"]
+                for replica in router.pools[svc]:
+                    if replica is svc:
+                        continue
+                    peer = replica.vram_state()
+                    if peer["pending"] is not None and vram["pending"] is None:
+                        vram["pending"] = peer["pending"]
+                    if peer["error"] and not vram["error"]:
+                        vram["error"] = f"GPU {replica.gpu_index}: {peer['error']}"
             startup = {"startup": router.registry.status()} if router.registry is not None else {}
             build = router.build()
             self._json(200, {**status, "engine": build["version"] if build else None, "models": router.models(), "swap": router.swap_status(), **startup,

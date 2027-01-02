@@ -190,6 +190,23 @@ int main() {
                       "only a complete device window drops staging and hit rows");
             }
             check(!generate::late_bytes(solo, 0, 0, false).windows, "no arena for zero rows");
+            o.gpus.mode = program::GpuMode::One;
+            o.expert_cache = -1;
+            check(generate::dflash_series(o, g, 8), "automatic single-slot DFlash can take a full series");
+            o.spec_given = true;
+            check(!generate::dflash_series(o, g, 8), "explicit width is respected");
+            o.spec_given = false;
+            o.expert_cache = 6000;
+            check(!generate::dflash_series(o, g, 8), "fixed cache keeps its original arena");
+            o.expert_cache = -1;
+            solo.window_slots = 1;
+            const auto narrow = generate::late_bytes(solo, 8, 0, false);
+            solo.series_bytes = generate::series_bytes(solo, 8);
+            const auto wide = generate::late_bytes(solo, generate::kDflashSeriesRows, 0, false);
+            check(wide.windows > narrow.windows && wide.held() == narrow.held() &&
+                      wide.solo_graphs >= models::qwen4exp::serve::kSoloGraphBytes + core::Verifier::kBatchGraphBytes,
+                  "series preserves the cache budget and leaves room for the new graph");
+            check(!generate::series_bytes(solo, 4), "other draft widths stay narrow");
             check(core::Verifier::arena_bytes(g, nullptr, la.n_vocab, 9, la.max_cells, 29, true) ==
                       core::Verifier::arena_bytes(g, nullptr, la.n_vocab, 9, la.max_cells, 29),
                   "a window over the device plan entry limit keeps host storage");
@@ -197,6 +214,7 @@ int main() {
         layout.fmt.back().d_type = GGML_TYPE_Q5_K;
         kernels::cpu::ExpertLayoutScope mixed(layout);
         check(generate::window_bytes(la, 8) == bytes(8), "one non-NVFP4 layer keeps the host path");
+        check(!generate::dflash_series(o, g, 8), "mixed layouts keep ordinary windows");
     }
     la.window_slots = 4;
     la.checkpoint_layers = g.n_layers;
