@@ -162,11 +162,12 @@ def scale_name_for(weight_name: str) -> str:
 
 
 def mxfp4_dequant(raw: np.ndarray, cols: int) -> np.ndarray:
-    """Dequantize ggml MXFP4 rows (17 bytes / 32 values) to float32 [rows, cols]; an E8M0 0xFF scale maps to 0."""
+    """Dequantize ggml MXFP4 rows (17 bytes / 32 values) to float32 [rows, cols]; reject E8M0 0xFF (NaN)."""
     b = raw.reshape(-1, cols // 32, 17)
     s = b[..., 0].astype(np.int32)
-    with np.errstate(over="ignore"):
-        d = np.where(s == 0xFF, np.float32(0.0), np.ldexp(np.float32(1.0), s - 127).astype(np.float32))[..., None]
+    if (s == 0xFF).any():
+        raise S.ConvertError("MXFP4 dequant: an E8M0 scale is NaN (0xFF)")
+    d = np.ldexp(np.float32(1.0), s - 127).astype(np.float32)[..., None]
     q = b[..., 1:]
     v = np.concatenate([MXFP4_VALUES[q & 0x0F], MXFP4_VALUES[q >> 4]], axis=-1) * d
     return v.reshape(-1, cols)
