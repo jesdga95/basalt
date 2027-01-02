@@ -697,12 +697,15 @@ class EngineControl:
         """
         self.batch_progress = time.monotonic()
 
-    def _drain_control(self, until: str | tuple[str, ...], born: int | None = None, *, state=None):
+    def _drain_control(self, until: str | tuple[str, ...], born: int | None = None, *, state=None, owner=None):
         """Drain through the reply, retiring the child if the control stream goes quiet before its terminator."""
-        proc, lines = self.proc, self.lines
+        run = self._run if owner is None else owner
+        proc, lines = run.proc, run.lines
         silence = float(self.silence_s or 0)
         heard = time.monotonic()
         while True:
+            if owner is not None and (self._run is not owner or getattr(self, "starting", False)):
+                return None
             if born is not None and (self.gen != born or not self.alive()):
                 return None
             try:

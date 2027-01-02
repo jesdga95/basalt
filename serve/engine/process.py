@@ -517,8 +517,8 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
         proc = run.proc
         return proc is not None and not run.ended and proc.poll() is None
 
-    def exit_code(self):
-        proc = self.proc
+    def exit_code(self, *, run=None):
+        proc = self.proc if run is None else run.proc
         if proc is None:
             return None
         try:

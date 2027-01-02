@@ -541,8 +541,74 @@ class RequestLines(unittest.TestCase):
         self.assertEqual(e.slot_busy, [True])
         self.assertEqual(e.slot_held, [42])
 
+    def test_match_reply_retired_before_it_can_update_slots(self):
+        e = self._mem_batch_engine()
+        del e._meet
+        e.slot_held = [14, 19]
+
+        def reply(*args, **kwargs):
+            e.gen += 1
+            return "PMATCH 1 3:5 4:7"
+
+        with mock.patch.object(e, "_drain_control", reply), self.assertRaises(EngineDied):
+            e._meet(1, e.gen)
+        self.assertEqual(e.slot_held, [14, 19])
+
+    def test_match_retirement_without_a_generation_change(self):
+        for replace in (False, True):
+            with self.subTest(replace=replace):
+                e = self._mem_batch_engine()
+                del e._meet
+                owner = e._run
+                e.slot_held = [14, 19]
+
+                def retire(*args, **kwargs):
+                    if replace:
+                        e._run = process.EngineRun(ended=False)
+                    else:
+                        e.starting = True
+                    return "PMATCH 1 3:5 4:7"
+
+                with mock.patch.object(owner.lines, "get", retire), self.assertRaises(EngineDied):
+                    e._meet(1, e.gen)
+                self.assertEqual(e.slot_held, [14, 19])
+                owner.lines.put("PMATCH 1 0:0 0:0")
+                self.assertIsNone(e._drain_control("PMATCH", born=e.gen, owner=owner))
+                self.assertEqual(owner.lines.qsize(), 1)
+
+    def test_match_eof_does_not_block_slot_access_during_process_wait(self):
+        e = self._mem_batch_engine()
+        del e._meet
+        e.lines.put(None)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            def wait(timeout):
+                self.assertEqual(pool.submit(e.queue_depth).result(timeout=2), 0)
+                return 17
+
+            e.proc.wait = wait
+            with self.assertRaisesRegex(EngineDied, "exit code 17"):
+                e._meet(1, e.gen)
+
+    def test_cancel_during_control_acquisition_withdraws_waiter(self):
+        e = self._mem_batch_engine()
+        cancel = threading.Event()
+        lock = e.ctl
+
+        def acquire(timeout):
+            cancel.set()
+            return lock.acquire(timeout=timeout)
+
+        e.ctl = SimpleNamespace(acquire=acquire, release=lock.release)
+        with mock.patch.object(e.slot_cv, "notify_all", wraps=e.slot_cv.notify_all) as wake:
+            with self.assertRaises(StopIteration) as stopped:
+                next(e._take_control(cancel, 12))
+            wake.assert_called_once_with()
+        self.assertIs(stopped.exception.value, False)
+        self.assertFalse(lock.locked())
+        self.assertEqual((e.waiting, e.wait_lens, e.admitting, e.ctl_epoch), (0, [], 0, 0))
+
     def test_slot_finishes_once_with_the_same_counts_when_bdone_is_late(self):
-        def run(deferred, other_thread=False):
+        def run(deferred, other_thread=False, refuse_worker=False):
             e = self._mem_batch_engine()
             e.BDONE_WAIT_S = 0 if deferred else 2
             cancel, logged = threading.Event(), threading.Event()
@@ -566,7 +632,7 @@ class RequestLines(unittest.TestCase):
                     e.slot_q[0].put("BT 0 67 68")
                 elif cmd == "BSTOP 0":
                     e.slot_q[0].put("BT 0 69")
-                    if not deferred:
+                    if not deferred or refuse_worker:
                         e.slot_q[0].put(done)
 
             def echo(passes):
@@ -587,12 +653,17 @@ class RequestLines(unittest.TestCase):
                 self.assertEqual(passes, [])
 
             with mock.patch.object(process, "print_request", echo):
-                if other_thread:
+                if refuse_worker:
+                    with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("no worker")) as start:
+                        gen.close()
+                    start.assert_called_once()
+                    self.assertTrue(e.slot_q[0].empty())
+                elif other_thread:
                     with ThreadPoolExecutor(max_workers=1) as pool:
                         pool.submit(close_elsewhere).result(timeout=3)
                 else:
                     gen.close()
-                if deferred:
+                if deferred and not refuse_worker:
                     self.assertTrue(e.slot_busy[0])
                     self.assertEqual(records, [])
                     e.slot_q[0].put(done)
@@ -603,6 +674,7 @@ class RequestLines(unittest.TestCase):
 
         with mock.patch.object(process, "REQUEST_LINES", True):
             immediate = run(False)
+            self.assertEqual(run(True, refuse_worker=True), immediate)
             self.assertEqual(run(True), immediate)
             for deferred in (False, True):
                 with self.subTest(deferred=deferred):
