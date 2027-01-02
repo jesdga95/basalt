@@ -68,6 +68,15 @@ inline int64_t host_dma_prefix(int64_t min_pos) {
 
 constexpr int kStage = 4;   // pinned staging slots for a call's tokens and positions
 
+inline bool batch_has_head(const model::BatchView& v) {
+    return std::any_of(v.head, v.head + v.n, [](int h) { return h > 0; });
+}
+
+// Device-staged segments share a graph across slots, without the driver's per-segment head rows in its key.
+inline uint64_t batch_graph_flags(const model::BatchView& v, bool commit) {
+    return (uint64_t) commit | ((uint64_t) batch_has_head(v) << 1);
+}
+
 /// A video whose encode was stopped, for the call that goes on with it: its frames, or the read of them still under way.
 struct HeldVideo {
     std::string path, err;
@@ -323,6 +332,8 @@ public:
                                      core::ConversationKvReuse& reuse, size_t* reused_bytes) override;
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
+    int64_t idle_copy_limit() const override { return m_.sessions() > 1 ? kRows : 0; }   // (and prompt_fold_at)
+    model::Result copy_idle_end(ModelSession& from, int64_t positions) override;
     model::Result kv_back(int64_t positions) override;
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
@@ -335,6 +346,15 @@ public:
     }
     int64_t text_turn_cut(int64_t pos) const override { return prompt_turn_cut(pos, active_prompt_grid()); }
     int prefill_beside_rows() const override { return 1; }
+    // Fold short prompts staying inside a chunk's first kRows positions, matching prefill_chunk's decode-window cut.
+    int prompt_fold_window() const override { return m_.sessions() > 1 ? kRows : 1; }
+    int prompt_fold_rows() const override { return kRows; }
+    bool prompt_fold_with_company() const override { return true; }
+    int64_t prompt_fold_read_limit() const override { return kRows; }
+    bool prompt_fold_headless() const override { return true; }
+    bool prompt_fold_at(int64_t at, int64_t rows) const override {
+        return prompt_fits_window(active_prompt_grid(), at, rows);
+    }
     bool prefill_pictures_as_text() const override { return !m_.cut().split(); }   // a split reads a picture as one block
     // an STQ chunk's layers compute long for their tokens while the windows wait on memory: small steps overlap the two
     int64_t beside_step_tokens() const override { return m_.pack().stq_trunk() ? 256 : model::kStepTokens; }
@@ -471,6 +491,7 @@ private:
     void keep_before(int64_t pos) { restored_tokens_ = std::clamp(pos, int64_t{0}, restored_tokens_); }
     int64_t reusable_prefix(int64_t positions, const core::ConversationKvReuse& reuse) const;
     bool cells_plan(const Session& from, int64_t positions, core::CellCopyPlan& plan) const;
+    model::Result copy_cells(const core::CellCopyPlan& plan, int64_t positions);
     model::Result save_global(std::vector<core::ConversationKv>& kv, int64_t positions,
                               core::ConversationKvReuse* reuse, size_t* reused_bytes);
 

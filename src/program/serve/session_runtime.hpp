@@ -164,7 +164,9 @@ public:
     bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) override;
     bool copy_to_slot(int b, const std::vector<int32_t>&, std::string& e) override;
     bool slots_share_cells() const override { return false; }
-    int64_t idle_copy_limit() const override { return sessions_[0]->idle_copy_limit(); }
+    int64_t idle_copy_limit(int64_t at, int64_t rows) const override {
+        return sessions_[0]->prompt_fold_at(at, rows) ? sessions_[0]->idle_copy_limit() : 0;
+    }
     bool slots_copy_checkpoints() const override {
         return sessions_[0]->copies_cells() || (conversations && conversations->enabled());
     }

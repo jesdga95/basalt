@@ -522,6 +522,21 @@ int main() {
     check(prompt_turn_cut(2057, prompt_grid(pack, cut, 0, true)) == 2057 &&
               prompt_turn_cut(2057, prompt_grid(pack, cut, 0, false)) == 2048,
           "a turn cut follows the active split grid at a half-chunk boundary");
+    check(!prompt_fits_window(prompt_grid(pack, cut, 0, true), 2048, 9) &&
+              prompt_fits_window(prompt_grid(pack, cut, 0, false), 2048, 9) &&
+              !prompt_fits_window(prompt_grid(pack, cut, 0, true), 2057, 1) &&
+              prompt_fits_window(prompt_grid(pack, cut, 0, false), 2057, 1) &&
+              prompt_fits_window(prompt_grid(pack, cut, 2048, true), 2057, 1),
+          "folding at 2057 needs overlap or a checkpoint at 2048");
+    check(prompt_fits_window(prompt_grid(pack, cut, 0), 2048, 8) && prompt_fits_window(prompt_grid(pack, cut, 8192), 2056, 8) &&
+              !prompt_fits_window(prompt_grid(pack, cut, 0), 2056, 9) && !prompt_fits_window(prompt_grid(pack, cut, 0), 2047, 2),
+          "short text folds only in the split grid's first window");
+    check(!prompt_fits_window(prompt_grid(pack, cut, 0), -1, 1) && !prompt_fits_window(prompt_grid(pack, cut, 0), 0, 0) &&
+              !prompt_fits_window(prompt_grid(pack, cut, 0), big_pos, 8),
+          "invalid and overflowing ranges do not fold");
+    check(!prompt_fits_window(prompt_grid(pack, one, 0), 2048, 8) && prompt_fits_window(prompt_grid(pack, one, 2048), 2048, 8) &&
+              prompt_fits_window(prompt_grid(pack, one, 0), 4096, kRows),
+          "one card keeps full chunks unless checkpoints cut them");
     cut.first[1] = 26;
     check(split_ahead(pack, cut, true), "two later taps fit");
     cut.first[1] = 50;
