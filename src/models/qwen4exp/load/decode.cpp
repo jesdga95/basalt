@@ -101,6 +101,15 @@ int decode(Context& context) {
         drive.d.pcie_num = (int) (o.pcie_frac * 256.0 + 0.5);
         if (drive.d.pcie_num < 0) drive.d.pcie_num = 0;
         if (drive.d.pcie_num > 256) drive.d.pcie_num = 256;
+        const bool off_gpu = xcache.resident() < g.n_layers * g.n_expert;
+        const bool already_logged =
+            drive.d.src == &src && src.complement_ready() && src.resident_bytes() > 0 && !src.complement_pinned();
+        if (off_gpu && !already_logged && drive.d.pcie_num > 0 && drive.d.src != nullptr) {
+            bool any_pcie = false;
+            for (int64_t l = 0; l < g.n_layers && !any_pcie; ++l) any_pcie = drive.d.src->pcie_layer(l);
+            if (!any_pcie)
+                basalt::log::info("basalt", "PCIe expert fetch disabled: off-GPU experts are not page-locked/mapped");
+        }
         const int64_t pcie0 = drive.d.pcie_experts;
         // CS-T: the file tier since the decode began (the prompt path's copies are before this)
         const int64_t files0 = src.file_reads(), ram0 = src.ram_reads();

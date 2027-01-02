@@ -118,8 +118,10 @@ bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& 
                 gate_done = true;
             }
             q8p_mmvq_pair(wqa, wkv, xq_n_, qa_, g_.q_lora, kvraw_, rank + g_.rope_dim, E, R);
+            adapt(l, {{At::Qa, qa_}}, xn_, R);
             bk::rms_norm_rows(qa_, F(l, "attn_q_a_norm.weight"), qan_, R, g_.q_lora, g_.rms_eps, stream_);
             gemm(T(l, "attn_q_b.weight"), qan_, q_, g_.q_lora, H * g_.qk_dim, R);
+            adapt(l, {{At::Qb, q_}}, qan_, R);
         } else if (!win(R) && R <= arows_ && xq_xn_ && q8_ok(wqa, E, g_.q_lora, R) && q8_ok(wkv, E, rank + g_.rope_dim, R)) {
             namespace q8 = basalt::prefill::q8;
             q8::quantize(xn_, R, E, E, xq_xn_, stream_);
@@ -140,14 +142,19 @@ bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& 
                 };
                 q8::gemm_segmented(segs, 2, E, xq_xn_, R, q8::Epilogue::Store, stream_);
             }
+            adapt(l, {{At::Qa, qa_}}, xn_, R);
             bk::rms_norm_rows(qa_, F(l, "attn_q_a_norm.weight"), qan_, R, g_.q_lora, g_.rms_eps, stream_);
             gemm(T(l, "attn_q_b.weight"), qan_, q_, g_.q_lora, H * g_.qk_dim, R);
+            adapt(l, {{At::Qb, q_}}, qan_, R);
         } else {
             gemm_n(wqa, qa_, g_.q_lora, R);
+            adapt(l, {{At::Qa, qa_}}, xn_, R);
             bk::rms_norm_rows(qa_, F(l, "attn_q_a_norm.weight"), qan_, R, g_.q_lora, g_.rms_eps, stream_);
             gemm(T(l, "attn_q_b.weight"), qan_, q_, g_.q_lora, H * g_.qk_dim, R);
+            adapt(l, {{At::Qb, q_}}, qan_, R);
             gemm_n(wkv, kvraw_, rank + g_.rope_dim, R);
         }
+        adapt(l, {{At::Kv, kvraw_}}, xn_, R);
     }
     if (!(phases & (kCells | kOutput | kAttend))) return true;
     // the cells each row attends
@@ -282,18 +289,30 @@ bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& 
     heads_product(T(l, "attn_v_b.weight"), olat_, rank, H * rank, H, g_.v_dim, rank, R, vout_);
     if (diag(l)) dump("attn_kqv-" + std::to_string(l), vout_, (int64_t) R * H * g_.v_dim);
     if (!gate_done) gemm_n(T(l, "attn_gate.weight"), gate_, H * g_.v_dim, R);   // xn_ as the query phase quantized it
+    adapt(l, {{At::Gate, gate_}}, xn_, R);
     const DevTensor* wout = T(l, "attn_output.weight");
     if (!win(R) && !diag(l) && R <= arows_ && q8_ok(wout, H * g_.v_dim, E, R)) {
         namespace q8 = basalt::prefill::q8;
         mul_sigmoid_q8_planes(gate_, vout_, R, H * g_.v_dim, mmq_xq_, stream_);
         q8::gemm(static_cast<const int8_t*>(wout->ptr), q8_sc_get(wout, H * g_.v_dim, E),
                  E, H * g_.v_dim, mmq_xq_, R, attn_raw_, E, q8::Epilogue::Store, stream_);
-    } else if (!(win(R) && !diag(l) && wout->q8_planes && !wout->q8_planes_total &&
-                 try_output_q8(wout->ptr, gate_, vout_, q8_, attn_raw_, R, H * g_.v_dim, E, stream_))) {
+        if (adapts(l, At::Out)) {
+            mul_sigmoid(gate_, vout_, R * H * g_.v_dim, stream_);
+            adapt(l, {{At::Out, attn_raw_}}, vout_, R);
+        }
+    } else if (win(R) && !diag(l) && wout->q8_planes && !wout->q8_planes_total &&
+               try_output_q8(wout->ptr, gate_, vout_, q8_, attn_raw_, R, H * g_.v_dim, E, stream_)) {
+        if (adapts(l, At::Out)) {
+            mul_sigmoid(gate_, vout_, R * H * g_.v_dim, stream_);
+            adapt(l, {{At::Out, attn_raw_}}, vout_, R);
+        }
+    } else {
         mul_sigmoid(gate_, vout_, R * H * g_.v_dim, stream_);
         if (diag(l)) dump("attn_gated-" + std::to_string(l), vout_, (int64_t) R * H * g_.v_dim);
         gemm(wout, vout_, attn_raw_, H * g_.v_dim, E, R);
+        adapt(l, {{At::Out, attn_raw_}}, vout_, R);
     }
+    adapt(l, {{At::OutAfter, attn_raw_}}, attn_raw_, R);
     if (phases & kRaw) return true;
     bk::rms_norm_rows(attn_raw_, F(l, "post_attention_norm.weight"), attn_, R, E, g_.rms_eps, stream_);
     if (diag(l)) dump("attn_out-" + std::to_string(l), attn_, (int64_t) R * E);

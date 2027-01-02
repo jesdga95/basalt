@@ -2,6 +2,8 @@
 import io
 import os
 import re
+import subprocess
+import sys
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -13,7 +15,7 @@ from serve.engine.progress import LoadBars
 from serve.server import engine_echo
 from serve.service_core import done_line
 from serve.tests.support import Tty
-from serve.util.console import ANSI, RESET, TRUECOLOR, color_on, tagged
+from serve.util.console import ANSI, RESET, TRUECOLOR, color_on, tagged, turn_on_ansi
 from serve.util.logbuf import ANSI as ANSI_RE, ColorStream, LogBuffer, TeeStream
 
 ACCENT, BOLD, GRAY = TRUECOLOR["accent"], TRUECOLOR["label"], TRUECOLOR["dim"]
@@ -53,6 +55,26 @@ class ConsoleStyling(unittest.TestCase):
         with mock.patch.dict(os.environ, {"TERM": "dumb"}):
             self.assertFalse(color_on(self.raw))
             self.assertIs(ColorStream.wrap(self.raw), self.raw)
+
+    def test_a_stream_without_a_console_is_left_alone(self):
+        turn_on_ansi(io.StringIO())
+        turn_on_ansi(None)
+
+    @unittest.skipUnless(os.name == "nt", "a Windows console has the setting")
+    def test_ansi_mode_is_turned_on_in_a_windows_console(self):
+        # a console of its own: the test run's may be redirected or have the mode on already
+        code = ("import ctypes, msvcrt, sys\n"
+                "from serve.util.console import turn_on_ansi\n"
+                "out, k32, mode = open('CONOUT$', 'w'), ctypes.WinDLL('kernel32'), ctypes.c_ulong()\n"
+                "handle = ctypes.c_void_p(msvcrt.get_osfhandle(out.fileno()))\n"
+                "k32.SetConsoleMode(handle, 3)\n"            # a new console: processed and wrapped output, no ANSI
+                "turn_on_ansi(out)\n"
+                "k32.GetConsoleMode(handle, ctypes.byref(mode))\n"
+                "sys.exit(mode.value)\n")
+        hidden = subprocess.STARTUPINFO(dwFlags=subprocess.STARTF_USESHOWWINDOW, wShowWindow=subprocess.SW_HIDE)
+        child = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).parents[2], startupinfo=hidden,
+                               creationflags=subprocess.CREATE_NEW_CONSOLE, timeout=60)
+        self.assertEqual(child.returncode, 7)
 
     def test_ansi_fallback_without_colorterm(self):
         with mock.patch.dict(os.environ, {"COLORTERM": ""}):

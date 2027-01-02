@@ -438,7 +438,8 @@ struct DirectFile::Impl {
     static constexpr size_t kPhysicalOwnDepth = 256;     // shard gate on direct physical block devices
     static constexpr size_t kShardBatch = 8;             // fewer small reads than this are not worth another shard
     static constexpr uint32_t kLargeRead = 256u << 10;   // a read this long is worth a shard by itself
-    size_t own_depth = kOwnDepth;
+    bool physical_block = false;
+    bool inline_on_physical = false;
     std::vector<std::unique_ptr<Shard>> shards;          // started by the first load that wants them
     bool shards_tried = false;
     size_t next_shard = 0;
@@ -533,7 +534,8 @@ struct DirectFile::Impl {
         next_shard = 0;
         outstanding = 0;
         burst_reads = 0;
-        own_depth = kOwnDepth;
+        physical_block = false;
+        inline_on_physical = false;
         uring.close_ring(no_buffering);
     }
 
@@ -547,7 +549,9 @@ struct DirectFile::Impl {
 
     /// Hands the reads to the shards when that is the faster way. False: they are the caller's ring's.
     bool submit_to_shards(const ReadRequest* reqs, size_t count) {
+        if (inline_on_physical && no_buffering && physical_block) return false;
         const bool large = std::any_of(reqs, reqs + count, [](const ReadRequest& r) { return r.length >= kLargeRead; });
+        const size_t own_depth = physical_block ? kPhysicalOwnDepth : kOwnDepth;
         if (!large && burst_reads + count <= own_depth) return false;
         start_shards();
         Shard* s = live_shard();
@@ -623,7 +627,8 @@ struct DirectFile::Impl {
 DirectFile::DirectFile() : impl_(new Impl) {}
 DirectFile::~DirectFile() { close(); delete impl_; }
 
-bool DirectFile::open(const std::string& path, std::string& err, int workers, FileCache cache, int backing_fd) {
+bool DirectFile::open(const std::string& path, std::string& err, int workers, FileCache cache, int backing_fd,
+                      ReadScheduling scheduling) {
     close();
     if (!valid_workers(workers, err)) return false;
     impl_->no_buffering = cache != FileCache::Use;
@@ -640,6 +645,11 @@ bool DirectFile::open(const std::string& path, std::string& err, int workers, Fi
         err = "DirectFile: cannot open " + path + " (" + os_error_text((uint32_t) errno) + ")";
         return false;
     }
+#if defined(BASALT_HAS_IO_URING)
+    impl_->inline_on_physical = scheduling == ReadScheduling::InlineOnPhysical;
+#else
+    (void) scheduling;
+#endif
     return finish_open(path, err, workers);
 }
 
@@ -685,7 +695,7 @@ bool DirectFile::finish_open(const std::string& path, std::string& err, int work
     if (fstat(impl_->fd, &st) != 0) { err = "DirectFile: cannot size " + path; close(); return false; }
     impl_->size.store((uint64_t) st.st_size, std::memory_order_release);
 #if defined(BASALT_HAS_IO_URING)
-    impl_->own_depth = Impl::is_direct_physical_block(st.st_dev) ? Impl::kPhysicalOwnDepth : Impl::kOwnDepth;
+    impl_->physical_block = Impl::is_direct_physical_block(st.st_dev);
     if (impl_->uring.init(512, impl_->fd)) return true;
 #endif
     // one blocking read per thread: a drive serves random pages at its full rate only with a deep queue
@@ -718,6 +728,7 @@ void DirectFile::close() {
 bool DirectFile::is_open() const { return impl_->fd >= 0; }
 bool DirectFile::bypasses_cache() const { return is_open() && impl_->no_buffering; }
 bool DirectFile::needs_alignment() const { return true; }   // the buffered fallback keeps the contract of O_DIRECT
+bool DirectFile::prefers_large_reads() const { return false; }
 uint64_t DirectFile::size() const { return impl_->size.load(std::memory_order_acquire); }
 
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {

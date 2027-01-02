@@ -35,6 +35,10 @@ void order_loan_return(std::vector<LentEntry>& entries, const std::vector<uint32
 /// Apply only the prefix that has landed since the caller's last successful publication.
 void publish_loan_return(const std::vector<LentEntry>& entries, size_t published, size_t landed,
                          std::vector<int32_t>& residency);
+/// Entries in the first `recorded_batches` batches once their stream is drained: whole batches only.
+size_t loan_return_landed_entries(size_t recorded_batches, size_t entry_count);
+/// Keep only lent entries whose slot is in `[0, live_slots)`; when none stay, the loan's chunk is cleared too.
+void retain_lent_slots_below(std::vector<LentEntry>& lent, int64_t& lent_chunk, int64_t live_slots);
 
 enum class LoanEvent { Pending, Landed, Failed };
 
@@ -47,6 +51,9 @@ struct LoanReturnState {
     bool reserves(size_t expert) const { return !protected_experts.empty() && protected_experts[expert]; }
     void begin(std::vector<LentEntry> lent, size_t n_experts);
     void clear();
+    // Publish the prefix below `landed_count` into `residency` and return the unpublished entries whose slot is in
+    // `[0, live_slots)`; their residency rows stay kNotResident. Ends the return's protected state.
+    std::vector<LentEntry> finish_partial(size_t landed_count, std::vector<int32_t>& residency, int64_t live_slots);
     void begin_window(const std::vector<float>& usage) { before_ = usage; }
     void end_window(const std::vector<float>& usage);
 
