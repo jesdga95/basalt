@@ -490,8 +490,10 @@ private:
         // that layer cannot be SSD busy and its open flag is left to the worker.
         auto cur_ssd_busy = [&]() {
             const bool staging = stage_.outstanding();
-            for (size_t i = 0; i < cur.open.size(); ++i)
-                if (cur.open[i] && !(staging && i == stage_k_) && !m_.engram_reader().ready(cur.tickets[i])) return true;
+            for (size_t i = 0; i < cur.open.size(); ++i) {
+                if (staging && i == stage_k_) continue;   // the worker may be clearing open[i]
+                if (cur.open[i] && !m_.engram_reader().ready(cur.tickets[i])) return true;
+            }
             return false;
         };
         const auto issue_deferred_engram = [&]() {
