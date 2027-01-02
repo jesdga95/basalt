@@ -712,7 +712,8 @@ int main(int argc, char** argv) {
             std::printf("nvfp4 draft %-6s graph replay 1250->20000->0->6081->1250: %s\n", cfg.name, gok ? "ok (bitwise)" : "FAIL");
             cudaGraphExecDestroy(ge); cudaGraphDestroy(gr);
         }
-        // Negative cross-stream sync check: omitting merge_after wait MUST fail when st_prod is delayed
+        // A poison-only control must disagree. Capture the producer fork separately so a missing
+        // merge_after wait leaves an unjoined stream, independent of device speed or copy timing.
         {
             q4::active_shape_index_ref() = q4::kFlashShape;
             const size_t nhd = (size_t) NH * D;
@@ -721,20 +722,22 @@ int main(int argc, char** argv) {
             for (int c = 0; c < 1250; ++c) hid[c] = c;
             up(p.table, table); up(ids, hid); up(steps, hs);
             ck(cudaMemcpyAsync(qfull_cand, hqf_poison.data(), hqf.size() * 4, cudaMemcpyHostToDevice, st), "neg poison");
-            ck(cudaEventRecord(ev_poison, st), "neg rec poison");
-            ck(cudaStreamWaitEvent(st_prod, ev_poison, 0), "neg prod wait");
-            ck(cudaMemsetAsync(flush, 0x5a, 64u << 20, st_prod), "neg prod delay");
-            ck(cudaMemcpyAsync(qfull_cand, hqf.data(), hqf.size() * 4, cudaMemcpyHostToDevice, st_prod), "neg qf prod");
-            // Intentionally pass merge_after = nullptr: candidate must read poisoned qfull_cand and differ from stable qfull
             k::qsa_dec_attn(q, a, ids, steps, dcap, s, scr, out_new, 1, st, qfull_cand, gated_new, nullptr, nullptr, true, true);
             k::native_qsa_gate_apply(out_new, qfull, gated_fm, NH, D, st);
             ck(cudaStreamSynchronize(st), "neg sync st");
-            ck(cudaStreamSynchronize(st_prod), "neg sync prod");
             const auto g_nowait = down(gated_new, nhd), g_stable = down(gated_fm, nhd);
-            const bool omitted_wait_failed = std::memcmp(g_nowait.data(), g_stable.data(), nhd * 4) != 0;
-            if (!omitted_wait_failed) ++g_fail;
-            std::printf("nvfp4 draft merge_after negative check (omitting wait fails): %s\n",
-                        omitted_wait_failed ? "ok (failed as expected)" : "FAIL (unexpectedly matched)");
+            const bool poison_differs = std::memcmp(g_nowait.data(), g_stable.data(), nhd * 4) != 0;
+            cudaGraph_t joined = nullptr;
+            ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal), "gate capture");
+            ck(cudaEventRecord(ev_poison, st), "gate fork");
+            ck(cudaStreamWaitEvent(st_prod, ev_poison, 0), "gate producer");
+            ck(cudaMemcpyAsync(qfull_cand, qfull, hqf.size() * 4, cudaMemcpyDeviceToDevice, st_prod), "gate copy");
+            ck(cudaEventRecord(ev_gate, st_prod), "gate ready");
+            k::qsa_dec_attn(q, a, ids, steps, dcap, s, scr, out_new, 1, st, qfull_cand, gated_new, nullptr, ev_gate, true, true);
+            ck(cudaStreamEndCapture(st, &joined), "merge_after must join producer");
+            ck(cudaGraphDestroy(joined), "gate graph");
+            if (!poison_differs) ++g_fail;
+            std::printf("nvfp4 draft merge_after producer join and poison control: %s\n", poison_differs ? "ok" : "FAIL");
         }
         // Large-capacity test (cap=65600, w=65537 -> 257 active chunks > THREADS=256 in draft_merge) + extreme E4M3/E2M1 values
         {
