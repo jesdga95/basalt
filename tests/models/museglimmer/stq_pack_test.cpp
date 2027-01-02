@@ -92,7 +92,7 @@ const StqTensor kW18 = {"blk.0.ffn_down.weight", 217, 44, 8192, 12032};
 
 /// The meta of a minimal valid Muse Glimmer pack (one layer, 256-wide embeddings, two heads of 128, 256 tokens)
 /// holding the given STQ tensors and declaring the given meta.stq codebook.
-std::string build_meta(const std::vector<const StqTensor*>& ts, const std::string& codebook) {
+std::string build_meta(const std::vector<const StqTensor*>& ts, const std::string& codebook, const std::string& extra = {}) {
     std::string s =
         R"({"format":"basalt","arch":"museglimmer","gguf_kv":{)"
         R"("museglimmer.block_count":1,"museglimmer.embedding_length":256,"museglimmer.feed_forward_length":256,)"
@@ -116,6 +116,7 @@ std::string build_meta(const std::vector<const StqTensor*>& ts, const std::strin
              ",\"shape\":[256,128],\"bytes\":" + std::to_string(t.bytes) + ",\"offset\":" + std::to_string(t.offset) +
              ",\"section\":\"stq\",\"rate_n\":" + std::to_string(t.rate_n) + "}";
     }
+    if (!extra.empty()) s += (ts.empty() ? "" : ",") + extra;
     s += "},\"stq\":{\"format\":\"stq dense pair1 v1\",\"codebook\":\"" + codebook +
          "\",\"codebook_digest\":\"c089b4eb\",\"tile_order\":\"pair_major\",\"hadamard\":128}}";
     return s;
@@ -232,6 +233,27 @@ int main(int argc, char** argv) {
         }
     }
 
+    // A tensor must fit its own section, even when another section follows it in the file.
+    auto check_range = [&](const char* range, bool valid) {
+        const std::string tensor = std::string(R"("output_norm.weight":{"type_id":30,"shape":[256],)") + range + "}";
+        const std::string path = write_model(d.path / "range.basalt", {{"meta", build_meta({}, "", tensor)},
+                                                                      {"gguf", std::string(768, '\0')},
+                                                                      {"other", std::string(512, '\0')}});
+        mg::Pack p;
+        std::string err;
+        const bool ok = mg::open_pack(path, p, err);
+        check(valid ? ok : !ok && err.find("output_norm.weight") != std::string::npos, range);
+    };
+    check_range(R"("offset":256,"bytes":512)", true);
+    check_range(R"("offset":257,"bytes":512)", false);
+    check_range(R"("offset":18446744073709551615,"bytes":512)", false);
+    check_range(R"("offset":-1,"bytes":512)", false);
+    check_range(R"("offset":0.5,"bytes":512)", false);
+    check_range(R"("offset":0,"bytes":-1)", false);
+    check_range(R"("offset":0,"bytes":512.5)", false);
+    check_range(R"("offset":0)", false);
+    check_range(R"("bytes":512)", false);
+
     // synthetic STQ drafter packs: trunk-format independence (NVFP4, MXFP8, STQ), slab packing, and memory accounting
     {
         auto draft_kv = []() -> std::string {
@@ -263,7 +285,12 @@ int main(int argc, char** argv) {
             }
             s += "]},\"tensors\":{";
             bool first = true;
-            uint64_t stq_off = 0;
+            uint64_t stq_off = 0, gguf_bytes = 0;
+            auto gguf_range = [&](uint64_t bytes) {
+                const uint64_t off = gguf_bytes;
+                gguf_bytes += bytes;
+                return ",\"bytes\":" + std::to_string(bytes) + ",\"offset\":" + std::to_string(off) + ",\"section\":\"gguf\"}";
+            };
             auto add_sep = [&] {
                 if (!first) s += ",";
                 first = false;
@@ -271,8 +298,7 @@ int main(int argc, char** argv) {
             auto add_mx8 = [&](const std::string& name, int64_t rows, int64_t K) {
                 add_sep();
                 s += "\"" + name + "\":{\"type\":\"MXFP8\",\"type_id\":46,\"shape\":[" + std::to_string(K) + "," +
-                     std::to_string(rows) + "],\"bytes\":" + std::to_string(mg::mx8_bytes(rows, K)) +
-                     ",\"offset\":0,\"section\":\"gguf\"}";
+                     std::to_string(rows) + "]" + gguf_range(mg::mx8_bytes(rows, K));
             };
             auto add_stq = [&](const std::string& name, int64_t rows, int64_t K, int rate_n) {
                 const uint64_t b = mg::stq_pair_blob_bytes(rows, K, rate_n);
@@ -290,7 +316,7 @@ int main(int argc, char** argv) {
                 add_sep();
                 s += "\"" + name + "\":{\"type\":\"BF16\",\"type_id\":30,\"shape\":[";
                 for (size_t i = 0; i < sh.size(); ++i) s += (i ? "," : "") + std::to_string(sh[i]);
-                s += "],\"bytes\":" + std::to_string(elem * 2) + ",\"offset\":0,\"section\":\"gguf\"}";
+                s += "]" + gguf_range(elem * 2);
             };
             if (mx8_trunk) {
                 add_mx8("token_embd.weight", 256, 256);
@@ -325,7 +351,7 @@ int main(int argc, char** argv) {
             const std::string layout =
                 "# stq dense pair1 v1 codebook=pair1-w16-v1 tile_order=pair_major digest=c089b4eb hadamard=128\n";
             return write_model(out_path, {{"meta", s},
-                                          {"gguf", std::string(256, '\0')},
+                                          {"gguf", std::string((size_t) gguf_bytes, '\0')},
                                           {"stq", std::string((size_t) std::max<uint64_t>(stq_off, 256), '\0')},
                                           {"stq.layout", layout}});
         };
