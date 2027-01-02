@@ -845,7 +845,11 @@ set_tests_properties(kv_arena_cow_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60
 endif()
 
 # MongrelKV wire conformance (MKKV/MHSP/CHSP v1/v2), RoPE rebasing, security, layouts, and prefix-cache isolation (CPU only)
-add_executable(mongrelkv_test tests/core/mongrelkv_test.cpp tests/core/mongrelkv_layouts_test.cpp)
+add_executable(mongrelkv_test
+  tests/core/mongrelkv_test.cpp
+  tests/core/mongrelkv_security_test.cpp
+  tests/core/mongrelkv_layouts_test.cpp
+)
 target_include_directories(mongrelkv_test PRIVATE include)
 target_link_libraries(mongrelkv_test PRIVATE core mongrelkv_core warnings)
 if(MONGRELKV_CONFORMANCE_DIR)

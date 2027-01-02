@@ -5,6 +5,8 @@
         struct FakeSlot {
             bool active = false, cached = false;
             uint64_t adapter = 0;
+            std::string cache_salt;
+            bool swa_sparse = false;
             std::vector<int32_t> ids, imgs;
             std::vector<FakeCk> checks;
         };
@@ -22,6 +24,12 @@
               "a decoding slot's turn checkpoint starts a request in another slot; another branch's does not");
         check(basalt::program::serve::slot_start(slots, 0, 0, 0, false, eligible).slot == -1, "the request's own slot is no source");
         check(basalt::program::serve::slot_start(slots, 1, 1, 0, false, eligible).slot == -1, "another adapter: none");
+        check(basalt::program::serve::slot_start(slots, 1, 0, 0, false, eligible, "mongrelkv:salt").slot == -1,
+              "another cache_salt: none");
+        slots[0].swa_sparse = true;
+        check(basalt::program::serve::slot_start(slots, 1, 0, 0, false, eligible).slot == -1,
+              "a sparse-SWA slot is never a shared prefix source");
+        slots[0].swa_sparse = false;
         check(basalt::program::serve::slot_start(slots, 1, 0, 6, false, eligible).slot == -1, "nothing longer than the start already held");
         check(basalt::program::serve::slot_start(slots, 1, 0, 0, true, eligible).at == &slots[0].checks[1],
               "a decoding slot's live end is never a source");

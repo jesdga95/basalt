@@ -25,7 +25,7 @@ if(NOT _basalt_mongrelkv_inc AND BASALT_FETCH_MONGRELKV AND NOT FETCHCONTENT_FUL
   FetchContent_Declare(
     mongrelkv
     GIT_REPOSITORY https://github.com/visorcraft/MongrelKV.git
-    GIT_TAG 32055651dee1cbd1549d876656e5ef5a449c1d42
+    GIT_TAG 9db12b6f6bd7d429a00fa457e7c02799057053e2
   )
   FetchContent_MakeAvailable(mongrelkv)
   find_path(_basalt_mongrelkv_inc NAMES mongrelkv.h HINTS "${mongrelkv_SOURCE_DIR}/c" NO_DEFAULT_PATH)
@@ -74,6 +74,11 @@ if(NOT MSVC)
   target_link_libraries(mongrelkv_codec PUBLIC m)
 endif()
 
-add_library(mongrelkv_core STATIC src/core/mongrelkv.cpp src/core/mongrelkv_layouts.cpp)
+add_library(mongrelkv_core STATIC
+  src/core/mongrelkv.cpp
+  src/core/mongrelkv_ops.cpp
+  src/core/mongrelkv_layouts.cpp
+  src/core/mongrelkv_qwen4_layouts.cpp
+)
 target_include_directories(mongrelkv_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include "${MONGRELKV_INCLUDE_DIR}")
 target_link_libraries(mongrelkv_core PUBLIC mongrelkv_codec model_file platform warnings)

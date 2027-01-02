@@ -599,13 +599,22 @@ bool cpu_has_arm_i8mm() {
     return false;   // an SDK from before the constant: the baseline kernels run
 #endif
 }
+bool cpu_has_arm_sha2() {
+#if defined(PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE)
+    return IsProcessorFeaturePresent(PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE) != 0;
+#else
+    return false;
+#endif
+}
 #else
 bool cpu_has_arm_dotprod() { return (getauxval(AT_HWCAP) & (1ul << 20)) != 0; }    // HWCAP_ASIMDDP
 bool cpu_has_arm_i8mm() { return (getauxval(AT_HWCAP2) & (1ul << 13)) != 0; }      // HWCAP2_I8MM
+bool cpu_has_arm_sha2() { return (getauxval(AT_HWCAP) & (1ul << 6)) != 0; }        // HWCAP_SHA2
 #endif
 #else
 bool cpu_has_arm_dotprod() { return false; }
 bool cpu_has_arm_i8mm() { return false; }
+bool cpu_has_arm_sha2() { return false; }
 #endif
 
 }  // namespace basalt::platform

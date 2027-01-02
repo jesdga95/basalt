@@ -636,5 +636,77 @@ int run_mongrelkv_layouts_and_cache_isolation_tests() {
         (void) dk;
     }
 
+    // 13. Gemma 4 direct wire packing of v1.2.1 FWHT quants + fail-closed rejection of generic_mla
+    {
+        for (mk_mkkv_quant_t fq : {MK_MKKV_QUANT_K_INT8_V_INT4_G32_FWHT, MK_MKKV_QUANT_K_INT4_V_INT4_G32_FWHT}) {
+            StagedMkkvPage src;
+            src.version = 2u;
+            src.scope = MK_SCOPE_GENERIC_GLOBAL;
+            src.n_kv_heads = 2u;
+            src.n_tokens = 4u;
+            StagedMkkvLayer lv;
+            lv.layer_id = 5u;
+            lv.head_dim = 512u;
+            lv.is_global = true;
+            lv.quant = fq;
+            const size_t n = static_cast<size_t>(src.n_tokens) * src.n_kv_heads * lv.head_dim;
+            lv.k_f32.resize(n);
+            lv.v_f32.resize(n);
+            for (size_t i = 0u; i < n; ++i) {
+                lv.k_f32[i] = static_cast<float>((int) (i % 29u) - 14) * 0.125f;
+                lv.v_f32[i] = static_cast<float>((int) ((i * 7u) % 23u) - 11) * 0.125f;
+            }
+            src.layers.push_back(std::move(lv));
+            std::vector<uint8_t> wire;
+            CHECK(mongrelkv_encode_mkkv_page(src, true, MK_MKKV_QUANT_BF16, false, wire, err),
+                  "encode FWHT Gemma 4 page: " + err);
+            MongrelKvConfig cfg;
+            cfg.allow_inline = true;
+            MongrelKvRequest req;
+            static constexpr char kB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            std::string b64;
+            b64.reserve(((wire.size() + 2u) / 3u) * 4u);
+            for (size_t i = 0u; i < wire.size(); i += 3u) {
+                uint32_t v = static_cast<uint32_t>(wire[i]) << 16u;
+                if (i + 1u < wire.size()) v |= static_cast<uint32_t>(wire[i + 1u]) << 8u;
+                if (i + 2u < wire.size()) v |= static_cast<uint32_t>(wire[i + 2u]);
+                b64.push_back(kB64[(v >> 18u) & 0x3Fu]);
+                b64.push_back(kB64[(v >> 12u) & 0x3Fu]);
+                b64.push_back(i + 1u < wire.size() ? kB64[(v >> 6u) & 0x3Fu] : '=');
+                b64.push_back(i + 2u < wire.size() ? kB64[v & 0x3Fu] : '=');
+            }
+            req.inline_b64 = std::move(b64);
+            StagedMongrelKv staged;
+            CHECK(mongrelkv_load_and_stage(cfg, req, staged, err), "stage FWHT Gemma 4 page: " + err);
+
+            StagedMkkvPage mat = staged.mkkv;
+            CHECK(mongrelkv_materialize_mkkv_f32(mat, err), "materialize FWHT Gemma 4 page: " + err);
+            mat.raw_wire.clear();
+            const size_t cell_b = static_cast<size_t>(src.n_kv_heads) * 512u * 2u;
+            std::vector<uint8_t> k_wire_out(src.n_tokens * cell_b), v_wire_out(src.n_tokens * cell_b);
+            std::vector<uint8_t> k_ref_out(src.n_tokens * cell_b), v_ref_out(src.n_tokens * cell_b);
+            CHECK(mongrelkv_pack_gemma4_mkkv_layer(staged.mkkv, 0u, Gemma4KvPacking::F16, false, nullptr,
+                                                   k_wire_out.data(), v_wire_out.data(), err),
+                  "pack FWHT wire -> Gemma 4 F16: " + err);
+            CHECK(mongrelkv_pack_gemma4_mkkv_layer(mat, 0u, Gemma4KvPacking::F16, false, nullptr,
+                                                   k_ref_out.data(), v_ref_out.data(), err),
+                  "pack FWHT FP32 -> Gemma 4 F16: " + err);
+            CHECK(k_wire_out == k_ref_out && v_wire_out == v_ref_out,
+                  "FWHT direct wire packing must match materialized FP32 bit-for-bit");
+        }
+
+        // generic_mla must fail closed in Gemma 4 packer
+        StagedMkkvPage mla;
+        mla.version = 2u;
+        mla.scope = MK_SCOPE_GENERIC_MLA;
+        mla.is_mla = true;
+        mla.n_kv_heads = 1u;
+        mla.n_tokens = 2u;
+        std::vector<uint8_t> dummy(1024u, 0u);
+        const Gemma4PackedLayerDst d{0u, false, dummy.data(), dummy.data()};
+        CHECK(!mongrelkv_pack_gemma4_mkkv_layers(mla, Gemma4KvPacking::F16, nullptr, &d, 1u, err),
+              "Gemma 4 packer must reject generic_mla fail-closed");
+    }
+
     return g_layout_failures;
 }

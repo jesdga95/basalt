@@ -390,6 +390,10 @@ model::Result Session::inject_mongrel_kv(const core::StagedMongrelKv& staged, Mo
         return {model::Status::NotImplemented,
                 "mongrelkv: gemma4 supports MKKV v1/v2 pages only (hybrid MHSP/CHSP unsupported on gemma4)"};
     }
+    if (staged.mkkv.is_mla || staged.mkkv.scope == MK_SCOPE_GENERIC_MLA) {
+        return {model::Status::Error,
+                "mongrelkv: gemma4 does not support K-only generic_mla MKKV pages"};
+    }
     const int64_t pos0 = staged.pos_offset;
     const int64_t n_tok = static_cast<int64_t>(staged.mkkv.n_tokens);
     if (pos0 < 0 || n_tok <= 0 || pos0 > m_.context() - n_tok) {

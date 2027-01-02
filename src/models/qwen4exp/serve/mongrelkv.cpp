@@ -136,6 +136,10 @@ Result Engine::slot_inject_mongrel_kv(int b, const StagedMongrelKv& staged,
         return {Status::Error, "mongrelkv: MHSP pages require pos_offset == 0"};
     }
     const StagedMhspPage& page = staged.mhsp;
+    if (page.envelope.version > MK_HYBRID_VERSION_V2) {
+        return {Status::NotImplemented,
+                "mongrelkv: qwen4exp supports MHSP v1/v2 pages only (MHSP v3 multimodal not yet supported)"};
+    }
     const mk_mhsp_header_t& hdr = page.header;
     const int64_t n_pos = static_cast<int64_t>(page.envelope.n_pos);
     if (b < 0 || (size_t) b >= slot_cap.size() || n_pos <= 0 || n_pos > slot_cap[(size_t) b]) {

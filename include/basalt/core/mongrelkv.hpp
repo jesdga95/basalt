@@ -81,6 +81,7 @@ struct StagedMkkvLayer {
     uint16_t layer_id = 0;
     uint16_t head_dim = 0;
     bool is_global = false;
+    bool is_mla = false;
     mk_mkkv_quant_t quant = MK_MKKV_QUANT_BF16;
     size_t k_data_off = 0;
     size_t k_data_len = 0;
@@ -93,7 +94,7 @@ struct StagedMkkvLayer {
     std::vector<float> k_f32;
     std::vector<float> v_f32;
 
-    bool has_wire() const { return k_data_len > 0u && v_data_len > 0u; }
+    bool has_wire() const { return k_data_len > 0u && (is_mla ? v_data_len == 0u : v_data_len > 0u); }
 };
 
 struct StagedMkkvPage {
@@ -104,6 +105,7 @@ struct StagedMkkvPage {
     int64_t captured_token_origin = 0;
     bool has_local_swa_layers = false;
     bool is_sparse_global_only = false;
+    bool is_mla = false;
     std::vector<uint8_t> raw_wire;
     std::vector<StagedMkkvLayer> layers;
 };
@@ -139,12 +141,9 @@ struct StagedMongrelKv {
     StagedMhspPage mhsp;
 };
 
-/// Fast runtime-dispatched hardware SHA-256 (x86_64 SHA-NI, ARM64 SHA2, portable scalar fallback).
+/// Fast runtime-dispatched hardware SHA-256 (delegated to canonical <mongrelkv.h> SHA-NI / ARM64 SHA2).
 struct MongrelKvSha256Ctx {
-    uint32_t state[8];
-    uint64_t total_bits;
-    uint8_t buf[64];
-    size_t buf_len;
+    mk_sha256_ctx_t inner{};
 };
 
 void mongrelkv_sha256_init(MongrelKvSha256Ctx& ctx);
