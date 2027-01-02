@@ -405,6 +405,9 @@ resident-budget-gib.help = "the resident mode with at most N GiB of experts in R
 resident-budget-gib.doc = {type = "GiB", default = "auto", text = "At most N GiB of experts in RAM, hottest first."}
 diag-batch-check.flag = {by_hand = true}
 diag-batch-check.doc = {binary = "CLI", text = "With N sessions (2 or more: `--max-running N`) and a prompt: every session's windows alone from a fresh start against the same windows in company from a fresh start, bitwise. A control pass then runs the company pass again and must match it ([batched decoding](../architecture/batching.md)). On Qwen4-35B-A3B with a two-card split and the pipeline on, two more passes run. The staged pass must match the company pass bitwise. The overlapped pass must match each session's window run alone (measured on Qwen4-35B-A3B only)."}
+diag-cpu-dispatch.flag = {by_hand = true}
+diag-cpu-dispatch.help = "log the native CPU expert rows at the tier's final report: one line per\noperation, format and token count, with the ggml dots' share"
+diag-cpu-dispatch.doc = {binary = "CLI, serve", text = "One line per operation (gate/up, down), format pair and token count (1, 2 or more) of the native CPU expert rows: calls, rows, MB, time and the share of the time and bytes the ggml dots ran. The time is summed over the pool's workers, so a rate is one thread's."}
 diag-drafter-gpu.flag = {value = "N", type = "int", default = -1, models = ["deepseek41"], by_hand = true}
 diag-drafter-gpu.doc = {binary = "CLI, serve", text = "DeepSeek: the card the drafter runs on."}
 diag-dump.flag = {value = "FILE", type = "string", by_hand = true}

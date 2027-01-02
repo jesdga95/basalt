@@ -3,7 +3,10 @@
 
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_map.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/route_report.hpp"
+#include "basalt/ggml/ggml.h"
+#include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/log.hpp"
 #include "basalt/program/expert_spill.hpp"
@@ -82,6 +85,22 @@ void ExpertTier::report(const char* tag) const {
         const double ms = pl->ms_multi_gu + pl->ms_multi_down;
         basalt::log::info(s_.area.c_str(), "TIER %s: the CPU pool's batches: %.0f MB in %.1f ms, %.1f GB/s", tag,
                           (double) pl->multi_bytes / 1e6, ms, (double) pl->multi_bytes / 1e6 / (ms > 0 ? ms : 1e-9));
+    }
+    if (basalt::core::diagnostics().cpu_dispatch) {
+        for (const kernels::cpu::NativeRowsCount& c : kernels::cpu::native_rows_counts()) {
+            const double ms = (double) c.ns / 1e6, gms = (double) c.ggml_ns / 1e6;
+            const double rate = ms > 0 ? (double) c.bytes / 1e6 / ms : 0.0;
+            const double grate = gms > 0 ? (double) c.ggml_bytes / 1e6 / gms : 0.0;
+            const char* gu = ggml_type_name((ggml_type) c.gu_type);
+            const char* up = ggml_type_name((ggml_type) c.up_type);
+            basalt::log::info(s_.area.c_str(),
+                              "TIER %s: CPU rows %s %s%s%s nt=%s: %llu calls, %.1fM rows, %.0f MB, %.1f ms, %.1f GB/s; "
+                              "ggml %.0f%% of ms, %.1f GB/s",
+                              tag, c.op == 0 ? "GU" : "DN", gu, c.op == 0 && c.gu_type != c.up_type ? "/" : "",
+                              c.op == 0 && c.gu_type != c.up_type ? up : "", c.nt == 1 ? "1" : "2+",
+                              (unsigned long long) c.calls, (double) c.rows / 1e6, (double) c.bytes / 1e6, ms, rate,
+                              ms > 0 ? 100.0 * gms / ms : 0.0, grate);
+        }
     }
     if (ready_ && ready_->uses() > 0)
         basalt::log::info(s_.area.c_str(), "TIER %s: ready experts: %.1f%% of %lld CPU experts from bit planes, %.1f%% written", tag,
