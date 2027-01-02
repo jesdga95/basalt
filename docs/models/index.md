@@ -38,3 +38,9 @@ answers and what it does not is on its [page](glm-5-3-flash.md), in
 [Not measured](glm-5-3-flash.md#not-measured) - including its number in the [BF16 gate](../precision/quality.md) next to
 the engine measured against llama.cpp over the same IQ1_S bytes, and what its expert tier does to the
 reproducibility of any measurement in this table.
+
+## Pack catalog
+
+In [models.json](models.json), `packs` lists file names in increasing size order. Each file comes from
+`pack` unless `packSources` maps its name to another Hugging Face repository (`owner/repository`).
+For example, the [smaller Glimmer packs](museglimmer.md#stq-packs) come from a separate STQ repository.

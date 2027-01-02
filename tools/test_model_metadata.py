@@ -127,7 +127,7 @@ def test_one_entry_per_engine_model():
 
 def test_entries():
     for m in MODELS:
-        assert set(m) - {"recommend", "successor", "packs"} == KEYS, m["id"]
+        assert set(m) - {"recommend", "successor", "packs", "packSources"} == KEYS, m["id"]
         assert m["type"] in ("moe", "dense"), m["id"]
         assert m["input"][0] == "text" and set(m["input"]) <= {"text", "image", "video", "audio"}, m["id"]
         assert m["maxContext"] > 0 and m["maxGpus"] >= 1 and isinstance(m["expertsInRam"], bool), m["id"]
@@ -176,7 +176,7 @@ def test_context_and_pack_follow_the_docs():
 
 
 def test_packs():
-    """`packs`: the file names of the single-file packs published at `pack` (smallest first, plus earlier releases still
+    """`packs`: the file names of single-file packs published at `pack` or in `packSources` (smallest first, plus earlier releases still
     recognized), one model each. Each list names a pack the guide's column of docs/models/index.md names."""
     seen = set()
     columns = index_columns()
@@ -192,6 +192,20 @@ def test_packs():
             seen.add(name)
         stems = set(re.findall(r"`([^`]+)`", columns[m["guide"]]["Packs"]))
         assert stems & {n.removesuffix(".basalt") for n in names}, m["id"]
+
+
+def test_pack_sources():
+    for model in MODELS:
+        sources = model.get("packSources", {})
+        assert set(sources) <= set(model.get("packs", [])), model["id"]
+        guide = read("docs/models/" + model["guide"])
+        for file, repo in sources.items():
+            assert re.fullmatch(r"[\w-]+/[\w.-]+", repo, re.ASCII), repo
+            assert f"https://huggingface.co/{repo}" in guide and f"`{file}`" in guide, file
+        if model["id"] == "Muse-Glimmer-1.5-30B":
+            published = set(re.findall(r"`(Muse-Glimmer-1[.]5-30B-STQ-[^`]+[.]basalt)`", guide))
+            assert published and set(sources) == published
+            assert set(sources.values()) == {"florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt"}
 
 
 def test_input_follows_the_docs():
