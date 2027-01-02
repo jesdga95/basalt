@@ -12,7 +12,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         if (!flush_features(r.pos, fe)) return {model::Status::Error, fe};
     }
     if (!in_prompt_ || r.pos == 0) {
-        forget_tier_use();   // the prompt's first chunk: its topic may differ from the last one's
+        forget_tier_use(r.pos);   // the prompt's first chunk
         reopen_plan_ = 0;
     }
     in_prompt_ = r.more;
@@ -247,7 +247,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     settle_tier();
     std::string err;
     if (n_rows > prefillp::kShortPrompt) release_short_prompt();
-    if (!in_prompt_ || pos == 0) forget_tier_use();   // the prompt's first chunk: its topic may differ from the last one's
+    if (!in_prompt_ || pos == 0) forget_tier_use(pos);   // the prompt's first chunk
     reopen_plan_ = 0;
     in_prompt_ = true;   // keep prompt state across text -> image -> text so trailing text chunks do not forget mid-prompt
     open_prompt_path(n_rows, /*text_prompt=*/false);
@@ -546,14 +546,13 @@ void Session::settle_tier() {
     }
 }
 
-// A prompt starts, which may change the topic: the lookup counts that pick each card's main card victims start
-// again (core::ExpertTier::forget_use; the slots keep their experts).
-void Session::forget_tier_use() {
-    std::string e;
+// Keep pooled victim counts across turns, but reset prompt and peer state for every prompt.
+void Session::forget_tier_use(int64_t pos) {
     if (prefill_) prefill_->forget_rows();
+    std::string e;
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
-        if (core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr) t->forget_use();
+        if (core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr) t->forget_use(pos > 0);
     }
 }
 

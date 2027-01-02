@@ -274,6 +274,7 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
     const int32_t local = peer_local_of(layer, rank);
     peer_moves_.push_back({layer, e, out_e, local, place, place_ptr(layer, place, out_e), src, in_bytes, out_bytes});
     peer_moves_.back().card = peer_card_of(layer, rank);
+    peer_moves_.back().held = hold_ram(layer, e);
     peer_owner_[(size_t) slot] = e;
     ++promoted_;
     ++promoted_peer_;

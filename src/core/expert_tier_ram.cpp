@@ -421,6 +421,7 @@ bool ExpertTier::attach(std::string& err) {
     if (!land_ram(err)) return false;
     // Readers have finished. Convert private homes before plan_ext() can copy a RAM expert to the card.
     if (!shared_attach_transforms(err)) return false;
+    open_ram_pool();   // the pins are known, and no copy has started
     if (homes_.main == 0 && !seed_copies(0, /*base_shares=*/true)) {
         err = s_.name + ": failed to seed the VRAM expert tier";
         return false;

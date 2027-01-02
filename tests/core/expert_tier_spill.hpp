@@ -161,6 +161,93 @@ static int check_ram_places(const std::string& path) {
             for (int l = 0; l < kLayers; ++l)
                 for (int e = kSlots; e + 1 < kExperts; ++e) CHECK(tier.ram_blob(l, e + 1) == tier.ram_blob(l, e) + bytes_of(e));
         }
+        {
+            // Layers that share their places: the first visits more experts than it has places, the others stay on a few.
+            // Places move to it down to the others' floor, and no copy reads a place that changed its expert. The cycles are
+            // enough for its experts to earn card slots, whose homes take shared places too.
+            constexpr int kPool = 24, kCycle = (kExperts - kSlots) / 4, kCycles = core::policy::kPromoteUses + 2;
+            auto spec = spec_of(kPool);
+            spec.diag_tier_frozen = false;
+            spec.pool_ram = true;
+            spec.victim_half_life = 64;
+            spec.fetch_scratch = 4;
+            spec.fetch_spill_hits = true;
+            auto tier_p = std::make_unique<core::ExpertTier>(spec);
+            auto& tier = *tier_p;
+            core::LoadPlan plan;
+            if (!tier.open({}, nullptr, plan, err) || !load_tier(tier, plan, err)) {
+                std::fprintf(stderr, "shared RAM places setup: %s\n", err.c_str());
+                return 1;
+            }
+            CHECK(tier.spill().experts == kLayers * (kExperts - kSlots - kPool));
+            CHECK(tier.ram_table()[(size_t) (kExperts + kSlots)] > kPool);   // numbered across the layers
+            int held[kLayers] = {}, homes_in_ram = 0;
+            const auto check_shared = [&] {
+                std::vector<std::pair<const uint8_t*, const uint8_t*>> spans;
+                std::vector<int32_t> places;
+                for (int l = 0; l < kLayers; ++l) {
+                    held[l] = 0;
+                    for (int e = 0; e < kExperts; ++e) {
+                        const int32_t place = tier.ram_table()[(size_t) (l * kExperts + e)];
+                        if (place < 0) continue;
+                        const uint8_t* const p = tier.ram_blob(l, e);
+                        CHECK((off_of(l, e) - reinterpret_cast<uintptr_t>(p)) % page == 0);
+                        CHECK(std::memcmp(p, data.data() + off_of(l, e), (size_t) bytes_of(e)) == 0);
+                        spans.push_back({p, p + bytes_of(e)});
+                        places.push_back(place);
+                        homes_in_ram += e < kSlots;
+                        ++held[l];
+                    }
+                    CHECK(held[l] >= core::policy::kPoolFloor);
+                }
+                std::sort(spans.begin(), spans.end());
+                for (size_t i = 1; i < spans.size(); ++i) CHECK(spans[i - 1].second <= spans[i].first);
+                std::sort(places.begin(), places.end());
+                CHECK(std::adjacent_find(places.begin(), places.end()) == places.end());
+                CHECK(places.back() < kLayers * (kPool + 1));
+            };
+            check_shared();
+
+            std::vector<uint8_t> back((size_t) wide);
+            int reads[kCycles] = {};
+            for (int t = 0; t < kCycles * kCycle; ++t) {
+                if (t > 0 && t % kCycle == 0) {
+                    tier.settle();
+                    tier.forget_use(true);   // a continuation retains the pooled tier's victim counts
+                }
+                tier.begin_token(1);
+                for (int l = 0; l < kLayers; ++l) {
+                    int32_t ids[4];
+                    for (int i = 0; i < 4; ++i) ids[i] = kSlots + (l == 0 ? (kPool + 4 * t + i) % (kExperts - kSlots) : i);
+                    core::ExpertTier::Lookup lk;
+                    tier.pump(l, 0);
+                    bool ok = tier.lookup(l, ids, 4, lk, err);
+                    if (ok && l == 0 && tier.fetch(l, lk) > 0) {
+                        ok = tier.await_fetch(nullptr, err);
+                        for (int i = 0; i < 4; ++i) {
+                            if (!lk.fetched[i]) continue;
+                            const size_t n = (size_t) bytes_of(ids[i]);
+                            CHECK(cudaMemcpy(back.data(), lk.dev[i], n, cudaMemcpyDeviceToHost) == cudaSuccess);
+                            CHECK(std::memcmp(back.data(), data.data() + off_of(l, ids[i]), n) == 0);
+                        }
+                        tier.release_fetch(nullptr);
+                    }
+                    ok = tier.await_reads(err) && ok;
+                    CHECK(ok);
+                    if (!ok) return 1;
+                    if (l != 0) continue;
+                    reads[t / kCycle] += (int) std::count(lk.reading, lk.reading + 4, true);
+                    tier.promote(l, lk);
+                    tier.mark_gap(nullptr);
+                    tier.pump(-1, 3);
+                }
+                check_shared();
+            }
+            tier.settle();
+            check_shared();
+            CHECK(held[0] > kPool && held[0] + held[1] + held[2] <= kLayers * (kPool + 1));
+            CHECK(homes_in_ram > 0 && reads[0] > 0 && reads[kCycles - 1] < reads[0]);
+        }
         platform::close_fd(fd);
         std::remove(path.c_str());
     }

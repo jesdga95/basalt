@@ -12,6 +12,7 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/ram_load.hpp"
+#include "basalt/core/ram_pool.hpp"
 #include "basalt/core/ready_experts.hpp"
 #include "basalt/core/shared_ram.hpp"
 #include "basalt/platform/clock.hpp"
@@ -195,8 +196,8 @@ public:
 
     /// Age the counters before a token or window. Queued copies land before their layer's next lookup.
     void begin_token(int n_tokens = 1);
-    /// At prompt start, reset lookup counts for both tiers while keeping placements and recency stamps.
-    void forget_use();
+    /// Reset prompt and peer state. A continuing prompt may retain the pooled tier's victim counts.
+    void forget_use(bool continuation = false);
     /// Land queued copies, stamp and count picks, and start file reads unless visit_reads(). A dropped id
     /// (-1 with route_tail_skip) has no source or stamp and skips fetch, promotion and CPU work.
     bool lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err);
@@ -312,7 +313,8 @@ public:
     int peer_homes() const { return homes_.peer; }
     /// Main card homes per layer (the same in every layer).
     int main_card_homes() const { return homes_.main; }
-    /// Card and RAM tables indexed by layer * n_expert + e, with -1 for absent experts. Compare to detect moves.
+    /// Card and RAM tables indexed by layer * n_expert + e, with -1 for absent experts. Compare to detect moves. RAM places
+    /// are numbered within their layer, or across all of them where the layers share them (ExpertTierSpec::pool_ram).
     const std::vector<int32_t>& residency_table() const { return res_; }
     /// Borrow the prompt ring for overflow only after the prompt finishes. The caller
     /// must settle the tier before reusing it for the next prompt.

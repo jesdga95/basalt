@@ -37,10 +37,12 @@ private:
     bool reopen_base(int64_t n, std::string& err);
     /// A slot's copy on its way. `out` >= 0: the home it replaces is on its way to RAM place `place`.
     /// `stage` >= 0: pinned host staging slot holding a copy of a pageable RAM source until the transfer lands.
+    /// `held`: the RAM place the copy reads, from hold_ram.
     struct Pending {
         int layer, expert, slot, event;
         int out = -1, place = -1;
         int stage = -1;
+        int32_t held = -1;
     };
     /// A promotion whose copies wait for an idle bus: the home's bytes out to `home_to` (on the out stream), then `src`
     /// into `dst` once they are out.
@@ -63,6 +65,7 @@ private:
         int64_t in_mark = -1;   ///< the second card's mark behind its last piece
         int card = 0;           ///< the second card the slot is on
         bool upgrade_hint = false; ///< when true, seed last_miss_[out] on landing so main card admits it immediately
+        int32_t held = -1;      ///< the RAM place `from` lies in, from hold_ram
     };
     /// Issues what is left of `layer`'s queued copies (>= 0), then up to `pieces` pieces of the others, oldest first:
     /// the main card's and the second card's.
@@ -136,7 +139,22 @@ private:
     bool tiered_ram(int layer) const { return homes_.file > 0 && has_place_off(layer); }
     /// The largest expert the place takes: its bytes less the slack.
     uint64_t place_cap(int layer, int place) const;
+    /// With ExpertTierSpec::pool_ram, where file reads and use counts pick the victims: number the places across the layers.
+    void open_ram_pool();
+    /// Expert `e` of `layer` takes a RAM place, or leaves the one it returns (-1: it had none).
+    void set_ram(int layer, int e, int32_t place);
+    int32_t drop_ram(int layer, int e);
+    /// A place of the pool for `need` bytes of a `layer` expert, its expert dropped, or -1.
+    int32_t take_pool_place(int layer, uint64_t need);
+    /// A copy starts to read (layer, e)'s place: no miss takes it before ram_pool_.release(). -1 without the pool.
+    int32_t hold_ram(int layer, int e);
+    /// Hold it for a copy into fetch scratch: the card's, done behind `done`, or `peer`'s. release_uploads() ends the holds
+    /// of those that are done.
+    void hold_upload(int layer, int e, const core::PeerExperts* peer, cudaEvent_t done);
+    void release_uploads();
     void init_ram_classes();
+    /// The same capacities in every layer, so that a place fits any layer's experts of its size.
+    void init_shared_ram_classes();
     /// The RAM tier's bytes under size classes: of placement `h` with `base_counts` copies a layer, or of `ram_slots`
     /// experts a layer behind `dev_homes` on the cards; and the most such experts, short of all of them, that `room` holds.
     uint64_t tiered_ram_bytes_for(const core::policy::Homes& h, const std::vector<int64_t>& base_counts) const;
@@ -298,7 +316,7 @@ private:
     std::vector<uint64_t> profile_looks_;   ///< cumulative since startup, only when saving profiles
     std::vector<int32_t> owner_;            ///< [slot] expert it holds or is receiving, or -1
     std::vector<uint8_t> busy_;             ///< [slot] a promotion is copying into it
-    struct BulkPending { int layer = 0, expert = 0; int32_t slot = -1; };
+    struct BulkPending { int layer = 0, expert = 0; int32_t slot = -1, held = -1; };   ///< `held`: see Pending
     bool refill_homes(const std::vector<BulkPending>& homes, std::string& err);
     std::vector<BulkPending> bulk_pending_; ///< whole-expert bulk copies queued on copy_stream_ by restore/seed_copies
     struct D2dPending { int layer = 0, expert = 0; int32_t src_slot = -1, dst_slot = -1; };
@@ -328,7 +346,7 @@ private:
     std::atomic<float> bus_share_[core::policy::kBusRegimes] = {{core::policy::kBusShareInit}, {core::policy::kBusShareInit}};
     /// [bus_regime] paired CPU+bus observations the share has learned from (the fast ramp's first kBusShareFastObs).
     std::atomic<uint32_t> bus_obs_[core::policy::kBusRegimes]{};
-    /// Multi-miss layers that sent every miss over the bus, counted to re-probe the split every 32nd one.
+    /// Layers whose usual split measures nothing, counted to probe it on every 8th (beside file reads) or 32nd (all on the bus).
     std::atomic<uint32_t> bus_probe_tick_{0};
     std::atomic<bool> fetch_active_{false}; ///< the last fetch started bus copies; finish_cpu observes their events once
     bool fetch_main_ = false;               ///< the last active fetch recorded fetch_ev_ on the main card
@@ -337,6 +355,7 @@ private:
     cudaStream_t out_stream_ = nullptr;     ///< the homes they replace, out to RAM beside them
     cudaStream_t fetch_stream_ = nullptr;   ///< copies a layer waits for (high priority)
     cudaEvent_t fetch_ev_ = nullptr;
+    cudaEvent_t landed_ev_ = nullptr;       ///< behind the last landed file reads' uploads (fetch_ev_ still times the fetch)
     cudaEvent_t fetch_done_ev_[2] = {nullptr, nullptr}; ///< behind the last reader of each scratch bank
     uint8_t* fetch_scratch_ = nullptr;      ///< non-evicting flat byte-packed scratch arena (1 or 2 banks, allocated in attach())
     uint64_t fetch_scratch_bank_bytes_ = 0; ///< usable byte capacity per bank (256-byte aligned)
@@ -393,6 +412,9 @@ private:
     std::vector<uint8_t> ram_home_;         ///< [layer * n_expert + e] 1 for an expert only RAM homes, in a lead tier; else empty
     std::vector<int32_t> ram_idx_;          ///< [layer * n_expert + e] pinned slot or -1
     std::vector<std::vector<int32_t>> free_places_;   ///< [layer] RAM places free for a home leaving a card
+    core::policy::RamPool ram_pool_;        ///< when on, it numbers the places ram_idx_, free_places_ and vacant_ram_ name
+    struct Upload { int32_t place; const core::PeerExperts* peer; cudaEvent_t done; };
+    std::vector<Upload> uploads_;           ///< hold_upload's holds
     std::vector<uint64_t> last_miss_;       ///< [layer * n_expert + e] token + 1 of the last miss
     uint64_t token_ = 0;
     platform::MappedFile file_;             ///< the experts section

@@ -65,7 +65,7 @@
         // Extreme shortage yields 0.
         CHECK(peer_share_tune_budget(100 * MiB, 200 * MiB, 600 * MiB, acc_keep, 0) == 0);
     }
-    // landed file reads: all to the card beside a running CPU batch, else about two thirds; a lone big one to the CPU
+    // landed file reads: all to the card beside a running CPU batch, else about two thirds; a lone one can stay on the CPU
     for (int nc = 0; nc <= 6; ++nc) {
         const int idle[] = {0, 1, 1, 2, 3, 3, 4};
         CHECK(ssd_gpu_want(nc, nc, false, false) == idle[nc]);
@@ -75,6 +75,31 @@
     }
     CHECK(ssd_gpu_want(6, 2, false, false) == 2 && ssd_gpu_want(6, 3, true, false) == 3);   // never past the eligible
     CHECK(ssd_gpu_want(4, 1, false, true) == 1);
+    // a lone landed read: by size until the bus share is measured, then to the side that finishes an expert first
+    {
+        constexpr uint64_t small = kSsdLoneBigBytes, big = kSsdLoneBigBytes + 1;
+        for (const float share : {kBusShareMin, kBusShareInit, kBusShareMax})
+            for (const uint32_t obs : {0u, kBusShareFastObs - 1u})
+                CHECK(lone_read_to_gpu(small, share, obs) && !lone_read_to_gpu(big, share, obs));
+        for (const bool bus_slower : {false, true}) {
+            float share = kBusShareInit;
+            uint32_t obs = 0;
+            for (; obs < kBusShareFastObs; ++obs) share = update_bus_share(share, bus_slower, obs);
+            for (const uint64_t bytes : {small, big}) {
+                const bool to_gpu = lone_read_to_gpu(bytes, share, obs);
+                CHECK(to_gpu == !bus_slower);
+                CHECK(ssd_gpu_want(1, 1, false, !to_gpu) == (bus_slower ? 0 : 1));
+            }
+        }
+        CHECK(!lone_read_to_gpu(small, kBusShareInit, kBusShareFastObs));   // no faster: the bus stays free
+    }
+    // beside file reads the ready misses split by themselves, with at least one on each side to measure
+    for (int ready = 2; ready <= 8; ++ready)
+        for (const float share : {kBusShareMin, kBusShareInit, kBusShareMax}) {
+            const int n = ready_bus_count(ready, share);
+            CHECK(n >= 1 && n < ready);
+        }
+    CHECK(ready_bus_count(6, kBusShareInit) == 3);
     // explicit --resident-budget-gib warning fires only when available RAM room cuts the budget and leaves experts file-backed
     {
         constexpr uint64_t GiB = 1ull << 30;

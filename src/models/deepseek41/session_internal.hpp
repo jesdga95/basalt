@@ -289,7 +289,7 @@ private:
     model::Result positions_failed(const std::string& err);
     bool open_prompt_path(int n_tokens, bool text_prompt = true);
     void settle_tier();
-    void forget_tier_use();
+    void forget_tier_use(int64_t pos);
     void detach_short_prompt();
     void release_short_prompt();
     void close_prompt_path(bool reset_prompt = true);

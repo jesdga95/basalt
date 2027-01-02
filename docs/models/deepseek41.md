@@ -110,12 +110,11 @@ slots beside them adapt. The engine logs which at the start; no flag.
   (hugetlb / transparent huge pages via `MADV_HUGEPAGE`, reading unbuffered where supported) and locks it in RAM once the
   experts load, falling back to a read-only file mapping if anonymous allocation fails.
 - **Slots follow routing:** an expert that keeps missing takes the slot used longest ago, on either card.
-- **Experts in the file:** The pinned RAM tier caches file experts. A decode step starts each file read in a RAM slot that
-  holds a least recently used expert outside the lookup. On a single card or in a layer split with compact IQ1_S, IQ1_M,
-  IQ2_XXS, IQ2_XS, IQ2_S or STQ/EXL3 experts, ready RAM hits can be staged over PCIe through non-evicting fetch scratch
-  under the adaptive PCIe/CPU split while preserving delayed VRAM promotions. The CPU handles its share and waits for the
-  read before computing each file miss. The final TIER report gives the share of GPU bus copies and the count of experts
-  read into RAM.
+- **Experts in the file:** The pinned RAM tier caches file experts. A decode step reads each one into the RAM slot of a little
+  used expert of any layer, so layers that miss more hold more, and each keeps at least 16 (or what it started with, if fewer).
+  `--reproducible` and `--diag-tier-frozen` keep every layer to its own slots. On a single card or in a layer split with compact
+  IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S or STQ/EXL3 experts, part of the RAM hits and landed reads cross PCIe through non-evicting
+  fetch scratch, split with the CPU by measured speed. The final TIER report gives the share of bus copies and the experts read.
 - **Context:** `--max-context` from 1,024 up to the pack's 1,048,576, default 8,192. Caches grow with position (a short chat maps
   a few MiB, a 1M context about 0.97 GiB) into the memory the tier leaves free. A value past the maximum, or whose caches need more
   than half the free memory, is refused; a quarter or more gives a warning.
