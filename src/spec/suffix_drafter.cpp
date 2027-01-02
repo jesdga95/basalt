@@ -29,8 +29,18 @@ SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_token
 void SuffixDrafter::reset() {
     hist_.clear();
     older_.clear();
-    for (const uint32_t d : dirty_) (d & kLongBit ? long_ : table_)[d & ~kLongBit] = Slot{};   // only what was filled
-    dirty_.clear();
+    // A history that outgrew these tables releases them on reset instead of holding them for a smaller one.
+    if (mask_ + 1 > 4 * kFirstCap) {
+        std::vector<Slot>(kFirstCap).swap(table_);
+        std::vector<Slot>(kFirstCap).swap(long_);
+        std::vector<uint32_t>().swap(dirty_);
+        std::vector<Older>().swap(older_);
+        if (hist_.capacity() > (size_t) 1 << 20) std::vector<int32_t>().swap(hist_);
+        mask_ = kFirstCap - 1;
+    } else {
+        for (const uint32_t d : dirty_) (d & kLongBit ? long_ : table_)[d & ~kLongBit] = Slot{};   // only what was filled
+        dirty_.clear();
+    }
     used_[0] = used_[1] = 0;
     last_match_ = 0;
     cursor_ = {};
