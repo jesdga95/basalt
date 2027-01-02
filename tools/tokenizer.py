@@ -336,11 +336,11 @@ class Tokenizer:
         return out
 
     # A chat is resent whole with every call. The last encodings are kept, at most this many and this many characters, and a
-    # text that starts like one goes on from the last control token both share.
+    # text that starts like one goes on from the last kept control token both share.
     KEPT_TEXTS = 8
     KEPT_CHARS = 8 << 20
     KEPT_MIN = 2048
-    KEPT_MARKS = 1 << 16       # control tokens in one text
+    KEPT_MARKS = 1 << 13       # the first control tokens of a text
 
     def _resume(self, text: str, pat, spans: list, cuts: list) -> tuple[list[int], list[tuple[int, int]]]:
         """The ids and (end of a control token, ids up to it) marks that `text` shares with a kept encoding."""
@@ -409,10 +409,11 @@ class Tokenizer:
                 out.extend(self._encode_run(text, pos, start, cuts))
             out.append(self.special_tokens[m.group(0)])
             pos = m.end()
-            marks.append((pos, len(out)))
+            if keep and len(marks) < self.KEPT_MARKS:
+                marks.append((pos, len(out)))
         if pos < len(text):
             out.extend(self._encode_run(text, pos, len(text), cuts))
-        if keep and 0 < len(marks) <= self.KEPT_MARKS:
+        if marks:
             self._keep(text, pat, spans, cuts, marks, out.copy())
         return out
 
