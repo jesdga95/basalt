@@ -490,6 +490,8 @@ void serving_session_edges() {
         check(fixture.runtime->restore_reserved == 0 && !fixture.runtime->checks_read,
               "the read's holds end with it");
         check(store.landed() > 0, "what the read brought in is counted as it lands");
+        const auto keys = fixture.runtime->known_disk_blocks(1, store.identity(), 0, {}, 0, 0, prefix, {}, 8192);
+        check(keys.size() == 2, "the concurrent restore retains both complete disk blocks for re-parking");
         fixture.finish();
     }
     {

@@ -315,6 +315,7 @@ void Runtime::clear_conversation_cache() {
         basalt::platform::release_free_heap();
     }
     const basalt::core::ConversationStore::Cleared gone = disk.clear();
+    clear_disk_prefixes();
     basalt::log::info("basalt serve", "conversation cache cleared: %zu parked conversations (%zu MiB) and %zu on disk "
                       "(%llu MiB)", parked, ram_bytes >> 20, gone.conversations, (unsigned long long) (gone.bytes >> 20));
     std::printf("CACHE conversations=%zu ram_mib=%zu disk_conversations=%zu disk_mib=%llu\n", parked, ram_bytes >> 20,

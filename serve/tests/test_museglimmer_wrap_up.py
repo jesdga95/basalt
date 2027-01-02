@@ -102,6 +102,17 @@ class ThinkingWrapUp(unittest.TestCase):
     def _text(events, kind):
         return "".join(e.text for e in events if e.kind == kind)
 
+    def test_unclosed_user_header_in_thought_gets_a_second_pass(self):
+        body = "Think. to=user" + MESSAGE + "Done."
+        for tools in (None, WEATHER):
+            answer = (" to=user" + MESSAGE if tools else "") + "Final." + EOT
+            prompts, events, done = self._run([" to=self" + MESSAGE + body + EOT, answer], tools=tools,
+                                              reasoning_budget=0, max_new=300)
+            self.assertEqual(len(prompts), 2)
+            self.assertEqual(self._text(events, "reasoning"), body)
+            self.assertEqual(self._text(events, "content"), "Final.")
+            self.assertEqual(done["finish"], "stop")
+
     def test_budget_without_tools_opens_user_message_model_and_bare(self):
         # Header (" to=self<|message|>") is 9 tokens, so pass 1 consumes 9 header + 21 thought tokens and pass 2
         # finishes the remaining 9 tokens of the 30-token budget before wrapping.

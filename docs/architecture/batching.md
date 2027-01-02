@@ -356,10 +356,11 @@ rows.
 
 - **Kernel parity:** each segment-aware kernel against the same segments run one call each, bitwise
   (`<model>_kernels_parity`).
-- **Batch check** (`--diag-batch-check`, `model/batch_check.hpp`): through the session interface only, windows of 1 to 3
-  rows of each session alone from a fresh start (the prompt read again from position 0, twice: a session that does not repeat
-  itself alone is reported, since its bits depend on its history), then the same windows with every session started fresh and
-  batched in order, in reverse order and in pairs; every row's pick and each window's logits bitwise the alone run's. A
+- **Batch check** (`--diag-batch-check`, `model/batch_check.hpp`): through the session interface only, each
+  session runs windows of one to three rows up to its own draft limit. With drafting off it runs one row per window.
+  Each session runs alone twice, reading the prompt from position 0 each time. The check reports any session whose
+  results differ between these two runs. It then repeats the same windows with all sessions starting fresh and batched
+  in order, in reverse order and in pairs. Every pick and each window's logits must match the solo run bit for bit. A
   window is compared only with one that followed the same windows: a session's state moves with each window it runs, so a
   solo window and a batch window run one after the other on the same state are not comparable.
   The control pass reruns the company pass from a fresh start and must match it bitwise: it shows a late commit.

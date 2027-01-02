@@ -168,20 +168,20 @@ class CodeTrackerParity(unittest.TestCase):
         self.assertEqual(c.line, "xyz")
         self.assertEqual(CodeTracker().line, "")
 
-    def test_backtick_runs_edge_cases(self):
+    def test_scan_backticks_edge_cases(self):
         cases = [
-            ("", 0),
-            ("plain text", 0),
-            ("`", 1),
-            ("```", 1),
-            ("a `b` c", 2),
-            ("``x``", 2),
-            ("``x", 1),
-            ("`a` ``b`` ```c```", 6),
+            ("", (0, False)),
+            ("plain text", (0, False)),
+            ("`", (1, True)),
+            ("```", (3, True)),
+            ("a `b` c", (0, False)),
+            ("``x``", (0, False)),
+            ("``x", (2, False)),
+            ("`a` ``b`` ```c```", (0, False)),
         ]
         for s, want in cases:
             with self.subTest(s=s):
-                self.assertEqual(CodeTracker._backtick_runs(s), want)
+                self.assertEqual(CodeTracker._scan_backticks(s), want)
 
     def test_large_single_line_stream(self):
         p = OutputParser(thinking=False, tools=TOOLS)

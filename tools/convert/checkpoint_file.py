@@ -8,6 +8,7 @@ import re
 import numpy as np
 
 import model_sections as S
+from quant_codecs import _round_bf16  # noqa: F401
 
 
 NVFP4 = S.NVFP4
@@ -96,9 +97,3 @@ HCSIDE = re.compile(r"^model\.language_model\.(?:layers\.\d+\.(?:attn|mlp)_hyper
 
 def f32(v) -> float:
     return float(np.float32(v))
-
-
-def _round_bf16(x: np.ndarray) -> np.ndarray:
-    """float32 -> BF16 bits, round to nearest even."""
-    u = np.ascontiguousarray(x, dtype=np.float32).view(np.uint32)
-    return ((u + np.uint32(0x7FFF) + ((u >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype("<u2")

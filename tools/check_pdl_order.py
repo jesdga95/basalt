@@ -22,6 +22,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 from concurrent.futures import ProcessPoolExecutor
 
 INS = re.compile(r'/\*([0-9a-f]{4,})\*/\s+(.*?)\s*;')
@@ -178,8 +179,11 @@ def scan_function(name, lines):
 
 def scan_file(path, cuobjdump):
     """(mangled name, [(address, roots, whether a wait can follow)]) for every PDL function in the file's SASS with loads before its wait."""
-    proc = subprocess.Popen([cuobjdump, '-sass', path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-                            errors='replace')
+    proc = subprocess.Popen([cuobjdump, '-sass', path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            encoding='utf-8', errors='replace')
+    err_chunks = []
+    err_thread = threading.Thread(target=lambda: err_chunks.append(proc.stderr.read()), daemon=True)
+    err_thread.start()
     results, name, lines = [], None, []
 
     def flush():
@@ -188,20 +192,28 @@ def scan_file(path, cuobjdump):
             if r:
                 results.append((name, r))
 
-    for line in proc.stdout:
-        if 'Function : ' in line:
-            flush()
-            name, lines = line.split('Function : ')[1].strip(), []
-        elif name is not None:
-            lines.append(line)
-    flush()
-    proc.wait()
+    try:
+        for line in proc.stdout:
+            if 'Function : ' in line:
+                flush()
+                name, lines = line.split('Function : ')[1].strip(), []
+            elif name is not None:
+                lines.append(line)
+        flush()
+        proc.wait()
+    finally:
+        proc.stdout.close()
+        err_thread.join()
+        proc.stderr.close()
+    if proc.returncode != 0:
+        msg = ''.join(err_chunks).strip() or 'exit status %d' % proc.returncode
+        raise RuntimeError('%s failed on %s: %s' % (cuobjdump, path, msg))
     return results
 
 
 def load_allow(path):
     rules = []
-    with open(path) as f:
+    with open(path, encoding='utf-8') as f:
         for raw in f:
             line = raw.split('#', 1)[0].strip()
             if not line:
