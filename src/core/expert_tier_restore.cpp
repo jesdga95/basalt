@@ -18,7 +18,8 @@ void ExpertTier::restore_enqueue(bool ranked_too) {
     for (int l = 0; l < n_layers_; ++l) {
         const int64_t lo = base_lo_[(size_t) l], xlo = nb + ext_lo(l), xn = ext_live_n(l);
         int64_t empty = 0;
-        for (int64_t s = lo; s < lo + live_n(l); ++s) empty += owner_[(size_t) s] < 0;
+        if (homes_.main == 0)
+            for (int64_t s = lo; s < lo + live_n(l); ++s) empty += owner_[(size_t) s] < 0;
         for (int64_t s = xlo; s < xlo + xn; ++s) empty += owner_[(size_t) s] < 0;
         // A lead-copies tier places in routing order and stamps the hottest newest, so a lend or partial take-back
         // before any decode keeps and brings back the hottest first. Other tiers keep ascending placement ticks.

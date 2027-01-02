@@ -14,7 +14,13 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
     struct L2 { double t; ~L2() { basalt::log::info("basalt hy4flash", "open_prompt %.0f ms", now_ms() - t); } } l2{to};
     // Decode promotions must land before prompt staging calls tier_->locate(): until then, an evicted VRAM home
     // holds neither its device slot nor its RAM slot and falls through to file reads.
-    if (tier_) tier_->settle();
+    if (tier_) {
+        tier_->settle();
+        if (tier_->tier_failed()) {
+            err = "the VRAM expert tier could not be restored safely";
+            return false;
+        }
+    }
     if (big_.rows) {
         use(big_);
         return true;
@@ -108,10 +114,17 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
         if (ringed) need += expert_ring_bytes(rcap);
         if (m_.kv_host_vmm() && backed_ > 0)
             need += std::min<uint64_t>((uint64_t) backed_ * (uint64_t) sparse_row_bytes(), 128ull << 20) + (64ull << 20);
-        if ((tier_->lend(need) && make_bufs(big_, want, e)) ||
-            (tier_->lend(need + kExpertLendSegment) && make_bufs(big_, want, e))) {
+        const auto lend = [&](uint64_t bytes) {
+            if (paging && tier_->free_floor() < core::kPagedRuntimeFloor)
+                bytes += core::kPagedRuntimeFloor - tier_->free_floor();
+            return tier_->lend(bytes, /*scratch=*/false, 0, 0, /*allow_homes=*/true);
+        };
+        const auto open = [&](uint64_t bytes) {
+            return lend(bytes) && fits(want, ringed) && make_bufs(big_, want, e);
+        };
+        if (open(need) || open(need + kExpertLendSegment)) {
             if (!ringed || ring_open(rcap, false) ||
-                (tier_->lend(expert_ring_bytes(rcap) + kExpertLendSegment) && ring_open(rcap, false))) {
+                (lend(expert_ring_bytes(rcap) + kExpertLendSegment) && ring_open(rcap, false))) {
                 use(big_);
                 return true;
             }
@@ -152,7 +165,7 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
     }
     if (tier_) {
         std::string e;
-        tier_->reclaim(e);
+        if (!tier_->reclaim(e) && tier_->tier_failed()) err = e;
         tier_->grow();
     }
     lent_ = false;
@@ -277,6 +290,18 @@ bool Session::begin_prompt(int64_t pos, int total, std::string& err) {
     return need <= backed_ || ensure_positions(need, err);
 }
 
+static void return_prompt_slots(core::ExpertTier& tier, bool lent) {
+    std::string err;
+    if (lent && !tier.reclaim(err, /*restore=*/true)) {
+        if (tier.tier_failed()) {
+            basalt::log::error("basalt hy4flash", "%s", err.c_str());
+            return;
+        }
+        basalt::log::warn("basalt hy4flash", "the expert tier stays small: %s", err.c_str());
+    }
+    tier.grow();   // the slots beside the base arena, if a short prompt took them
+}
+
 void Session::release_prompt_card() {
     if (!big_.rows) return;
     ring_join();
@@ -300,11 +325,7 @@ void Session::release_prompt_card() {
     ring_close();
     release_kv_stage();
     big_.release();
-    if (tier_) {
-        std::string e;
-        if (lent_ && !tier_->reclaim(e, /*restore=*/true)) basalt::log::warn("basalt hy4flash", "the expert tier stays small: %s", e.c_str());
-        tier_->grow();   // the slots beside the base arena, if a short prompt took them
-    }
+    if (tier_) return_prompt_slots(*tier_, lent_);
     lent_ = false;
 }
 
@@ -321,6 +342,9 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     lossy_ = nullptr;                       // prompts route as the model does: a decode window's lossy flags end with it
     if (split_) cs_[1].lossy = nullptr;     // ... on both cards, or card 1's layers would keep routing lossy
     dfly_.invalidate();   // DFLY HOOK
+    // A continuation can exceed the length announced at the start. Return borrowed homes before growing KV.
+    if (big_.rows && r.pos + r.n_tokens > backed_ && tier_ && tier_->main_card_homes() > 0 && !tier_->homes_whole())
+        release_prompt();
     const int total = ctxp::prompt_total_rows(r.total_tokens, r.n_tokens);
     if (ctxp::prompt_needs_reopen(big_.rows, prompt_opened_for_, total, kMaxChunk)) release_prompt();
     if (!big_.rows && !begin_prompt(r.pos, total, err))
@@ -377,7 +401,10 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess)
         return {model::Status::Error, core::cuda_error_message("hy4flash", "the prompt failed at the final sync", e)};
     cells_valid_ = (int64_t) hist_.size();
-    if (!r.more) release_prompt();
+    if (!r.more) {
+        release_prompt();
+        if (tier_ && tier_->tier_failed()) return {model::Status::Error, "hy4flash: failed to restore the VRAM expert tier"};
+    }
     return {};
 }
 
@@ -402,7 +429,8 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
         cudaStreamSynchronize(stream_);
         if (step == 0) tier_->shrink();
         else {
-            if (!tier_->partial_lend() || !tier_->lend(enc.region_bytes(plan))) tier_->lend_all();
+            if (!tier_->partial_lend() || !tier_->lend(enc.region_bytes(plan), false, 0, 0, /*allow_homes=*/true))
+                tier_->lend_all();
             vis_lent_ = true;
         }
         vis_shrunk_ = true;
@@ -417,9 +445,7 @@ void Session::images_done() {
     const core::OnDevice on(m_.device());
     m_.encoder().release();
     if (!vis_shrunk_) return;
-    std::string e;
-    if (vis_lent_ && !tier_->reclaim(e, /*restore=*/true)) basalt::log::warn("basalt hy4flash", "the expert tier stays small: %s", e.c_str());
-    tier_->grow();
+    return_prompt_slots(*tier_, vis_lent_);
     vis_lent_ = vis_shrunk_ = false;
 }
 
@@ -438,6 +464,8 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     img_nx_ = grid.nx;
     std::string err;
     if (!ensure_slot_active(err)) return {model::Status::Error, "hy4flash: " + err};
+    if (big_.rows && pos + n_rows > backed_ && tier_ && tier_->main_card_homes() > 0 && !tier_->homes_whole())
+        release_prompt();
     const int total = ctxp::prompt_total_rows(cb.total_tokens, n_rows);
     if (!big_.rows && !begin_prompt(pos, total, err))
         return {grow_failed_ ? model::Status::Refused : model::Status::Error, "hy4flash: " + err, grow_host_pressure_};

@@ -81,6 +81,7 @@ int main(int argc, char** argv) {
         test_large_reads_beside_small_ones(ReadScheduling::InlineOnPhysical);
 #if defined(__linux__)
         test_deep_batch_without_descriptors();
+        test_sysfs_direct_physical_block();
 #endif
 #if defined(_WIN32)
         test_buffered_waiters();
