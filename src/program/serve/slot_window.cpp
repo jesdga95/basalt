@@ -674,6 +674,7 @@ void Runtime::drop_slot(int b) {
     sl.decode_only = false;
     sl.neutral_snap.reset();
     slot_session(b).set_adapter(0);
+    limit_disk_prefix(b, 0);
     slot_session(b).kv_trim(0);
     if (b == 0 && slot0_solo()) clear_solo_book();
 }

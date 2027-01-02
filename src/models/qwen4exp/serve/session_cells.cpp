@@ -218,4 +218,11 @@ Result Session::restore_cells_read(const std::vector<basalt::core::ConversationK
     return e_.slot_restore_cells_read(b_, shapes, kv, positions);
 }
 
+int64_t Session::disk_immutable_cells(int64_t positions) const {
+    if (positions <= 0) return 0;
+    if (!e_.draft_cells()) return positions;
+    if (!e_.batch_spec) return e_.o.batch > 1 ? 0 : positions;
+    return e_.mtp.immutable_source_cells(b_, positions);
+}
+
 }  // namespace basalt::models::qwen4exp::serve
