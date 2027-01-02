@@ -44,7 +44,12 @@ if [[ -n "${hits}" ]]; then
 fi
 
 # 4. CMake: shared libraries do not link a model library
-hits=$(grep -nE 'target_link_libraries\((core|engine|kernels|kernels_cpu|prefill|spec|model|platform|artifact)[[:space:]].*model_(qwen4exp|deepseek41)' CMakeLists.txt cmake/*.cmake || true)
+models=$(cd tools && python3 -c 'from check_model_layering import MODELS; print("|".join(MODELS))')
+if [[ -z "${models}" ]]; then
+  echo "model layering: could not read BASALT_BUILTIN_MODELS from cmake/models.cmake" >&2
+  exit 1
+fi
+hits=$(grep -nE "target_link_libraries\((core|engine|kernels|kernels_cpu|prefill|spec|model|platform|artifact)[[:space:]].*model_(${models})([_[:space:])]|$)" CMakeLists.txt cmake/*.cmake || true)
 if [[ -n "${hits}" ]]; then
   echo "model layering: a shared library links a model library:" >&2
   echo "${hits}" >&2
@@ -52,7 +57,7 @@ if [[ -n "${hits}" ]]; then
 fi
 
 # 5. a model's host code lives in its own namespace
-hits=$(grep -rnE 'namespace basalt::program' --include='*.[ch]pp' src/models/qwen4exp include/basalt/models/qwen4exp \
+hits=$(grep -rnE 'namespace basalt::program' --include='*.[ch]pp' src/models include/basalt/models \
          | grep -v 'shared_names.hpp' || true)
 if [[ -n "${hits}" ]]; then
   echo "model layering: a model's code opens a shared namespace:" >&2
