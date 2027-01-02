@@ -83,6 +83,7 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
   partial sums in fp32. A window layer sums in fp32 throughout. The chunk does not run the head.
 - **Embedding with host KV:** on one card, `--kv-resident host` also maps the token embedding into pinned RAM
   when the known pin budget covers both the global KV and the embedding, even if the embedding fits on the card.
+  If the driver refuses that mapping and the table fits on the card, it stays there.
   Look for `token_embd mapped` in the weights log.
 - **Chunk of a `--kv-resident auto` start:** the engine tries 4,096, 2,048 and 1,024 rows in order. It uses the
   largest chunk that leaves room for every global layer in VRAM. If all three would spill, it uses 4,096

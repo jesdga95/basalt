@@ -192,6 +192,7 @@ struct SingleCardPlacement {
     uint64_t reserve = 0;           ///< VRAM reserve + vision_room(...)
     uint64_t conv = 0;              ///< kSessionOwn + conv_bytes(...)
     bool map_embd_host = false;     ///< true when token_embd is placed in mapped pinned host RAM
+    bool embd_fits_card = false;    ///< a refused optional mapping can use the original device allocation
 
     /// Move only the table, charging its stored bytes to RAM and releasing its rounded device allocation.
     void try_map_embedding(const TensorRef& table, std::optional<uint64_t> host_pinnable);

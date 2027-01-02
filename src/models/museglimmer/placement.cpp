@@ -204,6 +204,7 @@ SingleCardPlacement decide_single_card_placement(const Pack& pack, uint64_t pack
     if (tight || (host_kv && vram_known && host_pinnable.has_value())) {
         const TensorRef* te = pack.find("token_embd.weight");
         if (te && te->type == (pack.mx8 ? kTypeMxfp8 : kTypeNvfp4Planes)) out.try_map_embedding(*te, host_pinnable);
+        out.embd_fits_card = out.map_embd_host && !tight;
     }
     return out;
 }
@@ -282,7 +283,7 @@ SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::Lo
         conv_b,
         free_vram,
         vram_known,
-        embd_pinnable, kv_host_vmm);
+        embd_pinnable, kv_host_vmm && !req.kv_host_vmm_auto);
 }
 
 static uint64_t auto_attach_margin(int slots) { return slots > 1 ? kAutoUncounted : 0; }

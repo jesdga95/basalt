@@ -426,7 +426,15 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const auto load_vocab = [&](const std::string& name, core::LoadPlan& dst, int index, Mat& m, bool host) {
         return pack_.mx8 ? mx8_mat(name, Vr, E, dst, index, m, err, host) : mat(name, Vr, E, dst, index, m, err, host);
     };
-    const auto load_embd = [&] { return load_vocab("token_embd", reads, file, embd_, placement.map_embd_host); };
+    const auto load_embd = [&] {
+        if (load_vocab("token_embd", reads, file, embd_, placement.map_embd_host)) return true;
+        // A failed mapping queues no read. Once the table is queued, a scale failure must propagate.
+        if (!placement.embd_fits_card || embd_.w) return false;
+        (void) cudaGetLastError();
+        basalt::log::warn("basalt museglimmer", "%s; keeping token_embd on device", err.c_str());
+        err.clear();
+        return load_vocab("token_embd", reads, file, embd_, false);
+    };
     if (!defer_embd && !load_embd()) return fail(err);
     if (!load_vocab("output", head_reads, head_file, head_, false)) return fail(err);
     // [split] the final norm runs in the last layer's ffn_end: on that layer's card

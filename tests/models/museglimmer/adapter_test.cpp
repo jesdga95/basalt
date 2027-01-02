@@ -212,11 +212,12 @@ int main(int argc, char** argv) {
         const auto host_kv = [&](std::optional<uint64_t> pins) {
             return mg::decide_single_card_placement(p, all_weights, ws_bytes, res_bytes, conv_bytes, full_need, true, pins, true);
         };
-        check(host_kv(te_bytes).map_embd_host && !host_kv(te_bytes - 1).map_embd_host && !host_kv(std::nullopt).map_embd_host,
+        check(host_kv(te_bytes).map_embd_host && host_kv(te_bytes).embd_fits_card &&
+                  !host_kv(te_bytes - 1).map_embd_host && !host_kv(std::nullopt).map_embd_host,
               "host KV maps a fitting embedding only with enough known spare pins");
         const mg::SingleCardPlacement host_at_cutoff =
             mg::decide_single_card_placement(p, all_weights, ws_bytes, res_bytes, conv_bytes, tight_vram, true, te_bytes);
-        check(host_at_cutoff.map_embd_host && host_at_cutoff.host_embedding == te_bytes &&
+        check(host_at_cutoff.map_embd_host && !host_at_cutoff.embd_fits_card && host_at_cutoff.host_embedding == te_bytes &&
                   host_at_cutoff.gpu_weights == all_weights - embd_vram,
               "tight card at exact host-memory cutoff maps token_embd to host");
 
