@@ -156,6 +156,7 @@ uint64_t ExpertTier::max_home_place_cap(int layer) const {
 }
 
 int32_t ExpertTier::take_home_place(int layer, int incoming_e, uint64_t need_bytes) {
+    if (unique_leased(layer, incoming_e)) return -1;
     if (!tiered_ram(layer)) return take_place(layer, need_bytes);
     const auto cap_of = [&](int32_t p) { return place_cap(layer, p); };
     const auto take = [&](std::vector<int32_t>& places) -> int32_t {

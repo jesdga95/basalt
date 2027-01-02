@@ -95,7 +95,8 @@ private:
     bool unique_active_ = false;            ///< unique homes are active for this tier; an all-resident tier keeps its own off
     bool uses_unique_homes() const { return s_.unique_homes && unique_active_; }
     bool unique_leased(int layer, int e) const {
-        return !unique_leased_.empty() && unique_leased_[(size_t) layer * n_expert_ + e] != 0;
+        return layer >= 0 && layer < n_layers_ && e >= 0 && e < n_expert_ && !unique_leased_.empty() &&
+               unique_leased_[(size_t) layer * n_expert_ + (size_t) e] != 0;
     }
     struct UniqueLent {
         int layer = 0, expert = 0, slot = 0, place = 0;

@@ -37,6 +37,12 @@ const uint8_t* ExpertTier::slot_ptr(int32_t slot) const {
 }
 
 void ExpertTier::apply(const Pending& p) {
+    if (unique_leased(p.layer, p.expert) || (p.out >= 0 && unique_leased(p.layer, p.out))) {
+        basalt::log::error(s_.area.c_str(), "tier claim landed on a lent unique home (layer %d expert %d out %d)", p.layer,
+                          p.expert, p.out);
+        tier_failed_ = true;
+        return;
+    }
     const size_t in = (size_t) p.layer * n_expert_ + p.expert;
     res_[in] = p.slot;
     busy_[(size_t) p.slot] = 0;
@@ -50,6 +56,12 @@ void ExpertTier::apply(const Pending& p) {
 }
 
 void ExpertTier::apply(const PeerMove& m) {
+    if (unique_leased(m.layer, m.in) || (m.out >= 0 && unique_leased(m.layer, m.out))) {
+        basalt::log::error(s_.area.c_str(), "peer move touched a lent unique home (layer %d in %d out %d)", m.layer, m.in,
+                          m.out);
+        tier_failed_ = true;
+        return;
+    }
     const size_t base = (size_t) m.layer * n_expert_;
     core::PeerExperts* p = peers_[(size_t) m.card].get();   // m.slot is that card's local slot
     p->admit(m.layer, m.out, -1);

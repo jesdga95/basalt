@@ -358,6 +358,23 @@ bool ExpertTier::lend_ext(uint64_t base_need, int main_layers, uint64_t slot_byt
 bool ExpertTier::lend_unique(uint64_t miss) {
     if (tier_failed_ || unique_swap_ <= 0 || homes_.main <= 0 || homes_.file <= 0) return false;
     if (miss == 0) return true;
+    // Drain claims, peer moves and reads before touching slots: a lent home must not be the target of an in-flight
+    // move or a slot being written when it is copied out.
+    settle();
+    if (tier_failed_) return false;
+    if (!pending_.empty() || !peer_moves_.empty() || !queue_.empty()) {
+        basalt::log::error(s_.area.c_str(), "tier unique lend with expert moves still pending");
+        tier_failed_ = true;
+        return false;
+    }
+    for (const UniqueLent& u : unique_lent_) {
+        const size_t idx = (size_t) u.layer * n_expert_ + (size_t) u.expert;
+        if (ram_idx_[idx] != u.place || !unique_leased_[idx]) {
+            basalt::log::error(s_.area.c_str(), "tier unique lend invariant lost (layer %d expert %d)", u.layer, u.expert);
+            tier_failed_ = true;
+            return false;
+        }
+    }
     const int64_t seg = cache_.segment_bytes();
     if (seg <= 0 || phys_.empty()) return false;
     const int64_t mapped = cache_.mapped_bytes();
@@ -380,7 +397,7 @@ bool ExpertTier::lend_unique(uint64_t miss) {
             for (int64_t s = lo; s < lo + base_n(l); ++s) {
                 if ((int64_t) phys_[(size_t) s] < kept_slots) continue;
                 const int32_t e = owner_[(size_t) s];
-                if (e < 0) continue;
+                if (e < 0 || busy_[(size_t) s]) continue;
                 if (++moved[(size_t) l] > (int) unique_swap_places_[(size_t) l].size()) {
                     fits = false;
                     break;
@@ -394,18 +411,23 @@ bool ExpertTier::lend_unique(uint64_t miss) {
         if (keep_b > mapped) keep_b = mapped;
     }
     if (freed == 0 || kept_slots >= mapped_slots) return false;
+    const size_t old_n = unique_lent_.size();
     for (int l = 0; l < n_layers_; ++l) {
         const int64_t lo = base_lo_[(size_t) l];
         for (int64_t s = lo; s < lo + base_n(l); ++s) {
             if ((int64_t) phys_[(size_t) s] < kept_slots) continue;
             const int32_t e = owner_[(size_t) s];
-            if (e < 0) continue;
+            if (e < 0 || busy_[(size_t) s]) continue;
             const uint64_t bytes = blob_bytes_at(l, e);
             auto& swap = unique_swap_places_[(size_t) l];
             const size_t pick = core::policy::pick_tightest_place(swap, bytes, [&](int32_t p) { return place_cap(l, p); });
             if (pick >= swap.size()) {
-                std::string err;
-                (void) restore_unique_lent(err);
+                (void) cudaStreamSynchronize(copy_stream_);
+                while (unique_lent_.size() > old_n) {
+                    const UniqueLent u = unique_lent_.back();
+                    unique_lent_.pop_back();
+                    unique_swap_places_[(size_t) u.layer].push_back(u.place);
+                }
                 return false;
             }
             const int32_t place = swap[pick];
@@ -448,6 +470,25 @@ bool ExpertTier::lend_unique(uint64_t miss) {
 
 bool ExpertTier::restore_unique_lent(std::string& err) {
     if (unique_lent_.empty()) return true;
+    settle();
+    if (tier_failed_) {
+        err = s_.name + ": the VRAM expert tier could not be restored safely";
+        return false;
+    }
+    if (!pending_.empty() || !peer_moves_.empty() || !queue_.empty()) {
+        tier_failed_ = true;
+        err = s_.name + ": cannot restore unique homes while expert moves are pending";
+        return false;
+    }
+    for (const UniqueLent& u : unique_lent_) {
+        const size_t idx = (size_t) u.layer * n_expert_ + (size_t) u.expert;
+        if (ram_idx_[idx] != u.place || !unique_leased_[idx]) {
+            basalt::log::error(s_.area.c_str(), "tier unique restore invariant lost (layer %d expert %d)", u.layer, u.expert);
+            tier_failed_ = true;
+            err = s_.name + ": lent unique home state is inconsistent";
+            return false;
+        }
+    }
     if (cache_.mapped_bytes() < cache_.full_mapped_bytes()) {
         uint64_t free_b = 0, total_b = 0;
         std::string why;
