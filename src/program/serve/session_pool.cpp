@@ -430,9 +430,23 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
                                                 bool decode_window) {
     basalt::model::ModelSession& s = *sessions_[(size_t) b];
     bool failed = false;
+    // A pinned host allocation can compete with parked images even with only one slot.
+    // Try the cache once before asking other slots to release their backing.
+    bool tried_host = false;
+    const auto back = [&] {
+        auto result = s.kv_back(positions);
+        if (result.host_growth && !tried_host) {
+            tried_host = true;
+            // The cache floor can be higher than the model's RAM reserve. Let kv_back
+            // recheck its pinned-memory budget even if the cache still cannot admit an image.
+            (void) capture_admit_shedding(result.host_growth, untiered_park_floor());
+            return s.kv_back(positions);
+        }
+        return result;
+    };
     basalt::model::Result r;
     if (force_yield) {
-        r = s.kv_back(positions);
+        r = back();
         if (r.status != basalt::model::Status::Refused) return r;
         if (!r.host_pressure) {
             const double now = busy_now();
@@ -444,7 +458,7 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
                 if (pool_park(it.second, true, &beside_failed, b)) ++parked;
                 failed = beside_failed;
                 if (failed) return {basalt::model::Status::Error, kBesideFailed};
-                r = s.kv_back(positions);
+                r = back();
                 if (r.status != basalt::model::Status::Refused || r.host_pressure) {
                     if (r.host_pressure) break;
                     if (r.ok() && parked > 0) s.kv_room_take();
@@ -462,7 +476,7 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
                 conversations->drop_retained();
                 shed_park_pool();
                 release_park_heap();
-                r = s.kv_back(positions);
+                r = back();
                 if (r.status != basalt::model::Status::Refused) {
                     if (r.ok()) s.kv_room_take();
                     return r;
@@ -472,7 +486,7 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
     } else {
         const bool yielded = pool_yield(b, positions, solo, failed, prompt_tokens, decode_window);
         if (failed) return {basalt::model::Status::Error, kBesideFailed};
-        r = s.kv_back(positions);
+        r = back();
         if (r.ok() && yielded) s.kv_room_take();
         if (r.status != basalt::model::Status::Refused) return r;
         if (r.host_pressure && conversations &&
@@ -480,7 +494,7 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
             conversations->drop_retained();
             shed_park_pool();
             release_park_heap();
-            r = s.kv_back(positions);
+            r = back();
             if (r.status != basalt::model::Status::Refused) {
                 if (r.ok() && yielded) s.kv_room_take();
                 return r;
@@ -494,12 +508,12 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
         conversations->drop_retained();
         shed_park_pool();
         release_park_heap();
-        r = s.kv_back(positions);
+        r = back();
         return true;
     };
     if (retry_host_pressure() && r.status != basalt::model::Status::Refused) return r;
     if (pool_trim_partials(b)) {
-        r = s.kv_back(positions);
+        r = back();
         if (r.status == basalt::model::Status::Refused) retry_host_pressure();
         if (r.status != basalt::model::Status::Refused) {
             if (r.ok()) s.kv_room_take();
@@ -517,7 +531,7 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
         bool beside_failed = false;
         pool_park(idle.second, false, &beside_failed, b, r.host_pressure);
         if (beside_failed) return {basalt::model::Status::Error, kBesideFailed};
-        r = s.kv_back(positions);
+        r = back();
         if (r.status == basalt::model::Status::Refused) retry_host_pressure();
         if (r.status != basalt::model::Status::Refused) {
             if (r.ok()) s.kv_room_take();

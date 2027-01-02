@@ -38,6 +38,7 @@ struct Shared {
     bool copies = false;   // a slot's checkpoint can be copied to another slot
     bool stop_at_back = false;
     int host_pressure_at = 0;      // >0: kv_back call >= this returns Refused with host_pressure=true
+    int host_refusals = 0;         // refuse the first N calls with a known growth cost
     int host_pressure_parks = 0;   // >0: kv_back returns host_pressure until this many conversations left
     int state_saves = 0;           // running_state(save=true) calls (captures to RAM)
     std::string events;    // what happened to which slot, in order
@@ -55,6 +56,8 @@ struct FakeSession final : basalt::model::ModelSession {
         ++sh->kv_back_calls;
         sh->note("back", slot);
         if (sh->stop_at_back) return {basalt::model::Status::Error, "test seam: stop at the back"};
+        if (sh->kv_back_calls <= sh->host_refusals)
+            return {basalt::model::Status::Refused, "host RAM full", true, 4096};
         if (sh->parks < sh->host_pressure_parks)
             return {basalt::model::Status::Refused, "host RAM full", true};
         if (sh->host_pressure_at > 0 && sh->kv_back_calls >= sh->host_pressure_at)
@@ -436,6 +439,19 @@ void test_request_counts_only_cold_tokens_for_preemption() {
 }
 
 void test_host_pressure_frees_idle_and_skips_active_swap() {
+    // No idle slots. A successful host admission gets one retry, including on resume.
+    for (const bool force : {false, true}) {
+        Harness h(1);
+        h.rt->conversations.emplace(1 << 20, 1);
+        h.opts.conversation_cache_min_free_mib = 0;
+        h.sh->host_refusals = 1;
+        CHECK(h.rt->pool_back(0, 128, true, force).ok());
+        CHECK(h.sh->kv_back_calls == 2);
+        h.sh->kv_back_calls = 0;
+        h.sh->host_refusals = 3;
+        auto r = h.rt->pool_back(0, 128, true, force);
+        CHECK(r.status == basalt::model::Status::Refused && r.host_pressure && h.sh->kv_back_calls == 2);
+    }
     // Immediate host pressure on force_yield skips ripe RAM-yield and falls through to pool_park(yield=false).
     {
         Harness h(3);
