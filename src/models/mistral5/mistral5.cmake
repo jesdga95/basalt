@@ -18,7 +18,8 @@ add_library(model_mistral5 STATIC src/models/mistral5/adapter.cpp src/models/mis
   src/models/mistral5/experts.cpp src/models/mistral5/tp_experts.cpp src/models/mistral5/peer_direct.cpp src/models/mistral5/session.cpp src/models/mistral5/session_decode.cpp
   src/models/mistral5/session_tp2.cpp
   src/models/mistral5/session_tp2_settle.cpp src/models/mistral5/session_tp2_draft.cpp
-  src/models/mistral5/session_forward.cpp src/models/mistral5/session_mtp.cpp src/models/mistral5/session_batch.cpp src/models/mistral5/session_state.cpp
+  src/models/mistral5/session_forward.cpp src/models/mistral5/session_mtp.cpp src/models/mistral5/session_dflash.cpp
+  src/models/mistral5/session_batch.cpp src/models/mistral5/session_state.cpp
   src/models/mistral5/session_prompt.cpp src/models/mistral5/session_image_group.cpp src/models/mistral5/memory_plan.cpp
   src/models/mistral5/dflash.cpp src/models/mistral5/dflash_load.cpp
   src/models/mistral5/vision.cpp)
@@ -56,8 +57,13 @@ if(BUILD_TESTING)
   add_executable(mistral5_memory_plan_test tests/models/mistral5/memory_plan_test.cpp
     src/models/mistral5/memory_plan.cpp src/models/mistral5/places.cpp)
   target_include_directories(mistral5_memory_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+  target_compile_definitions(mistral5_memory_plan_test PRIVATE BASALT_TEST_TMPDIR="${CMAKE_CURRENT_BINARY_DIR}")
   target_link_libraries(mistral5_memory_plan_test PRIVATE model adapter_files)
   basalt_cpu_test(NAME mistral5_memory_plan_test COMMAND mistral5_memory_plan_test)
+  add_executable(mistral5_adapter_test tests/models/mistral5/adapter_test.cpp)   # the default --spec (CPU)
+  target_compile_definitions(mistral5_adapter_test PRIVATE BASALT_TEST_TMPDIR="${CMAKE_CURRENT_BINARY_DIR}")
+  target_link_libraries(mistral5_adapter_test PRIVATE model_mistral5)
+  basalt_cpu_test(NAME mistral5_adapter_test COMMAND mistral5_adapter_test)
   add_executable(mistral5_vision_test src/models/mistral5/vision_test.cpp)
   target_include_directories(mistral5_vision_test PRIVATE ${_gpu_include_directories})
   target_link_libraries(mistral5_vision_test PRIVATE model_mistral5)
@@ -132,6 +138,11 @@ if(BUILD_TESTING)
   add_executable(mistral5_draft_batch_collect_test src/models/mistral5/draft_batch_collect_test.cpp)
   target_include_directories(mistral5_draft_batch_collect_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   basalt_cpu_test(NAME mistral5_draft_batch_collect_test COMMAND mistral5_draft_batch_collect_test)
+  add_executable(mistral5_dflash_taps_test src/models/mistral5/dflash_taps_test.cpp)
+  target_include_directories(mistral5_dflash_taps_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(mistral5_dflash_taps_test PRIVATE warnings)
+  basalt_embed_manifest(mistral5_dflash_taps_test)
+  basalt_cpu_test(NAME mistral5_dflash_taps_test COMMAND mistral5_dflash_taps_test)
   add_executable(mistral5_dflash_test src/models/mistral5/dflash_test.cpp)   # the block drafter's runtime on made-up weights
   target_include_directories(mistral5_dflash_test PRIVATE ${_gpu_include_directories})
   target_link_libraries(mistral5_dflash_test PRIVATE model_mistral5 ${_gpu_runtime_target})

@@ -176,6 +176,7 @@ void Session::batch_take(const model::BatchView& v, int i) {
     if (i == 0) {   // the leader: the experts' copies behind the window, its choices to the host for the next one
         m_.experts()->issue_copies();
         m_.experts()->end_window(v.w.rows, v.stream);
+        m_.next_taps_window();
     }
     hist_.insert(hist_.end(), r.tokens, r.tokens + r.n_tokens);
     win_pos_ = r.pos;
@@ -183,6 +184,7 @@ void Session::batch_take(const model::BatchView& v, int i) {
     win_inplace_ = sg.rows == 1;
     win_conv_inplace_ = sg.rows == 1;
     win_row0_ = sg.row0;
+    win_taps_ = m_.taps_window();
     win_tok_.assign(r.tokens, r.tokens + r.n_tokens);
     const int h = v.head[i];
     head_rows_ = h;

@@ -13,6 +13,7 @@
 
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/window_gemm.hpp"
+#include "basalt/model/adapter.hpp"
 #include "basalt/spec/dflash2_block.hpp"
 #include "models/mistral5/pack.hpp"
 
@@ -45,6 +46,12 @@ struct DflashGeometry {
     /// One session's rings: fp16 keys and values of every layer.
     uint64_t ring_bytes() const { return (uint64_t) layers * 2 * ring_cells() * n_kv * hd * 2; }
 };
+
+/// The start runs the pack's block drafter: one card or beside a peer, drafting on. A tensor pair keeps the MTP block.
+inline bool dflash_runs(const model::LoadRequest& req, bool pack_has_drafter) {
+    return pack_has_drafter && req.spec >= 2 &&
+           (req.gpus.cards.size() <= 1 || req.gpus.mode == program::GpuMode::Peer);
+}
 
 /// A projection as the window gemm reads it: BF16 rows, Q8 planes or NVFP4 planes (`scale` its fp32 multiplier).
 struct DflashMat {

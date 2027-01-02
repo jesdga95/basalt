@@ -543,6 +543,7 @@ bool Session::init(std::string& err) {
         ds_.io_h = (int32_t*) h;
         ds_.lp_h = (float*) h + 64;
     }
+    if (m_.dflash() && !m_.dflash()->open(dflash_state_, err)) return false;
     draws_.init(g_.n_vocab, [this](size_t bytes) {
         bool k = true;
         return alloc(bytes, k);
@@ -570,6 +571,7 @@ bool Session::settle(int64_t pos, std::string& err) {
         batch_logits_ = nullptr;
         win_rows_ = 0;
         mtp_next_ = 0;
+        dflash_state_.reset(0);
         cudaMemsetAsync(gs_, 0, gs_floats_ * 4, stream_);
         cudaMemsetAsync(gconv_, 0, (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4, stream_);
         return true;
@@ -656,6 +658,11 @@ bool Session::settle(int64_t pos, std::string& err) {
                 drain.st = nullptr;
             }
             mtp_next_ = to;
+        }
+        Session* self = this;
+        if (!dflash_keep(&self, &n, 1, err)) {
+            stale_ = true;
+            return false;
         }
     } catch (const std::exception& e) {
         err = e.what();

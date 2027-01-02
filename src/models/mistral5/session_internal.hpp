@@ -21,6 +21,7 @@ struct HostKvCopyTestAccess;
 struct SaveReusingCellsTestAccess;
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/adapter/apply.hpp"
+#include "models/mistral5/dflash_taps.hpp"
 #include "models/mistral5/draft_batch_collect.hpp"
 #include "models/mistral5/model.hpp"
 #include "models/mistral5/places.hpp"
@@ -309,6 +310,9 @@ public:
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
     int batch_rows() const override { return m_.batch_rows(); }
 
+    // session_dflash.cpp: the kept rows' taps, before another window writes over them
+    model::Result decode_kept(model::ModelSession* const* sessions, const int* kept, int n) override;
+
     // session_mtp.cpp
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override;
@@ -457,6 +461,24 @@ private:
     model::Result draft_ready(int64_t pos, int& n);
     void draft_rows(int rows, int n, int64_t keys);
 
+    // session_dflash.cpp: the block drafter, in the MTP block's place
+    /// The rows of a body call it taps: rows [row0, row0 + rows) to `to` on (null: none).
+    struct Taps {
+        uint16_t* to = nullptr;
+        int row0 = 0, rows = 0;
+    };
+    /// The rows' normed read `x` before sublayer `layer` ([rows][E] FP32, or BF16 with `bf16`) into its slot of the taps,
+    /// when it has one.
+    void tap(const Taps& t, int layer, const void* x, bool bf16 = false);
+    /// The first kept[i] rows of each session's last window into its rings. The windows share the taps: a session whose rows
+    /// another window's have replaced is passed over (its context starts over at its next draft), as is one already kept.
+    bool dflash_keep(Session* const* ss, const int* kept, int count, std::string& err);
+    /// The checks before a block of `n` drafts at `pos` (the state settled to pos): the drafts it can make (0: none).
+    model::Result dflash_ready(int64_t pos, int& n);
+    model::Result dflash_begin(int32_t anchor, int64_t pos, int n);
+    model::Result dflash_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n, int count);
+    model::Result dflash_end(int32_t* ids, float* conf, int max_n, int& n);
+
     // session_tp2.cpp: --gpu-mode tensor; the second card's own buffers, streams and state (the first card's are the
     // session's own members)
     struct TpRank1 {
@@ -594,9 +616,13 @@ private:
     bool win_inplace_ = false;   // the window's one row updated the kept states in place: settle has nothing to copy
     bool win_conv_inplace_ = false;   // a batch window's one row also advanced the convolution histories: settle has nothing to commit
     int win_row0_ = 0;                       // its first row in the window it shared with other sessions
+    uint64_t win_taps_ = 0;                  // its count among the windows that wrote the block drafter's taps
+    uint64_t kept_taps_ = 0;                 // the last of them whose rows went into the rings
     std::vector<int32_t> win_tok_;           // its tokens
     int64_t mtp_next_ = 0;                   // the MTP caches hold earlier positions, h_last_ holds this row
     Drafts ds_;
+    DflashState dflash_state_;               // the block drafter's rings and what they hold
+    Taps taps_;                              // the rows it taps of the prompt chunk in hand
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;
     cudaEvent_t stage_ev_[kStage] = {};
     uint64_t stage_n_ = 0;

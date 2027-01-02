@@ -75,6 +75,12 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
         if (grouped) return text_stream(s) ? text->tokens : nullptr;
         return tokens ? tokens + (size_t) s * R : nullptr;
     };
+    // The block drafter's context of the pass: its last rows, tapped chunk by chunk.
+    Dflash* const df = grouped ? nullptr : m_.dflash();
+    const auto taps_of = [&](int s) {
+        const TapSpan t = tap_span(s * R, n_of(s), rows, df ? df->prompt_rows() : 0);
+        return Taps{t.rows ? df->prompt_taps() + (size_t) t.to * df->tap_ld() : nullptr, t.row0, t.rows};
+    };
     try {
         for (int s = 0; s < S; ++s) {
             prompt_->use(s);
@@ -109,6 +115,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
         if (!grouped) prompt_->set_kv_pass(pos0 + rows);
         if (S == 1) {
             prompt_->set_kv_chunk(pos0 + rows);
+            taps_ = taps_of(0);
             body(w, rows, 0, keys_of(pos0 + rows - 1), false, -1, 0, pos0 + rows, progress);
         }
         bool stopped = false;
@@ -129,6 +136,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                 prompt_->hold(s + 1 < S);
                 if (grouped) prompt_->set_kv_pass(at(s) + n_of(s));
                 prompt_->set_kv_chunk(at(s) + n_of(s));
+                taps_ = taps_of(s);
                 body(w, n_of(s), 0, keys_of(at(s) + n_of(s) - 1), false, bi, 0, at(s) + n_of(s));
             }
         }
@@ -146,6 +154,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             if (S > 1) {
                 const StreamRead read{m_.readout(), m_.output_norm(), w.hn, nullptr};
                 stream_step(w.streams, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &read, 1, g_.rms_eps, n, E, stream_);
+                tap(taps_of(s), (int) g_.pattern.size(), w.hn);
             }
             if (!m_.mtp()) continue;
             std::vector<int32_t> next((size_t) n);
@@ -157,6 +166,10 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             if (n > 1 && !mtp_history(w, p0, n - 1, next.data() + 1, w.hn, err)) return false;
             cudaMemcpyAsync(h_last_, w.hn + (size_t) (n - 1) * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
             mtp_next_ = p0 + n - 1;
+        }
+        if (df) {
+            const int kept = std::min(rows, df->prompt_rows());
+            if (!df->commit(dflash_state_, df->prompt_taps(), kept, pos0 + rows - kept, stream_, err)) return false;
         }
         prompt_->use(0);
     } catch (const std::exception& e) {
@@ -317,6 +330,10 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         }
     }
     head_rows_ = 0;
+    if (win_rows_ > 0) {   // the last window's rows are all kept: into the drafter's rings before another slot's window
+        Session* self = this;
+        if (!dflash_keep(&self, &win_rows_, 1, err)) return {model::Status::Error, "mistral5: " + err};
+    }
     if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess)
         return {model::Status::Error, "mistral5: the prompt failed at the final sync: " + core::cuda_error_text(e)};
     if (m_.experts()->failed(err)) return {model::Status::Error, err};
