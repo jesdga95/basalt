@@ -626,8 +626,8 @@ class Vision:
             finally:
                 _unlink_quietly(vid)
                 _unlink_quietly(part)                                  # a failed resume may have written earlier groups
-            self.videos[key] = rows
             blob, _ = self._remember(key, out, rows.groups * rows.rows)
+            self.videos[key] = rows
             _note_stats(stats, False)
             return self._carried(key, blob)
 
@@ -715,17 +715,17 @@ class Vision:
             tag = uuid.uuid4().hex[:8]
             directory = self._ensure_workdir()
             img, part, out = directory / f"{key}-{tag}.img", directory / f"{key}-{tag}.part", directory / f"{key}.sve"
-            img.write_bytes(data)
             try:
+                img.write_bytes(data)
                 line = self._enc(img, part)
-            finally:                                                   # also when the pipe is gone
+                if not line.startswith("OK"):
+                    reason = line[4:] if line.startswith("ERR") else "the vision encoder stopped"
+                    raise ValueError("the image could not be read: " + reason)
+                info = debug.encoded(line)
+                os.replace(part, out)
+            finally:
                 _unlink_quietly(img)
-            if not line.startswith("OK"):
                 _unlink_quietly(part)
-                raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
-                                                                     "the vision encoder stopped"))
-            os.replace(part, out)                                      # published whole: a reader never sees half of it
-            info = debug.encoded(line)
             blob, _ = self._remember(key, out, info.tokens, info.fit)
             debug.note(info)
             _note_stats(stats, False)
@@ -757,8 +757,12 @@ class Vision:
     def _remember(self, key: str, out: Path, n: int, fit: tuple[int, int] | None = None) -> tuple[bytes, int]:
         """Publish an encoder's answer: read and digest its bytes ONCE, and hand them back, so the request that
         published them sends the very bytes it verified rather than trusting a later read of a Low-writable file."""
-        blob = out.read_bytes()
-        self.cache[key] = (out, n, len(blob), hashlib.sha256(blob).hexdigest())
+        try:
+            blob = out.read_bytes()
+            self.cache[key] = (out, n, len(blob), hashlib.sha256(blob).hexdigest())
+        except BaseException:
+            _unlink_quietly(out)   # no cache entry owns the renamed file yet
+            raise
         if fit is not None:
             self.__dict__.setdefault("_fits", {})[key] = fit
         self.cache_bytes += len(blob)

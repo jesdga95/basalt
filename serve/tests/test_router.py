@@ -339,6 +339,15 @@ class Swap(Base):
         self.assertEqual(self.chat("B")[0], 200)
         self.assertFalse(side.up)
 
+    def test_failed_start_releases_vision_before_next_model(self):
+        side = self.svcs["A"].vision = mock.Mock()
+        side.alive.return_value = False
+        self.engines["A"].fail = "not enough device memory"
+        self.assertEqual(self.chat("A")[0], 503)
+        side.restart.assert_called_once_with()
+        side.unload.assert_called_once_with()
+        self.assertEqual(self.chat("B")[0], 200)
+
     def test_a_sleeping_engine_is_ended_without_a_wake(self):
         self.assertEqual(self.chat("A")[0], 200)
         a = self.engines["A"]

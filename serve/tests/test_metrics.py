@@ -485,6 +485,65 @@ class SamplerLifetime(unittest.TestCase):
         httpd.shutdown()
         httpd.server_close()
         self.assertTrue(sampler.stopped())
+        self.assertFalse(sampler._thread.is_alive())
+
+    def test_router_waits_for_nvml_read_and_shutdown(self):
+        import runpy
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from serve.router import Router
+
+        entered, release, closed = threading.Event(), threading.Event(), threading.Event()
+        calls = []
+
+        class FakeLib:
+            def nvmlInit_v2(self):
+                return 0
+
+            def nvmlDeviceGetHandleByIndex_v2(self, idx, ref):
+                ref._obj.value = 1
+                return 0
+
+            def nvmlDeviceGetEnforcedPowerLimit(self, dev, ref):
+                entered.set()
+                release.wait(5)
+                calls.append("read")
+                return 1
+
+            def nvmlShutdown(self):
+                calls.append("shutdown")
+                return 0
+
+        # A separate module owns the fake driver's reader count.
+        reader = runpy.run_path(telemetry.__file__)["_Nvml"]
+        with mock.patch.object(ctypes, "CDLL", return_value=FakeLib()):
+            tel = Telemetry(active_cards=lambda: [0], gpu_factory=reader)
+            router = SimpleNamespace(shared=SimpleNamespace(telemetry=tel))
+
+            def close():
+                Router.stop_telemetry(router)
+                closed.set()
+
+            closer = threading.Thread(target=close)
+            try:
+                self.assertTrue(entered.wait(3))
+                # A stuck driver cannot hold shutdown forever. A timeout never frees its live reader.
+                with mock.patch.object(telemetry, "_STOP_WAIT_S", 0.01):
+                    tel.stop(wait=True)
+                self.assertTrue(tel._thread.is_alive())
+                self.assertEqual(calls, [])
+                closer.start()
+                self.assertTrue(tel._stopped.wait(3))
+                self.assertFalse(closed.wait(0.05))
+            finally:
+                release.set()
+                if closer.ident is not None:
+                    closer.join(3)
+                tel.stop(wait=True)
+            self.assertTrue(closed.is_set())
+            self.assertFalse(tel._thread.is_alive())
+            self.assertEqual(calls, ["read", "shutdown"])
 
 
 class PerGpu(unittest.TestCase):
