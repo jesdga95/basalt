@@ -179,6 +179,15 @@ modes it runs.
   configurations, packs containing any STQ/EXL3 layer, single-worker pools and `--reproducible` keep the fixed
   small-row rule. Outside `--reproducible`, that rule skips experts already being copied to the card. Read-ahead and
   decode use their own schedules.
+- On one card with an all-STQ pack whose off-card experts are all in RAM, a prompt chunk of at least 1,536 tokens copies experts
+  of the next layer to the card while that layer's attention runs: the ones the last chunk routed most rows to, then the
+  expert profile's order (expert number order without a profile). As many as the link brings in 0.8 of the time it had before the
+  last layers read theirs, both measured as the read goes (`prefillp::stq_ahead_fit`; one for every 256 tokens before anything
+  is measured); at most 64 where the layer has no last chunk to go by, 128 where it has, and one for every 32 tokens of the
+  chunk (`prefillp::stq_ahead_count`). The last chunk counts while the prompt's workspace stays open: a read that gives way to
+  other slots' windows between chunks, or continues after a picture, is back at the limit of 64. The count follows the
+  machine's times, the output does not depend on it. The buffer (128 expert blobs) is taken last, only when it fits beside the margin a prompt leaves free:
+  then the log says `copies ahead`, and `no copies ahead` when it did not fit. Not with a peer card, and not while the pack's experts are read from the file.
 - Short prompts and chunk tails under 48 tokens run through batched decode windows beside the hot VRAM expert tier without
   lending it (`lends=0`), avoiding tier eviction and refill overhead on short multi-turn or agentic follow-ups.
 - The engine reads experts that neither a card nor the RAM tier holds from the pack file. On Linux it bypasses the OS
