@@ -2,8 +2,8 @@
 parts become the text and image items every API's content is made of. A PDF gives its text layer page by page; a page
 with little or no text gives its main embedded image (a scan, a slide's picture) to the vision encoder too, what a form's
 fields are filled in with follows their page, and text typed onto a page is in its text. Plain-text documents give their
-text, and so do Anthropic `search_result` blocks. Reading the same bytes again is a cache hit, so a document resent on
-every turn of a conversation renders the same prompt and costs no second parse."""
+text, and so do Anthropic `search_result` blocks. The cache keeps PDF pages and short Office text across turns. Each request
+supplies its own document name and context."""
 from __future__ import annotations
 
 import base64
@@ -24,6 +24,7 @@ from xml.etree import ElementTree
 from serve.api._office_sheets import _numbers, _sheet
 from serve.api.pdf_fonts import add_character_maps
 from serve.api.pdf_png import stored_png
+from serve.api.symbol_fonts import named, signs, used, word_fonts
 from serve.api.word_numbers import write_numbers
 from serve.engine.image_source import _WS, IMAGE_MAX_BYTES, ImageRefused, ImageSources, load_image
 from serve.engine.vision import IMAGE_MAX_PIXELS
@@ -35,6 +36,7 @@ MIN_SCAN_PIXELS = 64 * 64           # a smaller image on a page without text is 
 SPARSE_TEXT = 200                   # a page with less text is read with its main image too (a stamped scan, a slide)
 MIN_PICTURE_PIXELS = 512 * 512      # the main image of a page that has some text must be this large
 _CACHE_ENTRIES = 32
+_OFFICE_CACHE_CHARS = 256 << 10     # at most 1 MiB of character data per entry, even with four-byte characters
 
 _cache: OrderedDict[str, tuple] = OrderedDict()
 _cache_lock = threading.Lock()
@@ -230,6 +232,22 @@ def _b64(value, what: str) -> bytes:
 
 
 # ------------------------------------------------------------------------------------------------ reading
+def _cache_get(key: str) -> tuple | None:
+    with _cache_lock:
+        hit = _cache.get(key)
+        if hit is not None:
+            _cache.move_to_end(key)
+        return hit
+
+
+def _cache_put(key: str, value: tuple) -> None:
+    with _cache_lock:
+        _cache[key] = value
+        _cache.move_to_end(key)
+        while len(_cache) > _CACHE_ENTRIES:
+            _cache.popitem(last=False)
+
+
 def _read(data: bytes, media: str, name: str, context: str | None, want=None) -> tuple:
     """A document's items; `want` (a Basalt extension: "1-5,8") names the PDF pages to read, None all of them."""
     if not isinstance(media, str):
@@ -240,25 +258,26 @@ def _read(data: bytes, media: str, name: str, context: str | None, want=None) ->
         if not pdf:
             raise ValueError(f"document {name!r} is not a PDF (it does not start with %PDF-)")
         key = f"pdf:{hashlib.sha256(data).hexdigest()}:{want!r}"
-        with _cache_lock:
-            hit = _cache.get(key)
-            if hit is not None:
-                _cache.move_to_end(key)
+        hit = _cache_get(key)
         if hit is None:
             with _parses:
                 hit = _read_pdf(data, name, want)
-            with _cache_lock:
-                _cache[key] = hit
-                while len(_cache) > _CACHE_ENTRIES:
-                    _cache.popitem(last=False)
+            _cache_put(key, hit)
         pages, read, items = hit
         return _framed(name, pages, read, context, items)
     if want is not None:
         raise ValueError(f"document {name!r}: pages are named in PDF documents only")
-    office = _office_kind(data) if media in _OFFICE_TYPES or media in ("", "application/octet-stream") else None
-    if office:
-        body, count = _read_office(data, name, *office)
-        return (_text_item(_wrap(name, None, context, body, count)),)
+    if (media in _OFFICE_TYPES or media in ("", "application/octet-stream")) and data.startswith(b"PK\x03\x04"):
+        key = (f"office:{hashlib.sha256(data).hexdigest()}:"
+               f"{MAX_PART_BYTES}:{MAX_OFFICE_BYTES}:{MAX_OFFICE_ENTRIES}:{MAX_OFFICE_PARTS}")
+        hit = _cache_get(key)
+        if hit is None and (office := _office_kind(data)):
+            hit = _read_office(data, name, *office)
+            if len(hit[0]) <= _OFFICE_CACHE_CHARS:
+                _cache_put(key, hit)
+        if hit is not None:
+            body, count = hit
+            return (_text_item(_wrap(name, None, context, body, count)),)
     if media in _OFFICE_TYPES:
         raise ValueError(f"document {name!r} is not a {_OFFICE_TYPES[media]} file")
     if media.startswith("text/") or media in _TEXT_TYPES or (media in ("", "application/octet-stream") and not pdf):
@@ -443,12 +462,18 @@ def _scan_of(page, min_pixels: int) -> str | None:
         return None
     best, size, over = _largest(page, images)
     if over and size < MIN_PICTURE_PIXELS:
-        with contextlib.suppress(ImportError):         # the pypdf of an externally managed Python may lack the setting
-            from pypdf import apply_configuration
+        apply_configuration = None
+        if any(not isinstance(v, bytes) for v in over.values()):
+            with contextlib.suppress(ImportError):     # the pypdf of an externally managed Python may lack the setting
+                from pypdf import apply_configuration
+        if apply_configuration is not None:
             with apply_configuration(image_maximum_buffer_size=4 * IMAGE_MAX_PIXELS):    # 4 bytes for a colour pixel
                 large, pixels, _ = _largest(page, over, IMAGE_MAX_PIXELS)
-            if pixels > size:
-                best, size = large, pixels
+        else:
+            pngs = {k: v for k, v in over.items() if isinstance(v, bytes)}
+            large, pixels, _ = _largest(page, pngs, IMAGE_MAX_PIXELS) if pngs else (None, 0, {})
+        if pixels > size:
+            best, size = large, pixels
     if best is None or size < min_pixels:
         return None
     data, pil = best
@@ -498,8 +523,6 @@ def _names(z: zipfile.ZipFile) -> dict[str, str]:
 def _office_kind(data: bytes) -> tuple[str, str] | None:
     """An Office file's kind and its main part: the one its list of parts names, word/document2.xml in some files of Word for the web,
     or else the one with the usual name."""
-    if not data.startswith(b"PK\x03\x04"):
-        return None
     try:
         with _archive(data) as z:
             names, main = _names(z), ["word/document.xml", "ppt/presentation.xml", "xl/workbook.xml"]
@@ -611,8 +634,11 @@ def _xlsx_text(text: str) -> str:
 
 def _text_of_node(node, tag: str) -> str:
     """The text below `node`, without the phonetic readings Excel keeps beside words, such as the kana of a Japanese name."""
+    if len(node) == 1 and node[0].tag == tag:                          # most strings
+        return _xlsx_text(node[0].text or "")
     readings = {t for reading in node.iter(f"{_S}rPh") for t in reading.iter(tag)}
-    return "".join([_xlsx_text(t.text or "") for t in node.iter(tag) if t not in readings])
+    fonts = {t: font.get("val") for run in node.iter(f"{_S}r") if (font := run.find(f"{_S}rPr/{_S}rFont")) is not None for t in run.findall(tag)}
+    return "".join([signs(_xlsx_text(t.text or ""), *[fonts.get(t)] * 3) for t in node.iter(tag) if t not in readings])
 
 
 def _pptx(root) -> str:
@@ -637,8 +663,21 @@ def _pptx(root) -> str:
             if not within(copy, first):
                 forms[:] = [copy] if within(first, copy) else [first, copy]
 
+    symbols = used(font.get("typeface") for kind in ("latin", "sym") for font in root.iter(f"{_A}{kind}"))
+
     def words(p) -> str:
-        return "".join("\n" if n.tag == f"{_A}br" else n.text or "" for n in p.iter() if n.tag in (f"{_A}t", f"{_A}br"))
+        if not symbols:
+            return "".join("\n" if n.tag == f"{_A}br" else n.text or "" for n in p.iter() if n.tag in (f"{_A}t", f"{_A}br"))
+        out, fonts = [], (None, None, None)
+        for n in p.iter():
+            if n.tag in (f"{_A}r", f"{_A}fld"):
+                latin, sym = (font.get("typeface") if (font := n.find(f"{_A}rPr/{_A}{kind}")) is not None else None for kind in ("latin", "sym"))
+                fonts = latin, latin, sym or latin              # PowerPoint takes only the private characters from `sym`
+            elif n.tag == f"{_A}t":
+                out.append(signs(n.text or "", *fonts))
+            elif n.tag == f"{_A}br":
+                out.append("\n")
+        return "".join(out)
 
     def cell(tc) -> str:
         return " ".join(" ".join(map(words, tc.iter(f"{_A}p"))).split())
@@ -728,10 +767,13 @@ def _docx(root, notes: dict, counted: bool = True) -> str:
         number = f" {marks[mark.tag]}" if counted and not typed and kind != "comment" else ""
         return f" [{kind}{f' by {author}' if author else number}: {text}]" if text else ""
 
+    symbols = root is not None and used(name for font in root.iter(f"{_W}rFonts") for name in font.attrib.values())
+
     def words(node, out: list[str]) -> None:
+        low, high = word_fonts(node) if symbols and node.tag == f"{_W}r" else (None, None)
         for child in node:
             if child.tag == f"{_W}t":
-                out.append(child.text or "")
+                out.append(signs(child.text or "", low, high, high) if low or high else child.text or "")
             elif child.tag in (f"{_W}tab", f"{_W}ptab"):
                 out.append("\t")
             elif child.tag == f"{_W}noBreakHyphen":
@@ -740,6 +782,8 @@ def _docx(root, notes: dict, counted: bool = True) -> str:
                 out.append("\n")
             elif child.tag in marks:
                 out.append(note(child))
+            elif child.tag == f"{_W}sym":
+                out.append(named(child.get(f"{_W}char"), child.get(f"{_W}font")))
             elif child.tag == f"{_W}p":              # a text box's, anchored in the paragraph: lines of their own
                 if out and not out[-1].endswith("\n"):
                     out.append("\n")

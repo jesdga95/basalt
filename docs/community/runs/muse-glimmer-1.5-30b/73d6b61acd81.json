@@ -1,0 +1,47 @@
+{
+  "submitter": "parano666",
+  "date": "2026-12-27",
+  "commit": "14a54d7236",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Muse-Glimmer-1.5-30B",
+  "gpus": [
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 300,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 28.1,
+      "sm_mhz": 2955,
+      "mem_mhz": 14001
+    },
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 300,
+      "pcie": "3.0 x4",
+      "h2d_gbps": 3.3,
+      "sm_mhz": 2872,
+      "mem_mhz": 14001
+    }
+  ],
+  "ram_gib": 128,
+  "cpu": "AMD Ryzen 7 5800X, 8 cores",
+  "ram_gbps": 31.1,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 5366.9,
+  "prefill_64k_tps": 4083.2,
+  "decode_tps": 258.4,
+  "decode_conv_tps": 125.0,
+  "decode_struct_tps": 525.2,
+  "decode_prose_tps": 94.9,
+  "accept_conv_pct": 36.3,
+  "accept_struct_pct": 97.6,
+  "accept_prose_pct": 29.0,
+  "draft_len_conv": 6.0,
+  "draft_len_struct": 14.7,
+  "draft_len_prose": 4.7,
+  "engine_args": "--gpu 0,1 --gpu-mode split --max-context 65742 --kv int8"
+}

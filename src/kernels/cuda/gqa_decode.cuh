@@ -56,6 +56,7 @@ struct DecSegs {
     KvInt8 q8[kMaxSegs] = {};
     KvFar far_kv[kMaxSegs] = {};
     Range r[kMaxSegs];
+    const KvRingPtrs* kv_dev = nullptr;
 };
 static_assert(sizeof(DecSegs) <= 32764, "the segments fit a launch's parameters");
 struct DevDecSegs {
@@ -83,9 +84,9 @@ __device__ __forceinline__ Range seg_range(const DevDecSegs& s, int k) {
     r.tree_mask = s.meta->tree_mask[k];
     return r;
 }
-__device__ __forceinline__ const __half* seg_kc(const DecSegs& s, int k) { return s.kc[k]; }
+__device__ __forceinline__ const __half* seg_kc(const DecSegs& s, int k) { return s.kv_dev ? (const __half*) s.kv_dev[k].k : s.kc[k]; }
 __device__ __forceinline__ const __half* seg_kc(const DevDecSegs& s, int k) { return (const __half*) s.kv[(size_t) k * (size_t) s.kv_stride].kc; }
-__device__ __forceinline__ const __half* seg_vc(const DecSegs& s, int k) { return s.vc[k]; }
+__device__ __forceinline__ const __half* seg_vc(const DecSegs& s, int k) { return s.kv_dev ? (const __half*) s.kv_dev[k].v : s.vc[k]; }
 __device__ __forceinline__ const __half* seg_vc(const DevDecSegs& s, int k) { return (const __half*) s.kv[(size_t) k * (size_t) s.kv_stride].vc; }
 __device__ __forceinline__ KvInt8 seg_q8(const DecSegs& s, int k) { return s.q8[k]; }
 __device__ __forceinline__ KvInt8 seg_q8(const DevDecSegs& s, int k) { return s.kv[(size_t) k * (size_t) s.kv_stride].q8; }

@@ -308,6 +308,51 @@ class Replies(Base):
         warning.assert_called_once()
         self.assertIn("stream_tool_args must be a boolean", warning.call_args.args[0])
 
+    def test_stream_tool_args_stays_buffered_on_non_streaming_responses(self):
+        rtools = [{"type": "function", **t["function"]} for t in TOOLS]
+        malformed = '[TOOL_CALLS]get_weather[ARGS]{"city":"Paris}'
+        embedded = '[TOOL_CALLS]get_weather[ARGS]{"wait":"300}[TOOL_CALLS]get_weather[ARGS]{"}'
+        long_call = '[TOOL_CALLS]get_weather[ARGS]{"city": "Paris, the capital of France"}'
+        for stream_kw in ({}, {"stream": False}):
+            base_body = {"input": "weather?", "tools": rtools, "stream_tool_args": True, **stream_kw}
+            with self.subTest(case="valid", stream_kw=stream_kw):
+                self.serve(ONE)
+                reply = self.post(base_body, path="/v1/responses")
+                self.assertEqual(reply["status"], "completed")
+                calls = [item for item in reply["output"] if item["type"] == "function_call"]
+                self.assertEqual([(c["status"], c["name"], c["arguments"]) for c in calls],
+                                 [("completed", "get_weather", '{"city": "Paris"}')])
+            with self.subTest(case="malformed", stream_kw=stream_kw):
+                self.serve(malformed)
+                reply = self.post(base_body, path="/v1/responses")
+                self.assertEqual(reply["status"], "completed")
+                self.assertEqual([item["type"] for item in reply["output"]], ["message"])
+                self.assertEqual(reply["output"][0]["content"][0]["text"], malformed)
+            with self.subTest(case="embedded_retry", stream_kw=stream_kw):
+                self.serve(embedded, ONE)
+                reply = self.post({**base_body, "max_output_tokens": 1024, "reasoning_budget": -1},
+                                  path="/v1/responses")
+                self.assertEqual(self.engine.turns, 2)
+                self.assertEqual(reply["status"], "completed")
+                calls = [item for item in reply["output"] if item["type"] == "function_call"]
+                self.assertEqual([(c["status"], c["name"], c["arguments"]) for c in calls],
+                                 [("completed", "get_weather", '{"city": "Paris"}')])
+                self.assertFalse([item for item in reply["output"] if item["type"] == "message"])
+            with self.subTest(case="capped", stream_kw=stream_kw):
+                self.serve(long_call)
+                reply = self.post({**base_body, "max_output_tokens": 22}, path="/v1/responses")
+                self.assertEqual(reply["status"], "incomplete")
+                self.assertEqual(reply["output"], [])
+        # Streaming /v1/responses with stream_tool_args: true still streams argument deltas live.
+        self.serve(ONE)
+        raw = self.post({"input": "weather?", "tools": rtools, "stream_tool_args": True, "stream": True},
+                        stream=True, path="/v1/responses")
+        events = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")]
+        deltas = [e["delta"] for e in events if e.get("type") == "response.function_call_arguments.delta"]
+        self.assertGreater(len(deltas), 1)
+        self.assertEqual("".join(deltas), '{"city": "Paris"}')
+        self.assertEqual(events[-1]["type"], "response.completed")
+
     def test_several_calls_whole_and_streamed(self):
         self.serve(TWO)
         calls = self.post({"messages": self.MSG, "tools": TOOLS})["choices"][0]["message"]["tool_calls"]

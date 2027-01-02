@@ -143,26 +143,50 @@ __device__ __forceinline__ uint2 nvfp4_scales(const uint8_t* row) {
 __device__ __forceinline__ uint32_t nvfp4_sc2(uint2 s8, int i) {
     return (i < 2 ? s8.x : s8.y) >> (16 * (i & 1));
 }
-// Vectorized E2M1x8 -> fp16x8 decode with broadcast fp16x2 group scale (exact: every E2M1 * E4M3 product fits fp16).
+// Vectorized hardware E2M1x8 -> fp16x8 decode with broadcast fp16x2 group scale (exact: every E2M1 * E4M3 product fits fp16).
 __device__ __forceinline__ uint4 decode8_nvfp4_h2(uint32_t codes, unsigned sc_h2) {
-    const __half2 k16384 = __half2half2(__ushort_as_half(0x7400u));
-    const __half2 sc = *reinterpret_cast<const __half2*>(&sc_h2);
-    uint32_t r[4];
-#pragma unroll
-    for (int e = 0; e < 4; ++e) {
-        const uint32_t b = (codes >> (8 * e)) & 0xffu;
-        const uint32_t h14 = ((b & 0x08u) << 12) | ((b & 0x07u) << 9) |
-                             ((b & 0x80u) << 24) | ((b & 0x70u) << 21);
-        const __half2 v = __hmul2(__hmul2(*reinterpret_cast<const __half2*>(&h14), k16384), sc);
-        r[e] = *reinterpret_cast<const uint32_t*>(&v);
-    }
-    return make_uint4(r[0], r[1], r[2], r[3]);
+    uint4 out;
+    asm("{\n"
+        ".reg .b8 b0, b1, b2, b3;\n"
+        ".reg .b32 t0, t1, t2, t3;\n"
+        "mov.b32 {b0, b1, b2, b3}, %4;\n"
+        "cvt.rn.f16x2.e2m1x2 t0, b0;\n"
+        "cvt.rn.f16x2.e2m1x2 t1, b1;\n"
+        "cvt.rn.f16x2.e2m1x2 t2, b2;\n"
+        "cvt.rn.f16x2.e2m1x2 t3, b3;\n"
+        "mul.rn.f16x2 %0, t0, %5;\n"
+        "mul.rn.f16x2 %1, t1, %5;\n"
+        "mul.rn.f16x2 %2, t2, %5;\n"
+        "mul.rn.f16x2 %3, t3, %5;\n"
+        "}\n"
+        : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
+        : "r"(codes), "r"(sc_h2));
+    return out;
+}
+// Hardware E4M3x2 -> packed fp16x2 bits, and E2M1x4 (two code bytes) * broadcast fp16x2 scale -> two fp16x2 fragments.
+__device__ __forceinline__ unsigned nvfp4_e4m3x2_h2(uint32_t pair16) {
+    const __half2_raw sh = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(pair16 & 0xFFFFu), __NV_E4M3);
+    return static_cast<unsigned>(sh.x) | (static_cast<unsigned>(sh.y) << 16);
+}
+__device__ __forceinline__ void decode4_nvfp4_h2(uint32_t byte0, uint32_t byte1, unsigned sc0_h2, unsigned sc1_h2,
+                                                 unsigned& d0, unsigned& d1) {
+    asm("{\n"
+        ".reg .b8 a0, a1, a2, a3, c0, c1, c2, c3;\n"
+        ".reg .b32 t0, t1;\n"
+        "mov.b32 {a0, a1, a2, a3}, %2;\n"
+        "mov.b32 {c0, c1, c2, c3}, %3;\n"
+        "cvt.rn.f16x2.e2m1x2 t0, a0;\n"
+        "cvt.rn.f16x2.e2m1x2 t1, c0;\n"
+        "mul.rn.f16x2 %0, t0, %4;\n"
+        "mul.rn.f16x2 %1, t1, %5;\n"
+        "}\n"
+        : "=r"(d0), "=r"(d1) : "r"(byte0), "r"(byte1), "r"(sc0_h2), "r"(sc1_h2));
 }
 __device__ __forceinline__ void nvfp4_sc2_h2(uint32_t sc2, unsigned& s0_h2, unsigned& s1_h2) {
-    const __half2_raw sh = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (sc2 & 0xFFFFu), __NV_E4M3);
-    const unsigned sh_u = *reinterpret_cast<const unsigned*>(&sh);
-    s0_h2 = __byte_perm(sh_u, sh_u, 0x1010u);
-    s1_h2 = __byte_perm(sh_u, sh_u, 0x3232u);
+    const __half2_raw sh = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(sc2 & 0xFFFFu), __NV_E4M3);
+    const unsigned x = static_cast<unsigned>(sh.x), y = static_cast<unsigned>(sh.y);
+    s0_h2 = x | (x << 16);
+    s1_h2 = y | (y << 16);
 }
 // 32 NVFP4 codes (two 16-value groups, scale bytes in sc2 bits 0..7 and 8..15) as fp32.
 __device__ __forceinline__ void unpack32_nvfp4(const uint4 u, uint32_t sc2, float (&f)[32]) {
@@ -196,7 +220,7 @@ using attn_mma::ldsm_x4;
 using attn_mma::mma16816;
 __device__ __forceinline__ void ldsm_x2_t(unsigned& r0, unsigned& r1, const void* p) {
     const unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(p));
-    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1},[%2];" : "=r"(r0), "=r"(r1) : "r"(a));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1},[%2];" : "=r"(r0), "=r"(r1) : "r"(a) : "memory");
 }
 
 // Convert 8 E4M3 bytes (packed in uint2) to 8 fp16 values (uint4) via hardware cvt.rn.f16x2.e4m3x2.

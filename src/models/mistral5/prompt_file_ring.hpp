@@ -52,8 +52,9 @@ public:
     static int banks_in(uint64_t room, uint64_t largest);
 
     /// `path` is the pack, `fd` a descriptor of it, `end` where its experts end. `host` holds bytes(largest, banks) on a kAlign
-    /// boundary and stays the caller's: it may go once the ring is closed.
-    bool open(const std::string& path, int fd, uint64_t end, uint8_t* host, int banks, uint64_t largest, std::string& err);
+    /// boundary and stays the caller's: it may go once the ring is closed. `cache`: see core::FileReads::open.
+    bool open(const std::string& path, int fd, uint64_t end, uint8_t* host, int banks, uint64_t largest, std::string& err,
+              platform::FileCache cache = platform::FileCache::Bypass);
     bool is_open() const { return reads_ != nullptr; }
     /// Whether an open ring's reads go around the file cache.
     bool unbuffered() const { return reads_->unbuffered(); }

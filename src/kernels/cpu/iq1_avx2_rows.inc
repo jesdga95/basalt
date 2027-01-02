@@ -7,6 +7,10 @@
 namespace basalt::kernels::cpu {
 namespace {
 
+#ifndef BASALT_IQ1_VNNI_INT8
+#define BASALT_IQ1_VNNI_INT8 0
+#endif
+
 static_assert(QK_K == 256, "IQ1 kernels assume 256-value superblocks");
 constexpr int kIq1PrefetchAhead = 2048;
 
@@ -193,12 +197,23 @@ BASALT_NOINLINE void iq1s_rows_nt(const uint8_t* w, size_t row_bytes, int nb, in
                     const __m256i vls1 = iq1s_vls(ls_vec, ib + 1);
                     qs += 8;
                     const int q8_off = ib * 32;
+#if BASALT_IQ1_VNNI_INT8
+                    const __m256i w0 = _mm256_sign_epi8(vls0, q1b0);
+                    const __m256i w1 = _mm256_sign_epi8(vls1, q1b1);
+                    unroll_range<0, NT>([&]<int T>() {
+                        const __m256i q8b0 = _mm256_loadu_si256((const __m256i*) (y[T]->qs + q8_off));
+                        const __m256i q8b1 = _mm256_loadu_si256((const __m256i*) (y[T]->qs + q8_off + 32));
+                        sumi0[T] = _mm256_dpbssd_epi32(sumi0[T], w0, q8b0);
+                        sumi1[T] = _mm256_dpbssd_epi32(sumi1[T], w1, q8b1);
+                    });
+#else
                     unroll_range<0, NT>([&]<int T>() {
                         const __m256i q8b0 = _mm256_loadu_si256((const __m256i*) (y[T]->qs + q8_off));
                         const __m256i q8b1 = _mm256_loadu_si256((const __m256i*) (y[T]->qs + q8_off + 32));
                         sumi0[T] = iq1_sub_acc(sumi0[T], q8b0, q1b0, vls0);
                         sumi1[T] = iq1_sub_acc(sumi1[T], q8b1, q1b1, vls1);
                     });
+#endif
                 }
                 unroll_range<0, NT>([&]<int T>() { sumi[T] = iq1_acc_to_i32(iq1_acc_merge(sumi0[T], sumi1[T])); });
             } else
@@ -210,10 +225,18 @@ BASALT_NOINLINE void iq1s_rows_nt(const uint8_t* w, size_t row_bytes, int nb, in
                     const __m256i vls = iq1s_vls(ls_vec, ib);
                     qs += 4;
                     const int q8_off = ib * 32;
+#if BASALT_IQ1_VNNI_INT8
+                    const __m256i w_s8 = _mm256_sign_epi8(vls, q1b);
+                    unroll_range<0, NT>([&]<int T>() {
+                        const __m256i q8b = _mm256_loadu_si256((const __m256i*) (y[T]->qs + q8_off));
+                        sumi[T] = _mm256_dpbssd_epi32(sumi[T], w_s8, q8b);
+                    });
+#else
                     unroll_range<0, NT>([&]<int T>() {
                         const __m256i q8b = _mm256_loadu_si256((const __m256i*) (y[T]->qs + q8_off));
                         sumi[T] = iq1_sub_acc(sumi[T], q8b, q1b, vls);
                     });
+#endif
                 }
                 unroll_range<0, NT>([&]<int T>() { sumi[T] = iq1_acc_to_i32(sumi[T]); });
             }
@@ -359,10 +382,17 @@ BASALT_NOINLINE void iq1m_rows_nt(const uint8_t* w, size_t row_bytes, int nb, in
                     const int q8_off = ib * 32;
                     const __m256i q8a = _mm256_loadu_si256((const __m256i*) (q8 + q8_off));
                     const __m256i q8b = _mm256_loadu_si256((const __m256i*) (q8 + q8_off + 32));
+#if BASALT_IQ1_VNNI_INT8
+                    s1a = _mm256_dpbssd_epi32(s1a, _mm256_sign_epi8(vsc0, sub0.q1b), q8a);
+                    s2a = _mm256_dpbssd_epi32(s2a, _mm256_sign_epi8(vsc0, sub0.delta), q8a);
+                    s1b = _mm256_dpbssd_epi32(s1b, _mm256_sign_epi8(vsc1, sub1.q1b), q8b);
+                    s2b = _mm256_dpbssd_epi32(s2b, _mm256_sign_epi8(vsc1, sub1.delta), q8b);
+#else
                     s1a = iq1_sub_acc(s1a, q8a, sub0.q1b, vsc0);
                     s2a = iq1_sub_acc(s2a, q8a, sub0.delta, vsc0);
                     s1b = iq1_sub_acc(s1b, q8b, sub1.q1b, vsc1);
                     s2b = iq1_sub_acc(s2b, q8b, sub1.delta, vsc1);
+#endif
                 }
                 const __m256 d = _mm256_set1_ps(y[0]->d * xd);
                 accum1.template fmadd<0>(d, _mm256_cvtepi32_ps(iq1_acc_to_i32(iq1_acc_merge(s1a, s1b))));
@@ -383,11 +413,21 @@ BASALT_NOINLINE void iq1m_rows_nt(const uint8_t* w, size_t row_bytes, int nb, in
                     qs += 4;
                     qh += 2;
                     const int q8_off = ib * 32;
+#if BASALT_IQ1_VNNI_INT8
+                    const __m256i w_s8 = _mm256_sign_epi8(vsc8, q1b);
+                    const __m256i d_s8 = _mm256_sign_epi8(vsc8, delta);
+                    unroll_range<0, NT>([&]<int T>() {
+                        const __m256i q8b = _mm256_loadu_si256((const __m256i*) (y[T]->qs + q8_off));
+                        sumi1[T] = _mm256_dpbssd_epi32(sumi1[T], w_s8, q8b);
+                        sumi2[T] = _mm256_dpbssd_epi32(sumi2[T], d_s8, q8b);
+                    });
+#else
                     unroll_range<0, NT>([&]<int T>() {
                         const __m256i q8b = _mm256_loadu_si256((const __m256i*) (y[T]->qs + q8_off));
                         sumi1[T] = iq1_sub_acc(sumi1[T], q8b, q1b, vsc8);
                         sumi2[T] = iq1_sub_acc(sumi2[T], q8b, delta, vsc8);
                     });
+#endif
                 }
                 unroll_range<0, NT>([&]<int T>() {
                     const __m256 d = _mm256_set1_ps(y[T]->d * xd);
@@ -407,17 +447,29 @@ BASALT_NOINLINE void iq1m_rows_nt(const uint8_t* w, size_t row_bytes, int nb, in
                     for (int ib = 0; ib < nsub; ++ib) {
                         __m256i q1b, delta;
                         decode_iq1m_q1b_delta(qs, qh, mone8, q1b, delta);
-                        dec[ib].q1b = q1b;
-                        dec[ib].delta = delta;
                         const __m256i vsc8 = iq1m_vsc8(scv, ib);
                         qs += 4;
                         qh += 2;
                         const int q8_off = ib * 32;
+#if BASALT_IQ1_VNNI_INT8
+                        const __m256i w_s8 = _mm256_sign_epi8(vsc8, q1b);
+                        const __m256i d_s8 = _mm256_sign_epi8(vsc8, delta);
+                        dec[ib].q1b = w_s8;
+                        dec[ib].delta = d_s8;
+                        unroll_range<0, 4>([&]<int T>() {
+                            const __m256i q8b = _mm256_loadu_si256((const __m256i*) (y[T]->qs + q8_off));
+                            sumi1[T] = _mm256_dpbssd_epi32(sumi1[T], w_s8, q8b);
+                            sumi2[T] = _mm256_dpbssd_epi32(sumi2[T], d_s8, q8b);
+                        });
+#else
+                        dec[ib].q1b = q1b;
+                        dec[ib].delta = delta;
                         unroll_range<0, 4>([&]<int T>() {
                             const __m256i q8b = _mm256_loadu_si256((const __m256i*) (y[T]->qs + q8_off));
                             sumi1[T] = iq1_sub_acc(sumi1[T], q8b, q1b, vsc8);
                             sumi2[T] = iq1_sub_acc(sumi2[T], q8b, delta, vsc8);
                         });
+#endif
                     }
                     unroll_range<0, 4>([&]<int T>() {
                         const __m256 d = _mm256_set1_ps(y[T]->d * xd);
@@ -436,12 +488,19 @@ BASALT_NOINLINE void iq1m_rows_nt(const uint8_t* w, size_t row_bytes, int nb, in
                     for (int ib = 0; ib < nsub; ib += 2) {
                         const __m256i q8a = _mm256_loadu_si256((const __m256i*) (q8 + ib * 32));
                         const __m256i q8b = _mm256_loadu_si256((const __m256i*) (q8 + ib * 32 + 32));
+#if BASALT_IQ1_VNNI_INT8
+                        s1a = _mm256_dpbssd_epi32(s1a, dec[ib].q1b, q8a);
+                        s2a = _mm256_dpbssd_epi32(s2a, dec[ib].delta, q8a);
+                        s1b = _mm256_dpbssd_epi32(s1b, dec[ib + 1].q1b, q8b);
+                        s2b = _mm256_dpbssd_epi32(s2b, dec[ib + 1].delta, q8b);
+#else
                         const __m256i va = iq1m_vsc8(scv, ib);
                         const __m256i vb = iq1m_vsc8(scv, ib + 1);
                         s1a = iq1_sub_acc(s1a, q8a, dec[ib].q1b, va);
                         s2a = iq1_sub_acc(s2a, q8a, dec[ib].delta, va);
                         s1b = iq1_sub_acc(s1b, q8b, dec[ib + 1].q1b, vb);
                         s2b = iq1_sub_acc(s2b, q8b, dec[ib + 1].delta, vb);
+#endif
                     }
                     const __m256 d = _mm256_set1_ps(y[4]->d * xd);
                     accum1.template fmadd<4>(d, _mm256_cvtepi32_ps(iq1_acc_to_i32(iq1_acc_merge(s1a, s1b))));
@@ -458,13 +517,21 @@ BASALT_NOINLINE void iq1m_rows_nt(const uint8_t* w, size_t row_bytes, int nb, in
                     for (int ib = 0; ib < nsub; ++ib) {
                         const __m256i q1b = dec[ib].q1b;
                         const __m256i delta = dec[ib].delta;
-                        const __m256i vsc8 = iq1m_vsc8(scv, ib);
                         const int q8_off = ib * 32;
+#if BASALT_IQ1_VNNI_INT8
+                        unroll_range<0, G1>([&]<int G>() {
+                            const __m256i q8b = _mm256_loadu_si256((const __m256i*) (y[4 + G]->qs + q8_off));
+                            sumi1[G] = _mm256_dpbssd_epi32(sumi1[G], q1b, q8b);
+                            sumi2[G] = _mm256_dpbssd_epi32(sumi2[G], delta, q8b);
+                        });
+#else
+                        const __m256i vsc8 = iq1m_vsc8(scv, ib);
                         unroll_range<0, G1>([&]<int G>() {
                             const __m256i q8b = _mm256_loadu_si256((const __m256i*) (y[4 + G]->qs + q8_off));
                             sumi1[G] = iq1_sub_acc(sumi1[G], q8b, q1b, vsc8);
                             sumi2[G] = iq1_sub_acc(sumi2[G], q8b, delta, vsc8);
                         });
+#endif
                     }
                     unroll_range<0, G1>([&]<int G>() {
                         const __m256 d = _mm256_set1_ps(y[4 + G]->d * xd);

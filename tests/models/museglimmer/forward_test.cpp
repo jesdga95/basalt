@@ -104,8 +104,10 @@ int main(int argc, char** argv) {
             const uint64_t saved = target + block + head - std::max({target, block, head});
             check(sessions == 1 ? head > std::max(target, block) : block > std::max(target, head),
                   "the sizing cases exercise both head-dominated and drafter-dominated scratch");
-            check(split == single + saved + core::cuda_malloc_bytes(pp_split) - core::cuda_malloc_bytes(pp_on), sessions == 1 ? "one session shares both attention buffers with the head"
-                                                        : "four sessions share full-batch drafter scratch with the head");
+            const uint64_t dev_segs = sessions > 1 ? core::cuda_malloc_bytes(mg::batch_dev_bytes(g, true, sessions)) : 0;
+            check(split + dev_segs == single + saved + core::cuda_malloc_bytes(pp_split) - core::cuda_malloc_bytes(pp_on),
+                  sessions == 1 ? "one session shares both attention buffers with the head"
+                                : "four sessions share full-batch drafter scratch with the head");
         }
         check(lat_off < lat_on, "later_card_bytes skips drafter prompt buffers when drafting is off");
         {

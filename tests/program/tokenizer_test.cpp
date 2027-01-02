@@ -25,6 +25,7 @@ using basalt::program::Tokenizer;
 
 namespace basalt::program {
 struct TokenizerMemoFixture {
+    static size_t leading(const Tokenizer& t) { return t.leading_.text.size(); }
     static size_t entries(const Tokenizer& t) { return t.memo_used_; }
     static size_t bytes(const Tokenizer& t) { return t.memo_keys_.size(); }
     static size_t ids(const Tokenizer& t) { return t.memo_ids_.size(); }

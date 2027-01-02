@@ -344,7 +344,9 @@ void check_act_down_grid(int gu, int dt, int64_t H, int64_t FF, int legacy, cuda
         diff += ref[i] != got[i];
         written += got[i] != 0xFFFFFFFFu;
     }
-    const bool ok = diff == 0 && written > 0;
+    int32_t entries = 0;
+    ck(cudaMemcpy(&entries, S.start + ng, sizeof(entries), cudaMemcpyDeviceToHost), "active entries");
+    const bool ok = diff == 0 && entries > 0 && written == (size_t) entries * (size_t) H;
     std::printf("act_down %-7s/%-7s %5lld x %4lld legacy %d (%d groups, cap %d): %s (%zu differ, %zu written)\n",
                 name_of(gu), name_of(dt), (long long) H, (long long) FF, legacy, ng, S.cap,
                 ok ? "bitwise equal" : "FAIL", diff, written);
@@ -928,6 +930,9 @@ int main(int argc, char** argv) {
     check_act_down_grid(42, 10, 1024, 512, 0, s, rng);   // GSQ-RCO Q2_0 gate/up with Q2_K down
     check_act_down_grid(42, 42, 2560, 640, 1, s, rng);   // old kernels
     check_act_down_grid(42, 42, 2560, 640, 2, s, rng);   // grouped v1
+    check_act_down_grid(21, 20, 2560, 512, 0, s, rng);
+    check_act_down_grid(21, 20, 2560, 640, 1, s, rng);
+    check_act_down_grid(21, 20, 2560, 640, 2, s, rng);
     if (do_bench) bench(s, rng, bo);
     std::printf("native_grouped_parity: %d failures\n", g_fail);
     cudaStreamDestroy(s);

@@ -10,8 +10,8 @@ bool EncoderRegion::open(CudaEncoder& enc, int tokens, std::string& err) {
     enc_ = &enc;
     const size_t bytes = enc.arena_bytes(tokens);
     if (lender_.room) {
-        lent_ = true;
         if (!lender_.room(bytes, err)) return false;
+        lent_ = true;
     }
     if (cudaMalloc(&region_, bytes) != cudaSuccess) {
         cudaGetLastError();
@@ -39,7 +39,7 @@ void EncoderRegion::release() {
     drop();
     if (!lent_) return;
     lent_ = false;
-    lender_.give_back();
+    if (lender_.give_back) lender_.give_back();
 }
 
 }  // namespace basalt::vision
