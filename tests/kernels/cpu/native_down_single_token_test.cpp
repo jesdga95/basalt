@@ -16,6 +16,52 @@
 
 namespace {
 
+int64_t g_dots = 0;
+int64_t g_iq1_rows = 0;
+int64_t g_iq256_rows = 0;
+ggml_vec_dot_t g_dot = nullptr;
+
+void counted_dot(int n, float* s, size_t bs, const void* x, size_t bx, const void* y, size_t by, int nrc) {
+    ++g_dots;
+    g_dot(n, s, bs, x, bx, y, by, nrc);
+}
+
+const ggml_type_traits_cpu* counted_traits(ggml_type type) {
+    static ggml_type_traits_cpu counted[64];
+    const int idx = (int) type >= 0 && (int) type < 64 ? (int) type : 0;
+    counted[idx] = *ggml_get_type_traits_cpu(type);
+    g_dot = counted[idx].vec_dot;
+    counted[idx].vec_dot = counted_dot;
+    return &counted[idx];
+}
+
+void counted_iq1_256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
+                          float* const* out, int r0, int r1) {
+    g_iq1_rows += (int64_t) nt * (r1 - r0);
+    basalt::kernels::cpu::iq1_256_rows(type, w, row_bytes, n, act, nt, out, r0, r1);
+}
+
+void counted_iq_exact_256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
+                               float* const* out, int r0, int r1) {
+    g_iq256_rows += (int64_t) nt * (r1 - r0);
+    basalt::kernels::cpu::iq_exact_256_rows(type, w, row_bytes, n, act, nt, out, r0, r1);
+}
+
+}  // namespace
+
+static int gather_override = -1;
+#define iq256_gathers_vnni() (gather_override < 0 ? iq256_gathers_vnni() : gather_override != 0)
+#define ggml_get_type_traits_cpu counted_traits
+#define iq1_256_rows counted_iq1_256_rows
+#define iq_exact_256_rows counted_iq_exact_256_rows
+#include "kernels/cpu/native_expert.cpp"
+#undef iq256_gathers_vnni
+#undef ggml_get_type_traits_cpu
+#undef iq1_256_rows
+#undef iq_exact_256_rows
+
+namespace {
+
 using namespace basalt::kernels::cpu;
 using namespace iq_avx2_test;
 
@@ -28,6 +74,8 @@ struct Case {
     int gu;
     int down;
     const char* name;
+    int want_iq1;    // 1 if iq1_256_rows should run at nt=1
+    int want_iq256;  // 1 if iq_exact_256_rows should run at nt=1
     double min_ratio;
 };
 
@@ -121,7 +169,20 @@ int run_case(const Case& c, bool check_ratio) {
     std::vector<float> out(kRows);
     float* op[1] = {out.data()};
     const void* hq[1] = {acts[0].data()};
+    g_dots = g_iq1_rows = g_iq256_rows = 0;
+    gather_override = c.want_iq256 != 0;
     native_down_rows(f, blob.data(), hq, 1, op, 0, kRows);
+    gather_override = -1;
+    const int64_t want_dots = (int64_t) (1 - c.want_iq1 - c.want_iq256) * kRows;
+    const int64_t want_iq1 = (int64_t) c.want_iq1 * kRows;
+    const int64_t want_iq256 = (int64_t) c.want_iq256 * kRows;
+    std::printf("%s down one token: %lld scalar dots (want %lld), %lld IQ1 rows (want %lld), %lld IQ256 rows (want %lld)\n",
+                c.name, (long long) g_dots, (long long) want_dots, (long long) g_iq1_rows, (long long) want_iq1,
+                (long long) g_iq256_rows, (long long) want_iq256);
+    if (g_dots != want_dots || g_iq1_rows != want_iq1 || g_iq256_rows != want_iq256) {
+        std::printf("FAIL %s single-token down dispatch took the wrong path\n", c.name);
+        return 1;
+    }
     for (int r = 0; r < kRows; ++r) {
         if (std::memcmp(&ref[0][r], &out[r], sizeof(float)) != 0) {
             std::printf("FAIL %s scalar-reference parity\n", c.name);
@@ -198,20 +259,36 @@ int run_case(const Case& c, bool check_ratio) {
 
 int main(int argc, char** argv) {
     const bool parity_only = argc > 1 && std::string(argv[1]) == "--parity-only";
-    if (!cpu_avx2_ok() || cpu_avx512_ok() || cpu_avxvnni_ok()) {
-        std::printf("SKIP: this test is for AVX2 without AVX-512/VNNI\n");
+    if (!cpu_avx2_ok() || cpu_avx512_ok()) {
+        std::printf("SKIP: this test is for AVX2 without AVX-512\n");
         return 77;
     }
-    const Case cases[] = {
-        {19, 19, "IQ1_S", 1.05},
-        {19, 16, "IQ2_XXS", 1.02},
-        {16, 17, "IQ2_XS", 1.02},
-        {16, 18, "IQ3_XXS_scalar_guard", 0.90},
-        {16, 21, "IQ3_S_scalar_guard", 0.90},
-        {16, 22, "IQ2_S_scalar_guard", 0.90},
-        {16, 23, "IQ4_XS_scalar_guard", 0.90},
-        {16, 29, "IQ1_M_scalar_guard", 0.90},
-    };
+    std::vector<Case> cases;
+    if (cpu_avxvnni_ok()) {
+        cases = {
+            {19, 19, "IQ1_S_vnni", 1, 0, 1.05},
+            {16, 29, "IQ1_M_vnni", 1, 0, 1.05},
+            {19, 16, "IQ2_XXS_vnni", 0, 1, 0.95},
+            {16, 17, "IQ2_XS_vnni", 0, 1, 0.95},
+            {16, 22, "IQ2_S_vnni", 0, 1, 0.95},
+            {16, 18, "IQ3_XXS_vnni", 0, 1, 0.95},
+            {16, 22, "IQ2_S_no_gather", 0, 0, 0.95},
+            {16, 18, "IQ3_XXS_no_gather", 0, 0, 0.95},
+            {16, 21, "IQ3_S_vnni", 0, 1, 1.05},
+            {16, 23, "IQ4_XS_vnni", 0, 1, 0.95},
+        };
+    } else {
+        cases = {
+            {19, 19, "IQ1_S", 1, 0, 1.05},
+            {19, 16, "IQ2_XXS", 0, 1, 1.02},
+            {16, 17, "IQ2_XS", 0, 1, 1.02},
+            {16, 18, "IQ3_XXS_scalar_guard", 0, 0, 0.90},
+            {16, 21, "IQ3_S_scalar_guard", 0, 0, 0.90},
+            {16, 22, "IQ2_S_scalar_guard", 0, 0, 0.90},
+            {16, 23, "IQ4_XS_scalar_guard", 0, 0, 0.90},
+            {16, 29, "IQ1_M_scalar_guard", 0, 0, 0.90},
+        };
+    }
     int failures = 0;
     for (const Case& c : cases) failures += run_case(c, !parity_only);
     std::printf("native_down_single_token_test: %d failures\n", failures);

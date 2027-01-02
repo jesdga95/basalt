@@ -574,7 +574,7 @@ int main(int argc, char** argv) {
             fill(dblob, type, 1700 + (uint64_t) type, 0);
             std::vector<std::vector<uint8_t>> acts(6, std::vector<uint8_t>(cpu::kNativeHBytes));
             for (int t = 0; t < 6; ++t) cpu::quantize_q8_K_avx2(hq_src.data(), acts[(size_t) t].data(), kBenchCols);
-            for (int nt : {2, 4, 6}) {
+            for (int nt : {1, 2, 4, 6}) {
                 const void* hp2[6];
                 std::vector<std::vector<float>> out2(nt, std::vector<float>(kBenchRows));
                 float* op2[6];

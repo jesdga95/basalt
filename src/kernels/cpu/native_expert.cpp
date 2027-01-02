@@ -124,6 +124,17 @@ bool iq_any_exact_256_supported(int type) noexcept {
     return iq256_supported(type) || iq1_256_supported(type);
 }
 
+// At one token these dots lose to ggml on cores without fast gathers. A faster
+// partner (especially IQ1) still pays for both halves of a mixed projection.
+bool iq_needs_gather(int type) noexcept {
+    return type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_XXS;
+}
+
+bool iq_gu_vnni(int gate, int up) noexcept {
+    const auto slow = [](int type) { return iq_needs_gather(type) || type == GGML_TYPE_IQ2_XXS; };
+    return !slow(gate) || !slow(up) || iq256_gathers_vnni();
+}
+
 void iq_any_exact_256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
                            float* const* out, int r0, int r1) {
     if (iq1_256_supported(type)) {
@@ -446,7 +457,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         }
         if (!avx512 && avx2 && f.tail == 0 && f.n_embd > 0 && f.n_embd % 256 == 0 &&
             iq_any_exact_256_supported(f.gu_type) && iq_any_exact_256_supported(f.up_type) &&
-            (nt >= 2 || (avxvnni && iq1_256_supported(f.gu_type) && iq1_256_supported(f.up_type)))) {
+            (nt >= 2 || (avxvnni && iq_gu_vnni(f.gu_type, f.up_type)))) {
             gu_rows_iq_exact_256(f, blob, act, nt, ff, r0, r1);
             return;
         }
@@ -475,7 +486,8 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
             return;
         }
     }
-    if (!avx512 && avx2 && f.tail == 0 && nt >= 2 && f.n_embd > 0 && f.n_embd % 256 == 0 && iq256_supported(f.gu_type)) {
+    if (!avx512 && avx2 && f.tail == 0 && f.n_embd > 0 && f.n_embd % 256 == 0 && iq256_supported(f.gu_type) &&
+        (nt >= 2 || (avxvnni && iq_gu_vnni(f.gu_type, f.up_type)))) {
         gu_rows_iq_exact_256(f, blob, act, nt, ff, r0, r1);
         return;
     }
@@ -581,8 +593,8 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         return;
     }
     const int n = (int) f.n_ff;
-    // On AVX2 without VNNI, single-token IQ1_S and selected IQ2 formats benefit from the existing kernels.
-    // IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, and IQ1_M remain on the scalar path at nt=1.
+    // On AVX2 without VNNI, single-token IQ1_S and selected IQ2 formats benefit from the existing kernels;
+    // IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, and IQ1_M remain on the scalar path at nt=1 without VNNI.
     const bool single_token_iq1s = nt == 1 && !avxvnni && f.d_type == GGML_TYPE_IQ1_S;
     const bool single_token_iq256 = nt == 1 && !avxvnni &&
         (f.d_type == GGML_TYPE_IQ2_XXS || f.d_type == GGML_TYPE_IQ2_XS);
@@ -632,7 +644,8 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         iq_exact_512_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
-    if (!avx512 && cpu_avx2_ok() && !f.tail && (nt >= 2 || single_token_iq256) && iq256_supported(f.d_type) && n > 0 && n % 256 == 0) {
+    if (!avx512 && avx2 && !f.tail && iq256_supported(f.d_type) && n > 0 && n % 256 == 0 &&
+        (nt >= 2 || single_token_iq256 || (avxvnni && (!iq_needs_gather(f.d_type) || iq256_gathers_vnni())))) {
         iq_exact_256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }

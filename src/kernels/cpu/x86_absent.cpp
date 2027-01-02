@@ -32,6 +32,7 @@ namespace {
 // ---- the questions: nothing x86 is supported ----
 bool iq512_supported(int) noexcept { return false; }
 bool iq256_supported(int) noexcept { return false; }
+bool iq256_gathers_vnni() noexcept { return false; }
 bool iq_exact_512_supported(int) noexcept { return false; }
 bool iq1s_512_fits(int) noexcept { return false; }
 bool iq1_256_supported(int) noexcept { return false; }
