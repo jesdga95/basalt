@@ -180,18 +180,38 @@ bool read_tensor_bytes(int fd, uint64_t data_base, uint64_t fsize, const std::st
         err = "tensor '" + name + "': unsupported dtype " + info.dtype;
         return false;
     }
+    constexpr uint64_t kMaxU64 = (std::numeric_limits<uint64_t>::max)();
     uint64_t count = 1;
     for (int64_t d : info.shape) {
         if (d < 0) { err = "tensor '" + name + "': negative shape"; return false; }
-        count *= static_cast<uint64_t>(d);
+        const uint64_t du = static_cast<uint64_t>(d);
+        if (du != 0 && count > kMaxU64 / du) {
+            err = "tensor '" + name + "': shape overflows element count";
+            return false;
+        }
+        count *= du;
+    }
+    const uint64_t ds_u64 = static_cast<uint64_t>(ds);
+    if (ds_u64 != 0 && count > kMaxU64 / ds_u64) {
+        err = "tensor '" + name + "': byte length overflows";
+        return false;
+    }
+    if (info.off_end < info.off_begin) {
+        err = "tensor '" + name + "': invalid data offsets";
+        return false;
     }
     const uint64_t nbytes = info.off_end - info.off_begin;
-    if (count * static_cast<uint64_t>(ds) != nbytes) {
+    if (count * ds_u64 != nbytes) {
         err = "tensor '" + name + "': byte length does not match shape and dtype";
         return false;
     }
     if (info.off_end > fsize || data_base > fsize - info.off_end) {
         err = "tensor '" + name + "': data offsets exceed file size";
+        return false;
+    }
+    // All callers load 1D tensors; check overflow and offset bounds before rejecting rank.
+    if (info.shape.size() != 1) {
+        err = "tensor '" + name + "': expected 1D";
         return false;
     }
     elem_count = static_cast<size_t>(count);
@@ -208,7 +228,6 @@ bool read_i64_tensor(int fd, uint64_t data_base, uint64_t fsize, const std::stri
     const auto it = tensors.find(name);
     if (it == tensors.end()) { err = "reference missing tensor '" + name + "'"; return false; }
     const TensorInfo& info = it->second;
-    if (info.shape.size() != 1) { err = "tensor '" + name + "': expected 1D"; return false; }
     size_t n = 0;
     std::vector<uint8_t> raw;
     if (!read_tensor_bytes(fd, data_base, fsize, name, info, n, raw, err)) return false;
@@ -233,7 +252,6 @@ bool read_i32_tensor(int fd, uint64_t data_base, uint64_t fsize, const std::stri
     const auto it = tensors.find(name);
     if (it == tensors.end()) { err = "reference missing tensor '" + name + "'"; return false; }
     const TensorInfo& info = it->second;
-    if (info.shape.size() != 1) { err = "tensor '" + name + "': expected 1D"; return false; }
     size_t n = 0;
     std::vector<uint8_t> raw;
     if (!read_tensor_bytes(fd, data_base, fsize, name, info, n, raw, err)) return false;
@@ -258,7 +276,6 @@ bool read_u8_tensor(int fd, uint64_t data_base, uint64_t fsize, const std::strin
     const auto it = tensors.find(name);
     if (it == tensors.end()) { err = "reference missing tensor '" + name + "'"; return false; }
     const TensorInfo& info = it->second;
-    if (info.shape.size() != 1) { err = "tensor '" + name + "': expected 1D"; return false; }
     size_t n = 0;
     std::vector<uint8_t> raw;
     if (!read_tensor_bytes(fd, data_base, fsize, name, info, n, raw, err)) return false;
@@ -290,7 +307,6 @@ bool read_f32_tensor(int fd, uint64_t data_base, uint64_t fsize, const std::stri
     const auto it = tensors.find(name);
     if (it == tensors.end()) { err = "reference missing tensor '" + name + "'"; return false; }
     const TensorInfo& info = it->second;
-    if (info.shape.size() != 1) { err = "tensor '" + name + "': expected 1D"; return false; }
     size_t n = 0;
     std::vector<uint8_t> raw;
     if (!read_tensor_bytes(fd, data_base, fsize, name, info, n, raw, err)) return false;

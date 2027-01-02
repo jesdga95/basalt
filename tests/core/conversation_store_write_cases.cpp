@@ -793,5 +793,203 @@ void interrupted_write(const std::string& dir, uint64_t id) {
     }
 }
 
+static SavedConversation extend_from(const SavedConversation& base, const std::vector<int32_t>& ids2,
+                                     const std::vector<size_t>& checks) {
+    SavedConversation next = image(ids2, checks);
+    for (size_t i = 0; i < next.kv.size(); ++i) {
+        ConversationKv& k = next.kv[i];
+        const ConversationKv& old = base.kv[i];
+        k.held_from = old.held_from;
+        ConversationBuffer* to[5] = {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled};
+        const ConversationBuffer* from[5] = {&old.k, &old.v, &old.k_scale, &old.v_scale, &old.pooled};
+        for (int b = 0; b < 5; ++b) {
+            std::vector<uint8_t> tmp(from[b]->size());
+            from[b]->read(tmp.data(), 0, tmp.size());
+            to[b]->visit(0, tmp.size(), [&](uint8_t* q, size_t c, size_t at) {
+                std::memcpy(q, tmp.data() + at, c);
+                return true;
+            });
+        }
+    }
+    return next;
+}
+
+// Streamed disk re-park with known_blocks skips reading and hashing unchanged prefix blocks while producing
+// bit-identical .bcs files on disk.
+void known_prefix_blocks_skip_reads(const std::string& dir, uint64_t id) {
+    const auto wrap_prefix_counter = [](ConversationSource& s, int64_t prefix_cells, int64_t ib, uint64_t& prefix_reads,
+                                        uint64_t& total_reads) {
+        for (auto& layer : s.kv) {
+            for (int k = 0; k < 5; ++k) {
+                const uint64_t unit = k < 4 ? (layer.cells > 0 ? layer.parts[(size_t) k].size / (uint64_t) layer.cells : 0)
+                                            : (layer.pooled_rows > 0 ? layer.parts[4].size / (uint64_t) layer.pooled_rows : 0);
+                const uint64_t cutoff = unit * (uint64_t) (k < 4 ? prefix_cells : prefix_cells / ib);
+                if (!layer.parts[(size_t) k].read) continue;
+                layer.parts[(size_t) k].read = [read = layer.parts[(size_t) k].read, cutoff, &prefix_reads,
+                                                &total_reads](uint64_t o, uint8_t* d, uint64_t n) {
+                    ++total_reads;
+                    if (o < cutoff) ++prefix_reads;
+                    return read(o, d, n);
+                };
+            }
+        }
+    };
+    std::string err;
+    const int64_t ib = basalt::kernels::qsa_real_shapes().idx_block;
+    std::vector<int32_t> ids1(14000);
+    for (size_t i = 0; i < ids1.size(); ++i) ids1[i] = (int32_t) (i * 17 + 5);
+    const SavedConversation turn1 = image(ids1, {1000});
+    std::vector<int32_t> ids2 = ids1;
+    ids2.resize(19000);
+    for (size_t i = ids1.size(); i < ids2.size(); ++i) ids2[i] = (int32_t) (i * 19 + 9);
+    SavedConversation turn2 = extend_from(turn1, ids2, {1000, 14000});
+    copy_state_bytes(turn2.checkpoints[0], turn1.checkpoints[0]);
+    copy_state_bytes(turn2.checkpoints[1], turn1.live);
+    const std::string dir_fast = dir + "-fast", dir_ref = dir + "-ref";
+    Store fast, ref;
+    CHECK(fast.open(dir_fast, id, 1ull << 30, err) && ref.open(dir_ref, id, 1ull << 30, err));
+    ConversationStore::DiskBlocks wb1;
+    CHECK(fast.write(source(turn1), err, {}, &wb1));
+    CHECK(wb1.keys.size() == 3 && wb1.stored_tokens == 14000);
+    CHECK(ref.write(source(turn1), err));
+    // Also verify load() returns the exact same block keys.
+    const std::vector<int32_t> p1 = prompt_at(ids1, ids1.size());
+    const auto m1 = fast.best(p1.data(), p1.size(), {}, 0);
+    SavedConversation loaded1;
+    ConversationStore::DiskBlocks lb1;
+    CHECK(fast.load(m1, loaded1, err, nullptr, &lb1) && lb1.keys == wb1.keys && lb1.stored_tokens == 14000);
+    const uint64_t written_before = fast.stats().written_bytes;
+    ConversationSource src2 = source(turn2);
+    src2.known_blocks = wb1.keys;
+    uint64_t prefix_reads = 0, total_reads = 0;
+    wrap_prefix_counter(src2, 3 * ConversationStore::kBlockCells, ib, prefix_reads, total_reads);
+    ConversationStore::DiskBlocks wb2;
+    CHECK(fast.write(src2, err, {}, &wb2));
+    CHECK(prefix_reads == 0 && total_reads > 0);
+    CHECK(wb2.keys.size() == 4 && wb2.stored_tokens == 19000);
+    CHECK(std::equal(wb1.keys.begin(), wb1.keys.end(), wb2.keys.begin()));
+    CHECK(ref.write(source(turn2), err));
+    CHECK(fast.stats().written_bytes - written_before == ref.stats().written_bytes - written_before);
+    CHECK(dir_files(dir_fast) == dir_files(dir_ref));
+    const std::vector<int32_t> p2 = prompt_at(ids2, ids2.size());
+    const auto m2 = fast.best(p2.data(), p2.size(), {}, 0);
+    SavedConversation got2;
+    CHECK(m2.tokens == 19000 && fast.load(m2, got2, err) && same_kv(got2.kv, turn2.kv));
+    check_kv_read(fast, m2);
+    remove_dir(dir_fast);
+    remove_dir(dir_ref);
+}
+
+// A missing or deleted known prefix block falls back cleanly to reading and rewriting only that block.
+void known_prefix_blocks_missing_file_fallback(const std::string& dir, uint64_t id) {
+    std::string err;
+    const int64_t ib = basalt::kernels::qsa_real_shapes().idx_block;
+    std::vector<int32_t> ids1(14000);
+    for (size_t i = 0; i < ids1.size(); ++i) ids1[i] = (int32_t) (i * 23 + 7);
+    const SavedConversation turn1 = image(ids1, {1000});
+    std::vector<int32_t> ids2 = ids1;
+    ids2.resize(18500);
+    for (size_t i = ids1.size(); i < ids2.size(); ++i) ids2[i] = (int32_t) (i * 29 + 3);
+    SavedConversation turn2 = extend_from(turn1, ids2, {1000});
+    Store st;
+    CHECK(st.open(dir, id, 1ull << 30, err));
+    ConversationStore::DiskBlocks wb1;
+    CHECK(st.write(source(turn1), err, {}, &wb1) && wb1.keys.size() == 3);
+    // Delete block 1 on disk to force a fail-closed fallback on block 1 while blocks 0 and 2 still skip reads.
+    const std::string blk1 = conversation_store_format::part_name(id, 'b', wb1.keys[1]);
+    CHECK(basalt::platform::remove_file(dir + "/" + blk1));
+    ConversationSource src2 = source(turn2);
+    src2.known_blocks = wb1.keys;
+    uint64_t b0_reads = 0, b1_reads = 0, b2_reads = 0;
+    for (auto& layer : src2.kv) {
+        for (int k = 0; k < 5; ++k) {
+            const uint64_t unit = k < 4 ? (layer.cells > 0 ? layer.parts[(size_t) k].size / (uint64_t) layer.cells : 0)
+                                        : (layer.pooled_rows > 0 ? layer.parts[4].size / (uint64_t) layer.pooled_rows : 0);
+            const uint64_t span = unit * (uint64_t) (k < 4 ? ConversationStore::kBlockCells : ConversationStore::kBlockCells / ib);
+            if (!layer.parts[(size_t) k].read || span == 0) continue;
+            layer.parts[(size_t) k].read = [read = layer.parts[(size_t) k].read, span, &b0_reads, &b1_reads,
+                                            &b2_reads](uint64_t o, uint8_t* d, uint64_t n) {
+                if (o < span) ++b0_reads;
+                else if (o < 2 * span) ++b1_reads;
+                else if (o < 3 * span) ++b2_reads;
+                return read(o, d, n);
+            };
+        }
+    }
+    ConversationStore::DiskBlocks wb2;
+    CHECK(st.write(src2, err, {}, &wb2) && wb2.keys.size() == 4);
+    CHECK(b0_reads == 0 && b1_reads > 0 && b2_reads == 0);
+    CHECK(wb2.keys[0] == wb1.keys[0] && wb2.keys[1] == wb1.keys[1] && wb2.keys[2] == wb1.keys[2]);
+    const std::vector<int32_t> p2 = prompt_at(ids2, ids2.size());
+    const auto m2 = st.best(p2.data(), p2.size(), {}, 0);
+    SavedConversation got2;
+    CHECK(m2.tokens == 18500 && st.load(m2, got2, err) && same_kv(got2.kv, turn2.kv));
+    remove_dir(dir);
+}
+
+// Clamped known_blocks (after a mid-block rewind) and stored_end() trimming publish exact surviving blocks.
+void known_prefix_blocks_clamped_and_trimmed(const std::string& dir, uint64_t id) {
+    std::string err;
+    const int64_t ib = basalt::kernels::qsa_real_shapes().idx_block;
+    std::vector<int32_t> ids(14000);
+    for (size_t i = 0; i < ids.size(); ++i) ids[i] = (int32_t) (i * 31 + 11);
+    const SavedConversation turn1 = image(ids, {1000, 9000});
+    Store st;
+    CHECK(st.open(dir, id, 1ull << 30, err));
+    ConversationStore::DiskBlocks wb1;
+    CHECK(st.write(source(turn1), err, {}, &wb1) && wb1.keys.size() == 3);
+    // Mutate tokens and K/V from token 9000 onward (inside block 2) and clamp known_blocks to 9000 / 4096 == 2.
+    std::vector<int32_t> ids_fork = ids;
+    for (size_t i = 9000; i < ids_fork.size(); ++i) ids_fork[i] ^= 0x12345;
+    SavedConversation fork = image(ids_fork, {1000, 9000});
+    for (size_t i = 0; i < fork.kv.size(); ++i) {
+        ConversationBuffer* to[5] = {&fork.kv[i].k, &fork.kv[i].v, &fork.kv[i].k_scale, &fork.kv[i].v_scale, &fork.kv[i].pooled};
+        const ConversationBuffer* from[5] = {&turn1.kv[i].k, &turn1.kv[i].v, &turn1.kv[i].k_scale, &turn1.kv[i].v_scale, &turn1.kv[i].pooled};
+        for (int b = 0; b < 5; ++b) {
+            const uint64_t unit = b < 4 ? from[b]->size() / (uint64_t) turn1.kv[i].cells
+                                        : (turn1.kv[i].pooled_rows > 0 ? from[4]->size() / (uint64_t) turn1.kv[i].pooled_rows : 0);
+            const uint64_t keep = unit * (uint64_t) (b < 4 ? 2 * ConversationStore::kBlockCells
+                                                           : (2 * ConversationStore::kBlockCells) / ib);
+            std::vector<uint8_t> tmp((size_t) keep);
+            from[b]->read(tmp.data(), 0, tmp.size());
+            to[b]->visit(0, tmp.size(), [&](uint8_t* q, size_t c, size_t at) { std::memcpy(q, tmp.data() + at, c); return true; });
+        }
+    }
+    ConversationSource src_fork = source(fork);
+    src_fork.known_blocks.assign(wb1.keys.begin(), wb1.keys.begin() + 2);
+    uint64_t kept_reads = 0, dirty_reads = 0;
+    for (auto& layer : src_fork.kv) {
+        for (int k = 0; k < 5; ++k) {
+            const uint64_t unit = k < 4 ? (layer.cells > 0 ? layer.parts[(size_t) k].size / (uint64_t) layer.cells : 0)
+                                        : (layer.pooled_rows > 0 ? layer.parts[4].size / (uint64_t) layer.pooled_rows : 0);
+            const uint64_t cutoff = unit * (uint64_t) (k < 4 ? 2 * ConversationStore::kBlockCells
+                                                             : (2 * ConversationStore::kBlockCells) / ib);
+            if (!layer.parts[(size_t) k].read || cutoff == 0) continue;
+            layer.parts[(size_t) k].read = [read = layer.parts[(size_t) k].read, cutoff, &kept_reads,
+                                            &dirty_reads](uint64_t o, uint8_t* d, uint64_t n) {
+                if (o < cutoff) ++kept_reads;
+                else ++dirty_reads;
+                return read(o, d, n);
+            };
+        }
+    }
+    ConversationStore::DiskBlocks wb_fork;
+    CHECK(st.write(src_fork, err, {}, &wb_fork) && wb_fork.keys.size() == 3);
+    CHECK(kept_reads == 0 && dirty_reads > 0);
+    CHECK(wb_fork.keys[0] == wb1.keys[0] && wb_fork.keys[1] == wb1.keys[1] && wb_fork.keys[2] != wb1.keys[2]);
+    const std::vector<int32_t> pf = prompt_at(ids_fork, ids_fork.size());
+    SavedConversation got_fork;
+    CHECK(st.load(st.best(pf.data(), pf.size(), {}, 0), got_fork, err) && same_kv(got_fork.kv, fork.kv));
+    // stored_end() trimming: 13000 tokens with deepest checkpoint at 12000 publishes 2 blocks (12000/4096), not 3.
+    std::vector<int32_t> ids_trim(ids.begin(), ids.begin() + 13000);
+    SavedConversation trimmed = image(ids_trim, {1000, 12000});
+    ConversationSource src_trim = source(trimmed);
+    src_trim.known_blocks = wb1.keys;   // 3 keys passed, trimmed to 2 by stored_end()
+    ConversationStore::DiskBlocks wb_trim;
+    CHECK(st.write(src_trim, err, {}, &wb_trim));
+    CHECK(wb_trim.stored_tokens == 12000 && wb_trim.keys.size() == 2);
+    remove_dir(dir);
+}
+
 #include "conversation_store_hash_cases.inc"
 }  // namespace conversation_store_test

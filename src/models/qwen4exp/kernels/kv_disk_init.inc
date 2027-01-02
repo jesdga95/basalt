@@ -13,17 +13,23 @@ bool KvDiskBacking::init(const std::string& dir, int n_layers, int64_t max_block
         err = "kv_disk: invalid dimensions for backing store";
         return false;
     }
-    if (fmt != kKvInt8 && fmt != kKvF16) {
-        err = "kv_disk: unsupported KV format for disk backing (int8 or fp16 only)";
+    if (!kv_disk_format(fmt)) {
+        err = "kv_disk: unsupported KV format for disk backing (int8, fp16 or nvfp4 only)";
         return false;
     }
 
     const int64_t rows = (int64_t) s.n_head_kv * (int64_t) s.page_size;
-    const int elem_bytes = fmt == kKvF16 ? 2 : 1;
-    const int half_codes = (int) (rows * (int64_t) s.head_dim * elem_bytes);   // K (or V): bytes of one block's half
+    // one half (K or V): INT8 codes, raw FP16 K/V, or packed NVFP4 groups with their inline E4M3 scales
+    const int half_codes = (int) kv_disk_half_code_bytes(s, fmt);
     const int scale_elems = fmt == kKvInt8 ? (int) (rows * ((int64_t) s.head_dim / KV_Q8_GROUP)) : 0;
-    const int half_scales = scale_elems * (int) sizeof(uint16_t);
-    const int64_t page_bytes = (int64_t) half_codes * 2;   // one block: K + V (INT8 4096 B, FP16 8192 B)
+    const int half_scales = (int) kv_disk_half_scale_bytes(s, fmt);
+    // one block on disk: INT8 and NVFP4 one 4096 B sector (NVFP4 zero-padded), FP16 K + V
+    const int64_t page_bytes = kv_disk_page_bytes(s, fmt);
+    if (half_codes <= 0 || half_codes * 2 > page_bytes) {
+        err = "kv_disk: K+V block of " + std::to_string(half_codes * 2) + " B does not fit a " +
+              std::to_string((long long) page_bytes) + " B disk page";
+        return false;
+    }
     if (half_codes % 16 != 0 || half_scales % 16 != 0) {
         err = "kv_disk: block byte runs must be 16-byte aligned";
         return false;
@@ -108,12 +114,13 @@ bool KvDiskBacking::init(const std::string& dir, int n_layers, int64_t max_block
 
     const size_t flush_buf_bytes = (size_t) kFlushBatchBlocks * (size_t) page_bytes_;
     h_flush_buf_ = static_cast<uint8_t*>(platform::DirectFile::alloc_aligned(flush_buf_bytes));
-    if (h_flush_buf_ != nullptr) actual_bytes_.pageable += flush_buf_bytes;
     if (h_flush_buf_ == nullptr) {
         err = "kv_disk: aligned I/O buffer allocation failed";
         cleanup_on_fail();
         return false;
     }
+    actual_bytes_.pageable += flush_buf_bytes;
+    std::memset(h_flush_buf_, 0, flush_buf_bytes);
 
     if (!init_prefetch(err)) {
         cleanup_on_fail();

@@ -206,6 +206,9 @@ public:
     bool await_reads(std::string& err) { return visit_reads_ || finish_reads(err); }
     /// Whether `visit`, not `lookup`, reads the file experts: ExpertTierSpec::visit_reads, where it applies.
     bool visit_reads() const { return visit_reads_; }
+    /// How a model's prompt path opens its own reads of file experts: as the tier's refills (policy::refill_cache), but
+    /// BypassOnLinux where those use the file cache or there are none.
+    platform::FileCache prompt_cache() const { return prompt_cache_; }
     /// The CPU worker owns the layer's RAM places from launch to merge, then lookup owns them until launch.
     /// For distinct off-card ids, reuse the least recently visited places and mark reading. host_blob gives each
     /// destination. The visit ends when next_landed returns zero or less.

@@ -114,8 +114,10 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
             const int k = sl.sfx->propose(lookup - 1, sl.sbuf.data());
             w.match = sl.sfx->last_match();
             const bool allow_override = lone_round && w.match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || sl.n_dr == 0 || sl.dprob[0] < 0.85f);
+            const bool guard_lookup = basalt::spec::SuffixDrafter::lookup_needs_guard(
+                !greedy, sp.draw_drafts, sl.dr_drawn.has_value(), sl.dr_drawn.value_or(true));
             if (k > 0 && basalt::spec::SuffixDrafter::lookup_adopt_allowed(
-                             sl.n_dr, sl.sbuf[0], sl.n_dr > 0 ? sl.dr[0] : -1, allow_override, !greedy)) {
+                             sl.n_dr, sl.sbuf[0], sl.n_dr > 0 ? sl.dr[0] : -1, allow_override, guard_lookup)) {
                 const bool parts = greedy && is_tree && !std::equal(sl.sbuf.begin(), sl.sbuf.begin() + std::min(k, sl.n_dr), sl.dr);
                 const int neural_n = std::min(sampled_req ? std::min(sl.n_dr_neural, sl.n_dr) : sl.n_dr, most - 1);
                 const basalt::spec::DraftPolicy::Pick pk = own > 0 || is_tree
@@ -359,6 +361,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     stats_window(b, T - 1, std::max(0, emit_a), emitted);
     sl.n_dr = 0;
     sl.n_dr_neural = 0;
+    sl.dr_drawn = std::nullopt;
     w.a = a;
     w.line = line;
     w.fin = fin;
@@ -489,6 +492,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
             emit_err("%s", r.message.c_str());
             return false;
         }
+        sl.dr_drawn = s.last_drafts_drawn();
         sl.n_dr_neural = sl.n_dr;
         gap_work_ms += std::chrono::duration<double, std::milli>(Clock::now() - draft0).count();
         // a lone slot as the solo loop: confident drafts that re-enter text the conversation holds go on from it (prompt lookup)
@@ -513,6 +517,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
     } else {
         sl.n_dr = 0;   // drafts are the next window's only: a round that drafted nothing leaves none behind
         sl.n_dr_neural = 0;
+        sl.dr_drawn = std::nullopt;
     }
     // The policy's lesson for this window, as the solo loop's observe_policy takes it. A window whose launch the lookup
     // skipped is a lookup window too and must reach the rate, or the rate freezes at the value that started the skipping
@@ -674,6 +679,7 @@ void Runtime::drop_slot(int b) {
     sl.decode_only = false;
     sl.neutral_snap.reset();
     slot_session(b).set_adapter(0);
+    limit_disk_prefix(b, 0);
     slot_session(b).kv_trim(0);
     if (b == 0 && slot0_solo()) clear_solo_book();
 }

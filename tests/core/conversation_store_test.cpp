@@ -396,6 +396,9 @@ int main() {
     refusal_releases_after_lru_trim(dir + "-lru-trim", id);
     same_name_again(dir + "-again", id);
     interrupted_write(dir + "-interrupted", id);
+    known_prefix_blocks_skip_reads(dir + "-known-skip", id);
+    known_prefix_blocks_missing_file_fallback(dir + "-known-fallback", id);
+    known_prefix_blocks_clamped_and_trimmed(dir + "-known-clamp", id);
     xxh64_and_parallel_hash_parity();
     write_within_a_write(dir + "-within", id);
     ram_tier_to_store(dir + "-tiers", id);
