@@ -78,3 +78,24 @@ Fill the rows the change needs. For the rest write "n/a" and why.
 - [ ] Shared code stays model-agnostic, and other models keep their output and speed.
 - [ ] Docs updated where the change alters behaviour or numbers.
 - [ ] No personal names, serving configurations or hardware names in comments, messages or docs.
+
+### New models and significant variants only
+
+Follow [Adding a model](https://github.com/jesdga95/basalt/blob/main/docs/architecture/adding-a-model.md).
+Give a result and evidence link or point to the matching row above. Mark missing checks pending
+and explain inapplicable rows. For staged work give the milestone and remaining work under Not in this PR.
+
+| Check | Result or artifact |
+| --- | --- |
+| Checkpoint revision, independent reference and shared assumptions | |
+| Architecture reuse and new operations | |
+| Pack checksum, conversion and loaded weights | |
+| CPU and GPU parity at real shapes | |
+| Quality coverage, exclusions and precision page | |
+| Worst outliers and long-context behavior | |
+| Matched placement ABBA and actual distribution | |
+| Automatic placement, memory, prefill and decode | |
+| Critical-path breakdown and remaining opportunities | |
+| Draft proposals, rollback and identity | |
+| Tokenizer, serving, state and optional capabilities | |
+| Recommended configuration, alternatives and untested cases | |
