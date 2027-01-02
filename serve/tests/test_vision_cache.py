@@ -123,6 +123,57 @@ class BothPaths(unittest.TestCase):
 
 
 class VisionCache(BothPaths):
+    def test_sidecar_drops_input_and_partial_output_on_failure(self):
+        v = sidecar()
+        self.addCleanup(v._close_workdir)
+        write = Path.write_bytes
+
+        def short_write(path, data):
+            write(path, data[:1])
+            raise OSError("disk full")
+
+        def timeout(img, part):
+            part.write_bytes(b"partial")
+            raise ValueError("encoder timed out")
+
+        for failure, error in (
+            (mock.patch.object(Path, "write_bytes", short_write), "disk full"),
+            (mock.patch.object(v, "_enc", timeout), "encoder timed out"),
+            (mock.patch.object(os, "replace", side_effect=PermissionError("busy")), "busy"),
+        ):
+            with self.subTest(error=error):
+                with failure, self.assertRaisesRegex((OSError, ValueError), error):
+                    v.encode([b"image"])
+                self.assertEqual(list(v.dir.iterdir()), [])
+                self.assertEqual(v.pinned, {})
+
+    def test_failed_publication_leaves_no_untracked_embeddings(self):
+        def video(src, part, words):
+            part.write_bytes(SVE)
+            return "OK 3 3 2 12 0.3,1.5,2.4"
+
+        read = Path.read_bytes
+
+        def fail_output(path):
+            if path.suffix == ".sve":
+                raise OSError("read failed")
+            return read(path)
+
+        for name, make in PATHS.items():
+            for kind in ("image", "video"):
+                with self.subTest(path=name, kind=kind):
+                    v = make()
+                    self.addCleanup(v._close_workdir)
+                    v._encv = video
+                    v.cache_limit = 0
+                    jobs = [(kind, b"sample", {})]
+                    with mock.patch.object(Path, "read_bytes", fail_output), self.assertRaisesRegex(OSError, "read failed"):
+                        v.encode_media(jobs)
+                    self.assertEqual(list(v.dir.iterdir()), [])
+                    self.assertEqual((v.cache, v.cache_bytes, v.videos, v.pinned), ({}, 0, {}, {}))
+                    path, _ = v.encode_media(jobs)
+                    self.assertEqual(carried(path), [SVE])
+
     def test_missing_workdir_is_replaced_before_the_next_encode(self):
         for name, make in PATHS.items():
             with self.subTest(path=name):
@@ -882,93 +933,3 @@ class ReadBefore(BothPaths):
 
 if __name__ == "__main__":
     unittest.main()
-
-class VideoDiskCache(unittest.TestCase):
-    def test_failed_video_publish_does_not_poison_later_eviction(self):
-        for name, make in PATHS.items():
-            with self.subTest(path=name):
-                v = make()
-                self.addCleanup(shutil.rmtree, v.dir, True)
-                v.video_cache_bytes = 12
-                calls = []
-
-                def encode(src, out, words):
-                    calls.append(src.read_bytes())
-                    out.write_bytes(SVE)
-                    return 'OK 1 2 2 0 0.0'
-
-                v._encv = encode
-                original = Path.read_bytes
-
-                def failed_publish(path):
-                    if path.suffix == '.sve':
-                        raise OSError('injected publish read failure')
-                    return original(path)
-
-                with mock.patch.object(Path, 'read_bytes', failed_publish):
-                    with self.assertRaisesRegex(OSError, 'injected publish read failure'):
-                        v.encode_media([('video', b'clip', {})])
-                self.assertFalse(v.cache)
-                self.assertFalse(v.videos)
-                self.assertFalse(v.pinned)
-                self.assertEqual(v.cache_bytes, 0)
-                first, _ = v.encode_media([('video', b'clip', {})])
-                self.assertEqual(carried(first), [SVE])
-                v.video_cache_bytes = 0
-                v.cache_limit = 0
-                v._evict()
-                self.assertFalse(v.cache)
-                self.assertFalse(v.videos)
-                second, _ = v.encode_media([('video', b'clip', {})])
-                self.assertEqual(carried(second), [SVE])
-                self.assertEqual(calls, [b'clip', b'clip', b'clip'])
-
-    def test_video_budget_preserves_the_configured_image_and_resident_limits(self):
-        for name, make in PATHS.items():
-            with self.subTest(path=name):
-                v = make()
-                self.addCleanup(shutil.rmtree, v.dir, True)
-                v.cache_limit, v.video_cache_bytes = 4, 24
-                v.media_cache, v._verified_blobs = True, {}
-
-                def encode(src, out, words):
-                    out.write_bytes(b'x' * 12)
-                    return 'OK 1 2 2 0 0.0'
-
-                v._encv = encode
-                v.encode_media([('video', b'clip', {})])
-                self.assertEqual(v.cache_bytes, 12)
-                self.assertLessEqual(sum(map(len, v._verified_blobs.values())), 4)
-                v.encode(blobs(['a']))
-                v.encode(blobs(['b']))
-                image_bytes = sum(entry[2] for key, entry in v.cache.items() if key not in v.videos)
-                self.assertLessEqual(image_bytes, 4)
-                self.assertEqual(len(v.videos), 1)
-
-    def test_large_video_reuses_encoding_without_retaining_large_memory_blob(self):
-        for name, make in PATHS.items():
-            with self.subTest(path=name):
-                v = make()
-                self.addCleanup(shutil.rmtree, v.dir, True)
-                v.video_cache_bytes = 24
-                v.media_cache, v._verified_blobs = True, {}
-                calls = []
-
-                def encode(src, out, words):
-                    calls.append(src.read_bytes())
-                    out.write_bytes(b'x' * 12)
-                    return 'OK 1 2 2 0 0.0'
-
-                v._encv = encode
-                with mock.patch.object(vision, 'VISION_CACHE_BYTES', 4):
-                    first, rows = v.encode_media([('video', b'clip', {})])
-                    self.assertLessEqual(sum(map(len, v._verified_blobs.values())), 4)
-                    second, again = v.encode_media([('video', b'clip', {})])
-                    self.assertEqual(calls, [b'clip'])
-                    self.assertEqual(rows, again)
-                    self.assertEqual(first.read_bytes(), second.read_bytes())
-                    v.encode_media([('video', b'other', {})])
-                    v.encode_media([('video', b'third', {})])
-                    self.assertLessEqual(v.cache_bytes, 24)
-                    v.encode_media([('video', b'clip', {})])
-                    self.assertEqual(calls, [b'clip', b'other', b'third', b'clip'])

@@ -714,17 +714,17 @@ class Vision:
             tag = uuid.uuid4().hex[:8]
             directory = self._ensure_workdir()
             img, part, out = directory / f"{key}-{tag}.img", directory / f"{key}-{tag}.part", directory / f"{key}.sve"
-            img.write_bytes(data)
             try:
+                img.write_bytes(data)
                 line = self._enc(img, part)
-            finally:                                                   # also when the pipe is gone
+                if not line.startswith("OK"):
+                    reason = line[4:] if line.startswith("ERR") else "the vision encoder stopped"
+                    raise ValueError("the image could not be read: " + reason)
+                info = debug.encoded(line)
+                os.replace(part, out)
+            finally:
                 _unlink_quietly(img)
-            if not line.startswith("OK"):
                 _unlink_quietly(part)
-                raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
-                                                                     "the vision encoder stopped"))
-            os.replace(part, out)                                      # published whole: a reader never sees half of it
-            info = debug.encoded(line)
             blob, _ = self._remember(key, out, info.tokens, info.fit)
             debug.note(info)
             _note_stats(stats, False)
@@ -756,10 +756,14 @@ class Vision:
     def _remember(self, key: str, out: Path, n: int, fit: tuple[int, int] | None = None,
                   video: VideoRows | None = None) -> tuple[bytes, int]:
         """Publish verified bytes once; the request sends them without reading the Low-writable file again."""
-        blob = out.read_bytes()
+        try:
+            blob = out.read_bytes()
+            self.cache[key] = (out, n, len(blob), hashlib.sha256(blob).hexdigest())
+        except BaseException:
+            _unlink_quietly(out)   # no cache entry owns the renamed file yet
+            raise
         if video is not None:
             self.videos[key] = video
-        self.cache[key] = (out, n, len(blob), hashlib.sha256(blob).hexdigest())
         if fit is not None:
             self.__dict__.setdefault("_fits", {})[key] = fit
         self.cache_bytes += len(blob)

@@ -98,6 +98,7 @@ struct PrepSegs {
     int64_t cell_host[kWindowSegsMax] = {};   ///< a segment's first cell when it has no cell0 pointer
     KvInt8 q8[kWindowSegsMax] = {};
     KvFar far_kv[kWindowSegsMax] = {};
+    const KvRingPtrs* kv_dev = nullptr;       ///< optional device [n] fp16 K/V ring base pointers (overrides kc/vc)
 };
 void attn_qk_prepare_segs(const float* q_full, const float* k, const float* v, const float* q_norm, const float* k_norm,
                           float eps, const RopeSpec& rope, const int32_t* pos, int n_head, int n_kv, float* q_out,

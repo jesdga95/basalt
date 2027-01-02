@@ -268,10 +268,11 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
     if (ss.kv_disk != nullptr) {
         bool rewound = false;
-        if (!ss.kv_disk->prepare_decode_pos(pos0, shapes_of(g).page_size, rewound, err)) return false;
+        if (!ss.kv_disk->prepare_slot_decode_pos(ss.kv_disk_slot, pos0, shapes_of(g).page_size, rewound, err))
+            return false;
         if (rewound) {
             for (int64_t j = 0; j < ss.qsa_alloc; ++j)
-                kv_stream_reset(ss.qsa_states[ss.qsa_ord0 + j].map, cs_);
+                qsa_state_evict(ss.qsa_states[ss.qsa_ord0 + j], cs_);
         }
     }
     // Make room before refresh_ar selects the variant. The loan can move experts out of VRAM.

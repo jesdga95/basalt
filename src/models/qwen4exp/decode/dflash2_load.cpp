@@ -138,7 +138,8 @@ uint64_t Dflash2Drafter::plan_bytes(const Dflash2Config& c, const ModelGeometry&
     const int64_t head_rows = (int64_t) (head_bytes / (uint64_t) g.n_embd);
     const uint64_t topk = std::max(kernels::head_topk::scratch_bytes(head_rows, (int) rows),
                                    kernels::head_topk::screen_scratch_bytes(head_rows, (int) rows));
-    return section_bytes + rings + taps + topk + solo + (uint64_t) rows * per_row + att + (64ull << 20);
+    const uint64_t ring_desc = (uint64_t) kBatchSlots * (uint64_t) c.layers * sizeof(kernels::KvRingPtrs);
+    return section_bytes + rings + taps + topk + solo + (uint64_t) rows * per_row + att + ring_desc + (64ull << 20);
 }
 
 bool Dflash2Drafter::map_selector_codebooks(const uint16_t* pred, const uint16_t* succ, size_t bytes) {
@@ -507,6 +508,9 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     }
     d_draws_ = (kernels::CandidateDraw*) dev((size_t) kBatchSlots * sizeof(kernels::CandidateDraw), ok);
     d_solo_draw_ = (kernels::CandidateDraw*) dev(sizeof(kernels::CandidateDraw), ok);
+    const size_t ring_desc_bytes = (size_t) kBatchSlots * (size_t) c_.layers * sizeof(kernels::KvRingPtrs);
+    d_ring_desc_ = (kernels::KvRingPtrs*) dev(ring_desc_bytes, ok);
+    last_ring_desc_.assign((size_t) kBatchSlots * (size_t) c_.layers, kernels::KvRingPtrs{});
     if (ok && (cudaHostAlloc((void**) &h_solo_, sizeof(SoloIo), cudaHostAllocMapped) != cudaSuccess ||
                cudaHostGetDevicePointer((void**) &m_solo_, h_solo_, 0) != cudaSuccess))
         ok = false;
@@ -515,7 +519,8 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         cudaHostAlloc((void**) &h_ids_, (size_t) (RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &h_conf_, (size_t) (RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &h_draws_, (size_t) kBatchSlots * sizeof(kernels::CandidateDraw), cudaHostAllocDefault) !=
-            cudaSuccess) {
+            cudaSuccess ||
+        cudaHostAlloc((void**) &h_ring_desc_, ring_desc_bytes, cudaHostAllocDefault) != cudaSuccess) {
         err = "dflash2: out of device memory for its rings and scratch";
         return false;
     }
