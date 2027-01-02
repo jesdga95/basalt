@@ -172,13 +172,13 @@ bool SessionRuntime::park_idle_slot(int b) {
             else ram_est = overhead + cell_peak;
         }
         bool fits = slot_park_fits(ram_est, cks, merge_solo, wc) &&
-                    capture_admit(ram_est - std::min(ram_est, wc) + park_prefault_inflight_bytes(), floor);
+                    capture_admit(park_capture_need(ram_est, wc), floor);
         if (!fits) {
             shed_park_pool();
             auto try_shed = [&](size_t est_bytes) {
                 ram_why = {};
                 if (!slot_park_fits(est_bytes, cks, merge_solo)) return false;
-                const size_t need = est_bytes + park_prefault_inflight_bytes();
+                const size_t need = park_capture_need(est_bytes);
                 // Keep reusable prefixes when even reclaiming every parked entry cannot admit the capture.
                 basalt::core::Admission drop_why;
                 if (!capture_admit(need, floor, &drop_why) &&

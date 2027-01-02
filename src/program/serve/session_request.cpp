@@ -14,6 +14,7 @@ void SessionRequest::decode_state_begin() {
     forced_ = 0;
     n_draft_ = 0;
     n_draft_neural_ = 0;
+    drafts_drawn_ = std::nullopt;
     hybrid_drafts_ = false;
     drafter_before_ = drafter_after_ = false;
     // the first window takes a draft for each row after its first (fill_drafts), also for the prompt rows of a tail it reads
@@ -92,8 +93,10 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     sfx_match = rt_.sfx->last_match();
     const bool is_tree = n_draft_ > 0 && conf_[0] > 1.5f;
     const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || n_draft_ == 0 || conf_[0] < 0.85f);
+    const bool guard_lookup = basalt::spec::SuffixDrafter::lookup_needs_guard(
+        sampled_req, req_sp.draw_drafts, drafts_drawn_.has_value(), drafts_drawn_.value_or(true));
     if (k <= 0 || !basalt::spec::SuffixDrafter::lookup_adopt_allowed(
-                      n_draft_, sbuf_[0], n_draft_ > 0 ? drafts_[0] : -1, allow_override, sampled_req)) return;
+                      n_draft_, sbuf_[0], n_draft_ > 0 ? drafts_[0] : -1, allow_override, guard_lookup)) return;
     const bool sampled = sampled_copies();
     const bool parts = !sampled_req && is_tree && !std::equal(sbuf_.begin(), sbuf_.begin() + std::min(k, n_draft_), drafts_.begin());
     const int neural_n = sampled_req ? std::min(n_draft_neural_, n_draft_) : n_draft_;
@@ -350,6 +353,7 @@ void SessionRequest::slot_init(BSlot& sl) {
     if (!batch_first && n_draft_ > 0) {
         sl.n_dr = std::min(n_draft_, (int) std::size(sl.dr));
         sl.n_dr_neural = std::min(n_draft_neural_, sl.n_dr);
+        sl.dr_drawn = drafts_drawn_;
         std::copy_n(drafts_.data(), sl.n_dr, sl.dr);
         std::copy_n(conf_.data(), sl.n_dr, sl.dprob);
     }

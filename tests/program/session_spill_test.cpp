@@ -18,6 +18,7 @@
 #include <iomanip>
 #include <map>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -190,7 +191,7 @@ struct FakeSession final : basalt::model::ModelSession {
                                              basalt::core::ConversationKvReuse& reuse,
                                              size_t* reused_bytes = nullptr) override {
         ++save_reusing_calls;
-        if (reused_bytes) *reused_bytes = reuse.bytes();
+        if (reused_bytes) *reused_bytes = cells_bytes(std::min(positions, reuse.unchanged_tokens));
         reuse = {};
         return save_cells(kv, positions);
     }
@@ -811,6 +812,7 @@ void test_streamed_repark_skips_prefix_blocks(const std::string& base_dir) {
 void test_idle_park_reuses_retained_kv(bool pool) {
     EngineInstance e(EngineCfg{});
     e.sess->reuse_restored = true;
+    e.sess->head_dim = 384;  // More than 8 MiB retained, so charging the whole peak fails the 80 MiB case.
     e.rt->conversations.emplace(32u << 20, 4);
     const auto prompt = make_tokens(512, 41);
     e.run_gen(16, prompt);
@@ -822,13 +824,27 @@ void test_idle_park_reuses_retained_kv(bool pool) {
     const void* peer_owner = (const void*) (uintptr_t) 0x1234;
     e.rt->conversations->retain(std::move(kept0), (int64_t) e.rt->live.size(), {}, &e.rt->session());
     e.rt->conversations->retain(std::move(kept1), (int64_t) e.rt->live.size(), {}, peer_owner);
-    CHECK(e.rt->conversations->peek_reuse(&e.rt->session()) != nullptr);
+    const auto* own = e.rt->conversations->peek_reuse(&e.rt->session());
+    CHECK(own != nullptr);
     CHECK(e.rt->conversations->peek_reuse(peer_owner) != nullptr);
+    if (!own) return;
+    // Only the increase consumes new host RAM. The tier still has to hold the whole image.
+    constexpr size_t mib = 1u << 20, growth = 8 * mib;
+    const size_t peak = own->bytes() + growth;
+    const size_t need = e.rt->park_capture_need(peak);
+    CHECK(need == growth);
+    CHECK(e.rt->park_capture_need(peak, mib) == growth);  // retained captures do not consume warm segments
+    CHECK(basalt::core::conversation_memory_admit(80 * mib, need, 64 * mib));
+    CHECK(!basalt::core::conversation_memory_admit(70 * mib, need, 64 * mib));
+    std::optional<size_t> tier;
+    CHECK(e.rt->slot_park_fits(peak, e.rt->checks, false, 0, &tier) && tier && *tier >= peak);
     if (pool) CHECK(e.rt->pool_park(-1, false, nullptr));
     else (void) e.rt->park_idle_slot(-1);
     CHECK(e.sess->save_reusing_calls == 1);
     CHECK(e.rt->conversations->peek_reuse(&e.rt->session()) == nullptr);
     CHECK(e.rt->conversations->peek_reuse(peer_owner) != nullptr);
+    CHECK(e.rt->park_capture_need(peak) == peak);   // no credit from the other owner on a retry
+    CHECK(e.rt->park_capture_need(peak, mib) == peak - mib);
     CHECK(e.rt->conversations->slot_size() == 1u);
 }
 

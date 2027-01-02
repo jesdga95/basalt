@@ -45,6 +45,28 @@ int main() {
     FakeGraph g;
     check(run(g, err) == CaptureRun::Captured && calls == "bwel" && err.empty(), "a capture with room runs as its graph, once");
 
+    // Check the timing boundary without relying on wall-clock resolution or actual device work.
+    struct TimedGraph : FakeGraph {
+        using Time = std::chrono::steady_clock::time_point;
+        Time stamp = Time::min();
+        bool end(int s, std::string& e) {
+            check(stamp == Time::min(), "capture includes graph instantiation");
+            return FakeGraph::end(s, e);
+        }
+        bool launch(int s, std::string& e) {
+            check(stamp != Time::min(), "capture excludes the first replay");
+            return FakeGraph::launch(s, e);
+        }
+    } timed;
+    auto measure = [&] {
+        timed.stamp = TimedGraph::Time::min();
+        return capture_or_direct(timed, 0, [] {}, [](std::string&) { return true; }, err, &timed.stamp);
+    };
+    check(measure() == CaptureRun::Captured, "a timed capture still launches");
+    timed.ends = false;
+    timed.code = cudaErrorMemoryAllocation;
+    check(measure() == CaptureRun::Direct && timed.stamp == TimedGraph::Time::min(), "a direct fallback has no capture time");
+
     g.ends = false;
     g.code = cudaErrorMemoryAllocation;
     check(run(g, err) == CaptureRun::Direct && calls == "bwerw" && err.empty(), "no memory for the graph: clear up, then run direct, no error");

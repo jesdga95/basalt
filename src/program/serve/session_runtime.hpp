@@ -129,6 +129,7 @@ public:
     bool capture(basalt::core::SavedConversation& image, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                  const std::vector<ConvCheckpoint>& cks, uint64_t adapter, std::string& e,
                  basalt::core::ConversationSegmentPool* pool = nullptr, bool reuse_restored = false);
+    size_t park_capture_need(size_t peak, size_t warm_credit = 0);
     bool slot_park_fits(size_t bytes, std::vector<ConvCheckpoint>& cks, bool merge_solo, size_t warm_credit = 0,
                         std::optional<size_t>* tier_charge = nullptr);
     bool write_from_session(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
@@ -362,6 +363,7 @@ public:
     bool draft_next(int T, int a, int e0, bool series, bool grammar_window, bool will_draft, bool seed_slot, After& after_launch) {
         n_draft_ = 0;
         n_draft_neural_ = 0;
+        drafts_drawn_ = std::nullopt;
         hybrid_drafts_ = false;
         drafter_before_ = drafter_after_;
         drafter_after_ = false;
@@ -415,6 +417,7 @@ public:
             runtime_.err = r.message;
             return false;
         }
+        drafts_drawn_ = rt_.session().last_drafts_drawn();
         n_draft_neural_ = n_draft_;
         // Hybrid drafter -> suffix continuation: when confident drafts re-enter verbatim prompt text after an edit,
         // extend the window up to max_window() - 1 using the suffix index.
@@ -513,6 +516,7 @@ private:
     std::vector<float> conf_, window_conf_;
     int n_draft_ = 0;
     int n_draft_neural_ = 0;
+    std::optional<bool> drafts_drawn_;   // origin of drafts_[0..n_draft_): nullopt when unreported
     FILE* draft_log_ = nullptr;
     basalt::model::ModelSession::ExpertCounts counts0_;
     basalt::model::Result round_;   // the round TierStep ran before the window

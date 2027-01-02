@@ -259,7 +259,7 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed, int requester, b
     std::optional<size_t> tier_charge;
     basalt::core::Admission ram_why;
     bool to_ram = try_ram && slot_park_fits(ram_est, cks, merge_solo, warm_credit) &&
-        capture_admit(ram_est - std::min(ram_est, warm_credit) + park_prefault_inflight_bytes(), floor);
+        capture_admit(park_capture_need(ram_est, warm_credit), floor);
     if (try_ram && !to_ram) {
         shed_park_pool();
         if (conversations->retained_bytes() > 0) {
@@ -267,7 +267,7 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed, int requester, b
             release_park_heap();
         }
         to_ram = slot_park_fits(est, cks, merge_solo, 0, &tier_charge) &&
-                 capture_admit_shedding(est + park_prefault_inflight_bytes(), floor, &ram_why);
+                 capture_admit_shedding(park_capture_need(est), floor, &ram_why);
     }
     bool capture_failed = false;
     size_t bytes = 0;
