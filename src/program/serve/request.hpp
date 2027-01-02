@@ -264,7 +264,6 @@ protected:
     void restore_decode_only_neutral();
     virtual void select_view() {}
     virtual bool slot_draft_in(int) { return true; }
-    virtual void drop_stale_reuse() {}
     virtual bool release_room() = 0;
     virtual bool checkpoint_mount(const ConvCheckpoint& c) = 0;
     virtual bool restore_begin() { return true; }

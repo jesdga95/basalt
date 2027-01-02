@@ -61,6 +61,42 @@ void synthetic() {
     CHECK((ids == std::vector<int32_t>{'x', 261, 'y', 262}));
     CHECK(t.encode("x<|ctl|>y", true, {{1, 8}}, {}, ids, err));
     CHECK(std::find(ids.begin(), ids.end(), 261) == ids.end());
+    // A complete first segment may recur before a changing tail. Spans, cuts and literal
+    // matching still decide which bytes form a segment, even on a hit.
+    {
+        using Memo = basalt::program::TokenizerMemoFixture;
+        Tokenizer cached = t;
+        std::string prefix;
+        for (int i = 0; i < 600; ++i) prefix += "abc ";
+        prefix[47] = '\0';
+        const size_t n = prefix.size();
+        auto compare = [&](std::string text, bool special, std::vector<Tokenizer::Span> spans, std::vector<size_t> cuts) {
+            Tokenizer fresh = t;
+            std::vector<int32_t> ref;
+            CHECK(fresh.encode(text, special, spans, cuts, ref, err));
+            CHECK(cached.encode(text, special, spans, cuts, ids, err));
+            CHECK(ids == ref);
+        };
+        compare(prefix + "<|ctl|>a", true, {}, {});
+        CHECK(Memo::leading(cached) == 0);
+        compare(prefix + "<|ctl|>b", true, {}, {});
+        CHECK(Memo::leading(cached) == n);
+        compare(prefix + "<|ctl|>c", true, {}, {});
+        compare(prefix + "def", true, {}, {n});
+        compare(prefix + "def", true, {}, {2, n});
+        compare(prefix + "<|ctl|>c", false, {}, {});
+        compare(prefix + "<|ctl|>c", true, {{n, n + 7}}, {});
+        prefix[200] = 'z';  // same length, first, middle and last samples
+        compare(prefix + "<|ctl|>c", true, {}, {});
+        compare(prefix + "<|ctl|>d", true, {}, {});
+        CHECK(cached.load(vocab, merges, types, err));
+        CHECK(Memo::leading(cached) == 0);
+        compare(prefix + "<usr>c", false, {}, {});
+        CHECK(Memo::leading(cached) == 0);
+        const std::string big = std::string(262145, '0') + "<usr>";
+        for (int pass = 0; pass < 2; ++pass) CHECK(cached.encode(big, false, {}, {}, ids, err));
+        CHECK(Memo::leading(cached) == 0);
+    }
     // A literal can cross into a plain span. A skipped span is still part of the BPE run.
     CHECK(t.encode("ab<usr><usr>", true, {{0, 1}, {3, 7}}, {}, ids, err));
     CHECK((ids == std::vector<int32_t>{256, 262, 262}));

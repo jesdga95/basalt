@@ -31,6 +31,12 @@ python3 tools/convert/convert.py --gguf DeepSeek-V4.1-Flash-1017-UD-Q2_K_XL-0000
     --out DeepSeek-V4.1-Flash-1017-UD-Q2_K_XL.basalt
 ```
 
+When building with `--gguf`, use `--dspark DRAFTER.gguf` to add a standalone `dflash` drafter or `--sections-from BASE.basalt`
+to reuse the base pack's drafter. Match the drafter to the target release. The converter checks the drafter's tensor
+layout and payload bounds, matches its token IDs when it carries a token table, and requires any mask token and ordered
+target layers declared by the target to agree with the drafter. Attaching a drafter with `--into` checks the same
+fields against the destination pack. BF16 and MXFP8 projections are supported, including `fc.weight`.
+
 An NVFP4 pack, `DeepSeek-V4.1-Flash-1017-NVFP4` (about 428 GB, made from NVIDIA's NVFP4 checkpoint), loads too: NVFP4
 routed experts, the FP8 projections as Q8_0, the MXFP4 Engram table (a UD set's Engram may be IQ4_NL, Q2_0, Q4_K,
 Q5_K, Q6_K, MXFP4 or MXFP8). It is meant for
@@ -105,10 +111,11 @@ slots beside them adapt. The engine logs which at the start; no flag.
   experts load, falling back to a read-only file mapping if anonymous allocation fails.
 - **Slots follow routing:** an expert that keeps missing takes the slot used longest ago, on either card.
 - **Experts in the file:** The pinned RAM tier caches file experts. A decode step starts each file read in a RAM slot that
-  holds a least recently used expert outside the lookup. On a single card with compact IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S or
-  STQ/EXL3 experts, ready RAM hits can be staged over PCIe through non-evicting fetch scratch under the adaptive PCIe/CPU split
-  while preserving delayed VRAM promotions. The CPU handles its share and waits for the read before computing each file miss.
-  The final TIER report gives the share of GPU bus copies and the count of experts read into RAM.
+  holds a least recently used expert outside the lookup. On a single card or in a layer split with compact IQ1_S, IQ1_M,
+  IQ2_XXS, IQ2_XS, IQ2_S or STQ/EXL3 experts, ready RAM hits can be staged over PCIe through non-evicting fetch scratch
+  under the adaptive PCIe/CPU split while preserving delayed VRAM promotions. The CPU handles its share and waits for the
+  read before computing each file miss. The final TIER report gives the share of GPU bus copies and the count of experts
+  read into RAM.
 - **Context:** `--max-context` from 1,024 up to the pack's 1,048,576, default 8,192. Caches grow with position (a short chat maps
   a few MiB, a 1M context about 0.97 GiB) into the memory the tier leaves free. A value past the maximum, or whose caches need more
   than half the free memory, is refused; a quarter or more gives a warning.

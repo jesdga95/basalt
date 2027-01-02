@@ -8,7 +8,8 @@ from __future__ import annotations
 import dataclasses
 import pathlib
 import struct
-from typing import Any
+from contextlib import nullcontext
+from typing import Any, BinaryIO
 
 GGUF_MAGIC = 0x46554747  # "GGUF" little-endian
 
@@ -72,16 +73,40 @@ class TensorInfo:
         return self.elements // block_elems * block_bytes
 
 
+class _GGUFSection:
+    def __init__(self, stream: BinaryIO, offset: int, size: int):
+        self.stream = stream
+        self.offset = offset
+        self.size = size
+        stream.seek(offset)
+
+    def tell(self) -> int:
+        return self.stream.tell() - self.offset
+
+    def read(self, size: int) -> bytes:
+        if size > self.size - self.tell():
+            raise ValueError("truncated GGUF header in section")
+        data = self.stream.read(size)
+        if len(data) != size:
+            raise ValueError("truncated GGUF header in section")
+        return data
+
+
 class GGUFFile:
-    def __init__(self, path: pathlib.Path):
+    max_metadata_array: int | None = None
+
+    def __init__(self, path: pathlib.Path, *, stream: BinaryIO | None = None, section: tuple[int, int] | None = None):
+        """Read the header from a path or stream, optionally restricted to an (offset, size) section."""
         self.path = pathlib.Path(path)
         self.metadata: dict[str, Any] = {}
         self.meta_types: dict[str, str] = {}
         self.tensors: list[TensorInfo] = []
         self.version = 0
         self.alignment = 32
-        with self.path.open("rb") as fh:
-            self._parse(fh)
+        with (self.path.open("rb") if stream is None else nullcontext(stream)) as fh:
+            if stream is not None and section is None:
+                fh.seek(0)
+            self._parse(fh if section is None else _GGUFSection(fh, *section))
         self.data_start = self._data_start
 
     # ------------------------------------------------------------------ internals
@@ -98,6 +123,8 @@ class GGUFFile:
         for _ in range(n_tensors):
             name = self._str(fh)
             (n_dims,) = struct.unpack("<I", fh.read(4))
+            if not 1 <= n_dims <= 4:
+                raise ValueError(f"{self.path.name}: bad n_dims for {name}")
             shape = list(struct.unpack(f"<{n_dims}Q", fh.read(8 * n_dims)))
             type_id, offset = struct.unpack("<IQ", fh.read(12))
             self.tensors.append(TensorInfo(name, shape, type_id,
@@ -123,6 +150,8 @@ class GGUFFile:
         if name == "array":
             (et,) = struct.unpack("<I", fh.read(4))
             (count,) = struct.unpack("<Q", fh.read(8))
+            if self.max_metadata_array is not None and count > self.max_metadata_array:
+                raise ValueError(f"{self.path.name}: implausible array length {count}")
             ename, esize = GGUF_META[et]
             if ename == "string":
                 return [self._str(fh) for _ in range(count)], "array:string"

@@ -143,7 +143,8 @@ int main(int argc, char** argv) {
     const int novbmi_bad = check_novbmi_gate_up();
     if (!cpu::cpu_avx512_ok()) {
         std::printf("iq_avx512_test SKIPPED: this CPU lacks the AVX-512 set the kernels need\n");
-        return novbmi_bad != 0;
+        if (novbmi_bad) return 1;
+        return cpu::cpu_avx512_novbmi_ok() ? 0 : 77;
     }
     std::printf("iq_avx512_test: %s\n", cpu::cpu_name().c_str());
     int bad = novbmi_bad;

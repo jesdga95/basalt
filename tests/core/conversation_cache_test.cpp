@@ -437,11 +437,50 @@ int run_conversation_cache_test() {
         check(cache.take_reuse(&s0).unchanged_tokens == 16, "the owning session still gets its buffers");
         check(cache.peek_reuse(&s0) == nullptr, "a consumed reuse image is no longer available for estimates");
         cache.retain(one_layer(), 16, {}, &s1);
-        cache.limit_reuse(0);
+        cache.limit_reuse(0, &s1);
         check(cache.take_reuse(&s1).kv.empty(), "a session overwritten from a slot keeps no retained buffers");
+        // multi-slot coexistence: distinct owners retain, clamp, and take independently
         cache.retain(one_layer(), 16, {}, &s0);
-        cache.drop_reuse_unless(&s1);
-        check(cache.retained_bytes() == 0, "a request on another session drops the retained buffers");
+        cache.retain(one_layer(), 24, {}, &s1);
+        const size_t one_ret = cache.retained_bytes() / 2;
+        check(cache.peek_reuse(&s0) != nullptr && cache.peek_reuse(&s0)->unchanged_tokens == 16 &&
+              cache.peek_reuse(&s1) != nullptr && cache.peek_reuse(&s1)->unchanged_tokens == 24,
+              "two sessions retain independent K/V buffers without evicting each other");
+        int s2 = 0;
+        check(cache.take_reuse(&s2).kv.empty() && cache.retained_bytes() == 2 * one_ret,
+              "take_reuse for another owner leaves existing sessions' retained buffers intact");
+        (void) cache.take_freed();
+        cache.limit_reuse(0, &s1);
+        check(cache.take_freed() == one_ret && cache.peek_reuse(&s1) == nullptr &&
+              cache.peek_reuse(&s0) != nullptr && cache.peek_reuse(&s0)->unchanged_tokens == 16,
+              "limiting one owner drops only its retained buffers and reports its freed bytes");
+        check(cache.take_reuse(&s0).unchanged_tokens == 16 && cache.retained_bytes() == 0,
+              "the surviving owner still takes its retained buffers");
+        // retain-on-retain LRU eviction and fail-closed oversized retain
+        auto sized_layer = [](size_t n) { ConversationKv l; l.k.resize(n); std::vector<ConversationKv> v; v.push_back(std::move(l)); return v; };
+        const size_t parked = image({1, 2, 3}).bytes();
+        const size_t rsz = ConversationKvReuse{sized_layer(256), 16, 16, {}}.bytes();
+        ConversationCache tight(parked + rsz + rsz / 2, 4);
+        check(tight.put(image({1, 2, 3})), "park before tight multi-slot retain");
+        tight.retain(sized_layer(256), 16, {}, &s0);
+        check(tight.peek_reuse(&s0) != nullptr && tight.size() == 1, "first slot fits alongside park");
+        tight.retain(sized_layer(256), 24, {}, &s1);
+        check(tight.peek_reuse(&s0) == nullptr && tight.peek_reuse(&s1) != nullptr && tight.size() == 1 &&
+              tight.evictions() == 0,
+              "second slot evicts oldest retained buffer instead of parked conversation");
+        tight.retain(sized_layer(1024), 32, {}, &s2);
+        check(tight.peek_reuse(&s2) == nullptr && tight.peek_reuse(&s1) != nullptr,
+              "oversized retain fails closed without dropping another session's retained buffers");
+        // partial make_room drops oldest retained first, keeping newer retained intact
+        ConversationCache two_ret(parked + 2 * rsz, 4);
+        check(two_ret.put(image({1, 2, 3})), "park before two-retained make_room");
+        two_ret.retain(sized_layer(256), 16, {}, &s0);
+        two_ret.retain(sized_layer(256), 24, {}, &s1);
+        check(two_ret.make_room(rsz) && two_ret.peek_reuse(&s0) == nullptr &&
+              two_ret.peek_reuse(&s1) != nullptr && two_ret.size() == 1 && two_ret.evictions() == 0,
+              "make_room drops only as many oldest retained sets as needed");
+        two_ret.drop_retained();
+        check(two_ret.retained_bytes() == 0 && two_ret.take_freed() > 0, "drop_retained frees every remaining set");
     }
     const std::vector<int64_t> a = {1, 2, 3, 4}, b = {9, 8, 7, 6};
     {

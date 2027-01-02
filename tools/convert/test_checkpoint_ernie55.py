@@ -293,6 +293,24 @@ class TestCheckpointErnie55(unittest.TestCase):
         want = E.MXFP4_VALUES[nib] * sc
         np.testing.assert_array_equal(got, want)
 
+    def test_mxfp4_e8m0_nan_sentinel_is_rejected(self):
+        rows, cols = 2, 64
+        codes = np.zeros((rows, cols // 2), dtype=np.uint8)
+        scales = np.array([[0xFF, 127], [130, 0xFF]], dtype=np.uint8)
+        packed = X.mxfp4_rows(codes, scales)
+        with self.assertRaises(S.ConvertError) as ctx:
+            E.mxfp4_dequant(packed, cols)
+        self.assertIn("0xFF", str(ctx.exception))
+        # Also verify the pack conversion boundary rejects 0xFF scales instead of writing malformed blocks.
+        with tempfile.TemporaryDirectory() as td:
+            wp = pathlib.Path(td) / "w.bin"
+            sp = pathlib.Path(td) / "s.bin"
+            wp.write_bytes(codes.tobytes())
+            sp.write_bytes(scales.tobytes())
+            res = X.mxfp4_experts_job([("layer 1 expert 0", [(str(wp), 0, str(sp), 0, rows, cols)])])
+        self.assertIsInstance(res, str)
+        self.assertIn("0xFF", res)
+
     @needs_regex
     def test_end_to_end_convert_and_verify(self):
         rng = np.random.default_rng(42)
