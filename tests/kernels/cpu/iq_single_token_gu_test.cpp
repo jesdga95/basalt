@@ -5,34 +5,46 @@
 #include "basalt/kernels/cpu/iq_avx2.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 // The dispatch under test is native_expert.cpp itself, compiled into this file with two of its calls counted: ggml's
 // scalar dot and the IQ1 row kernel.  The counts say which path a layer takes, on any machine under any load.
 namespace {
 
+constexpr int kTraits = 64;
 int64_t g_dots = 0;        // scalar dot calls
 int64_t g_iq1_rows = 0;    // rows through iq1_256_rows, one per token
 int64_t g_iq256_rows = 0;  // rows through iq_exact_256_rows, one per token
-ggml_vec_dot_t g_dot = nullptr;
+ggml_vec_dot_t g_dot[kTraits] = {};
 
+// One counted callback per ggml type: gu_rows_ggml looks both traits up before it calls either dot, so a callback
+// shared by two types would send a mixed layer's gate rows through the up type's dot.
+template <int I>
 void counted_dot(int n, float* s, size_t bs, const void* x, size_t bx, const void* y, size_t by, int nrc) {
     ++g_dots;
-    g_dot(n, s, bs, x, bx, y, by, nrc);
+    g_dot[I](n, s, bs, x, bx, y, by, nrc);
 }
 
-// One copy is enough for uniform layers; mixed layers route through exact kernels (0 scalar dots).
+template <int... I>
+constexpr std::array<ggml_vec_dot_t, kTraits> counted_dots(std::integer_sequence<int, I...>) {
+    return {&counted_dot<I>...};
+}
+
+const std::array<ggml_vec_dot_t, kTraits> g_counted_dot = counted_dots(std::make_integer_sequence<int, kTraits>{});
+
 const ggml_type_traits_cpu* counted_traits(ggml_type type) {
-    static ggml_type_traits_cpu counted[64];
-    const int idx = (int) type >= 0 && (int) type < 64 ? (int) type : 0;
+    static ggml_type_traits_cpu counted[kTraits];
+    const int idx = (int) type >= 0 && (int) type < kTraits ? (int) type : 0;
     counted[idx] = *ggml_get_type_traits_cpu(type);
-    g_dot = counted[idx].vec_dot;
-    counted[idx].vec_dot = counted_dot;
+    g_dot[idx] = counted[idx].vec_dot;
+    counted[idx].vec_dot = g_counted_dot[idx];
     return &counted[idx];
 }
 
@@ -267,11 +279,17 @@ int run_gu_case(const GuCase& c, bool check_speed) {
     float* scalar_op[1] = {scalar.data()};
     float* native_op[1] = {native.data()};
 
-    // Every gate and up row goes through exactly one path.
+    // Every gate and up row goes through exactly one path, and the forced path's output is bit-exact too.
     g_dots = g_iq1_rows = g_iq256_rows = 0;
     gather_override = c.want_iq256 != 0;
     native_gu_rows(f, blob.data(), one_act, 1, native_op, 0, kCols);
     gather_override = -1;
+    for (int r = 0; r < kCols; ++r) {
+        if (std::memcmp(&native[r], &ref[0][r], sizeof(float)) != 0) {
+            std::printf("FAIL %s gu forced-path parity row=%d\n", c.name, r);
+            return 1;
+        }
+    }
     const bool fast = c.want_iq1 + c.want_iq256 > 0;
     const int64_t want_dots = (int64_t) (2 - c.want_iq1 - c.want_iq256) * kCols;
     const int64_t want_iq1 = (int64_t) c.want_iq1 * kCols;
