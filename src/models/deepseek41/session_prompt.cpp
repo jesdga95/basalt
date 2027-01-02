@@ -60,9 +60,9 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             } guard{m_, first_reads_, first_reads_issued};
             if (want_first_reads) {
                 if (prefill_) prefill_->cancel_ahead();
-                prefill_detail::drain_engram_reads(m_, first_reads_);
-                prefill_detail::issue_engram_reads(m_, 0, first_reads_, r.tokens, engram_T, r.pos, hist_);
+                // Arm cleanup before the first submission. A later layer may throw with earlier reads in flight.
                 first_reads_issued = true;
+                prefill_detail::issue_engram_reads(m_, 0, first_reads_, r.tokens, engram_T, r.pos, hist_);
             }
             if (plan_tokens > prefillp::kShortPrompt) release_short_prompt();
             const bool kept = open_prompt_path(plan_tokens);

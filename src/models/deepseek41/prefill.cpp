@@ -786,7 +786,7 @@ void issue_engram_reads(DsModel& m, int set, EngramReads& r, const int32_t* toke
     r.hash = engram_window_hash(en.hash.n_gram, tokens, T, pos0, hist);
     r.set = set;
     r.tickets.assign(en.layers.size(), {});
-    r.open.assign(en.layers.size(), 1);
+    r.open.assign(en.layers.size(), 0);
     int32_t prev[8] = {0};
     const int np = en.hash.n_gram - 1;
     for (int j = 0; j < np; ++j) {
@@ -800,6 +800,7 @@ void issue_engram_reads(DsModel& m, int set, EngramReads& r, const int32_t* toke
         engram_hash(en.hash, (int) k, tokens, T, pos0, pos0 == 0 ? nullptr : prev, ids.data());
         std::vector<uint32_t> rows(ids.begin(), ids.end());
         r.tickets[k] = m.engram_reader().issue(rows.data(), rows.size(), base + k * layer);
+        r.open[k] = 1;
     }
 }
 
