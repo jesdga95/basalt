@@ -212,7 +212,7 @@ def _write_zeros(f, n: int) -> None:
 
 
 @contextmanager
-def _append_file(path: str):
+def _append_file(path: str, *, splitting=False):
     """Serialize writers across header reads, copying and publication."""
     with open(path, "r+b") as f:
         if os.name == "nt":
@@ -224,6 +224,8 @@ def _append_file(path: str):
         else:
             import fcntl
             fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not splitting and os.path.lexists(_split_journal(path)):
+            raise OSError(f"{path}: resume the interrupted split before modifying the pack")
         yield f
 
 
@@ -728,9 +730,21 @@ def split_in_place(path: str, limit: int, chunk: int = 256 << 20) -> list[str]:
     A crash loses nothing: the journal NAME.split keeps what resumes the work (run it again), and a chunk is in the old
     file or in a verified new one. Returns the files. Sections in part 1 must stay at their original offsets."""
     path = os.path.abspath(path)
-    journal = os.path.join(os.path.dirname(path), stem_of(path) + ".split")
+    journal = _split_journal(path)
+    source = path
+    if os.path.lexists(journal) and not os.path.lexists(path):
+        source = os.path.join(os.path.dirname(path), stem_of(path) + FIRST_SUFFIX)
+    with _append_file(source, splitting=True) as writer:
+        return _split_locked(path, limit, chunk, journal, writer)
+
+
+def _split_journal(path):
+    return os.path.join(os.path.dirname(path), stem_of(path) + ".split")
+
+
+def _split_locked(path, limit, chunk, journal, writer):
     if not os.path.lexists(journal):
-        return _split_in_place(path, limit, chunk, journal, None)
+        return _split_in_place(path, limit, chunk, journal, None, writer)
     # A second resumer could truncate the same input at a stale offset. Lock the
     # published journal for the entire mutation, automatically releasing on crash.
     with open(journal, "r+b") as j:
@@ -745,7 +759,7 @@ def split_in_place(path: str, limit: int, chunk: int = 256 << 20) -> list[str]:
         state = json.load(j)
         if state["limit"] != limit:
             raise ValueError(f"{journal}: belongs to another split of this file")
-        paths = _split_in_place(path, limit, chunk, journal, state)
+        paths = _split_in_place(path, limit, chunk, journal, state, writer)
         if os.name != "nt":
             os.remove(journal)  # retire this inode before releasing its lock
             _sync_dir(os.path.dirname(journal))
@@ -754,7 +768,7 @@ def split_in_place(path: str, limit: int, chunk: int = 256 << 20) -> list[str]:
     return paths
 
 
-def _split_in_place(path, limit, chunk, journal, state):
+def _split_in_place(path, limit, chunk, journal, state, writer):
     folder = os.path.dirname(path)
     stem = stem_of(path)
     first = os.path.join(folder, stem + FIRST_SUFFIX)
@@ -827,6 +841,8 @@ def _split_in_place(path, limit, chunk, journal, state):
                 _sync_dir(folder)
                 os.unlink(path)
             else:
+                if os.name == "nt":
+                    writer.close()  # The journal still excludes appends during rename.
                 _rename_part(path, first)
         _sync_dir(folder)
         return paths
@@ -854,7 +870,7 @@ def _split_in_place(path, limit, chunk, journal, state):
         _publish_part(journal, data.encode())
         _sync_dir(folder)
         # Enter the same locked path as a restart, rechecking the current files.
-        return split_in_place(path, limit, chunk)
+        return _split_locked(path, limit, chunk, journal, writer)
     if os.path.getsize(path) > file_bytes:
         raise ValueError(f"{path}: source grew during the split")
     for k in range(1, len(paths)):
@@ -916,6 +932,8 @@ def _split_in_place(path, limit, chunk, journal, state):
         for f in dsts.values():
             f.close()
     if path != first:
+        if os.name == "nt":
+            writer.close()
         _rename_part(path, first)
     _sync_dir(folder)
     return paths
