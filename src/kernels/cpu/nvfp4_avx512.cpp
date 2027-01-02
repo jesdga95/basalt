@@ -7,6 +7,7 @@
 // d_y * scale, the same fused accumulation across blocks and the same final reduction, so results are bitwise equal.
 #include "basalt/kernels/cpu/nvfp4_avx512.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
+#include "basalt/platform/compiler.hpp"
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -14,8 +15,8 @@
 
 #include <immintrin.h>
 
-#include <cmath>
 #include <bit>
+#include <cmath>
 #include <cstring>
 
 namespace basalt::kernels::cpu {
@@ -59,8 +60,8 @@ inline float h2f(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si1
 
 // One decoded weight block: |w| bytes, the 64-lane sign mask (code 8 has zero magnitude),
 // and the 16-lane fp32 scale. Each half holds two dot-product lanes per sub-block, in sub-block order.
-inline void decode(const block_nvfp4* x, const __m512i abs_vals, const __m512i eight,
-                   const __m512i lane, __m512i& aw, __mmask64& sm, __m512& ws) {
+BASALT_FORCEINLINE void decode(const block_nvfp4* x, const __m512i abs_vals, const __m512i eight,
+                               const __m512i lane, __m512i& aw, __mmask64& sm, __m512& ws) {
     const __m512i packed = _mm512_broadcast_i64x4(_mm256_loadu_si256((const __m256i*) x->qs));
     const __m512i both = _mm512_mask_srli_epi16(packed, 0xffff0000u, packed, 4);
     // The magnitude table repeats every 16 bytes. Bits above the low nibble cannot affect either lookup.
@@ -90,6 +91,42 @@ inline void prep_tokens(const block_q8_0* const* y, int nb, TokBlk* tb) {
     }
 }
 
+// Scalar-named per-row accumulators keep ZMM accumulators in registers instead of spilling an indexed __m512 array.
+struct RowAcc {
+    __m512 v0 = _mm512_setzero_ps();
+    __m512 v1 = _mm512_setzero_ps();
+    __m512 v2 = _mm512_setzero_ps();
+    __m512 v3 = _mm512_setzero_ps();
+    __m512 v4 = _mm512_setzero_ps();
+    __m512 v5 = _mm512_setzero_ps();
+    __m512 v6 = _mm512_setzero_ps();
+    __m512 v7 = _mm512_setzero_ps();
+};
+
+BASALT_FORCEINLINE void fma_tok(__m512& acc, __m512i a, __m512 d, __m512i aw, __mmask64 sm, __m512 ws, __m512i zero) {
+    const __m512i sa = _mm512_mask_sub_epi8(a, sm, zero, a);
+    const __m512i p = _mm512_dpbusd_epi32(zero, aw, sa);
+    acc = _mm512_fmadd_ps(_mm512_mul_ps(d, ws), _mm512_cvtepi32_ps(p), acc);
+}
+
+// Undo prep_tokens' lane permutation before the horizontal sum to preserve the reference rounding.
+BASALT_FORCEINLINE float reduce_packed(__m512 acc) {
+    const __m512i order = _mm512_setr_epi64(0, 4, 1, 5, 2, 6, 3, 7);
+    return _mm512_reduce_add_ps(_mm512_castpd_ps(_mm512_permutexvar_pd(order, _mm512_castps_pd(acc))));
+}
+
+template <int NT>
+BASALT_FORCEINLINE void reduce_row(const RowAcc& acc, float* out_t) {
+    if constexpr (NT >= 1) out_t[0] = reduce_packed(acc.v0);
+    if constexpr (NT >= 2) out_t[1] = reduce_packed(acc.v1);
+    if constexpr (NT >= 3) out_t[2] = reduce_packed(acc.v2);
+    if constexpr (NT >= 4) out_t[3] = reduce_packed(acc.v3);
+    if constexpr (NT >= 5) out_t[4] = reduce_packed(acc.v4);
+    if constexpr (NT >= 6) out_t[5] = reduce_packed(acc.v5);
+    if constexpr (NT >= 7) out_t[6] = reduce_packed(acc.v6);
+    if constexpr (NT >= 8) out_t[7] = reduce_packed(acc.v7);
+}
+
 // R rows (each its own block pointer) against NT tokens: res[k][t].
 template <int R, int NT>
 inline void rows_dot(const block_nvfp4* const* w, int nb, const TokBlk* tb, float (*res)[kMaxT]) {
@@ -97,32 +134,55 @@ inline void rows_dot(const block_nvfp4* const* w, int nb, const TokBlk* tb, floa
     const __m512i eight = _mm512_set1_epi8(8);
     const __m512i lane = _mm512_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3, 0, 0, 1, 1, 2, 2, 3, 3);
     const __m512i zero = _mm512_setzero_si512();
-    __m512 acc[R][NT];
-    for (int k = 0; k < R; ++k)
-        for (int t = 0; t < NT; ++t) acc[k][t] = _mm512_setzero_ps();
-    for (int ib = 0; ib < nb; ++ib) {
-        __m512i aw[R];
-        __mmask64 sm[R];
-        __m512 ws[R];
-        for (int k = 0; k < R; ++k) decode(w[k] + ib, abs_vals, eight, lane, aw[k], sm[k], ws[k]);
-        const TokBlk* tk = tb + (size_t) ib * NT;
-        for (int t = 0; t < NT; ++t) {
-            const __m512i a = _mm512_load_si512(&tk[t].a);
-            const __m512 d = _mm512_load_ps(&tk[t].d);
-            for (int k = 0; k < R; ++k) {
-                const __m512i sa = _mm512_mask_sub_epi8(a, sm[k], zero, a);
-                const __m512i p = _mm512_dpbusd_epi32(zero, aw[k], sa);
-                acc[k][t] = _mm512_fmadd_ps(_mm512_mul_ps(d, ws[k]), _mm512_cvtepi32_ps(p), acc[k][t]);
-            }
+
+    static_assert(R == 1 || R == 2);
+    if constexpr (R == 2) {
+        RowAcc r0, r1;
+        const block_nvfp4 *w0 = w[0], *w1 = w[1];
+        for (int ib = 0; ib < nb; ++ib) {
+            const TokBlk* tk = tb + (size_t) ib * NT;
+            __m512i aw0, aw1;
+            __mmask64 sm0, sm1;
+            __m512 ws0, ws1;
+            decode(w0 + ib, abs_vals, eight, lane, aw0, sm0, ws0);
+            decode(w1 + ib, abs_vals, eight, lane, aw1, sm1, ws1);
+            auto do_pair = [&](__m512& c0, __m512& c1, int t) {
+                const __m512i a = _mm512_load_si512(&tk[t].a);
+                const __m512 d = _mm512_load_ps(&tk[t].d);
+                fma_tok(c0, a, d, aw0, sm0, ws0, zero);
+                fma_tok(c1, a, d, aw1, sm1, ws1, zero);
+            };
+            if constexpr (NT >= 1) do_pair(r0.v0, r1.v0, 0);
+            if constexpr (NT >= 2) do_pair(r0.v1, r1.v1, 1);
+            if constexpr (NT >= 3) do_pair(r0.v2, r1.v2, 2);
+            if constexpr (NT >= 4) do_pair(r0.v3, r1.v3, 3);
+            if constexpr (NT >= 5) do_pair(r0.v4, r1.v4, 4);
+            if constexpr (NT >= 6) do_pair(r0.v5, r1.v5, 5);
+            if constexpr (NT >= 7) do_pair(r0.v6, r1.v6, 6);
+            if constexpr (NT >= 8) do_pair(r0.v7, r1.v7, 7);
         }
+        reduce_row<NT>(r0, res[0]);
+        reduce_row<NT>(r1, res[1]);
+    } else {
+        RowAcc r0;
+        const block_nvfp4* w0 = w[0];
+        for (int ib = 0; ib < nb; ++ib) {
+            const TokBlk* tk = tb + (size_t) ib * NT;
+            __m512i aw;
+            __mmask64 sm;
+            __m512 ws;
+            decode(w0 + ib, abs_vals, eight, lane, aw, sm, ws);
+            if constexpr (NT >= 1) fma_tok(r0.v0, _mm512_load_si512(&tk[0].a), _mm512_load_ps(&tk[0].d), aw, sm, ws, zero);
+            if constexpr (NT >= 2) fma_tok(r0.v1, _mm512_load_si512(&tk[1].a), _mm512_load_ps(&tk[1].d), aw, sm, ws, zero);
+            if constexpr (NT >= 3) fma_tok(r0.v2, _mm512_load_si512(&tk[2].a), _mm512_load_ps(&tk[2].d), aw, sm, ws, zero);
+            if constexpr (NT >= 4) fma_tok(r0.v3, _mm512_load_si512(&tk[3].a), _mm512_load_ps(&tk[3].d), aw, sm, ws, zero);
+            if constexpr (NT >= 5) fma_tok(r0.v4, _mm512_load_si512(&tk[4].a), _mm512_load_ps(&tk[4].d), aw, sm, ws, zero);
+            if constexpr (NT >= 6) fma_tok(r0.v5, _mm512_load_si512(&tk[5].a), _mm512_load_ps(&tk[5].d), aw, sm, ws, zero);
+            if constexpr (NT >= 7) fma_tok(r0.v6, _mm512_load_si512(&tk[6].a), _mm512_load_ps(&tk[6].d), aw, sm, ws, zero);
+            if constexpr (NT >= 8) fma_tok(r0.v7, _mm512_load_si512(&tk[7].a), _mm512_load_ps(&tk[7].d), aw, sm, ws, zero);
+        }
+        reduce_row<NT>(r0, res[0]);
     }
-    for (int k = 0; k < R; ++k)
-        for (int t = 0; t < NT; ++t) {
-            // Restore the original lane order before the horizontal sum for an identical reduction.
-            const __m512i order = _mm512_setr_epi64(0, 4, 1, 5, 2, 6, 3, 7);
-            const __m512 v = _mm512_castpd_ps(_mm512_permutexvar_pd(order, _mm512_castps_pd(acc[k][t])));
-            res[k][t] = _mm512_reduce_add_ps(v);
-        }
 }
 
 template <int NT>
