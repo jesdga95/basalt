@@ -576,6 +576,8 @@ public:
     virtual int64_t disk_min_tokens() const { return 8192; }
     /// Positions per pooled indexer row in the conversation disk store (1 when the model has no pooled rows).
     virtual int64_t disk_row_cells() const { return 1; }
+    /// Cells below `positions` whose bytes in cells_source() no later forward pass changes (all of them unless a layer rings).
+    virtual int64_t disk_immutable_cells(int64_t positions) const { return positions; }
     /// The routed experts of decode so far: `lookups` the main card or the CPU served, `hits` the main card's share of
     /// those, `offloaded` what a bus copy or another card served, `files` those of `lookups`
     /// read from the file, `peer` the part of `offloaded` a second card held (the rest crossed a bus).

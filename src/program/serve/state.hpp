@@ -408,6 +408,10 @@ public:
     // and a prompt that starts with a stored conversation reads it back, after a restart too
     basalt::core::ConversationStore disk{};
     virtual int64_t disk_min_tokens() const = 0;
+    /// Clamp or clear slot `slot`'s tracked on-disk prefix blocks at the first rewritten or trimmed cell.
+    virtual void limit_disk_prefix(int slot, int64_t first_dirty) { (void) slot; (void) first_dirty; }
+    /// Forget every slot's tracked on-disk prefix blocks (e.g. after CACHE CLEAR).
+    virtual void clear_disk_prefixes() {}
     // the disk tier's floor: --conversation-cache-disk-min-tokens when set, else the model's own
     int64_t disk_min_floor() const;
     static constexpr int64_t kDiskStaleTokens = 4096;   // a stored copy this close to the chain's end is kept

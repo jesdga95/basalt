@@ -340,6 +340,7 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed, int requester, b
         }
         return false;
     }
+    limit_disk_prefix(active_slot(), 0);
     session().kv_trim(0);
     set_active(active);
     clear_park_refusal(b);
@@ -382,6 +383,7 @@ bool SessionRuntime::pool_trim_partials(int b) {
         if (i == b || !sl.partial || sl.active) continue;
         basalt::model::ModelSession& s = *sessions_[(size_t) i];
         const std::string held = s.kv_pool_line();
+        limit_disk_prefix(i, (int64_t) sl.ids.size());
         s.kv_trim((int64_t) sl.ids.size());
         const std::string now = s.kv_pool_line();
         if (now == held) continue;

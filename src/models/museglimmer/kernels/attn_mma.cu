@@ -37,6 +37,7 @@ struct MmaArgs {
     int max_chunks = kMaxChunks;
     float* out = nullptr;
     const int32_t* tree = nullptr;   // decode: the rows' key tables (kernels.hpp kTreeSlots), or null
+    const AttnGroupDev* dev_grp = nullptr;
     uint8_t grp_r0[kBatchRows] = {};
     uint8_t grp_rn[kBatchRows] = {};
     uint8_t grp_seg[kBatchRows] = {};
@@ -157,8 +158,18 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     // strictly before the window's first position share the exact same cells; only the <= 2 boundary/tree tiles at the
     // end of the last chunk read per-row tree cells in parallel across warps.
     const int gi = (int) blockIdx.x, ch = (int) blockIdx.y, h = (int) blockIdx.z;
-    const int r0 = a.grp_r0[gi], rn = a.grp_rn[gi];
-    const SegKv cache = a.kv.c[a.grp_seg[gi]];
+    int r0, rn, seg;
+    if (a.dev_grp) {
+        if (gi >= a.dev_grp->ngrp) return;
+        r0 = a.dev_grp->grp_r0[gi];
+        rn = a.dev_grp->grp_rn[gi];
+        seg = a.dev_grp->grp_seg[gi];
+    } else {
+        r0 = a.grp_r0[gi];
+        rn = a.grp_rn[gi];
+        seg = a.grp_seg[gi];
+    }
+    const SegKv cache = (a.kv.dev_c ? a.kv.dev_c : a.kv.c)[seg];
     int kmin = INT_MAX, kmax = -1, wlo = 0, whi = -1, w0_min = INT_MAX;
     for (int j = 0; j < rn; ++j) {
         const Split sp = split_of(a.pos[r0 + j], W, a.max_chunks);
@@ -635,6 +646,17 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
     a.max_chunks = d.max_chunks;
     a.out = d.scratch;
     const int64_t keys = d.sh.window > 0 && d.max_keys > d.sh.window ? d.sh.window : d.max_keys;
+    if (d.dev_grp) {
+        a.dev_grp = d.dev_grp;
+        const int rg = d.dev_rg > 0 ? d.dev_rg : 1;
+        const int gx = d.dev_ngrp > 0 && d.dev_ngrp < rows ? d.dev_ngrp : rows;
+        const dim3 grid((unsigned) gx, (unsigned) chunk_bound(keys, d.max_chunks), d.first_group ? 1u : (unsigned) d.sh.n_kv);
+        if (rg == kDecRows8) launch<kDecRows8>(a, rows, grid, st);
+        else if (rg == kDecRows4) launch<kDecRows4>(a, rows, grid, st);
+        else launch<1>(a, rows, grid, st);
+        check("attn_chunks");
+        return;
+    }
     const int nseg = d.kv.at.n > 0 ? d.kv.at.n : 1;
     int max_seg = 0;
     for (int s = 0; s < nseg; ++s) {
